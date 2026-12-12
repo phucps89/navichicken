@@ -38,6 +38,8 @@
 //! space, `\t`, `\n`, `\r`, `\x0b` and `\x0c` are whitespace, and every
 //! non-ASCII character (NBSP, BOM, `€`, emoji, letters with diacritics) is an
 //! identifier character. MySQL line comments (`#`, `-- `) end at `\n` only.
+//! A byte order mark (U+FEFF) is whitespace only at the very start of the
+//! input; anywhere else it is an identifier character too.
 
 use super::SqlFlavor;
 
@@ -48,8 +50,9 @@ pub enum TokenKind {
     /// character, followed by those, ASCII digits and `$`. Compare keywords
     /// case-insensitively.
     Word,
-    /// Numeric literal: an ASCII digit followed by word characters (no `$`)
-    /// and `.`.
+    /// Numeric literal. MySQL: an ASCII digit followed by word characters
+    /// (no `$`) and `.`. Postgres: `digits[.digits][e[+-]digits]`, ending at
+    /// the first identifier character (which starts a [`TokenKind::Word`]).
     Number,
     /// Quoted identifier, quotes included: MySQL `` `x` ``, Postgres `"x"`.
     QuotedIdent,
@@ -236,6 +239,11 @@ impl<'a> Lexer<'a> {
         let Some(c) = self.peek() else {
             return TokenKind::Other;
         };
+        // A byte order mark at the very start is editor noise, not SQL.
+        if self.pos == 0 && c == '\u{FEFF}' {
+            self.pos += c.len_utf8();
+            return TokenKind::Whitespace;
+        }
         let next = self.byte_at(1);
         match c {
             ';' if !mysql => {
@@ -277,9 +285,15 @@ impl<'a> Lexer<'a> {
             }
             '/' if next == Some(b'*') => self.block_comment(),
             '$' if !mysql && self.dollar_quote() => TokenKind::StringLit,
-            '0'..='9' => {
+            '0'..='9' if mysql => {
+                // MySQL identifiers may start with a digit (`1a`), so the
+                // whole run is one token.
                 self.pos += 1;
                 self.eat_while(|c| c == '.' || (c != '$' && is_word_continue(c)));
+                TokenKind::Number
+            }
+            '0'..='9' => {
+                self.pg_number();
                 TokenKind::Number
             }
             c if is_word_start(c) => {
@@ -294,6 +308,34 @@ impl<'a> Lexer<'a> {
             _ => {
                 self.bump();
                 TokenKind::Other
+            }
+        }
+    }
+
+    /// Postgres number: `digits[.digits][e[+-]digits]` (plus `_` separators,
+    /// PG 16). It ends at the first identifier character, which then starts
+    /// a word (PG 12–14 read `1a$b$` as `1` and the identifier `a$b$`; newer
+    /// servers reject it). Hex/octal/binary prefixes (PG 16) are not read:
+    /// `0x1a$b$` lexes as `0` + `x1a$b$`, the reading that exposes every `;`.
+    fn pg_number(&mut self) {
+        let digits = |l: &mut Self| {
+            while l
+                .byte_at(0)
+                .is_some_and(|b| b.is_ascii_digit() || b == b'_')
+            {
+                l.pos += 1;
+            }
+        };
+        digits(self);
+        if self.byte_at(0) == Some(b'.') && self.byte_at(1) != Some(b'.') {
+            self.pos += 1;
+            digits(self);
+        }
+        if matches!(self.byte_at(0), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(self.byte_at(1), Some(b'+' | b'-')));
+            if self.byte_at(1 + sign).is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1 + sign;
+                digits(self);
             }
         }
     }
@@ -617,6 +659,37 @@ mod tests {
             toks("$đ$ x $đ$", SqlFlavor::Postgres),
             vec![(StringLit, "$đ$ x $đ$")]
         );
+    }
+
+    #[test]
+    fn lex_leading_bom_is_whitespace_only_at_the_start() {
+        for flavor in [SqlFlavor::Postgres, SqlFlavor::MySql] {
+            assert_eq!(
+                toks("\u{FEFF}SELECT a\u{FEFF}", flavor),
+                vec![(Word, "SELECT"), (Word, "a\u{FEFF}")]
+            );
+        }
+    }
+
+    #[test]
+    fn lex_pg_number_ends_at_identifier_chars() {
+        let pg = SqlFlavor::Postgres;
+        assert_eq!(toks("1a$b$", pg), vec![(Number, "1"), (Word, "a$b$")]);
+        assert_eq!(toks("1€$a$", pg), vec![(Number, "1"), (Word, "€$a$")]);
+        assert_eq!(toks("1.x$a$", pg), vec![(Number, "1."), (Word, "x$a$")]);
+        assert_eq!(toks("1e$a$", pg), vec![(Number, "1"), (Word, "e$a$")]);
+        assert_eq!(toks("0x1a$b$", pg), vec![(Number, "0"), (Word, "x1a$b$")]);
+        assert_eq!(
+            toks("1.5e-3 2E+4 1_000 3.", pg),
+            vec![
+                (Number, "1.5e-3"),
+                (Number, "2E+4"),
+                (Number, "1_000"),
+                (Number, "3.")
+            ]
+        );
+        // MySQL keeps digit-led identifiers in one token.
+        assert_eq!(toks("1a", SqlFlavor::MySql), vec![(Number, "1a")]);
     }
 
     #[test]

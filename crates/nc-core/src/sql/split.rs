@@ -138,6 +138,30 @@ mod tests {
     }
 
     #[test]
+    fn split_skips_leading_bom() {
+        for flavor in FLAVORS {
+            let spans = split("\u{FEFF}SELECT 1; SELECT 2", flavor);
+            assert_eq!(spans[0].text, "SELECT 1", "{flavor:?}");
+            assert_eq!(spans[0].start, '\u{FEFF}'.len_utf8());
+            assert_eq!(spans[1].text, "SELECT 2");
+        }
+    }
+
+    /// PG 12–14 read `1a$b$` as `1` + identifier `a$b$`: no dollar quote.
+    #[test]
+    fn split_pg_number_followed_by_identifier() {
+        for script in [
+            "SELECT 1a$b$; DROP TABLE t; SELECT 1a$b$",
+            "SELECT 1€$a$; DROP TABLE t; SELECT 1€$a$",
+            "SELECT 1.x$a$; DROP TABLE t; SELECT 1.x$a$",
+        ] {
+            let t = texts(script, SqlFlavor::Postgres);
+            assert!(t.len() >= 3, "{script:?}: {t:?}");
+            assert!(t.contains(&"DROP TABLE t".to_owned()), "{t:?}");
+        }
+    }
+
+    #[test]
     fn split_semicolon_inside_string_and_comment() {
         let mysql = "SELECT 'a;b', \"c;d\", `e;f` FROM t -- x;y\n\
                      # p;q\n\

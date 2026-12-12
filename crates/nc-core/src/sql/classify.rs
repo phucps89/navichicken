@@ -738,6 +738,25 @@ mod tests {
                 "SELECT 1 AS \u{A0}$a$; DROP TABLE t; SELECT 1 AS \u{A0}$a$",
                 drop_table("t"),
             ),
+            ("\u{FEFF}SELECT 1", Read),
+        ]);
+        // PG 12–14 read `1a$b$` as `1` + identifier `a$b$`: no dollar quote.
+        check(&[
+            (
+                "SELECT 1a$b$; DROP TABLE t; SELECT 1a$b$",
+                Postgres,
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1€$a$; DROP TABLE t; SELECT 1€$a$",
+                Postgres,
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1.x$a$; DROP TABLE t; SELECT 1.x$a$",
+                Postgres,
+                drop_table("t"),
+            ),
         ]);
     }
 
