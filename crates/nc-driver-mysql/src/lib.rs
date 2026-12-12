@@ -16,10 +16,11 @@
 //!
 //! Known limitations:
 //! * TLS needs an ECDHE cipher suite (rustls has no finite-field DHE). The
-//!   stock `mysql:5.7` Docker image (OpenSSL 1.0.2) offers only DHE, so TLS
-//!   cannot be negotiated with it: `Require`/`VerifyCa`/`VerifyFull` fail with
+//!   stock Oracle `mysql:5.7` Docker image (OpenSSL 1.0.2) offers only DHE, so
+//!   it is unsupported: `Require`/`VerifyCa`/`VerifyFull` fail with
 //!   `tls.handshake_failed`, and `Prefer` falls back to plaintext with the
-//!   warning `tls.prefer_plaintext_fallback`.
+//!   warning `tls.prefer_plaintext_fallback`. MySQL 5.7 builds linked with
+//!   OpenSSL 1.1 or newer (Ubuntu/Debian packages, Amazon RDS) work.
 //! * Unix sockets never use TLS: `Disable`/`Prefer` connect without it, and
 //!   `Require`/`VerifyCa`/`VerifyFull` are rejected with
 //!   `config.tls_unsupported_on_socket`.

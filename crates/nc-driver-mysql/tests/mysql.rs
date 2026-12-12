@@ -1,4 +1,4 @@
-//! Integration tests against real MySQL servers (8.0 and 5.7).
+//! Integration tests against real MySQL servers (8.0, stock 5.7 and a TLS-capable 5.7).
 //! Run with `cargo test -p nc-driver-mysql --features integration` (needs
 //! Docker; the tunnel test also needs `scripts/build-test-images.sh`).
 //! `NC_TEST_MYSQL_URL` points most tests at an external server instead; the
@@ -920,6 +920,153 @@ async fn mysql_tls_verify_full_via_tunnel_checks_original_host(version: &str) {
         .connect(p)
         .await
         .expect("verify-ca via tunnel");
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    tunnel.close().await;
+}
+
+// ------------------------------- MySQL 5.7 with a TLS-capable OpenSSL build
+
+/// TLS params for the `nc-test-mysql57-tls` server trusting `ca_pem`.
+fn tls57_params(db: &TestDb, mode: TlsMode, ca_pem: &std::path::Path) -> ConnectParams {
+    let mut p = params(db, mode);
+    p.config.tls.mode = mode;
+    p.tls = Some(TlsMaterial {
+        mode,
+        roots_pem: vec![std::fs::read(ca_pem).expect("read test CA")],
+        client_cert_pem: None,
+        client_key_pem: None,
+    });
+    p
+}
+
+async fn assert_cipher_negotiated(conn: &dyn Connection) {
+    let cipher = ssl_cipher(conn).await;
+    assert!(
+        matches!(&cipher, Value::Text(t) if !t.is_empty()),
+        "{cipher:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_require_connects() {
+    let db = containers::mysql57_tls().await;
+    let mut p = params(&db, TlsMode::Require);
+    p.config.tls.mode = TlsMode::Require;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("require");
+    let mut s = default_session(conn.as_ref()).await;
+    select_one(s.as_mut()).await;
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_ca_with_test_ca() {
+    let db = containers::mysql57_tls().await;
+    let p = tls57_params(&db, TlsMode::VerifyCa, &containers::mysql57_tls_ca_pem());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-ca");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_full_localhost() {
+    let db = containers::mysql57_tls().await;
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    p.config.endpoint = Endpoint::Tcp {
+        host: "localhost".into(),
+        port: db.port,
+    };
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-full on localhost (in the SAN)");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_full_wrong_host_rejected() {
+    let db = containers::mysql57_tls().await;
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    // Reach the server at its real address, but expect a name that is not in the SAN.
+    p.config.endpoint = Endpoint::Tcp {
+        host: "wrong.example".into(),
+        port: db.port,
+    };
+    p.tcp_override = Some(std::net::SocketAddr::from(([127, 0, 0, 1], db.port)));
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("name mismatch");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_ca_wrong_ca_rejected() {
+    let db = containers::mysql57_tls().await;
+    let p = tls57_params(
+        &db,
+        TlsMode::VerifyCa,
+        &containers::mysql57_tls_other_ca_pem(),
+    );
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("untrusted issuer");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_prefer_uses_tls() {
+    let db = containers::mysql57_tls().await;
+    let mut p = params(&db, TlsMode::Prefer);
+    p.config.tls.mode = TlsMode::Prefer;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("prefer");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    assert!(conn.warnings().is_empty(), "{:?}", conn.warnings());
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_via_tunnel_verify_full() {
+    let db = containers::mysql57_tls().await;
+    let sshd = containers::sshd().await;
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port: 3306,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    // The name checked is the configured host (in the SAN), not the tunnel's
+    // 127.0.0.1 and not the container name the tunnel dials.
+    p.config.endpoint = Endpoint::Tcp {
+        host: containers::MYSQL57_TLS_SAN_HOST.into(),
+        port: 3306,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-full via tunnel");
+    assert_cipher_negotiated(conn.as_ref()).await;
     assert!(conn.warnings().is_empty());
     conn.close().await;
     tunnel.close().await;

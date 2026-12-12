@@ -1,0 +1,8 @@
+[mysqld]
+bind-address=0.0.0.0
+skip-name-resolve
+default-authentication-plugin=mysql_native_password
+ssl-ca=/certs/ca.pem
+ssl-cert=/certs/server-cert.pem
+ssl-key=/certs/server-key.pem
+tls_version=TLSv1.2

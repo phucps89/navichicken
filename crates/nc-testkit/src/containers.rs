@@ -9,6 +9,8 @@
 //!   that case `network_alias` is `host.docker.internal` (host as seen from
 //!   inside Docker). On Linux CI the container path is used instead.
 //! * [`mysql_container`] always starts a container (ignores `NC_TEST_MYSQL_URL`).
+//! * [`mysql57_tls`] starts the `nc-test-mysql57-tls:latest` image: MySQL 5.7
+//!   whose TLS works with rustls (build it with `scripts/build-test-images.sh`).
 //! * [`sshd`] / [`sshd_with_host_key_b`] start the `nc-test-sshd:latest` image
 //!   (build it with `scripts/build-test-images.sh`).
 
@@ -29,6 +31,12 @@ pub const EXTERNAL_MYSQL_ENV: &str = "NC_TEST_MYSQL_URL";
 
 const SSHD_IMAGE: &str = "nc-test-sshd";
 const SSHD_TAG: &str = "latest";
+const MYSQL57_TLS_IMAGE: &str = "nc-test-mysql57-tls";
+/// A host name in the `mysql57_tls` server certificate's SAN (besides
+/// `localhost` and `127.0.0.1`). It is not resolvable on the Docker network;
+/// tests use it as the *expected* name while dialling the container by its
+/// unique `network_alias` (e.g. through an SSH tunnel).
+pub const MYSQL57_TLS_SAN_HOST: &str = "mysql57-tls";
 const CONTAINER_HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
 
 /// OpenSSH SHA256 fingerprint of `docker/sshd/host_key_a.pub` (from
@@ -162,6 +170,26 @@ async fn ensure_network() {
         .await;
 }
 
+/// Host port mapped to `container_port`, retried briefly.
+///
+/// Right after `start()` returns, Docker's port bindings are occasionally not
+/// inspectable yet (seen as `PortNotExposed` when many containers start in
+/// parallel), so a single lookup is flaky. Poll for up to ~5 s before failing.
+async fn host_port<I: testcontainers::Image>(
+    container: &testcontainers::ContainerAsync<I>,
+    container_port: u16,
+) -> u16 {
+    let mut last_err = None;
+    for _ in 0..20 {
+        match container.get_host_port_ipv4(container_port.tcp()).await {
+            Ok(port) => return port,
+            Err(e) => last_err = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("host port for container port {container_port}: {last_err:?}");
+}
+
 /// MySQL `version` (e.g. "8.0"), or the external server from `NC_TEST_MYSQL_URL`.
 pub async fn mysql(version: &str) -> TestDb {
     if let Ok(url) = std::env::var(EXTERNAL_MYSQL_ENV) {
@@ -194,10 +222,7 @@ pub async fn mysql_container(version: &str) -> TestDb {
             .await
             .expect("start mysql container");
         let host = container.get_host().await.expect("mysql host").to_string();
-        let port = container
-            .get_host_port_ipv4(3306.tcp())
-            .await
-            .expect("mysql port");
+        let port = host_port(&container, 3306).await;
         (Box::new(container), host, port)
     } else {
         let container = Mysql::default()
@@ -209,10 +234,7 @@ pub async fn mysql_container(version: &str) -> TestDb {
             .await
             .expect("start mysql container");
         let host = container.get_host().await.expect("mysql host").to_string();
-        let port = container
-            .get_host_port_ipv4(3306.tcp())
-            .await
-            .expect("mysql port");
+        let port = host_port(&container, 3306).await;
         (Box::new(container), host, port)
     };
     TestDb {
@@ -223,6 +245,54 @@ pub async fn mysql_container(version: &str) -> TestDb {
         database: "test".into(),
         network_alias: alias,
         _container: Some(container),
+        external: None,
+    }
+}
+
+fn mysql57_tls_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docker/mysql57-tls/certs")
+}
+
+/// CA certificate (PEM) that signed the `mysql57_tls` server certificate.
+pub fn mysql57_tls_ca_pem() -> PathBuf {
+    mysql57_tls_dir().join("ca.pem")
+}
+
+/// An unrelated CA (PEM), for "wrong trust anchor" tests against `mysql57_tls`.
+pub fn mysql57_tls_other_ca_pem() -> PathBuf {
+    mysql57_tls_dir().join("other-ca.pem")
+}
+
+/// MySQL 5.7 built against OpenSSL 1.1 (so rustls can negotiate TLS 1.2 ECDHE),
+/// from the `nc-test-mysql57-tls:latest` image (`scripts/build-test-images.sh`).
+/// Its certificate (CA: [`mysql57_tls_ca_pem`]) covers `localhost`, `127.0.0.1`
+/// and [`MYSQL57_TLS_SAN_HOST`]. `network_alias` is the unique container name.
+pub async fn mysql57_tls() -> TestDb {
+    ensure_network().await;
+    let name = unique("nc-mysql57-tls");
+    let password = std::env::var("NC_TEST_MYSQL57_TLS_PASSWORD").unwrap_or_else(|_| "test".into());
+    let container = GenericImage::new(MYSQL57_TLS_IMAGE, "latest")
+        .with_exposed_port(3306.tcp())
+        // Final-server banner (the temporary init server reports port 0).
+        .with_wait_for(WaitFor::message_on_stderr("port: 3306  (Ubuntu)"))
+        .with_env_var("MYSQL_ROOT_PASSWORD", &password)
+        .with_env_var("MYSQL_DATABASE", "test")
+        .with_container_name(&name)
+        .with_network(NETWORK)
+        .with_startup_timeout(std::time::Duration::from_secs(180))
+        .start()
+        .await
+        .expect("start mysql57-tls container (did you run scripts/build-test-images.sh?)");
+    let host = container.get_host().await.expect("mysql host").to_string();
+    let port = host_port(&container, 3306).await;
+    TestDb {
+        host,
+        port,
+        user: "root".into(),
+        password,
+        database: "test".into(),
+        network_alias: name,
+        _container: Some(Box::new(container)),
         external: None,
     }
 }
@@ -239,10 +309,7 @@ pub async fn postgres(version: &str) -> TestDb {
         .await
         .expect("start postgres container");
     let host = container.get_host().await.expect("pg host").to_string();
-    let port = container
-        .get_host_port_ipv4(5432.tcp())
-        .await
-        .expect("pg port");
+    let port = host_port(&container, 5432).await;
     TestDb {
         host,
         port,
@@ -310,10 +377,7 @@ async fn start_sshd(host_key: Option<PathBuf>) -> TestSshd {
         .await
         .expect("start sshd container (did you run scripts/build-test-images.sh?)");
     let host = container.get_host().await.expect("sshd host").to_string();
-    let port = container
-        .get_host_port_ipv4(22.tcp())
-        .await
-        .expect("sshd port");
+    let port = host_port(&container, 22).await;
     TestSshd {
         host,
         port,
