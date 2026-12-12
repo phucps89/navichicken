@@ -7,3 +7,25 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Needs a Docker daemon (or NC_TEST_MYSQL_URL) and the nc-test-sshd image. Off by default.
+integration = ["nc-testkit/integration"]
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+async-trait.workspace = true
+chrono.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
+# Same rustls as mysql_async uses: to recognise TLS failures inside io::Error and
+# to install the process crypto provider (see `connect::ensure_crypto_provider`).
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+
+[dev-dependencies]
+nc-testkit = { path = "../nc-testkit" }
+nc-tunnel = { path = "../nc-tunnel" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }

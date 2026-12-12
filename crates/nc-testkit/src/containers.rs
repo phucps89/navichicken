@@ -8,6 +8,7 @@
 //!   cleaned up or dropped. The URL is read from the environment only. For
 //!   that case `network_alias` is `host.docker.internal` (host as seen from
 //!   inside Docker). On Linux CI the container path is used instead.
+//! * [`mysql_container`] always starts a container (ignores `NC_TEST_MYSQL_URL`).
 //! * [`sshd`] / [`sshd_with_host_key_b`] start the `nc-test-sshd:latest` image
 //!   (build it with `scripts/build-test-images.sh`).
 
@@ -166,22 +167,54 @@ pub async fn mysql(version: &str) -> TestDb {
     if let Ok(url) = std::env::var(EXTERNAL_MYSQL_ENV) {
         return external_mysql(&url).await;
     }
+    mysql_container(version).await
+}
+
+/// MySQL `version` in a container, even when `NC_TEST_MYSQL_URL` is set (for
+/// tests that need the container itself, e.g. its auto-generated TLS files).
+/// The container name equals `network_alias`, usable with `docker exec`.
+pub async fn mysql_container(version: &str) -> TestDb {
     ensure_network().await;
     let alias = unique("nc-mysql");
     let password = "test-pass";
-    let container = Mysql::default()
-        .with_tag(version)
-        .with_env_var("MYSQL_ROOT_PASSWORD", password)
-        .with_container_name(&alias)
-        .with_network(NETWORK)
-        .start()
-        .await
-        .expect("start mysql container");
-    let host = container.get_host().await.expect("mysql host").to_string();
-    let port = container
-        .get_host_port_ipv4(3306.tcp())
-        .await
-        .expect("mysql port");
+    let (container, host, port): (Guard, _, _) = if version.starts_with("5.") {
+        // testcontainers' Mysql module waits for 8.x log lines; 5.7 prints
+        // the final "port: 3306" banner after its temporary init server.
+        let container = GenericImage::new("mysql", version)
+            .with_exposed_port(3306.tcp())
+            .with_wait_for(WaitFor::message_on_stderr(
+                "port: 3306  MySQL Community Server",
+            ))
+            .with_env_var("MYSQL_DATABASE", "test")
+            .with_env_var("MYSQL_ROOT_PASSWORD", password)
+            .with_container_name(&alias)
+            .with_network(NETWORK)
+            .with_startup_timeout(std::time::Duration::from_secs(180))
+            .start()
+            .await
+            .expect("start mysql container");
+        let host = container.get_host().await.expect("mysql host").to_string();
+        let port = container
+            .get_host_port_ipv4(3306.tcp())
+            .await
+            .expect("mysql port");
+        (Box::new(container), host, port)
+    } else {
+        let container = Mysql::default()
+            .with_tag(version)
+            .with_env_var("MYSQL_ROOT_PASSWORD", password)
+            .with_container_name(&alias)
+            .with_network(NETWORK)
+            .start()
+            .await
+            .expect("start mysql container");
+        let host = container.get_host().await.expect("mysql host").to_string();
+        let port = container
+            .get_host_port_ipv4(3306.tcp())
+            .await
+            .expect("mysql port");
+        (Box::new(container), host, port)
+    };
     TestDb {
         host,
         port,
@@ -189,7 +222,7 @@ pub async fn mysql(version: &str) -> TestDb {
         password: password.into(),
         database: "test".into(),
         network_alias: alias,
-        _container: Some(Box::new(container)),
+        _container: Some(container),
         external: None,
     }
 }

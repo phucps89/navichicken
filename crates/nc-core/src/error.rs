@@ -39,6 +39,21 @@ pub mod codes {
     pub const SSH_TIMEOUT: &str = "ssh.timeout";
     pub const SSH_HOST_KEY_MISMATCH: &str = "ssh.host_key_mismatch";
     pub const SSH_HOST_KEY_REJECTED: &str = "ssh.host_key_rejected";
+    pub const CONFIG_MISSING_HOST: &str = "config.missing_host";
+    pub const CONFIG_UNIX_SOCKET_UNSUPPORTED: &str = "config.unix_socket_unsupported";
+    pub const DB_AUTH_FAILED: &str = "db.auth_failed";
+    pub const DB_UNKNOWN_DATABASE: &str = "db.unknown_database";
+    pub const DB_CONNECT_FAILED: &str = "db.connect_failed";
+    pub const DB_TIMEOUT: &str = "db.timeout";
+    /// Any other error reported by the database server; `params` carry the
+    /// server's error code/state and `detail` its original message.
+    pub const DB_SERVER_ERROR: &str = "db.server_error";
+    /// Placeholder for driver features that are not implemented yet.
+    pub const DB_NOT_IMPLEMENTED: &str = "db.not_implemented";
+    pub const TLS_HANDSHAKE_FAILED: &str = "tls.handshake_failed";
+    /// Warning: TLS mode `Prefer` could not complete a TLS handshake and the
+    /// connection was made without TLS.
+    pub const TLS_PREFER_PLAINTEXT_FALLBACK: &str = "tls.prefer_plaintext_fallback";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

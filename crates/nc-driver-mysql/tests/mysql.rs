@@ -1,0 +1,895 @@
+//! Integration tests against real MySQL servers (8.0 and 5.7).
+//! Run with `cargo test -p nc-driver-mysql --features integration` (needs
+//! Docker; the tunnel test also needs `scripts/build-test-images.sh`).
+//! `NC_TEST_MYSQL_URL` points most tests at an external server instead; the
+//! TLS tests always use a container because they need its generated CA.
+#![cfg(feature = "integration")]
+
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{NaiveDate, NaiveDateTime};
+use nc_core::{
+    AuthConfig, AuthMethod, ColumnMeta, ConnectParams, Connection, ConnectionConfig, ConnectionId,
+    DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions, ExecSink, NcError, NcResult,
+    ResolvedSecrets, SessionOptions, SqlSession, SshAuth, SshConfig, Timeouts, TlsConfig,
+    TlsMaterial, TlsMode, Value, codes,
+};
+use nc_driver_mysql::MySqlConnection;
+use nc_testkit::containers::{self, TestDb};
+use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
+use secrecy::SecretString;
+
+// ---------------------------------------------------------------- helpers
+
+/// Collects events; returns `Break` once `stop_after_rows` rows were seen.
+#[derive(Default)]
+struct Collect {
+    events: Vec<ExecEvent>,
+    stop_after_rows: Option<usize>,
+    rows_seen: usize,
+}
+
+impl ExecSink for Collect {
+    fn on_event(&mut self, ev: ExecEvent) -> ControlFlow<()> {
+        if let ExecEvent::Rows(rows) = &ev {
+            self.rows_seen += rows.len();
+        }
+        self.events.push(ev);
+        match self.stop_after_rows {
+            Some(n) if self.rows_seen >= n => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+impl Collect {
+    fn result_starts(&self) -> Vec<&Vec<ColumnMeta>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::ResultStart { columns } => Some(columns),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<Vec<Value>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Rows(r) => Some(r.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn affected(&self) -> Vec<Option<u64>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::ResultEnd { affected, .. } => Some(*affected),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn is_external(db: &TestDb) -> bool {
+    db.network_alias == "host.docker.internal"
+}
+
+fn config(db: &TestDb, host: &str, port: u16, tls: TlsMode) -> ConnectionConfig {
+    ConnectionConfig {
+        id: ConnectionId::new(),
+        name: "it".into(),
+        kind: DataSourceKind::MySql,
+        group_id: None,
+        environment: Environment::Dev,
+        read_only: false,
+        endpoint: Endpoint::Tcp {
+            host: host.to_owned(),
+            port,
+        },
+        auth: AuthConfig {
+            username: Some(db.user.clone()),
+            method: AuthMethod::Password,
+        },
+        default_database: Some(db.database.clone()),
+        tls: TlsConfig {
+            mode: tls,
+            ..TlsConfig::default()
+        },
+        ssh: None,
+        timeouts: Timeouts::default(),
+        options: BTreeMap::new(),
+    }
+}
+
+fn params(db: &TestDb, tls: TlsMode) -> ConnectParams {
+    ConnectParams {
+        config: config(db, &db.host, db.port, tls),
+        tcp_override: None,
+        secrets: ResolvedSecrets {
+            db_password: Some(SecretString::from(db.password.clone())),
+            ..ResolvedSecrets::default()
+        },
+        tls: None,
+    }
+}
+
+async fn connect(db: &TestDb) -> Box<dyn Connection> {
+    nc_driver_mysql::driver()
+        .connect(params(db, TlsMode::Disable))
+        .await
+        .expect("connect")
+}
+
+async fn session(conn: &dyn Connection, opts: SessionOptions) -> Box<dyn SqlSession> {
+    conn.as_sql()
+        .expect("sql connection")
+        .open_session(opts)
+        .await
+        .expect("open session")
+}
+
+async fn default_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
+    session(conn, SessionOptions::default()).await
+}
+
+async fn try_run(s: &mut dyn SqlSession, sql: &str) -> NcResult<Collect> {
+    let mut sink = Collect::default();
+    s.execute(sql, &ExecOptions::default(), &mut sink).await?;
+    Ok(sink)
+}
+
+async fn run(s: &mut dyn SqlSession, sql: &str) -> Collect {
+    try_run(s, sql)
+        .await
+        .unwrap_or_else(|e| panic!("`{sql}` failed: {e:?}"))
+}
+
+async fn select_one(s: &mut dyn SqlSession) {
+    let c = run(s, "SELECT 1").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(1)]]);
+}
+
+async fn docker_cat(container: &str, path: &str) -> Vec<u8> {
+    let out = tokio::process::Command::new("docker")
+        .args(["exec", container, "cat", path])
+        .output()
+        .await
+        .expect("docker exec");
+    assert!(out.status.success(), "cat {path} in {container} failed");
+    out.stdout
+}
+
+/// Waits until the container has written its auto-generated TLS files.
+async fn container_file(container: &str, path: &str) -> Vec<u8> {
+    for _ in 0..60 {
+        let out = tokio::process::Command::new("docker")
+            .args(["exec", container, "test", "-s", path])
+            .status()
+            .await
+            .expect("docker exec");
+        if out.success() {
+            return docker_cat(container, path).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{path} never appeared in {container}");
+}
+
+struct TrustAll;
+
+#[async_trait]
+impl HostKeyVerifier for TrustAll {
+    async fn verify(&self, _host: &str, _port: u16, _key: &HostKeyInfo) -> Result<(), NcError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- cases
+
+async fn mysql_connect_ping_server_info(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    conn.ping().await.expect("ping");
+    let info = conn.server_info().await.expect("server info");
+    assert!(
+        info.product == "MySQL" || info.product == "MariaDB",
+        "{info:?}"
+    );
+    assert!(!info.version.is_empty());
+    if !is_external(&db) {
+        assert!(info.version.starts_with(version), "{info:?}");
+    }
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_wrong_password_maps_to_auth_failed(version: &str) {
+    let db = containers::mysql(version).await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.secrets.db_password = Some(SecretString::from("wrong-pass-7731"));
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("must fail");
+    assert_eq!(err.code, codes::DB_AUTH_FAILED, "{err:?}");
+    let detail = err.detail.clone().unwrap_or_default();
+    assert!(detail.contains("Access denied"), "{err:?}");
+    assert!(!format!("{err:?}").contains("wrong-pass-7731"));
+    db.cleanup().await;
+}
+
+async fn mysql_unknown_database_maps_code(version: &str) {
+    let db = containers::mysql(version).await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.default_database = Some("nc_no_such_db_4711".into());
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("must fail");
+    assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+    assert!(
+        err.detail
+            .unwrap_or_default()
+            .contains("nc_no_such_db_4711")
+    );
+    db.cleanup().await;
+}
+
+async fn mysql_multi_result_sets_from_procedure(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE PROCEDURE two_sets() BEGIN SELECT 1 AS a; SELECT 'x' AS b, 2 AS c; END",
+    )
+    .await;
+    let c = run(s.as_mut(), "CALL two_sets()").await;
+    let starts = c.result_starts();
+    assert_eq!(starts.len(), 2, "{:?}", c.events);
+    assert_eq!(starts[0][0].name, "a");
+    assert_eq!(starts[1].len(), 2);
+    assert_eq!(
+        c.rows(),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Text("x".into()), Value::Int(2)]
+        ]
+    );
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_large_result_respects_sink_break(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE big (id INT PRIMARY KEY, pad VARCHAR(32))",
+    )
+    .await;
+    for chunk in 0..10 {
+        let values: Vec<String> = (0..1000)
+            .map(|i| format!("({}, 'row-{}')", chunk * 1000 + i, chunk * 1000 + i))
+            .collect();
+        run(
+            s.as_mut(),
+            &format!("INSERT INTO big VALUES {}", values.join(",")),
+        )
+        .await;
+    }
+    let mut sink = Collect {
+        stop_after_rows: Some(100),
+        ..Collect::default()
+    };
+    s.execute(
+        "SELECT id, pad FROM big ORDER BY id",
+        &ExecOptions { fetch_batch: 50 },
+        &mut sink,
+    )
+    .await
+    .expect("break is not an error");
+    assert_eq!(sink.rows_seen, 100);
+    assert!(
+        !sink
+            .events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::ResultEnd { .. })),
+        "no events after Break"
+    );
+    for batch in sink.events.iter().filter_map(|e| match e {
+        ExecEvent::Rows(r) => Some(r),
+        _ => None,
+    }) {
+        assert_eq!(batch.len(), 50);
+    }
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_cancel_long_query(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let canceller = s.canceller();
+    // Nothing running: a no-op that must not affect the next statement.
+    canceller.cancel().await.expect("idle cancel");
+    select_one(s.as_mut()).await;
+
+    let cancel_task = tokio::spawn({
+        let canceller = Arc::clone(&canceller);
+        async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            canceller.cancel().await
+        }
+    });
+    let started = Instant::now();
+    let err = try_run(s.as_mut(), "SELECT SLEEP(30)")
+        .await
+        .err()
+        .expect("cancelled statement fails");
+    let elapsed = started.elapsed();
+    cancel_task.await.unwrap().expect("cancel ok");
+    assert_eq!(err.code, codes::QUERY_CANCELED, "{err:?}");
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_read_only_session_rejects_dml(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut rw = default_session(conn.as_ref()).await;
+    run(rw.as_mut(), "CREATE TABLE ro_t (id INT PRIMARY KEY)").await;
+    let mut ro = session(
+        conn.as_ref(),
+        SessionOptions {
+            database: None,
+            read_only: true,
+        },
+    )
+    .await;
+    let err = try_run(ro.as_mut(), "INSERT INTO ro_t VALUES (1)")
+        .await
+        .err()
+        .expect("read-only session rejects INSERT");
+    assert_eq!(err.code, codes::READ_ONLY_TRANSACTION, "{err:?}");
+    assert_eq!(
+        err.params.get("server_code").map(String::as_str),
+        Some("1792")
+    );
+    // Reads still work and nothing was written.
+    let c = run(ro.as_mut(), "SELECT COUNT(*) FROM ro_t").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(0)]]);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_update_same_value_reports_found_rows(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE fr (id INT PRIMARY KEY, v INT)").await;
+    let c = run(s.as_mut(), "INSERT INTO fr VALUES (1, 5), (2, 6)").await;
+    assert_eq!(c.affected(), vec![Some(2)]);
+    let c = run(s.as_mut(), "UPDATE fr SET v = 5 WHERE id = 1").await;
+    assert_eq!(c.affected(), vec![Some(1)]);
+    assert!(c.result_starts().is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_exotic_types_roundtrip(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE exotic (
+            id INT PRIMARY KEY,
+            b1 BIT(1), b8 BIT(8), st SET('a','b','c'), en ENUM('x','y'), yr YEAR,
+            geo GEOMETRY, js JSON, dec30 DECIMAL(30,10), ubig BIGINT UNSIGNED, bl BLOB,
+            tx TEXT, dt DATETIME(6), ts TIMESTAMP NULL, da DATE, tm TIME, dbl DOUBLE,
+            vb VARBINARY(8), sbig BIGINT, ti TINYINT
+        ) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    run(
+        s.as_mut(),
+        "INSERT INTO exotic VALUES (1, b'1', b'10100101', 'a,c', 'y', 2024,
+            ST_GeomFromText('POINT(1 2)'), '{\"k\": [1, 2]}',
+            12345678901234567890.0123456789, 18446744073709551615, X'00FF10',
+            'xin chào 🐔', '2024-02-29 13:14:15.123456', '2024-01-02 03:04:05',
+            '2024-02-29', '-838:59:59', 1.5, X'DEADBEEF', -9223372036854775808, -7)",
+    )
+    .await;
+    run(s.as_mut(), "INSERT INTO exotic (id) VALUES (2)").await;
+
+    let c = run(s.as_mut(), "SELECT * FROM exotic ORDER BY id").await;
+    let cols = c.result_starts()[0].clone();
+    let types: BTreeMap<&str, &str> = cols
+        .iter()
+        .map(|c| (c.name.as_str(), c.db_type.as_str()))
+        .collect();
+    assert_eq!(types["b1"], "BIT");
+    assert_eq!(types["st"], "SET");
+    assert_eq!(types["en"], "ENUM");
+    assert_eq!(types["yr"], "YEAR");
+    assert_eq!(types["geo"], "GEOMETRY");
+    assert_eq!(types["js"], "JSON");
+    assert_eq!(types["dec30"], "DECIMAL");
+    assert_eq!(types["ubig"], "BIGINT UNSIGNED");
+    assert_eq!(types["bl"], "BLOB");
+    assert_eq!(types["tx"], "TEXT");
+    let id = cols.iter().find(|c| c.name == "id").unwrap();
+    assert!(id.is_primary_key);
+    assert_eq!(id.nullable, Some(false));
+    assert_eq!(
+        id.source_table.as_ref().map(|t| t.name.as_str()),
+        Some("exotic")
+    );
+
+    let rows = c.rows();
+    assert_eq!(rows.len(), 2);
+    let row: BTreeMap<&str, &Value> = cols
+        .iter()
+        .map(|c| c.name.as_str())
+        .zip(rows[0].iter())
+        .collect();
+    assert_eq!(row["b1"], &Value::Bool(true));
+    assert_eq!(row["b8"], &Value::Bytes(vec![0xA5]));
+    assert_eq!(row["st"], &Value::Text("a,c".into()));
+    assert_eq!(row["en"], &Value::Text("y".into()));
+    assert_eq!(row["yr"], &Value::Int(2024));
+    match row["geo"] {
+        Value::Other { type_name, text } => {
+            assert_eq!(type_name, "geometry");
+            // SRID 0 + WKB point(1 2), little endian.
+            assert_eq!(text, "000000000101000000000000000000f03f0000000000000040");
+        }
+        other => panic!("geometry mapped to {other:?}"),
+    }
+    assert_eq!(row["js"], &Value::Json(serde_json::json!({"k": [1, 2]})));
+    assert_eq!(
+        row["dec30"],
+        &Value::Decimal("12345678901234567890.0123456789".into())
+    );
+    assert_eq!(row["ubig"], &Value::UInt(u64::MAX));
+    assert_eq!(row["bl"], &Value::Bytes(vec![0x00, 0xFF, 0x10]));
+    assert_eq!(row["tx"], &Value::Text("xin chào 🐔".into()));
+    assert_eq!(
+        row["dt"],
+        &Value::DateTime(
+            NaiveDateTime::parse_from_str("2024-02-29 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        row["ts"],
+        &Value::DateTime(
+            NaiveDateTime::parse_from_str("2024-01-02 03:04:05", "%Y-%m-%d %H:%M:%S").unwrap()
+        )
+    );
+    assert_eq!(
+        row["da"],
+        &Value::Date(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
+    );
+    assert_eq!(
+        row["tm"],
+        &Value::Other {
+            type_name: "time".into(),
+            text: "-838:59:59".into()
+        }
+    );
+    assert_eq!(row["dbl"], &Value::Float(1.5));
+    assert_eq!(row["vb"], &Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    assert_eq!(row["sbig"], &Value::Int(i64::MIN));
+    assert_eq!(row["ti"], &Value::Int(-7));
+    // Row 2: everything but the key is NULL.
+    assert!(
+        rows[1][1..].iter().all(|v| *v == Value::Null),
+        "{:?}",
+        rows[1]
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_transaction_state_and_use_database(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE tx_t (id INT PRIMARY KEY)").await;
+    assert!(!s.in_transaction());
+    s.begin().await.expect("begin");
+    assert!(s.in_transaction());
+    run(s.as_mut(), "INSERT INTO tx_t VALUES (1)").await;
+    s.rollback().await.expect("rollback");
+    assert!(!s.in_transaction());
+    let c = run(s.as_mut(), "SELECT COUNT(*) FROM tx_t").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(0)]]);
+    // A transaction started by a statement is tracked too.
+    run(s.as_mut(), "START TRANSACTION").await;
+    assert!(s.in_transaction());
+    run(s.as_mut(), "INSERT INTO tx_t VALUES (2)").await;
+    s.commit().await.expect("commit");
+    assert!(!s.in_transaction());
+
+    s.use_database("information_schema").await.expect("use");
+    let c = run(s.as_mut(), "SELECT DATABASE()").await;
+    assert_eq!(
+        c.rows(),
+        vec![vec![Value::Text("information_schema".into())]]
+    );
+    let err = s.use_database("nc_no_such_db_4711").await.unwrap_err();
+    assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+
+    let mut other = session(
+        conn.as_ref(),
+        SessionOptions {
+            database: Some("information_schema".into()),
+            read_only: false,
+        },
+    )
+    .await;
+    let c = run(other.as_mut(), "SELECT DATABASE()").await;
+    assert_eq!(
+        c.rows(),
+        vec![vec![Value::Text("information_schema".into())]]
+    );
+    assert!(s.is_alive().await);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_server_error_keeps_message(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let err = try_run(s.as_mut(), "SELECT * FROM nc_missing_table")
+        .await
+        .err()
+        .expect("missing table");
+    assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+    assert_eq!(
+        err.params.get("server_code").map(String::as_str),
+        Some("1146")
+    );
+    assert_eq!(
+        err.params.get("sqlstate").map(String::as_str),
+        Some("42S02")
+    );
+    assert!(err.detail.unwrap_or_default().contains("nc_missing_table"));
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_lost_session_reports_connection_lost(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut victim = default_session(conn.as_ref()).await;
+    let mut killer = default_session(conn.as_ref()).await;
+    let c = run(victim.as_mut(), "SELECT CONNECTION_ID()").await;
+    let id = match &c.rows()[0][0] {
+        Value::UInt(v) => *v,
+        Value::Int(v) => u64::try_from(*v).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    victim.begin().await.expect("begin");
+    run(killer.as_mut(), &format!("KILL {id}")).await;
+    let err = try_run(victim.as_mut(), "SELECT 1")
+        .await
+        .err()
+        .expect("killed connection");
+    assert_eq!(err.code, codes::SESSION_CONNECTION_LOST, "{err:?}");
+    assert!(!victim.in_transaction());
+    let again = try_run(victim.as_mut(), "SELECT 1").await.err().unwrap();
+    assert_eq!(again.code, codes::SESSION_CONNECTION_LOST);
+    assert!(!victim.is_alive().await);
+    // The metadata pool and other sessions are unaffected.
+    conn.ping().await.expect("pool still works");
+    select_one(killer.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_session_tracks_no_backslash_escapes(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = MySqlConnection::connect(params(&db, TlsMode::Disable))
+        .await
+        .expect("connect");
+    let mut s = conn
+        .open_mysql_session(SessionOptions::default())
+        .await
+        .expect("session");
+    assert!(!s.no_backslash_escapes());
+    run(
+        &mut s,
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+    )
+    .await;
+    assert!(s.no_backslash_escapes());
+    run(&mut s, "SET SESSION sql_mode = ''").await;
+    assert!(!s.no_backslash_escapes());
+    Connection::close(&conn).await;
+    db.cleanup().await;
+}
+
+async fn mysql_tunnel_via_sshd(version: &str) {
+    let db = containers::mysql(version).await;
+    let sshd = containers::sshd().await;
+    let target_port = if is_external(&db) { db.port } else { 3306 };
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.endpoint = Endpoint::Tcp {
+        host: db.network_alias.clone(),
+        port: target_port,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("connect via tunnel");
+    conn.ping().await.expect("ping via tunnel");
+    let mut s = default_session(conn.as_ref()).await;
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    tunnel.close().await;
+    db.cleanup().await;
+}
+
+/// TLS params using the container's own auto-generated CA (or `ca_file`).
+async fn tls_params(db: &TestDb, mode: TlsMode, ca_file: &str) -> ConnectParams {
+    let roots = container_file(&db.network_alias, ca_file).await;
+    let mut p = params(db, mode);
+    p.config.tls.mode = mode;
+    p.tls = Some(TlsMaterial {
+        mode,
+        roots_pem: vec![roots],
+        client_cert_pem: None,
+        client_key_pem: None,
+    });
+    p
+}
+
+async fn ssl_cipher(conn: &dyn Connection) -> Value {
+    let mut s = default_session(conn).await;
+    let c = run(s.as_mut(), "SHOW SESSION STATUS LIKE 'Ssl_cipher'").await;
+    c.rows()[0][1].clone()
+}
+
+/// The stock `mysql:5.7` image links OpenSSL 1.0.2 without ECDHE, and rustls
+/// only does ECDHE key exchange, so there is no TLS with that server build.
+fn stock_image_without_ecdhe(version: &str) -> bool {
+    version.starts_with("5.")
+}
+
+/// Against a server we cannot speak TLS to: verifying modes fail with
+/// `tls.handshake_failed`; `Prefer` falls back to plaintext with a warning.
+async fn assert_tls_unavailable(db: &TestDb) {
+    let ca = "/var/lib/mysql/ca.pem";
+    for mode in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+        let err = nc_driver_mysql::driver()
+            .connect(tls_params(db, mode, ca).await)
+            .await
+            .err()
+            .expect("no common cipher");
+        assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{mode:?}: {err:?}");
+    }
+    let mut p = params(db, TlsMode::Require);
+    p.config.tls.mode = TlsMode::Require;
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("require");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    let mut p = params(db, TlsMode::Prefer);
+    p.config.tls.mode = TlsMode::Prefer;
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("prefer falls back");
+    let warnings = conn.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, codes::TLS_PREFER_PLAINTEXT_FALLBACK);
+    assert_eq!(ssl_cipher(conn.as_ref()).await, Value::Text(String::new()));
+    conn.close().await;
+}
+
+async fn mysql_tls_verify_ca_with_container_ca(version: &str) {
+    let db = containers::mysql_container(version).await;
+    if stock_image_without_ecdhe(version) {
+        return assert_tls_unavailable(&db).await;
+    }
+    let ca = "/var/lib/mysql/ca.pem";
+
+    // The right CA: chain is verified, the host name (127.0.0.1 vs the
+    // auto-generated CN) is not.
+    let conn = nc_driver_mysql::driver()
+        .connect(tls_params(&db, TlsMode::VerifyCa, ca).await)
+        .await
+        .expect("verify-ca with container CA");
+    let cipher = ssl_cipher(conn.as_ref()).await;
+    assert!(
+        matches!(&cipher, Value::Text(t) if !t.is_empty()),
+        "{cipher:?}"
+    );
+    conn.close().await;
+
+    // A certificate that is not the server's issuer → handshake fails.
+    let wrong = tls_params(&db, TlsMode::VerifyCa, "/var/lib/mysql/client-cert.pem").await;
+    let err = nc_driver_mysql::driver()
+        .connect(wrong)
+        .await
+        .err()
+        .expect("wrong CA");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    // VerifyFull also checks the name, which the auto-generated cert lacks.
+    let full = tls_params(&db, TlsMode::VerifyFull, ca).await;
+    let err = nc_driver_mysql::driver()
+        .connect(full)
+        .await
+        .err()
+        .expect("name check");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    // Require encrypts without verifying anything; Prefer behaves the same
+    // when the server supports TLS.
+    for mode in [TlsMode::Require, TlsMode::Prefer] {
+        let mut p = params(&db, mode);
+        p.config.tls.mode = mode;
+        let conn = nc_driver_mysql::driver()
+            .connect(p)
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: {e:?}"));
+        let cipher = ssl_cipher(conn.as_ref()).await;
+        assert!(
+            matches!(&cipher, Value::Text(t) if !t.is_empty()),
+            "{mode:?}"
+        );
+        assert!(conn.warnings().is_empty(), "{mode:?}");
+        conn.close().await;
+    }
+    // Disable → plaintext.
+    let conn = connect(&db).await;
+    assert_eq!(ssl_cipher(conn.as_ref()).await, Value::Text(String::new()));
+    conn.close().await;
+}
+
+async fn mysql_tls_verify_full_via_tunnel_checks_original_host(version: &str) {
+    let db = containers::mysql_container(version).await;
+    let sshd = containers::sshd().await;
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port: 3306,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = tls_params(&db, TlsMode::VerifyFull, "/var/lib/mysql/ca.pem").await;
+    p.config.endpoint = Endpoint::Tcp {
+        host: db.network_alias.clone(),
+        port: 3306,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let err = nc_driver_mysql::driver()
+        .connect(p.clone())
+        .await
+        .err()
+        .expect("auto-generated cert has no name for the host");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+    // The name checked is the configured host, not the tunnel's 127.0.0.1.
+    let detail = err.detail.unwrap_or_default();
+    assert!(detail.contains(&db.network_alias), "{detail}");
+
+    // VerifyCa through the tunnel works and needs no warning.
+    p.config.tls.mode = TlsMode::VerifyCa;
+    if let Some(m) = p.tls.as_mut() {
+        m.mode = TlsMode::VerifyCa;
+    }
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-ca via tunnel");
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    tunnel.close().await;
+}
+
+// ---------------------------------------------------------------- matrix
+
+macro_rules! versions {
+    (all: [$($case:ident),* $(,)?], tls_8_0_only: [$($tls:ident),* $(,)?] $(,)?) => {
+        mod v8_0 {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $case() {
+                    super::$case("8.0").await
+                }
+            )*
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $tls() {
+                    super::$tls("8.0").await
+                }
+            )*
+        }
+        mod v5_7 {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $case() {
+                    super::$case("5.7").await
+                }
+            )*
+        }
+    };
+}
+
+versions!(
+    all: [
+        mysql_connect_ping_server_info,
+        mysql_wrong_password_maps_to_auth_failed,
+        mysql_unknown_database_maps_code,
+        mysql_multi_result_sets_from_procedure,
+        mysql_large_result_respects_sink_break,
+        mysql_cancel_long_query,
+        mysql_read_only_session_rejects_dml,
+        mysql_update_same_value_reports_found_rows,
+        mysql_exotic_types_roundtrip,
+        mysql_transaction_state_and_use_database,
+        mysql_server_error_keeps_message,
+        mysql_lost_session_reports_connection_lost,
+        mysql_session_tracks_no_backslash_escapes,
+        mysql_tunnel_via_sshd,
+        // On 5.7 this checks the no-TLS behaviour (see `assert_tls_unavailable`).
+        mysql_tls_verify_ca_with_container_ca,
+    ],
+    // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
+    tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],
+);

@@ -2,7 +2,7 @@
 //! only talks to these traits, so they must stay object-safe.
 
 use crate::config::{ConnectionConfig, DataSourceKind};
-use crate::error::NcResult;
+use crate::error::{NcError, NcResult};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
 use crate::schema::{ColumnInfo, CompletionTable, ObjectRef, ObjectScope, TableKeys, TableRef};
 use crate::secret::ResolvedSecrets;
@@ -83,6 +83,11 @@ pub trait Connection: Send + Sync {
     async fn ping(&self) -> NcResult<Duration>;
     async fn server_info(&self) -> NcResult<ServerInfo>;
     async fn close(&self);
+    /// Non-fatal problems noticed while connecting (for example a TLS check that
+    /// had to be weakened). The app shows them next to the connection status.
+    fn warnings(&self) -> Vec<NcError> {
+        Vec::new()
+    }
     fn as_sql(&self) -> Option<&dyn SqlConnection> {
         None
     }
@@ -199,6 +204,26 @@ mod tests {
         assert!(c.contains(Capabilities::CANCEL_QUERY));
         assert!(!c.contains(Capabilities::DDL));
         assert_eq!(Capabilities::READ_ONLY_GUARD.bits(), 1 << 8);
+    }
+
+    struct NoWarnings;
+
+    #[async_trait]
+    impl Connection for NoWarnings {
+        async fn ping(&self) -> NcResult<Duration> {
+            Ok(Duration::ZERO)
+        }
+        async fn server_info(&self) -> NcResult<ServerInfo> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn close(&self) {}
+    }
+
+    #[test]
+    fn connection_warnings_default_to_empty() {
+        let c: Box<dyn Connection> = Box::new(NoWarnings);
+        assert!(c.warnings().is_empty());
+        assert!(c.as_sql().is_none());
     }
 
     #[test]

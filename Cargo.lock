@@ -2729,6 +2729,19 @@ dependencies = [
 [[package]]
 name = "nc-driver-mysql"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "mysql_async",
+ "nc-core",
+ "nc-testkit",
+ "nc-tunnel",
+ "rustls",
+ "secrecy",
+ "serde_json",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "nc-driver-postgres"
