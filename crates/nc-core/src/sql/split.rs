@@ -1,0 +1,361 @@
+//! Splitting a script into statements and picking the one under the cursor.
+
+use super::SqlFlavor;
+use super::lexer::{TokenKind, tokenize};
+
+/// One statement of a script.
+///
+/// `start..end` is a byte range of the original script and `text` is exactly
+/// `script[start..end]`: it starts at the statement's first token that is
+/// neither whitespace nor a comment and ends after its last such token, so it
+/// is trimmed and carries no terminator (`;` or MySQL `DELIMITER` string).
+/// Comments between those tokens are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementSpan {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Splits `script` into its statements, in order.
+///
+/// Statements end at a terminator outside strings, quoted identifiers and
+/// comments (see [`super::lexer`] for each flavor's rules), or at the end of
+/// the script. Statements with nothing but whitespace and comments are
+/// dropped. A MySQL `DELIMITER` line ends any statement still open before it
+/// and is never a statement itself. MySQL `/*! .. */` comments count as
+/// statement content, because the server executes them.
+pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, usize)> = None;
+    let mut flush = |open: &mut Option<(usize, usize)>| {
+        if let Some((start, end)) = open.take() {
+            // Only an unterminated string/comment at the end of the script
+            // can end in whitespace; drop it so `text` is always trimmed.
+            let end = start + script[start..end].trim_end().len();
+            spans.push(StatementSpan {
+                start,
+                end,
+                text: script[start..end].to_owned(),
+            });
+        }
+    };
+    for token in tokenize(script, flavor) {
+        match token.kind {
+            TokenKind::Terminator | TokenKind::DelimiterDirective => flush(&mut open),
+            TokenKind::Whitespace | TokenKind::Comment => {}
+            _ => {
+                let start = open.map_or(token.start, |(start, _)| start);
+                open = Some((start, token.end));
+            }
+        }
+    }
+    flush(&mut open);
+    spans
+}
+
+/// The statement to run for a cursor at `byte_offset` (convert a UTF-16
+/// offset from the editor with [`super::utf16_to_byte`] first).
+///
+/// `spans` must come from [`split`] (sorted, non-overlapping). Returns the
+/// last statement starting at or before the cursor: the one containing it,
+/// or, when the cursor sits in the whitespace/comments between two
+/// statements (including right after a `;`), the one before. A cursor before
+/// the first statement gets the first one. `None` only when `spans` is empty.
+pub fn statement_at(spans: &[StatementSpan], byte_offset: usize) -> Option<&StatementSpan> {
+    let after = spans.partition_point(|s| s.start <= byte_offset);
+    spans.get(after.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::{byte_to_utf16, utf16_to_byte};
+    use proptest::prelude::*;
+
+    const FLAVORS: [SqlFlavor; 2] = [SqlFlavor::MySql, SqlFlavor::Postgres];
+
+    fn texts(script: &str, flavor: SqlFlavor) -> Vec<String> {
+        split(script, flavor).into_iter().map(|s| s.text).collect()
+    }
+
+    #[test]
+    fn split_semicolon_inside_string_and_comment() {
+        let mysql = "SELECT 'a;b', \"c;d\", `e;f` FROM t -- x;y\n\
+                     # p;q\n\
+                     /* r;s */ WHERE a = 'it''s;' AND b = 'x\\';y';\n\
+                     SELECT 2";
+        let spans = split(mysql, SqlFlavor::MySql);
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].text.ends_with("b = 'x\\';y'"));
+        assert_eq!(spans[1].text, "SELECT 2");
+        insta::assert_debug_snapshot!("split_semicolon_mysql", spans);
+
+        let pg = "SELECT 'a;b', E'c\\';d', \"e;f\" FROM t -- x;y\n\
+                  /* r; /* nested; */ s; */ WHERE a = 'it''s;' AND b = $$;$$;\n\
+                  SELECT 2;";
+        let spans = split(pg, SqlFlavor::Postgres);
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].text.ends_with("b = $$;$$"));
+        assert_eq!(spans[1].text, "SELECT 2");
+        insta::assert_debug_snapshot!("split_semicolon_pg", spans);
+
+        // In a standard Postgres string a backslash is an ordinary character,
+        // in MySQL it escapes the quote.
+        assert_eq!(
+            texts("SELECT 'C:\\';SELECT 3", SqlFlavor::Postgres),
+            ["SELECT 'C:\\'", "SELECT 3"]
+        );
+        assert_eq!(
+            texts("SELECT 'C:\\';SELECT 3", SqlFlavor::MySql),
+            ["SELECT 'C:\\';SELECT 3"]
+        );
+    }
+
+    #[test]
+    fn split_mysql_delimiter_procedure() {
+        let script = "DELIMITER $$\n\
+                      CREATE PROCEDURE p()\n\
+                      BEGIN\n  \
+                        SELECT 1;\n  \
+                        SELECT 'x;$$';\n\
+                      END$$\n\
+                      DELIMITER ;\n\
+                      SELECT 1;\n";
+        let spans = split(script, SqlFlavor::MySql);
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].text.starts_with("CREATE PROCEDURE p()"));
+        assert!(spans[0].text.ends_with("END"));
+        assert_eq!(spans[1].text, "SELECT 1");
+        insta::assert_debug_snapshot!("split_mysql_delimiter_procedure", spans);
+
+        // Lower case, indented, other delimiter, statement left open before
+        // the directive and a delimiter line without a statement before it.
+        let script = "SELECT 0\n  delimiter //\nSELECT 1; SELECT 2//\n//\ndelimiter ;\nSELECT 3";
+        assert_eq!(
+            texts(script, SqlFlavor::MySql),
+            ["SELECT 0", "SELECT 1; SELECT 2", "SELECT 3"]
+        );
+    }
+
+    #[test]
+    fn split_pg_dollar_quoted_function() {
+        let script = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $fn$\n\
+                      BEGIN\n  \
+                        PERFORM 1; -- not a comment end: $$ ;\n  \
+                        RAISE NOTICE 'a;b';\n  \
+                        RETURN 1;\n\
+                      END;\n\
+                      $fn$;";
+        let spans = split(script, SqlFlavor::Postgres);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].text.ends_with("END;\n$fn$"));
+        insta::assert_debug_snapshot!("split_pg_dollar_quoted_function", spans);
+
+        assert_eq!(
+            texts(
+                "DO $$ BEGIN PERFORM 1; END $$; SELECT $1; SELECT a$b$; SELECT 4",
+                SqlFlavor::Postgres
+            ),
+            [
+                "DO $$ BEGIN PERFORM 1; END $$",
+                "SELECT $1",
+                "SELECT a$b$",
+                "SELECT 4"
+            ]
+        );
+    }
+
+    #[test]
+    fn split_pg_nested_block_comment() {
+        let script =
+            "/* outer /* inner; */ still comment; */ SELECT 1; SELECT /* a /* b; */ c; */ 2;";
+        assert_eq!(
+            texts(script, SqlFlavor::Postgres),
+            ["SELECT 1", "SELECT /* a /* b; */ c; */ 2"]
+        );
+    }
+
+    #[test]
+    fn split_trailing_statement_without_semicolon() {
+        for flavor in FLAVORS {
+            let script = "SELECT 1;\n  SELECT 2  \n";
+            let spans = split(script, flavor);
+            assert_eq!(
+                spans,
+                [
+                    StatementSpan {
+                        start: 0,
+                        end: 8,
+                        text: "SELECT 1".into()
+                    },
+                    StatementSpan {
+                        start: 12,
+                        end: 20,
+                        text: "SELECT 2".into()
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn split_crlf_line_endings() {
+        for flavor in FLAVORS {
+            assert_eq!(
+                texts("SELECT 1;\r\n-- c\r\nSELECT 2\r\n;\r\n", flavor),
+                ["SELECT 1", "SELECT 2"]
+            );
+        }
+        let script = "DELIMITER $$\r\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\r\nDELIMITER ;\r\nSELECT 2;\r\n";
+        assert_eq!(
+            texts(script, SqlFlavor::MySql),
+            ["CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn split_empty_and_whitespace_only() {
+        for flavor in FLAVORS {
+            for script in [
+                "",
+                "   \n\t\r\n",
+                ";;;",
+                " ; \n ; ",
+                "-- only a comment",
+                "/* c */ ; -- d",
+            ] {
+                assert!(split(script, flavor).is_empty(), "{flavor:?} {script:?}");
+            }
+        }
+        assert!(split("DELIMITER $$\n$$ $$\nDELIMITER ;\n", SqlFlavor::MySql).is_empty());
+        assert!(split("# c", SqlFlavor::MySql).is_empty());
+    }
+
+    #[test]
+    fn split_keeps_mysql_executable_comment_statements() {
+        // mysqldump output: these run on the server, they are not empty.
+        assert_eq!(
+            texts(
+                "/*!40101 SET NAMES utf8 */;\n/* plain */;",
+                SqlFlavor::MySql
+            ),
+            ["/*!40101 SET NAMES utf8 */"]
+        );
+    }
+
+    #[test]
+    fn statement_at_cursor_between_statements_picks_previous() {
+        let script = "  SELECT 1;\n\n  SELECT 2;  ";
+        let spans = split(script, SqlFlavor::MySql);
+        let at = |off: usize| statement_at(&spans, off).map(|s| s.text.as_str());
+        let second = script.rfind("SELECT").unwrap();
+
+        assert_eq!(at(0), Some("SELECT 1"), "before the first statement");
+        assert_eq!(at(2), Some("SELECT 1"));
+        assert_eq!(at(10), Some("SELECT 1"), "on the `;`");
+        assert_eq!(at(11), Some("SELECT 1"), "right after the `;`");
+        assert_eq!(at(12), Some("SELECT 1"), "blank line between");
+        assert_eq!(at(second - 1), Some("SELECT 1"), "indent of the next line");
+        assert_eq!(at(second), Some("SELECT 2"));
+        assert_eq!(at(script.len()), Some("SELECT 2"));
+        assert_eq!(at(script.len() + 10), Some("SELECT 2"));
+        assert_eq!(statement_at(&[], 0), None);
+    }
+
+    #[test]
+    fn statement_at_utf16_with_vietnamese_and_emoji() {
+        let script = "-- Truy vấn đơn hàng 🐔\nSELECT 1;\nSELECT 2;";
+        let spans = split(script, SqlFlavor::MySql);
+
+        // What CodeMirror sends: the UTF-16 offset of the `2`.
+        let byte_of_2 = script.rfind('2').unwrap();
+        let utf16_of_2 = script[..byte_of_2].encode_utf16().count() as u32;
+        assert!(
+            (utf16_of_2 as usize) < byte_of_2,
+            "the test needs multi-byte chars"
+        );
+
+        let byte = utf16_to_byte(script, utf16_of_2);
+        assert_eq!(byte, byte_of_2);
+        assert_eq!(byte_to_utf16(script, byte), utf16_of_2);
+        assert_eq!(statement_at(&spans, byte).unwrap().text, "SELECT 2");
+
+        // Every cursor position inside `SELECT 2`, as sent by the editor, picks
+        // it. Using UTF-16 offsets as bytes would not (7 bytes off here).
+        let second = script.rfind("SELECT").unwrap();
+        let mut naive_wrong = false;
+        for byte in second..script.len() {
+            let utf16 = byte_to_utf16(script, byte);
+            let picked = statement_at(&spans, utf16_to_byte(script, utf16)).unwrap();
+            assert_eq!(picked.text, "SELECT 2", "cursor at byte {byte}");
+            naive_wrong |= statement_at(&spans, utf16 as usize).unwrap().text != "SELECT 2";
+        }
+        assert!(
+            naive_wrong,
+            "the test must catch a missing UTF-16 conversion"
+        );
+    }
+
+    /// Script fragments that stress the lexer when glued together at random.
+    fn sql_fragment() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "SELECT 1",
+            ";",
+            " ",
+            "\n",
+            "\r\n",
+            "'",
+            "\"",
+            "`",
+            "\\",
+            "$$",
+            "$t$",
+            "$",
+            "--",
+            "-- ",
+            "#",
+            "/*",
+            "*/",
+            "/*!",
+            "E'",
+            "DELIMITER $$\n",
+            "delimiter //\n",
+            "DELIMITER ;\n",
+            "//",
+            "đơn",
+            "🐔",
+            "END",
+            "a$b",
+        ])
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_split_never_panics_and_spans_in_bounds(
+            s in prop_oneof![
+                any::<String>(),
+                prop::collection::vec(sql_fragment(), 0..24).prop_map(|v| v.concat()),
+            ],
+        ) {
+            for flavor in FLAVORS {
+                let spans = split(&s, flavor);
+                let mut prev_end = 0;
+                for span in &spans {
+                    prop_assert!(prev_end <= span.start);
+                    prop_assert!(span.start < span.end);
+                    prop_assert!(span.end <= s.len());
+                    prop_assert!(s.is_char_boundary(span.start));
+                    prop_assert!(s.is_char_boundary(span.end));
+                    prop_assert_eq!(span.text.as_str(), &s[span.start..span.end]);
+                    prop_assert_eq!(span.text.trim(), span.text.as_str());
+                    prev_end = span.end;
+                }
+                for off in 0..=s.len() + 1 {
+                    let picked = statement_at(&spans, off);
+                    prop_assert_eq!(picked.is_some(), !spans.is_empty());
+                }
+            }
+        }
+    }
+}

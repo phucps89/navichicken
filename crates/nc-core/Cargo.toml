@@ -22,3 +22,7 @@ percent-encoding.workspace = true
 async-trait.workspace = true
 bitflags.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true

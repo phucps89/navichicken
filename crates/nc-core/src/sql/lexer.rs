@@ -1,0 +1,557 @@
+//! One-pass SQL tokenizer.
+//!
+//! [`tokenize`] turns a script into a stream of [`Token`]s, each a
+//! [`TokenKind`] plus a byte span into the source. The tokens tile the input:
+//! they are contiguous, non-empty, on char boundaries and together cover every
+//! byte, so `src[t.start..t.end]` is always valid. The lexer never fails;
+//! unterminated strings and comments simply run to the end of the input.
+//!
+//! The lexer is the single place that knows where strings, quoted identifiers
+//! and comments begin and end in each [`SqlFlavor`]. Code that needs keywords
+//! (the statement splitter, the statement classifier) reads [`TokenKind::Word`]
+//! tokens and skips [`TokenKind::String`], [`TokenKind::Comment`] and
+//! [`TokenKind::Whitespace`].
+//!
+//! Flavor rules:
+//!
+//! - **MySQL**: `'..'` and `".."` are strings (backslash escapes the next char,
+//!   a doubled quote is a literal quote); `` `..` `` is a quoted identifier
+//!   (doubled backtick only); comments are `#`, `-- ` (the dashes must be
+//!   followed by whitespace, a control char or the end of input) and
+//!   non-nesting `/* */`. `/*! .. */` and `/*M! .. */` are executable comments
+//!   the server runs. The client directive `DELIMITER xx` (case-insensitive,
+//!   at the start of a line after optional spaces/tabs, followed by blanks and a
+//!   non-empty argument) changes the statement terminator from then on, as the
+//!   `mysql` command-line client does. The active terminator is matched
+//!   anywhere outside strings, identifiers and comments, even inside a word
+//!   (`END$$`).
+//! - **Postgres**: `'..'` (doubled quote only), `E'..'` (backslash escapes too),
+//!   `".."` quoted identifiers, dollar quotes `$$..$$` / `$tag$..$tag$`
+//!   (only where a token starts, so `a$b$` stays one identifier and `$1` is a
+//!   parameter), `--` comments and nesting `/* */` comments. `;` always ends a
+//!   statement.
+
+use super::SqlFlavor;
+
+/// What a [`Token`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    /// Keyword or unquoted identifier: a letter or `_` (any Unicode
+    /// alphanumeric counts as a letter) followed by letters, digits, `_`, `$`.
+    /// Compare keywords case-insensitively.
+    Word,
+    /// Numeric literal: an ASCII digit followed by letters, digits, `_`, `.`.
+    Number,
+    /// Quoted identifier, quotes included: MySQL `` `x` ``, Postgres `"x"`.
+    QuotedIdent,
+    /// String literal, quotes (and Postgres `E` prefix / dollar tags) included:
+    /// `'x'`, MySQL `"x"`, Postgres `E'x'`, `$$x$$`, `$tag$x$tag$`.
+    String,
+    /// Comment the server ignores: `-- x`, MySQL `# x`, `/* x */`. Line
+    /// comments stop before the line break.
+    Comment,
+    /// MySQL `/*! .. */` / `/*M! .. */`: looks like a comment but the server
+    /// executes its content (mysqldump output is full of them).
+    ExecutableComment,
+    /// Run of whitespace, line breaks included.
+    Whitespace,
+    /// Statement terminator: `;`, or the MySQL delimiter set by the last
+    /// `DELIMITER` directive (then a plain `;` is [`TokenKind::Punct`]).
+    Terminator,
+    /// One ASCII punctuation / operator character.
+    Punct,
+    /// MySQL client directive `DELIMITER xx`, up to the end of its line
+    /// (line break and trailing blanks excluded). Never sent to the server.
+    DelimiterDirective,
+    /// One character that fits nowhere else (for example an emoji outside a
+    /// string or comment).
+    Other,
+}
+
+/// One token: its kind and its byte span `start..end` in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Token {
+    /// The token's source text. `src` must be the string that was tokenized.
+    pub fn text<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+}
+
+/// Iterator over the tokens of a script; see [`tokenize`].
+#[derive(Debug, Clone)]
+pub struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+    flavor: SqlFlavor,
+    /// Active MySQL terminator; never empty.
+    delimiter: &'a str,
+    /// Only blanks seen since the start of the current line.
+    at_line_start: bool,
+}
+
+/// Tokenizes `src` as `flavor` in a single pass. See the module docs for the
+/// rules and guarantees.
+pub fn tokenize(src: &str, flavor: SqlFlavor) -> Lexer<'_> {
+    Lexer {
+        src,
+        pos: 0,
+        flavor,
+        delimiter: ";",
+        at_line_start: true,
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        if self.pos >= self.src.len() {
+            return None;
+        }
+        let start = self.pos;
+        let kind = self.scan();
+        debug_assert!(self.pos > start, "lexer must make progress");
+        let token = Token {
+            kind,
+            start,
+            end: self.pos,
+        };
+        if kind == TokenKind::Whitespace {
+            if token.text(self.src).contains('\n') {
+                self.at_line_start = true;
+            }
+        } else {
+            self.at_line_start = false;
+        }
+        Some(token)
+    }
+}
+
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || c == '\u{FEFF}'
+}
+
+fn is_word_start(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn is_word_continue(c: char) -> bool {
+    c == '_' || c == '$' || c.is_alphanumeric()
+}
+
+fn is_tag_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn is_tag_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+impl<'a> Lexer<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn byte_at(&self, offset: usize) -> Option<u8> {
+        self.src.as_bytes().get(self.pos + offset).copied()
+    }
+
+    fn bump(&mut self) {
+        if let Some(c) = self.peek() {
+            self.pos += c.len_utf8();
+        }
+    }
+
+    fn at_mysql_delimiter(&self) -> bool {
+        self.flavor == SqlFlavor::MySql && self.rest().starts_with(self.delimiter)
+    }
+
+    /// Consumes chars while `pred` holds, stopping early at the MySQL
+    /// terminator (which may follow a word directly, as in `END$$`).
+    fn eat_while(&mut self, pred: fn(char) -> bool) {
+        while let Some(c) = self.peek() {
+            if !pred(c) || self.at_mysql_delimiter() {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+    }
+
+    fn eat_line(&mut self) {
+        let len = self.rest().find('\n').unwrap_or(self.rest().len());
+        self.pos += len;
+    }
+
+    fn scan(&mut self) -> TokenKind {
+        let mysql = self.flavor == SqlFlavor::MySql;
+        if mysql {
+            if self.at_line_start && self.delimiter_directive() {
+                return TokenKind::DelimiterDirective;
+            }
+            if self.at_mysql_delimiter() {
+                self.pos += self.delimiter.len();
+                return TokenKind::Terminator;
+            }
+        }
+        let Some(c) = self.peek() else {
+            return TokenKind::Other;
+        };
+        let next = self.byte_at(1);
+        match c {
+            ';' if !mysql => {
+                self.pos += 1;
+                TokenKind::Terminator
+            }
+            c if is_blank(c) => {
+                self.eat_while(is_blank);
+                TokenKind::Whitespace
+            }
+            '\'' => {
+                self.quoted(b'\'', mysql);
+                TokenKind::String
+            }
+            '"' if mysql => {
+                self.quoted(b'"', true);
+                TokenKind::String
+            }
+            '"' => {
+                self.quoted(b'"', false);
+                TokenKind::QuotedIdent
+            }
+            '`' if mysql => {
+                self.quoted(b'`', false);
+                TokenKind::QuotedIdent
+            }
+            'E' | 'e' if !mysql && next == Some(b'\'') => {
+                self.pos += 1;
+                self.quoted(b'\'', true);
+                TokenKind::String
+            }
+            '-' if next == Some(b'-') && (!mysql || self.mysql_dash_comment()) => {
+                self.eat_line();
+                TokenKind::Comment
+            }
+            '#' if mysql => {
+                self.eat_line();
+                TokenKind::Comment
+            }
+            '/' if next == Some(b'*') => self.block_comment(),
+            '$' if !mysql && self.dollar_quote() => TokenKind::String,
+            '0'..='9' => {
+                self.pos += 1;
+                self.eat_while(|c| c == '_' || c == '.' || c.is_alphanumeric());
+                TokenKind::Number
+            }
+            c if is_word_start(c) => {
+                self.pos += c.len_utf8();
+                self.eat_while(is_word_continue);
+                TokenKind::Word
+            }
+            c if c.is_ascii_punctuation() => {
+                self.pos += 1;
+                TokenKind::Punct
+            }
+            _ => {
+                self.bump();
+                TokenKind::Other
+            }
+        }
+    }
+
+    /// MySQL only treats `--` as a comment when followed by whitespace, a
+    /// control character or the end of input.
+    fn mysql_dash_comment(&self) -> bool {
+        self.byte_at(2)
+            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    }
+
+    /// Consumes a quoted run starting at the opening `quote`. A doubled quote
+    /// is a literal quote; with `backslash`, `\` escapes the next char.
+    /// Unterminated runs end at the end of input.
+    fn quoted(&mut self, quote: u8, backslash: bool) {
+        self.pos += 1;
+        while let Some(b) = self.byte_at(0) {
+            if backslash && b == b'\\' {
+                self.pos += 1;
+                self.bump();
+            } else if b == quote {
+                self.pos += 1;
+                if self.byte_at(0) != Some(quote) {
+                    return;
+                }
+                self.pos += 1;
+            } else {
+                self.bump();
+            }
+        }
+    }
+
+    /// `/* .. */`, nesting in Postgres. Unterminated comments end at the end
+    /// of input.
+    fn block_comment(&mut self) -> TokenKind {
+        let mysql = self.flavor == SqlFlavor::MySql;
+        let executable =
+            mysql && (self.rest().starts_with("/*!") || self.rest().starts_with("/*M!"));
+        self.pos += 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            let rest = self.rest();
+            if rest.is_empty() {
+                break;
+            }
+            if rest.starts_with("*/") {
+                self.pos += 2;
+                depth -= 1;
+            } else if !mysql && rest.starts_with("/*") {
+                self.pos += 2;
+                depth += 1;
+            } else {
+                self.bump();
+            }
+        }
+        if executable {
+            TokenKind::ExecutableComment
+        } else {
+            TokenKind::Comment
+        }
+    }
+
+    /// Postgres `$tag$ .. $tag$` (tag empty or an identifier without `$`).
+    /// Returns false, consuming nothing, if no valid opening tag starts here.
+    fn dollar_quote(&mut self) -> bool {
+        let rest = self.rest();
+        let Some(close) = rest[1..].find('$') else {
+            return false;
+        };
+        let tag = &rest[1..=close];
+        let mut chars = tag.chars();
+        let valid = chars
+            .next()
+            .is_none_or(|c| is_tag_start(c) && chars.all(is_tag_continue));
+        if !valid {
+            return false;
+        }
+        let opener = &rest[..close + 2];
+        let body = &rest[opener.len()..];
+        let len = match body.find(opener) {
+            Some(i) => opener.len() + i + opener.len(),
+            None => rest.len(),
+        };
+        self.pos += len;
+        true
+    }
+
+    /// MySQL `DELIMITER xx` at the start of a line. On a match consumes the
+    /// directive (up to the end of the line, trailing blanks excluded), makes
+    /// `xx` the terminator and returns true; otherwise consumes nothing.
+    fn delimiter_directive(&mut self) -> bool {
+        const KEYWORD: &str = "delimiter";
+        let rest = self.rest();
+        let Some(head) = rest.get(..KEYWORD.len()) else {
+            return false;
+        };
+        if !head.eq_ignore_ascii_case(KEYWORD) {
+            return false;
+        }
+        let after = &rest[KEYWORD.len()..];
+        let arg = after.trim_start_matches([' ', '\t']);
+        if arg.len() == after.len() {
+            return false;
+        }
+        let arg_len = arg.find(char::is_whitespace).unwrap_or(arg.len());
+        if arg_len == 0 {
+            return false;
+        }
+        let arg_start = rest.len() - arg.len();
+        let line_len = rest.find('\n').unwrap_or(rest.len());
+        let directive = rest[..line_len].trim_end();
+        self.delimiter = &rest[arg_start..arg_start + arg_len];
+        self.pos += directive.len();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenKind::*;
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Tokens of `src` as `(kind, text)`, whitespace dropped.
+    fn toks(src: &str, flavor: SqlFlavor) -> Vec<(TokenKind, &str)> {
+        tokenize(src, flavor)
+            .filter(|t| t.kind != Whitespace)
+            .map(|t| (t.kind, t.text(src)))
+            .collect()
+    }
+
+    #[test]
+    fn lex_mysql_quotes_and_comments() {
+        let src = "SELECT `a``b`, 'it''s', \"x\\\"y\", 1.5 -- c\n# h\n/* b */ /*!40101 SET x=1 */;";
+        assert_eq!(
+            toks(src, SqlFlavor::MySql),
+            vec![
+                (Word, "SELECT"),
+                (QuotedIdent, "`a``b`"),
+                (Punct, ","),
+                (String, "'it''s'"),
+                (Punct, ","),
+                (String, "\"x\\\"y\""),
+                (Punct, ","),
+                (Number, "1.5"),
+                (Comment, "-- c"),
+                (Comment, "# h"),
+                (Comment, "/* b */"),
+                (ExecutableComment, "/*!40101 SET x=1 */"),
+                (Terminator, ";"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_mysql_double_dash_needs_whitespace() {
+        // `1--1` is arithmetic in MySQL, not a comment.
+        assert_eq!(
+            toks("SELECT 1--1;", SqlFlavor::MySql),
+            vec![
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Punct, "-"),
+                (Punct, "-"),
+                (Number, "1"),
+                (Terminator, ";"),
+            ]
+        );
+        assert_eq!(toks("--", SqlFlavor::MySql), vec![(Comment, "--")]);
+    }
+
+    #[test]
+    fn lex_pg_quotes_comments_and_dollar() {
+        let src =
+            "SELECT \"a\"\"b\", 'c:\\', E'x\\'y', $t$ ; $$ $t$, $1, a$b --c\n/* x /* y */ z */;";
+        assert_eq!(
+            toks(src, SqlFlavor::Postgres),
+            vec![
+                (Word, "SELECT"),
+                (QuotedIdent, "\"a\"\"b\""),
+                (Punct, ","),
+                (String, "'c:\\'"),
+                (Punct, ","),
+                (String, "E'x\\'y'"),
+                (Punct, ","),
+                (String, "$t$ ; $$ $t$"),
+                (Punct, ","),
+                (Punct, "$"),
+                (Number, "1"),
+                (Punct, ","),
+                (Word, "a$b"),
+                (Comment, "--c"),
+                (Comment, "/* x /* y */ z */"),
+                (Terminator, ";"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_pg_hash_is_an_operator() {
+        assert_eq!(
+            toks("SELECT 1 # 2", SqlFlavor::Postgres),
+            vec![(Word, "SELECT"), (Number, "1"), (Punct, "#"), (Number, "2")]
+        );
+    }
+
+    #[test]
+    fn lex_mysql_delimiter_directive_changes_terminator() {
+        let src = "  delimiter $$\nSELECT 1; SELECT 2$$\nDELIMITER ;\nSELECT 3;";
+        assert_eq!(
+            toks(src, SqlFlavor::MySql),
+            vec![
+                (DelimiterDirective, "delimiter $$"),
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Punct, ";"),
+                (Word, "SELECT"),
+                (Number, "2"),
+                (Terminator, "$$"),
+                (DelimiterDirective, "DELIMITER ;"),
+                (Word, "SELECT"),
+                (Number, "3"),
+                (Terminator, ";"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_mysql_delimiter_only_at_line_start() {
+        // Mid-line: plain words.
+        assert_eq!(
+            toks("SELECT 1; DELIMITER $$", SqlFlavor::MySql)[3..],
+            [(Word, "DELIMITER"), (Punct, "$"), (Punct, "$")]
+        );
+        // A column called `delimiter` at the start of a line is not a directive.
+        assert_eq!(
+            toks("SELECT\ndelimiter, x FROM t", SqlFlavor::MySql)[..3],
+            [(Word, "SELECT"), (Word, "delimiter"), (Punct, ",")]
+        );
+        // Postgres has no DELIMITER directive.
+        assert_eq!(
+            toks("DELIMITER $$", SqlFlavor::Postgres)[0],
+            (Word, "DELIMITER")
+        );
+    }
+
+    #[test]
+    fn lex_unterminated_constructs_run_to_end() {
+        assert_eq!(toks("'abc", SqlFlavor::MySql), vec![(String, "'abc")]);
+        assert_eq!(toks("/* abc", SqlFlavor::MySql), vec![(Comment, "/* abc")]);
+        assert_eq!(
+            toks("$x$ abc $x", SqlFlavor::Postgres),
+            vec![(String, "$x$ abc $x")]
+        );
+        assert_eq!(
+            toks("/* /* */", SqlFlavor::Postgres),
+            vec![(Comment, "/* /* */")]
+        );
+    }
+
+    #[test]
+    fn lex_unicode_words_and_other() {
+        assert_eq!(
+            toks("SELECT đơn_hàng 🐔", SqlFlavor::Postgres),
+            vec![(Word, "SELECT"), (Word, "đơn_hàng"), (Other, "🐔")]
+        );
+    }
+
+    proptest! {
+        /// Tokens are non-empty, contiguous, on char boundaries and cover the
+        /// whole input, for any input.
+        #[test]
+        fn proptest_tokens_tile_the_input(
+            s in prop_oneof![
+                any::<std::string::String>(),
+                "(DELIMITER |delimiter )?[a-zE$;'\"`#/*\\\\\\- \n\r\t🐔đ]{0,40}",
+            ],
+            pg in any::<bool>(),
+        ) {
+            let flavor = if pg { SqlFlavor::Postgres } else { SqlFlavor::MySql };
+            let mut pos = 0;
+            for t in tokenize(&s, flavor) {
+                prop_assert_eq!(t.start, pos);
+                prop_assert!(t.end > t.start);
+                prop_assert!(s.is_char_boundary(t.end));
+                pos = t.end;
+            }
+            prop_assert_eq!(pos, s.len());
+        }
+    }
+}

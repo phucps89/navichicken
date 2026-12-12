@@ -1,0 +1,16 @@
+---
+source: crates/nc-core/src/sql/split.rs
+expression: spans
+---
+[
+    StatementSpan {
+        start: 0,
+        end: 102,
+        text: "SELECT 'a;b', E'c\\';d', \"e;f\" FROM t -- x;y\n/* r; /* nested; */ s; */ WHERE a = 'it''s;' AND b = $$;$$",
+    },
+    StatementSpan {
+        start: 104,
+        end: 112,
+        text: "SELECT 2",
+    },
+]
