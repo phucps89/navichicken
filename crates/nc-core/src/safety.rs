@@ -237,6 +237,23 @@ mod tests {
     }
 
     #[test]
+    fn script_with_several_typed_name_drops_asks_for_all_names() {
+        let kind = crate::sql::classify(
+            "DROP TABLE tmp_x; DROP DATABASE shop",
+            crate::SqlFlavor::MySql,
+        );
+        assert_eq!(
+            evaluate(&kind, Prod, false),
+            SafetyDecision::ConfirmTypeName {
+                reason: ConfirmReason::Dangerous(DangerReason::DropDatabase {
+                    name: "tmp_x, shop".into()
+                }),
+                name: "tmp_x, shop".into(),
+            }
+        );
+    }
+
+    #[test]
     fn serializes_tagged() {
         assert_eq!(
             serde_json::to_value(BLOCK).unwrap(),

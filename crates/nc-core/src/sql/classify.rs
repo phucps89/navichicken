@@ -4,7 +4,11 @@
 //! rule leans towards "write": anything it does not recognise is
 //! [`StatementKind::Unknown`], which [`StatementKind::is_write`] treats as a
 //! write. Keywords are read from the [`lexer`](super::lexer) tokens, so text in
-//! strings, quoted identifiers and comments never counts.
+//! strings and comments never counts, and keywords are never quoted. Where the
+//! server reads a *name* rather than a keyword, quoting does not hide it: `SET`
+//! variable names, `EXPLAIN` option names and the deny-listed function
+//! `set_config` also match as quoted identifiers (`"x"`, `` `x` ``, and MySQL
+//! `"x"`, which is an identifier under `ANSI_QUOTES`), case-insensitively.
 //!
 //! Rules, by leading keyword (leading `(` skipped, case-insensitive):
 //!
@@ -13,7 +17,9 @@
 //!   (`SELECT .. INTO @x`, `INTO OUTFILE`, Postgres `SELECT INTO newtab`),
 //!   `UPDATE`, `DELETE`, `MERGE`, `INSERT`/`REPLACE` not followed by `(` (with
 //!   `(` they are MySQL string functions), and the locking clauses `FOR ..
-//!   UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`.
+//!   UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`, and the
+//!   name `set_config` (Postgres; it can switch off
+//!   `default_transaction_read_only`, the server-side backstop).
 //! - `WITH`: the main statement is the first `SELECT`/`VALUES`/`TABLE`/
 //!   `INSERT`/`REPLACE`/`UPDATE`/`DELETE`/`MERGE` outside parentheses. A main
 //!   query is judged as above over the whole statement, so a data-modifying
@@ -55,7 +61,12 @@
 //! object kind (and `IF EXISTS`), and when nothing is left, the kind keyword in
 //! upper case (`TABLE`, or `DROP` when even the kind is missing).
 //!
-//! A script holding several statements gets the most severe kind among them.
+//! A script holding several statements gets the most severe kind among them
+//! (typed-name drops rank database over Postgres schema over table). When
+//! several statements drop something whose name must be typed on Prod, the
+//! reported name lists all of them (`DROP TABLE tmp_x; DROP DATABASE shop`
+//! gives `DropDatabase { name: "tmp_x, shop" }`), so confirming one drop cannot
+//! silently confirm another.
 //! A statement with nothing but comments and whitespace is a read (the server
 //! runs nothing). MySQL `/*! .. */` and `/*M! .. */` comments are executed by
 //! the server, so their content (version number stripped) is classified as
@@ -116,6 +127,15 @@ impl DangerReason {
             _ => None,
         }
     }
+
+    /// Mutable access to the name [`Self::confirm_name`] returns.
+    fn confirm_name_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::DropDatabase { name } | Self::DropTable { name } => Some(name),
+            Self::DropOther { kind, name } if kind == "schema" => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// Classifies `stmt` (normally one statement; see the module docs for
@@ -131,17 +151,22 @@ pub fn classify(stmt: &str, flavor: SqlFlavor) -> StatementKind {
     let mut toks = Vec::new();
     let executable_comment = collect(stmt, 0, flavor, false, &mut toks);
     let cx = Cx { src: stmt, flavor };
-    let kind = toks
+    let kinds: Vec<_> = toks
         .split(|t| t.kind == TokenKind::Terminator)
         .filter(|s| !s.is_empty())
         .map(|s| cx.classify_one(s))
-        .fold(StatementKind::Read, |worst, k| {
-            if severity(&k) > severity(&worst) {
-                k
-            } else {
-                worst
-            }
-        });
+        .collect();
+    let mut kind = StatementKind::Read;
+    for k in &kinds {
+        if severity(k) > severity(&kind) {
+            kind = k.clone();
+        }
+    }
+    if let StatementKind::Dangerous(reason) = &mut kind
+        && let Some(slot) = reason.confirm_name_mut()
+    {
+        *slot = all_confirm_names(&kinds);
+    }
     if executable_comment && kind == StatementKind::Read {
         StatementKind::Unknown
     } else {
@@ -172,6 +197,24 @@ impl Tok<'_> {
 
     fn is_punct(&self, p: &str) -> bool {
         self.kind == TokenKind::Punct && self.text == p
+    }
+
+    /// Whether this token names `name` (case-insensitive) as the server reads
+    /// an identifier: a word, a quoted identifier, or a MySQL `"x"` (an
+    /// identifier under `ANSI_QUOTES`; the lexer calls it a string).
+    fn names(&self, name: &str) -> bool {
+        match self.kind {
+            TokenKind::Word => self.text.eq_ignore_ascii_case(name),
+            TokenKind::QuotedIdent => unquote(self.text).eq_ignore_ascii_case(name),
+            TokenKind::StringLit if self.text.starts_with('"') => {
+                unquote(self.text).eq_ignore_ascii_case(name)
+            }
+            _ => false,
+        }
+    }
+
+    fn names_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| self.names(n))
     }
 }
 
@@ -219,16 +262,36 @@ fn executable_body(comment: &str) -> (usize, &str) {
 }
 
 /// Orders kinds for scripts: the most severe statement decides. Drops that
-/// need the name typed on Prod outrank the other dangers.
+/// need the name typed on Prod outrank the other dangers, database over
+/// schema over table.
 fn severity(kind: &StatementKind) -> u8 {
     match kind {
         StatementKind::Read => 0,
         StatementKind::Write => 1,
         StatementKind::Unknown => 2,
         StatementKind::Ddl => 3,
-        StatementKind::Dangerous(reason) if reason.confirm_name().is_some() => 5,
+        StatementKind::Dangerous(DangerReason::DropDatabase { .. }) => 7,
+        StatementKind::Dangerous(DangerReason::DropTable { .. }) => 5,
+        StatementKind::Dangerous(reason) if reason.confirm_name().is_some() => 6,
         StatementKind::Dangerous(_) => 4,
     }
+}
+
+/// Every name to type back across a script's statements, in script order and
+/// without repeats, joined with `, `: confirming the most severe drop must
+/// cover every other drop that needs a typed name too.
+fn all_confirm_names(kinds: &[StatementKind]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let lists = kinds.iter().filter_map(|k| match k {
+        StatementKind::Dangerous(reason) => reason.confirm_name(),
+        _ => None,
+    });
+    for name in lists.flat_map(|list| list.split(", ")) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(", ")
 }
 
 /// Keywords that start the statement a `WITH` belongs to.
@@ -335,7 +398,7 @@ impl Cx<'_> {
     fn explain(self, after: &[Tok<'_>]) -> StatementKind {
         let explained = find_top_level(after, EXPLAINED);
         let options = &after[..explained.unwrap_or(after.len())];
-        if !options.iter().any(|t| t.is_any(&["ANALYZE", "ANALYSE"])) {
+        if !options.iter().any(|t| t.names_any(&["ANALYZE", "ANALYSE"])) {
             // Plain EXPLAIN / DESCRIBE only plans or describes.
             return StatementKind::Read;
         }
@@ -446,6 +509,7 @@ fn has_write_marker(toks: &[Tok<'_>]) -> bool {
             || (t.is_any(&["INSERT", "REPLACE"]) && !next.is_some_and(|n| n.is_punct("(")))
             || (t.is("FOR") && next.is_some_and(|n| n.is_any(&["SHARE", "KEY"])))
             || (t.is("LOCK") && next.is_some_and(|n| n.is("IN")))
+            || t.names("SET_CONFIG")
     })
 }
 
@@ -457,7 +521,7 @@ fn set(toks: &[Tok<'_>]) -> StatementKind {
     let account = toks.get(1).is_some_and(|t| t.is("PASSWORD"))
         || (toks.get(1).is_some_and(|t| t.is("DEFAULT"))
             && toks.get(2).is_some_and(|t| t.is("ROLE")));
-    if account || toks.iter().any(|t| t.is_any(SET_WRITE_WORDS)) || has_write_marker(toks) {
+    if account || toks.iter().any(|t| t.names_any(SET_WRITE_WORDS)) || has_write_marker(toks) {
         StatementKind::Write
     } else {
         StatementKind::Read
@@ -999,6 +1063,112 @@ mod tests {
                     name: "DROP".into(),
                 }),
             ),
+        ]);
+    }
+
+    #[test]
+    fn quoted_explain_analyze_option_runs_the_statement() {
+        check(&[
+            (
+                "EXPLAIN (\"analyze\") DELETE FROM t",
+                Postgres,
+                Dangerous(DeleteWithoutWhere { table: "t".into() }),
+            ),
+            (
+                "EXPLAIN (\"analyze\" true) UPDATE t SET a = 1",
+                Postgres,
+                Dangerous(UpdateWithoutWhere { table: "t".into() }),
+            ),
+            (
+                "EXPLAIN (\"analyse\", BUFFERS) INSERT INTO t VALUES (1)",
+                Postgres,
+                Write,
+            ),
+            ("EXPLAIN (\"verbose\") DELETE FROM t", Postgres, Read),
+        ]);
+    }
+
+    #[test]
+    fn quoted_read_only_variables_in_set_are_write() {
+        check(&[
+            (
+                "SET \"default_transaction_read_only\" = off",
+                Postgres,
+                Write,
+            ),
+            (
+                "SET LOCAL \"transaction_read_only\" TO off",
+                Postgres,
+                Write,
+            ),
+            ("SET SESSION `transaction_read_only` = 0", MySql, Write),
+            ("SET @@session.`transaction_read_only` = 0", MySql, Write),
+            ("SET `GLOBAL` max_connections = 1", MySql, Write),
+            // ANSI_QUOTES makes "x" an identifier.
+            ("SET SESSION \"transaction_read_only\" = 0", MySql, Write),
+            // A quoted ordinary name stays a session setting.
+            ("SET \"search_path\" TO public", Postgres, Read),
+            ("SET @x = 'global'", MySql, Read),
+        ]);
+    }
+
+    #[test]
+    fn every_typed_name_drop_in_a_script_is_named() {
+        check(&[
+            (
+                "DROP TABLE tmp_x; DROP DATABASE shop",
+                MySql,
+                Dangerous(DropDatabase {
+                    name: "tmp_x, shop".into(),
+                }),
+            ),
+            (
+                "DROP DATABASE shop; DROP TABLE tmp_x",
+                Postgres,
+                Dangerous(DropDatabase {
+                    name: "shop, tmp_x".into(),
+                }),
+            ),
+            (
+                "DROP TABLE tmp_x; DROP SCHEMA s",
+                Postgres,
+                Dangerous(DropOther {
+                    kind: "schema".into(),
+                    name: "tmp_x, s".into(),
+                }),
+            ),
+            (
+                "DROP SCHEMA s; DROP DATABASE d; DROP TABLE t",
+                Postgres,
+                Dangerous(DropDatabase {
+                    name: "s, d, t".into(),
+                }),
+            ),
+            ("DROP TABLE a; DROP TABLE a, b", MySql, drop_table("a, b")),
+            // Dangers without a typed name do not join the list.
+            (
+                "DELETE FROM u; DROP TABLE t; DROP VIEW v",
+                MySql,
+                drop_table("t"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn set_config_disables_the_backstop_and_is_write() {
+        check(&[
+            (
+                "SELECT set_config('default_transaction_read_only', 'off', false)",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT pg_catalog.set_config('x', 'y', true)",
+                Postgres,
+                Write,
+            ),
+            ("SELECT \"set_config\"('x', 'y', true)", Postgres, Write),
+            ("SELECT current_setting('search_path')", Postgres, Read),
         ]);
     }
 
