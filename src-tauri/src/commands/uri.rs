@@ -2,9 +2,10 @@
 
 use nc_core::{
     AuthConfig, AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment,
-    NcError, NcResult, Timeouts, TlsConfig, TlsMode, codes,
+    NcError, NcResult, Timeouts, TlsConfig, TlsMode, codes, split_uri_password,
 };
 use percent_encoding::percent_decode_str;
+use secrecy::ExposeSecret;
 use std::collections::BTreeMap;
 use url::{Host, Url};
 
@@ -27,6 +28,19 @@ fn decode(s: &str) -> NcResult<String> {
 
 fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
+}
+
+/// Query parameters, percent-decoded the way libpq reads a URI (`+` stays `+`).
+fn query_params(url: &Url) -> NcResult<Vec<(String, String)>> {
+    url.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+            Ok((decode(k)?, decode(v)?))
+        })
+        .collect()
 }
 
 /// libpq `sslmode` values.
@@ -69,12 +83,16 @@ fn scheme_matches(kind: DataSourceKind, scheme: &str) -> bool {
 /// parameter, is returned apart and removed from everything else. An empty
 /// password counts as none.
 pub(crate) fn parse(kind: DataSourceKind, default_port: u16, uri: &str) -> NcResult<Parsed> {
-    let mut url = Url::parse(uri.trim()).map_err(|e| invalid().with_detail(e.to_string()))?;
+    let url = Url::parse(uri.trim()).map_err(|e| invalid().with_detail(e.to_string()))?;
     if !scheme_matches(kind, url.scheme()) {
         return Err(invalid().with_param("scheme", url.scheme()));
     }
 
-    let mut password = url.password().map(decode).transpose()?.and_then(non_empty);
+    // Password (user info or `password=`, any case) removed, the rest kept as
+    // written; `sslpassword` is refused.
+    let (clean, password) = split_uri_password(uri.trim())?;
+    let password = password.map(|p| p.expose_secret().to_owned());
+    let url = Url::parse(&clean).map_err(|e| invalid().with_detail(e.to_string()))?;
     let username = non_empty(decode(url.username())?);
     let database = non_empty(decode(url.path().trim_start_matches('/'))?);
     let host = match url.host() {
@@ -89,21 +107,8 @@ pub(crate) fn parse(kind: DataSourceKind, default_port: u16, uri: &str) -> NcRes
     let mut options = BTreeMap::new();
     // Parameters only the driver's own URI parser understands.
     let mut keep_uri = host.is_empty() || host.contains(',');
-    let mut kept_query = Vec::new();
-    for (k, v) in url.query_pairs() {
-        let (k, v) = (k.into_owned(), v.into_owned());
+    for (k, v) in query_params(&url)? {
         match (kind, k.as_str()) {
-            (_, "password") => {
-                if password.is_none() {
-                    password = non_empty(v);
-                }
-                continue;
-            }
-            // No secret kind holds it: refuse rather than keep it in the config.
-            (_, "sslpassword") => {
-                return Err(NcError::new(codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED)
-                    .with_param("param", &k));
-            }
             (DataSourceKind::Postgres, "sslmode") => tls.mode = pg_tls_mode(&v)?,
             (DataSourceKind::MySql, "ssl-mode" | "sslmode") => tls.mode = mysql_tls_mode(&v)?,
             (DataSourceKind::Postgres, "sslrootcert") => tls.ca_cert_path = Some(v.clone().into()),
@@ -117,24 +122,14 @@ pub(crate) fn parse(kind: DataSourceKind, default_port: u16, uri: &str) -> NcRes
             )
             | (DataSourceKind::MySql, "socket") => keep_uri = true,
             _ => {
-                options.insert(k.clone(), v.clone());
+                options.insert(k, v);
             }
         }
-        kept_query.push((k, v));
     }
 
     let endpoint = if keep_uri {
-        // The stored URI never carries the password.
-        if url.password().is_some() {
-            url.set_password(None).map_err(|()| invalid())?;
-        }
-        if kept_query.is_empty() {
-            url.set_query(None);
-        } else {
-            url.query_pairs_mut().clear().extend_pairs(&kept_query);
-        }
         options.clear();
-        Endpoint::Uri { uri: url.into() }
+        Endpoint::Uri { uri: clean }
     } else {
         Endpoint::Tcp {
             host: host.clone(),
@@ -265,6 +260,35 @@ mod tests {
         assert!(!uri.contains("pw"), "{uri}");
         assert!(uri.contains("host="), "{uri}");
         assert_eq!(p.config.name, "shop");
+    }
+
+    #[test]
+    fn kept_uris_keep_their_query_byte_for_byte() {
+        for (uri, kept) in [
+            (
+                "postgres://u:pw@h1,h2/db?application_name=a%20b&options=-c%20search_path%3Dx",
+                "postgres://u@h1,h2/db?application_name=a%20b&options=-c%20search_path%3Dx",
+            ),
+            (
+                "postgres://u@h1,h2/db?a=1&PASSWORD=pw&b=a%20b",
+                "postgres://u@h1,h2/db?a=1&b=a%20b",
+            ),
+        ] {
+            let p = pg(uri);
+            assert_eq!(p.config.endpoint, Endpoint::Uri { uri: kept.into() });
+            assert_eq!(p.password.as_deref(), Some("pw"));
+        }
+        // Option values are read like libpq reads them: `+` is not a space.
+        let p = pg("postgres://u@h/db?application_name=a+b%20c");
+        assert_eq!(p.config.options["application_name"], "a+b c");
+        let e = parse(
+            DataSourceKind::Postgres,
+            5432,
+            "postgres://u@h/db?SslPassword=k",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
     }
 
     #[test]

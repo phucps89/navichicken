@@ -133,59 +133,86 @@ pub struct ConnectionConfig {
 /// [`crate::SecretKind`]): a URI holding one is refused rather than stored.
 const UNSUPPORTED_SECRET_PARAMS: &[&str] = &["sslpassword"];
 
+/// The raw `key=value` segments of the query, each with its key
+/// percent-decoded (for comparison only).
+fn query_segments(url: &url::Url) -> Vec<(String, String)> {
+    url.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let key = seg.split_once('=').map_or(seg, |(k, _)| k);
+            (
+                percent_decode_str(key).decode_utf8_lossy().into_owned(),
+                seg.to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Whether the query has a parameter named `name` (ASCII case-insensitive).
+pub fn has_query_param(url: &url::Url, name: &str) -> bool {
+    query_segments(url)
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// Removes every query parameter named `name` (ASCII case-insensitive) and
+/// returns their raw, still percent-encoded values. All other segments are kept
+/// byte for byte (no re-encoding: libpq would read `+` differently from `%20`),
+/// and the URI is left untouched when there is nothing to remove.
+pub fn remove_query_param(url: &mut url::Url, name: &str) -> Vec<String> {
+    let (removed, kept): (Vec<_>, Vec<_>) = query_segments(url)
+        .into_iter()
+        .partition(|(k, _)| k.eq_ignore_ascii_case(name));
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    let kept: Vec<String> = kept.into_iter().map(|(_, seg)| seg).collect();
+    url.set_query((!kept.is_empty()).then(|| kept.join("&")).as_deref());
+    removed
+        .into_iter()
+        .map(|(_, seg)| seg.split_once('=').map_or("", |(_, v)| v).to_owned())
+        .collect()
+}
+
 /// Splits the password out of a URI: the user-info password and every
-/// `password=` query parameter are removed. Returns the URI without them and
-/// the percent-decoded password, if any (the user-info one wins; an empty
-/// value counts as none). A URI carrying another secret parameter
-/// (`sslpassword`) is refused with `config.uri_secret_param_unsupported`.
+/// `password=` query parameter (any case) are removed, the rest of the URI is
+/// kept as written. Returns that URI and the percent-decoded password, if any
+/// (the user-info one wins; an empty value counts as none). A URI carrying
+/// another secret parameter (`sslpassword`) is refused with
+/// `config.uri_secret_param_unsupported`.
 pub fn split_uri_password(uri: &str) -> NcResult<(String, Option<SecretString>)> {
     let invalid = |e: &dyn std::fmt::Display| {
         NcError::new(codes::CONFIG_INVALID_URI).with_detail(e.to_string())
     };
     let mut url = url::Url::parse(uri).map_err(|e| invalid(&e))?;
-    if let Some((k, _)) = url
-        .query_pairs()
-        .find(|(k, _)| UNSUPPORTED_SECRET_PARAMS.contains(&k.as_ref()))
+    if let Some(name) = UNSUPPORTED_SECRET_PARAMS
+        .iter()
+        .find(|n| has_query_param(&url, n))
     {
-        return Err(NcError::new(codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED).with_param("param", k));
+        return Err(
+            NcError::new(codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED).with_param("param", name)
+        );
     }
-    let in_query = url.query_pairs().any(|(k, _)| k == "password");
-    let Some(raw) = url.password().map(str::to_owned) else {
-        if !in_query {
-            return Ok((uri.to_owned(), None));
-        }
-        return strip_query_password(url, None);
-    };
-    let decoded = percent_decode_str(&raw)
-        .decode_utf8()
-        .map_err(|e| invalid(&e))?
-        .into_owned();
-    url.set_password(None)
-        .map_err(|()| NcError::new(codes::CONFIG_INVALID_URI))?;
-    strip_query_password(url, Some(decoded))
-}
-
-/// Removes every `password=` pair; the first non-empty one is the password
-/// unless `password` already holds the user-info one.
-fn strip_query_password(
-    mut url: url::Url,
-    password: Option<String>,
-) -> NcResult<(String, Option<SecretString>)> {
-    let mut password = password.filter(|p| !p.is_empty());
-    let mut kept = Vec::new();
-    for (k, v) in url.query_pairs() {
-        if k == "password" {
-            if password.is_none() && !v.is_empty() {
-                password = Some(v.into_owned());
-            }
-        } else {
-            kept.push((k.into_owned(), v.into_owned()));
-        }
+    let user_info = url.password().map(str::to_owned);
+    let in_query = remove_query_param(&mut url, "password");
+    if user_info.is_none() && in_query.is_empty() {
+        return Ok((uri.to_owned(), None));
     }
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(&kept);
+    if user_info.is_some() {
+        url.set_password(None)
+            .map_err(|()| NcError::new(codes::CONFIG_INVALID_URI))?;
+    }
+    let mut password = None;
+    for raw in user_info.iter().chain(&in_query) {
+        let decoded = percent_decode_str(raw)
+            .decode_utf8()
+            .map_err(|e| invalid(&e))?;
+        if !decoded.is_empty() {
+            password = Some(decoded.into_owned());
+            break;
+        }
     }
     Ok((url.into(), password.map(SecretString::from)))
 }
@@ -289,7 +316,48 @@ mod tests {
     }
 
     #[test]
+    fn split_uri_password_keeps_other_query_segments_byte_for_byte() {
+        for (uri, clean) in [
+            (
+                "postgres://u:p@h/db?application_name=a%20b",
+                "postgres://u@h/db?application_name=a%20b",
+            ),
+            (
+                "postgres://u@h/db?application_name=a%20b",
+                "postgres://u@h/db?application_name=a%20b",
+            ),
+            (
+                "postgres://u:p@h/db?options=-c%20search_path%3Dx&x=a+b",
+                "postgres://u@h/db?options=-c%20search_path%3Dx&x=a+b",
+            ),
+            (
+                "postgres://u@h/db?options=-c%20search_path%3Dx&x=a+b",
+                "postgres://u@h/db?options=-c%20search_path%3Dx&x=a+b",
+            ),
+            (
+                "postgres://u@h/db?a=1&password=x&b=a%20b",
+                "postgres://u@h/db?a=1&b=a%20b",
+            ),
+            (
+                "postgres://u@h/db?PassWord=x&b=a%20b",
+                "postgres://u@h/db?b=a%20b",
+            ),
+        ] {
+            assert_eq!(split_uri_password(uri).unwrap().0, clean, "{uri}");
+        }
+        // Query values are percent-decoded only: `+` stays `+`, as libpq reads it.
+        let (_, p) = split_uri_password("postgres://u@h/db?password=a+b%20c").unwrap();
+        assert_eq!(p.unwrap().expose_secret(), "a+b c");
+    }
+
+    #[test]
     fn split_uri_password_rejects_sslpassword() {
+        let e = split_uri_password("postgres://u@h/db?SSLPassword=k").unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+    }
+
+    #[test]
+    fn split_uri_password_rejects_sslpassword_lowercase() {
         let e = split_uri_password("postgres://u@h/db?sslpassword=k").unwrap_err();
         assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
         assert_eq!(e.params["param"], "sslpassword");
