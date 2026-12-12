@@ -12,6 +12,7 @@ pub mod codes {
     pub const OBJECT_NOT_FOUND: &str = "db.object_not_found";
     pub const READ_ONLY_TRANSACTION: &str = "db.read_only_transaction";
     pub const SESSION_CONNECTION_LOST: &str = "session.connection_lost";
+    pub const SAFETY_READ_ONLY_BLOCKED: &str = "safety.read_only_blocked";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
