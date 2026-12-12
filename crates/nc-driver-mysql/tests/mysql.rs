@@ -1597,6 +1597,10 @@ fn sources(cols: &[ColumnMeta]) -> Vec<Option<(String, String)>> {
         .collect()
 }
 
+fn source_columns(cols: &[ColumnMeta]) -> Vec<Option<&str>> {
+    cols.iter().map(|c| c.source_column.as_deref()).collect()
+}
+
 async fn mysql_result_columns_report_source_table(version: &str) {
     let db = containers::mysql(version).await;
     let conn = connect(&db).await;
@@ -1625,9 +1629,21 @@ async fn mysql_result_columns_report_source_table(version: &str) {
         vec![src("my-src"), None, src("other"), None]
     );
     assert_eq!(
+        source_columns(c.result_starts()[0]),
+        [Some("id"), None, Some("id"), None]
+    );
+    assert_eq!(
         sources(run(s.as_mut(), "SELECT 1").await.result_starts()[0]),
         [None]
     );
+
+    // An alias keeps the table's column name as `source_column`.
+    let c = run(s.as_mut(), "SELECT id AS x, `tên` AS `y z` FROM `my-src`").await;
+    let cols = c.result_starts()[0];
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["x", "y z"]);
+    assert_eq!(sources(cols), vec![src("my-src"), src("my-src")]);
+    assert_eq!(source_columns(cols), [Some("id"), Some("tên")]);
     conn.close().await;
     db.cleanup().await;
 }

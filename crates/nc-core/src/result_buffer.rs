@@ -147,6 +147,7 @@ mod tests {
             nullable: Some(false),
             is_primary_key: false,
             source_table: None,
+            source_column: None,
         }
     }
 

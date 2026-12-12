@@ -47,8 +47,8 @@ const SYNTAX_ERROR: &str = "42601";
 ///
 /// Result columns read straight from a table carry it as
 /// [`ColumnMeta::source_table`](nc_core::ColumnMeta) (with the current
-/// database), and `is_primary_key` when the column is part of that table's
-/// primary key. `nullable` stays unknown: a result column can be NULL even
+/// database), their name in it as `source_column` (also under an alias), and
+/// `is_primary_key` when the column is part of that table's primary key. `nullable` stays unknown: a result column can be NULL even
 /// when the table column is NOT NULL (outer joins).
 pub struct PgSession {
     /// `None` once the connection is lost; never reconnected.
@@ -84,6 +84,8 @@ struct Relation {
     name: String,
     /// Column numbers (`attnum`) of the primary key.
     primary_key: Vec<i16>,
+    /// Column names by number (`attnum`).
+    columns: HashMap<i16, String>,
 }
 
 /// A column of the prepared statement: its type and, when it is read
@@ -102,16 +104,24 @@ impl PreparedColumn {
     }
 }
 
+/// Schema, name, primary key and every column (numbers and names, in the
+/// same order) of the relations `$1`.
 const RELATIONS_SQL: &str = "SELECT c.oid, n.nspname, c.relname, \
-            COALESCE(pk.conkey, '{}'::pg_catalog.int2[]) \
+            COALESCE(pk.conkey, '{}'::pg_catalog.int2[]), \
+            ARRAY(SELECT a.attnum FROM pg_catalog.pg_attribute a \
+                  WHERE a.attrelid = c.oid AND NOT a.attisdropped ORDER BY a.attnum), \
+            ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+                  WHERE a.attrelid = c.oid AND NOT a.attisdropped ORDER BY a.attnum) \
      FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      LEFT JOIN pg_catalog.pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p' \
      WHERE c.oid = ANY ($1)";
 
 /// Looks up (once per session, see [`PgSession::relations`]) the tables of
-/// `columns` that are not cached yet. Runs on the session's own connection,
-/// inside its transaction, so it sees the tables the session itself created.
+/// `columns` that are not cached yet, with all their column names (so a
+/// later query on the same table needs no lookup). One query, on the
+/// session's own connection, inside its transaction, so it sees the tables
+/// the session itself created.
 async fn resolve_relations(
     client: &Client,
     columns: &[PreparedColumn],
@@ -128,19 +138,23 @@ async fn resolve_relations(
         return Ok(());
     }
     for row in client.query(RELATIONS_SQL, &[&missing]).await? {
+        let numbers: Vec<i16> = row.try_get(4)?;
+        let names: Vec<String> = row.try_get(5)?;
         cache.insert(
             row.try_get(0)?,
             Relation {
                 schema: row.try_get(1)?,
                 name: row.try_get(2)?,
                 primary_key: row.try_get(3)?,
+                columns: numbers.into_iter().zip(names).collect(),
             },
         );
     }
     Ok(())
 }
 
-/// Column description for the grid, with its source table when known.
+/// Column description for the grid, with its source table and the column's
+/// name there (which an alias in the query does not change) when known.
 fn result_column(
     name: &str,
     col: Option<&PreparedColumn>,
@@ -155,6 +169,7 @@ fn result_column(
             schema: Some(rel.schema.clone()),
             name: rel.name.clone(),
         });
+        meta.source_column = rel.columns.get(&attnum).cloned();
         meta.is_primary_key = rel.primary_key.contains(&attnum);
     }
     meta
@@ -927,13 +942,17 @@ mod tests {
                 schema: "my schema".into(),
                 name: "order".into(),
                 primary_key: vec![1, 3],
+                columns: HashMap::from([(1, "id".to_owned()), (2, "v".to_owned())]),
             },
         )]);
         let col = |origin| PreparedColumn {
             ty: Type::INT4,
             origin,
         };
-        let id = result_column("id", Some(&col(Some((42, 1)))), &relations, "shop");
+        // Aliased in the query: the table's column name is kept.
+        let id = result_column("x", Some(&col(Some((42, 1)))), &relations, "shop");
+        assert_eq!(id.name, "x");
+        assert_eq!(id.source_column.as_deref(), Some("id"));
         assert_eq!(
             id.source_table,
             Some(TableRef {
@@ -946,10 +965,12 @@ mod tests {
         assert_eq!(id.db_type, "int4");
         let other = result_column("v", Some(&col(Some((42, 2)))), &relations, "shop");
         assert!(other.source_table.is_some() && !other.is_primary_key);
+        assert_eq!(other.source_column.as_deref(), Some("v"));
         // An expression, an unknown table, an unprepared statement.
         for c in [Some(col(None)), Some(col(Some((7, 1)))), None] {
             let m = result_column("x", c.as_ref(), &relations, "shop");
             assert_eq!(m.source_table, None);
+            assert_eq!(m.source_column, None);
             assert!(!m.is_primary_key);
         }
     }

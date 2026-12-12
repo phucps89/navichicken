@@ -1821,6 +1821,10 @@ fn sources(cols: &[ColumnMeta]) -> Vec<Option<(String, Option<String>, String)>>
         .collect()
 }
 
+fn source_columns(cols: &[ColumnMeta]) -> Vec<Option<&str>> {
+    cols.iter().map(|c| c.source_column.as_deref()).collect()
+}
+
 async fn pg_result_columns_report_source_table(version: &str) {
     let db = containers::postgres(version).await;
     let conn = connect(&db).await;
@@ -1874,9 +1878,30 @@ async fn pg_result_columns_report_source_table(version: &str) {
     let pk: Vec<bool> = cols.iter().map(|c| c.is_primary_key).collect();
     assert_eq!(pk, [true, false, true, true, false]);
     assert_eq!(
+        source_columns(cols),
+        [Some("my-col"), None, Some("id"), Some("k"), None]
+    );
+    assert_eq!(
         sources(run(s.as_mut(), "SELECT 1").await.result_starts()[0]),
         [None]
     );
+
+    // Aliases keep the table's column name (the table is cached by now).
+    let c = run(
+        s.as_mut(),
+        "SELECT \"my-col\" AS x, v AS \"y z\", v * 2 AS w FROM \"my schema\".\"order\"",
+    )
+    .await;
+    let cols = c.result_starts()[0];
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["x", "y z", "w"]);
+    assert_eq!(
+        sources(cols),
+        vec![src("my schema", "order"), src("my schema", "order"), None]
+    );
+    assert_eq!(source_columns(cols), [Some("my-col"), Some("v"), None]);
+    let pk: Vec<bool> = cols.iter().map(|c| c.is_primary_key).collect();
+    assert_eq!(pk, [true, false, false]);
 
     // A rename inside the session is seen (the cache is dropped after DDL).
     run(s.as_mut(), "ALTER TABLE parent RENAME TO parent2").await;
@@ -1890,6 +1915,11 @@ async fn pg_result_columns_report_source_table(version: &str) {
     s.rollback().await.expect("rollback");
     let c = run(s.as_mut(), "SELECT id FROM parent2").await;
     assert_eq!(sources(c.result_starts()[0]), [src("public", "parent2")]);
+    assert_eq!(source_columns(c.result_starts()[0]), [Some("id")]);
+    // A renamed column is seen too.
+    run(s.as_mut(), "ALTER TABLE parent2 RENAME COLUMN id TO ident").await;
+    let c = run(s.as_mut(), "SELECT ident AS i FROM parent2").await;
+    assert_eq!(source_columns(c.result_starts()[0]), [Some("ident")]);
 
     // After switching database, the database name follows.
     s.use_database("nc_other").await.expect("switch");

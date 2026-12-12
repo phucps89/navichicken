@@ -19,6 +19,11 @@ pub struct ColumnMeta {
     pub is_primary_key: bool,
     /// Table the column was read from, when the server reports it.
     pub source_table: Option<TableRef>,
+    /// The column's name in `source_table`, which differs from `name` when
+    /// the query renames it (`SELECT id AS x`). `None` for expressions and
+    /// whenever `source_table` is `None`.
+    #[serde(default)]
+    pub source_column: Option<String>,
 }
 
 /// One step of a statement's output. A statement may produce several results;
@@ -89,8 +94,13 @@ mod tests {
                 schema: Some("public".into()),
                 name: "users".into(),
             }),
+            source_column: Some("user_id".into()),
         };
         let back: ColumnMeta = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(c, back);
+        // Older JSON without `source_column` still reads (as None).
+        let old = r#"{"name":"x","db_type":"INT","nullable":null,"is_primary_key":false,"source_table":null}"#;
+        let m: ColumnMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.source_column, None);
     }
 }

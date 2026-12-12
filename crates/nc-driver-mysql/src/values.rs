@@ -35,6 +35,8 @@ pub fn to_value(v: MyValue, col: &Column) -> Value {
 /// `source_table` is the column's original table (`org_table`) in its
 /// database (`schema`), when the server names both: an expression has no
 /// table, and a temporary result (no database) is not a table one can edit.
+/// `source_column` is the column's name in that table (`org_name`, which an
+/// alias does not change).
 pub fn column_meta(col: &Column) -> ColumnMeta {
     let flags = col.flags();
     let org_table = col.org_table_str();
@@ -44,12 +46,16 @@ pub fn column_meta(col: &Column) -> ColumnMeta {
         schema: None,
         name: org_table.into_owned(),
     });
+    let org_name = col.org_name_str();
+    let source_column =
+        (source_table.is_some() && !org_name.is_empty()).then(|| org_name.into_owned());
     ColumnMeta {
         name: col.name_str().into_owned(),
         db_type: type_name(col),
         nullable: Some(!flags.contains(ColumnFlags::NOT_NULL_FLAG)),
         is_primary_key: flags.contains(ColumnFlags::PRI_KEY_FLAG),
         source_table,
+        source_column,
     }
 }
 
@@ -506,11 +512,13 @@ mod tests {
     fn column_meta_reports_flags_and_source() {
         let c = Column::new(ColumnType::MYSQL_TYPE_LONG)
             .with_flags(ColumnFlags::NOT_NULL_FLAG | ColumnFlags::PRI_KEY_FLAG)
-            .with_name(b"id")
+            .with_name(b"x")
+            .with_org_name(b"id")
             .with_org_table(b"users")
             .with_schema(b"shop");
         let m = column_meta(&c);
-        assert_eq!(m.name, "id");
+        assert_eq!(m.name, "x");
+        assert_eq!(m.source_column.as_deref(), Some("id"));
         assert_eq!(m.db_type, "INT");
         assert_eq!(m.nullable, Some(false));
         assert!(m.is_primary_key);
@@ -524,6 +532,7 @@ mod tests {
         );
         let expr = column_meta(&Column::new(ColumnType::MYSQL_TYPE_LONGLONG).with_name(b"1"));
         assert_eq!(expr.source_table, None);
+        assert_eq!(expr.source_column, None);
         assert_eq!(expr.nullable, Some(true));
         // A table without a database (a temporary result) is not a source.
         let derived = column_meta(

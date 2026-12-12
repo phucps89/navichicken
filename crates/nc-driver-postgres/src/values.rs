@@ -356,6 +356,7 @@ pub(crate) fn column_meta(name: &str, ty: Option<&Type>) -> ColumnMeta {
         nullable: None,
         is_primary_key: false,
         source_table: None,
+        source_column: None,
     }
 }
 

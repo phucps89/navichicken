@@ -333,6 +333,7 @@ fn column_meta(table: &FakeTable) -> Vec<ColumnMeta> {
             nullable: Some(c.nullable),
             is_primary_key: c.is_primary_key,
             source_table: Some(table.table.clone()),
+            source_column: Some(c.name.clone()),
         })
         .collect()
 }
