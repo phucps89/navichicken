@@ -394,6 +394,30 @@ async fn pg_multi_statement_results(version: &str) {
         Value::Int(0)
     );
 
+    // Texts that hide a second statement from a Unicode-minded lexer (the
+    // server ends `--` at `\r`; `€` and NBSP are identifier characters, so
+    // `€$a$` is no dollar quote). Refused, and nothing runs.
+    for sql in [
+        "SELECT 1 -- x\r; DROP TABLE ms",
+        "SELECT 1 AS €$a$; DROP TABLE ms; SELECT 1 AS €$a$",
+        "SELECT 1 AS \u{A0}$a$; DROP TABLE ms; SELECT 1 AS \u{A0}$a$",
+    ] {
+        let err = try_run(s.as_mut(), sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("ran {sql:?}"));
+        assert_eq!(err.code, codes::RUN_MULTIPLE_STATEMENTS, "{sql:?}: {err:?}");
+        assert_eq!(
+            scalar(s.as_mut(), "SELECT count(*) FROM ms WHERE id = 1").await,
+            Value::Int(1),
+            "table dropped by {sql:?}"
+        );
+    }
+    // A plain syntax error is reported once, as the server's error.
+    let err = try_run(s.as_mut(), "SELEC 1").await.err().unwrap();
+    assert_eq!(err.code, codes::DB_SERVER_ERROR);
+    assert_eq!(err.params["sqlstate"], "42601");
+
     // COPY to/from the client would hang the protocol: refused up front.
     let err = try_run(s.as_mut(), "COPY ms FROM STDIN")
         .await
@@ -610,7 +634,7 @@ async fn pg_exotic_types_roundtrip(version: &str) {
         s.as_mut(),
         r#"INSERT INTO exotic VALUES (1, '1 day 02:03:04', 1234.56, '192.168.0.1/24',
             '{1,NULL,3}', '{"a,b","c\"d",NULL,"NULL"}', 'happy', '{sad,happy}',
-            to_tsvector('simple', 'fat cat'), '{"k": [1, 2], "big": 1e400}', '{"x": 1}',
+            to_tsvector('simple', 'fat cat'), '{"k": [1, 2], "big": 1e400}', '{"x": 1, "x": 2}',
             12345678901234567890.12345678901234567890, 'NaN', '\xdeadbeef',
             'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29', '13:14:15.5',
             '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05+07', true, 'ab',
@@ -666,7 +690,7 @@ async fn pg_exotic_types_roundtrip(version: &str) {
         }
         v => panic!("jsonb with a huge number mapped to {v:?}"),
     }
-    assert_eq!(row["js"], &Value::Json(serde_json::json!({"x": 1})));
+    assert_eq!(row["js"], &other("json", r#"{"x": 1, "x": 2}"#));
     assert_eq!(
         row["nu"],
         &Value::Decimal("12345678901234567890.12345678901234567890".into())

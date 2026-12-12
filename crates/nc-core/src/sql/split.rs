@@ -40,7 +40,7 @@ pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
         if let Some((start, end)) = open.take() {
             // Only an unterminated string/comment at the end of the script
             // can end in whitespace; drop it so `text` is always trimmed.
-            let end = start + script[start..end].trim_end().len();
+            let end = start + script[start..end].trim_end_matches(is_ascii_blank).len();
             let last = terminator_end.unwrap_or(end);
             let line_end = script[last..].find('\n').map_or(script.len(), |i| last + i);
             spans.push(StatementSpan {
@@ -64,6 +64,11 @@ pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
     }
     flush(&mut open, None);
     spans
+}
+
+/// The lexer's whitespace (ASCII only, like the servers').
+fn is_ascii_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
 /// The statement to run for a cursor at `byte_offset` (convert a UTF-16
@@ -101,6 +106,35 @@ mod tests {
 
     fn texts(script: &str, flavor: SqlFlavor) -> Vec<String> {
         split(script, flavor).into_iter().map(|s| s.text).collect()
+    }
+
+    /// Scripts where a Unicode-minded lexer would see one statement but the
+    /// server sees several (or the reverse); the split must match the server.
+    #[test]
+    fn split_matches_the_server_on_hidden_statements() {
+        use SqlFlavor::{MySql, Postgres};
+        let euro = "SELECT 1 AS €$a$; DROP TABLE t; SELECT 1 AS €$a$";
+        let nbsp = "SELECT 1 AS \u{A0}$a$; DROP TABLE t; SELECT 1 AS \u{A0}$a$";
+        for flavor in FLAVORS {
+            for script in [euro, nbsp] {
+                let t = texts(script, flavor);
+                assert_eq!(t.len(), 3, "{flavor:?} {script:?}: {t:?}");
+                assert_eq!(t[1], "DROP TABLE t");
+            }
+        }
+        // `--` comments end at `\r` in Postgres, at `\n` only in MySQL.
+        let cr = "SELECT 1 -- x\r; DROP TABLE t";
+        assert_eq!(texts(cr, Postgres), vec!["SELECT 1", "DROP TABLE t"]);
+        assert_eq!(texts(cr, MySql), vec!["SELECT 1"]);
+        // MySQL `--` + NBSP is no comment; Postgres `--` always is.
+        let dash = "SELECT 1 --\u{A0}; DELETE FROM t";
+        assert_eq!(
+            texts(dash, MySql),
+            vec!["SELECT 1 --\u{A0}", "DELETE FROM t"]
+        );
+        assert_eq!(texts(dash, Postgres), vec!["SELECT 1"]);
+        // A trailing NBSP is part of the statement (an identifier character).
+        assert_eq!(texts("SELECT a\u{A0}", Postgres), vec!["SELECT a\u{A0}"]);
     }
 
     #[test]
@@ -406,7 +440,7 @@ mod tests {
                     prop_assert!(s.is_char_boundary(span.start));
                     prop_assert!(s.is_char_boundary(span.end));
                     prop_assert_eq!(span.text.as_str(), &s[span.start..span.end]);
-                    prop_assert_eq!(span.text.trim(), span.text.as_str());
+                    prop_assert_eq!(span.text.trim_matches(is_ascii_blank), span.text.as_str());
                     prop_assert!(span.end <= span.line_end && span.line_end <= s.len());
                     prev_end = span.end;
                 }

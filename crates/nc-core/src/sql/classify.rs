@@ -499,7 +499,8 @@ impl Cx<'_> {
             return names.join(", ");
         }
         let raw = match (toks.get(i), toks.last()) {
-            (Some(first), Some(last)) => self.src[first.start..last.end].trim(),
+            (Some(first), Some(last)) => self.src[first.start..last.end]
+                .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b'),
             _ => "",
         };
         if raw.is_empty() { fallback } else { raw }.to_owned()
@@ -711,6 +712,33 @@ mod tests {
             .flat_map(|(sql, k)| [(*sql, MySql, k.clone()), (*sql, Postgres, k.clone())])
             .collect();
         check(&both);
+    }
+
+    /// Scripts whose extra statements a Unicode-minded lexer would hide in
+    /// an identifier, a dollar quote or a comment are never reads.
+    #[test]
+    fn hidden_statements_are_not_reads() {
+        check(&[
+            ("SELECT 1 -- x\r; DROP TABLE t", Postgres, drop_table("t")),
+            // MySQL's comment really runs to the end of the line.
+            ("SELECT 1 -- x\r; DROP TABLE t", MySql, Read),
+            (
+                "SELECT 1 --\u{A0}; DELETE FROM t",
+                MySql,
+                Dangerous(DeleteWithoutWhere { table: "t".into() }),
+            ),
+            ("SELECT 1 --\u{A0}; DELETE FROM t", Postgres, Read),
+        ]);
+        check_both(&[
+            (
+                "SELECT 1 AS €$a$; DROP TABLE t; SELECT 1 AS €$a$",
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1 AS \u{A0}$a$; DROP TABLE t; SELECT 1 AS \u{A0}$a$",
+                drop_table("t"),
+            ),
+        ]);
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! - **MySQL**: `'..'` and `".."` are strings (backslash escapes the next char,
 //!   a doubled quote is a literal quote); `` `..` `` is a quoted identifier
 //!   (doubled backtick only); comments are `#`, `-- ` (the dashes must be
-//!   followed by whitespace, a control char or the end of input) and
+//!   followed by ASCII whitespace, an ASCII control char or the end of input) and
 //!   non-nesting `/* */`. `/*! .. */` and `/*M! .. */` are executable comments
 //!   the server runs. The client directive `DELIMITER xx` (case-insensitive,
 //!   at the start of a line after optional spaces/tabs, followed by blanks and a
@@ -31,19 +31,25 @@
 //! - **Postgres**: `'..'` (doubled quote only), `E'..'` (backslash escapes too),
 //!   `".."` quoted identifiers, dollar quotes `$$..$$` / `$tag$..$tag$`
 //!   (only where a token starts, so `a$b$` stays one identifier and `$1` is a
-//!   parameter), `--` comments and nesting `/* */` comments. `;` always ends a
-//!   statement.
+//!   parameter), `--` comments (ending at `\n` or `\r`) and nesting `/* */`
+//!   comments. `;` always ends a statement.
+//!
+//! Character classes follow the servers' scanners, not Unicode: only ASCII
+//! space, `\t`, `\n`, `\r`, `\x0b` and `\x0c` are whitespace, and every
+//! non-ASCII character (NBSP, BOM, `€`, emoji, letters with diacritics) is an
+//! identifier character. MySQL line comments (`#`, `-- `) end at `\n` only.
 
 use super::SqlFlavor;
 
 /// What a [`Token`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
-    /// Keyword or unquoted identifier: a letter or `_` (any Unicode
-    /// alphanumeric counts as a letter) followed by letters, digits, `_`, `$`.
-    /// Compare keywords case-insensitively.
+    /// Keyword or unquoted identifier: an ASCII letter, `_` or any non-ASCII
+    /// character, followed by those, ASCII digits and `$`. Compare keywords
+    /// case-insensitively.
     Word,
-    /// Numeric literal: an ASCII digit followed by letters, digits, `_`, `.`.
+    /// Numeric literal: an ASCII digit followed by word characters (no `$`)
+    /// and `.`.
     Number,
     /// Quoted identifier, quotes included: MySQL `` `x` ``, Postgres `"x"`.
     QuotedIdent,
@@ -56,7 +62,7 @@ pub enum TokenKind {
     /// MySQL `/*! .. */` / `/*M! .. */`: looks like a comment but the server
     /// executes its content (mysqldump output is full of them).
     ExecutableComment,
-    /// Run of whitespace, line breaks included.
+    /// Run of ASCII whitespace (space, `\t`, `\n`, `\r`, `\x0b`, `\x0c`).
     Whitespace,
     /// Statement terminator: `;`, or the MySQL delimiter set by the last
     /// `DELIMITER` directive (then a plain `;` is [`TokenKind::Punct`]).
@@ -66,8 +72,8 @@ pub enum TokenKind {
     /// MySQL client directive `DELIMITER xx`, up to the end of its line
     /// (line break and trailing blanks excluded). Never sent to the server.
     DelimiterDirective,
-    /// One character that fits nowhere else (for example an emoji outside a
-    /// string or comment).
+    /// One character that fits nowhere else (an ASCII control character
+    /// outside a string or comment).
     Other,
 }
 
@@ -145,24 +151,30 @@ impl Iterator for Lexer<'_> {
     }
 }
 
+/// Whitespace as both servers see it: ASCII space, `\t`, `\n`, `\r`, `\x0b`,
+/// `\x0c` only. Unicode spaces (NBSP, BOM, ..) are identifier characters to
+/// the server, so they are word characters here too.
 fn is_blank(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
+/// Both servers treat every non-ASCII character as an identifier character
+/// (Postgres: any byte >= 0x80; MySQL: U+0080 and up).
 fn is_word_start(c: char) -> bool {
-    c == '_' || c.is_alphanumeric()
+    c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()
 }
 
 fn is_word_continue(c: char) -> bool {
-    c == '_' || c == '$' || c.is_alphanumeric()
+    c == '$' || c.is_ascii_digit() || is_word_start(c)
 }
 
+/// Postgres dollar-quote tags follow identifier rules, without `$`.
 fn is_tag_start(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
+    is_word_start(c)
 }
 
 fn is_tag_continue(c: char) -> bool {
-    c == '_' || c.is_alphanumeric()
+    c.is_ascii_digit() || is_word_start(c)
 }
 
 impl<'a> Lexer<'a> {
@@ -199,9 +211,15 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// A line comment: MySQL's ends at `\n`, Postgres' at `\n` or `\r`
+    /// (as each server's scanner does). The line break is not consumed.
     fn eat_line(&mut self) {
-        let len = self.rest().find('\n').unwrap_or(self.rest().len());
-        self.pos += len;
+        let rest = self.rest();
+        let len = match self.flavor {
+            SqlFlavor::MySql => rest.find('\n'),
+            SqlFlavor::Postgres => rest.find(['\n', '\r']),
+        };
+        self.pos += len.unwrap_or(rest.len());
     }
 
     fn scan(&mut self) -> TokenKind {
@@ -261,7 +279,7 @@ impl<'a> Lexer<'a> {
             '$' if !mysql && self.dollar_quote() => TokenKind::StringLit,
             '0'..='9' => {
                 self.pos += 1;
-                self.eat_while(|c| c == '_' || c == '.' || c.is_alphanumeric());
+                self.eat_while(|c| c == '.' || (c != '$' && is_word_continue(c)));
                 TokenKind::Number
             }
             c if is_word_start(c) => {
@@ -381,13 +399,13 @@ impl<'a> Lexer<'a> {
         if arg.len() == after.len() {
             return false;
         }
-        let arg_len = arg.find(char::is_whitespace).unwrap_or(arg.len());
+        let arg_len = arg.find(is_blank).unwrap_or(arg.len());
         if arg_len == 0 {
             return false;
         }
         let arg_start = rest.len() - arg.len();
         let line_len = rest.find('\n').unwrap_or(rest.len());
-        let directive = rest[..line_len].trim_end();
+        let directive = rest[..line_len].trim_end_matches(is_blank);
         self.delimiter = &rest[arg_start..arg_start + arg_len];
         self.pos += directive.len();
         true
@@ -558,9 +576,96 @@ mod tests {
 
     #[test]
     fn lex_unicode_words_and_other() {
+        for flavor in [SqlFlavor::Postgres, SqlFlavor::MySql] {
+            assert_eq!(
+                toks("SELECT đơn_hàng 🐔 \u{1}", flavor),
+                vec![
+                    (Word, "SELECT"),
+                    (Word, "đơn_hàng"),
+                    (Word, "🐔"),
+                    (Other, "\u{1}")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn lex_only_ascii_whitespace_is_blank() {
+        for flavor in [SqlFlavor::Postgres, SqlFlavor::MySql] {
+            // NBSP, BOM and ideographic space are identifier characters.
+            assert_eq!(
+                toks("a\u{A0}b \u{FEFF}c \u{3000}", flavor),
+                vec![(Word, "a\u{A0}b"), (Word, "\u{FEFF}c"), (Word, "\u{3000}")]
+            );
+            let blanks: Vec<_> = tokenize(" \t\n\r\x0b\x0c", flavor).collect();
+            assert_eq!(blanks.len(), 1);
+            assert_eq!(blanks[0].kind, Whitespace);
+        }
+    }
+
+    #[test]
+    fn lex_non_ascii_never_opens_a_postgres_dollar_quote() {
+        // The server reads `€$a$` / `\u{A0}$a$` as one identifier.
+        for ident in ["€$a$", "\u{A0}$a$", "đ$a$"] {
+            let src = format!("SELECT 1 AS {ident}; DROP TABLE t");
+            let kinds = toks(&src, SqlFlavor::Postgres);
+            assert!(kinds.contains(&(Word, ident)), "{kinds:?}");
+            assert!(kinds.contains(&(Terminator, ";")), "{kinds:?}");
+        }
+        // Tags may hold non-ASCII letters, like identifiers.
         assert_eq!(
-            toks("SELECT đơn_hàng 🐔", SqlFlavor::Postgres),
-            vec![(Word, "SELECT"), (Word, "đơn_hàng"), (Other, "🐔")]
+            toks("$đ$ x $đ$", SqlFlavor::Postgres),
+            vec![(StringLit, "$đ$ x $đ$")]
+        );
+    }
+
+    #[test]
+    fn lex_line_comment_ends_like_the_server() {
+        // Postgres: `--` ends at `\r` as well as `\n`.
+        assert_eq!(
+            toks("SELECT 1 -- x\r; DROP TABLE t", SqlFlavor::Postgres),
+            vec![
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Comment, "-- x"),
+                (Terminator, ";"),
+                (Word, "DROP"),
+                (Word, "TABLE"),
+                (Word, "t"),
+            ]
+        );
+        // MySQL: `-- ` / `#` end at `\n` only.
+        assert_eq!(
+            toks("SELECT 1 -- x\r; DROP TABLE t", SqlFlavor::MySql),
+            vec![
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Comment, "-- x\r; DROP TABLE t")
+            ]
+        );
+        assert_eq!(
+            toks("SELECT 1 # x\r; DROP TABLE t\n;", SqlFlavor::MySql),
+            vec![
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Comment, "# x\r; DROP TABLE t"),
+                (Terminator, ";"),
+            ]
+        );
+        // MySQL `--` followed by NBSP is not a comment.
+        assert_eq!(
+            toks("SELECT 1 --\u{A0}; DELETE FROM t", SqlFlavor::MySql),
+            vec![
+                (Word, "SELECT"),
+                (Number, "1"),
+                (Punct, "-"),
+                (Punct, "-"),
+                (Word, "\u{A0}"),
+                (Terminator, ";"),
+                (Word, "DELETE"),
+                (Word, "FROM"),
+                (Word, "t"),
+            ]
         );
     }
 

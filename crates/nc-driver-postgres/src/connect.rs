@@ -25,6 +25,9 @@ const METADATA_POOL_MAX: usize = 2;
 /// Sent as `application_name` (visible in `pg_stat_activity`).
 pub(crate) const APPLICATION_NAME: &str = "navichicken";
 const DEFAULT_PORT: u16 = 5432;
+/// TCP keepalive probe interval and count after the idle time.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 3;
 
 /// Where a cancel request is sent: the same place the session dialled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +180,10 @@ pub(crate) fn pg_config(params: &ConnectParams) -> NcResult<(tokio_postgres::Con
         .connect_timeout(connect_timeout(params))
         .keepalives(keepalive > 0);
     if keepalive > 0 {
-        c.keepalives_idle(Duration::from_secs(u64::from(keepalive)));
+        // A black-holed link is noticed after idle + interval * retries.
+        c.keepalives_idle(Duration::from_secs(u64::from(keepalive)))
+            .keepalives_interval(KEEPALIVE_INTERVAL)
+            .keepalives_retries(KEEPALIVE_RETRIES);
     }
     Ok((c, dial))
 }
@@ -538,6 +544,8 @@ mod tests {
         assert_eq!(c.get_connect_timeout(), Some(&Duration::from_secs(10)));
         assert!(c.get_keepalives());
         assert_eq!(c.get_keepalives_idle(), Duration::from_secs(30));
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(10)));
+        assert_eq!(c.get_keepalives_retries(), Some(3));
         assert_eq!(
             dial,
             Dial::Tcp {

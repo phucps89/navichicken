@@ -13,7 +13,8 @@
 //! | `numeric` | `Decimal` (`NaN`, `±Infinity` → `Other`) |
 //! | `float4`, `float8` | `Float` (`NaN`, `±Infinity` → `Other`, shown verbatim) |
 //! | `text`, `varchar`, `bpchar`, `name`, `"char"`, `unknown` | `Text` |
-//! | `json`, `jsonb` | `Json` (`Other` if a number would lose precision as f64) |
+//! | `json` | `Other` with the server text verbatim (it keeps duplicate keys, key order, spacing) |
+//! | `jsonb` | `Json` (`Other` if a number would not survive as an f64: too many digits, overflow, underflow) |
 //! | `uuid` | `Uuid` |
 //! | `bytea` (hex `\x..` or escape output) | `Bytes` |
 //! | `date`, `time`, `timestamp`, `timestamptz` | `Date`, `Time`, `DateTime`, `Timestamp` (`infinity`, BC dates, offsets with seconds → `Other`) |
@@ -79,7 +80,10 @@ fn parse_scalar(ty: &Type, text: &str) -> Value {
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::CHAR | Type::UNKNOWN => {
             Some(Value::Text(text.to_owned()))
         }
-        Type::JSON | Type::JSONB => parse_json(text),
+        // `json` stores its text exactly; parsing would drop duplicate
+        // keys and reorder them. Keep it verbatim.
+        Type::JSON => None,
+        Type::JSONB => parse_json(text),
         Type::UUID => text.parse().ok().map(Value::Uuid),
         Type::BYTEA => parse_bytea(text).map(Value::Bytes),
         Type::DATE => NaiveDate::parse_from_str(text, "%Y-%m-%d")
@@ -131,7 +135,8 @@ fn parse_json(text: &str) -> Option<Value> {
 }
 
 /// Whether every number literal in `text` is either an integer that fits
-/// `i64`/`u64` or has at most 15 significant digits (exact in an `f64`).
+/// `i64`/`u64`, or has at most 15 significant digits and a finite, normal
+/// (or truly zero) `f64` value.
 fn json_numbers_are_exact(text: &str) -> bool {
     let mut chars = text.char_indices().peekable();
     let mut in_string = false;
@@ -176,7 +181,19 @@ fn json_number_is_exact(token: &str) -> bool {
         .filter(u8::is_ascii_digit)
         .skip_while(|&b| b == b'0')
         .count();
-    significant <= 15
+    if significant > 15 {
+        return false;
+    }
+    let Ok(f) = token.parse::<f64>() else {
+        return false;
+    };
+    if significant == 0 {
+        // A zero mantissa is exactly zero whatever the exponent.
+        return true;
+    }
+    // Non-zero mantissa: overflow (inf), underflow (0) or subnormal (lost
+    // digits) do not keep the value.
+    f.is_normal()
 }
 
 /// `bytea` output: hex (`\x0aff`, the default) or the old escape format.
@@ -540,10 +557,6 @@ mod tests {
             parse_text(Type::JSONB.oid(), Some(r#"{"a": [1, "x", null]}"#)),
             Value::Json(serde_json::json!({"a": [1, "x", null]}))
         );
-        assert_eq!(
-            parse_text(Type::JSON.oid(), Some("[1.5, -2]")),
-            Value::Json(serde_json::json!([1.5, -2]))
-        );
         // Numbers that would lose precision as f64 keep the server text.
         let big = r#"{"n": 123456789012345678901234567890}"#;
         assert_eq!(
@@ -552,8 +565,20 @@ mod tests {
         );
         let frac = r#"[0.12345678901234567890]"#;
         assert_eq!(
-            parse_text(Type::JSON.oid(), Some(frac)),
-            other("json", frac)
+            parse_text(Type::JSONB.oid(), Some(frac)),
+            other("jsonb", frac)
+        );
+        // Underflow to zero / subnormal, overflow to infinity.
+        for text in ["1.5e-400", "[1e-310]", "{\"x\": -2E-320}", "1e400"] {
+            assert_eq!(
+                parse_text(Type::JSONB.oid(), Some(text)),
+                other("jsonb", text)
+            );
+        }
+        // A real zero is fine.
+        assert_eq!(
+            parse_text(Type::JSONB.oid(), Some("[0, 0.0, -0e5, 1e-300]")),
+            Value::Json(serde_json::json!([0, 0.0, -0.0, 1e-300]))
         );
         // Digits inside strings do not count.
         assert_eq!(
@@ -564,9 +589,26 @@ mod tests {
             Value::Json(serde_json::json!({"s": "123456789012345678901234567890"}))
         );
         assert_eq!(
-            parse_text(Type::JSON.oid(), Some("{oops")),
-            other("json", "{oops")
+            parse_text(Type::JSONB.oid(), Some("{oops")),
+            other("jsonb", "{oops")
         );
+    }
+
+    #[test]
+    fn parse_text_json_is_kept_verbatim() {
+        // `json` keeps its text exactly (duplicate keys, key order, spacing,
+        // number spelling), so it is shown as the server sent it.
+        for text in [
+            r#"{"b":1,"a":1,"a":2}"#,
+            "1e-400",
+            r#"{"x": 1}"#,
+            "[1.50, -2]",
+        ] {
+            assert_eq!(
+                parse_text(Type::JSON.oid(), Some(text)),
+                other("json", text)
+            );
+        }
     }
 
     #[test]

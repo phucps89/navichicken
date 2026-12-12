@@ -7,9 +7,11 @@
 //! parses each text cell by type ([`crate::values`]). When the server refuses
 //! to prepare it (utility statements, `$1` parameters, ..) it still runs, with
 //! every column as text. A text holding several statements is refused there
-//! (`run.multiple_statements`): the simple protocol would run them all. Inside
-//! a transaction block a failed prepare has already aborted the transaction,
-//! so its error is reported as is.
+//! (`run.multiple_statements`): the simple protocol would run them all. After
+//! a syntax error (`42601`, also the server's answer to several commands in
+//! one prepare), or inside a transaction block (where the failed prepare has
+//! already aborted the transaction), the prepare's error is reported as is and
+//! nothing runs.
 
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,6 +38,7 @@ const ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUERY_CANCELED: &str = "57014";
 const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 const INVALID_CATALOG_NAME: &str = "3D000";
+const SYNTAX_ERROR: &str = "42601";
 
 /// A PostgreSQL editor session. Obtain one with
 /// [`PgConnection::open_pg_session`](crate::PgConnection::open_pg_session)
@@ -241,11 +244,15 @@ async fn run_statement(
             if nc_core::sql::split(sql, SqlFlavor::Postgres).len() > 1 {
                 return Err(RunError::Nc(NcError::new(codes::RUN_MULTIPLE_STATEMENTS)));
             }
-            // Inside a transaction block the failed prepare has already
-            // aborted the transaction: running the text again would only
-            // report "current transaction is aborted" instead of the real
-            // error, which is the one the server gave for the prepare.
-            if in_tx {
+            // Never run the text again when:
+            // * the server reported a syntax error (42601): that is also how it
+            //   refuses several commands in one prepare, so the text may hold
+            //   statements our splitter did not see;
+            // * inside a transaction block: the failed prepare has already
+            //   aborted the transaction, and running the text again would only
+            //   report "current transaction is aborted" instead of the real
+            //   error, which is the one the server gave for the prepare.
+            if in_tx || e.code().is_some_and(|c| c.code() == SYNTAX_ERROR) {
                 return Err(RunError::Pg(e));
             }
             None
