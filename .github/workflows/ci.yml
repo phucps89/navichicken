@@ -42,6 +42,20 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo llvm-cov -p nc-core -p nc-secrets -p nc-profile --fail-under-lines 80
 
+  # Container-backed tests. Only nc-testkit has the `integration` feature for now;
+  # other crates will forward theirs to nc-testkit/integration. `--workspace` is
+  # accepted by cargo as long as at least one member defines the feature.
+  integration:
+    name: integration (docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/build-test-images.sh
+      - run: cargo test --workspace --features integration
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
