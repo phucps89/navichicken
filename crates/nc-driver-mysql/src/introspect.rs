@@ -3,7 +3,8 @@
 //!
 //! Names are never spliced into `information_schema` queries: they are bound
 //! as parameters of prepared statements. `SHOW CREATE` cannot take
-//! parameters, so it quotes names with [`MySqlDialect::quote_ident`].
+//! parameters, so it quotes names with [`MySqlDialect::quote_ident`]; it is
+//! still sent as a prepared statement (see [`MySqlIntrospector::rows`]).
 //!
 //! MySQL has no schema level: `ObjectRef::schema` is always `None`,
 //! `list_schemas` is empty and the `schema` argument of `completion_schema`
@@ -99,17 +100,13 @@ impl MySqlIntrospector {
         }
     }
 
-    /// Runs `sql` on a pooled connection: a prepared statement with `params`,
-    /// or the text protocol when there are none (`SHOW` statements).
+    /// Runs `sql` on a pooled connection, always as a prepared statement
+    /// (`SHOW CREATE` included): a prepared statement is exactly one
+    /// statement, so nothing can ever reach the server as a second one, even
+    /// though `mysql_async` enables multi-statements for the text protocol.
     async fn rows(&self, sql: &str, params: Vec<mysql_async::Value>) -> NcResult<Vec<Row>> {
         let mut conn = pool_conn(&self.pool, self.connect_timeout).await?;
-        let run = async {
-            if params.is_empty() {
-                conn.query(sql).await
-            } else {
-                conn.exec(sql, params).await
-            }
-        };
+        let run = conn.exec(sql, params);
         match tokio::time::timeout(QUERY_TIMEOUT, run).await {
             Ok(Ok(rows)) => Ok(rows),
             Ok(Err(e)) => Err(meta_error(&e)),

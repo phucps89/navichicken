@@ -32,10 +32,17 @@ impl SqlDialect for MySqlDialect {
 
     /// Backtick-quotes `s`, doubling inner backticks. Every other character
     /// (quotes, `-`, spaces, non-ASCII letters) is valid inside a quoted
-    /// identifier. MySQL identifiers cannot contain NUL (U+0000); such a name
-    /// is passed through unchanged and the server rejects the statement.
+    /// identifier.
+    ///
+    /// NUL (U+0000) is replaced with U+FFFD. MySQL identifiers cannot contain
+    /// NUL, and some server lexers end a quoted identifier at a NUL byte
+    /// without an error and go on lexing the rest as SQL; with
+    /// multi-statements always on, `t\0; DROP TABLE x; -- ` could then run a
+    /// second statement. After the replacement the name simply does not
+    /// exist and the statement fails. Names arrive over IPC, so this cannot
+    /// be left to the caller.
     fn quote_ident(&self, s: &str) -> String {
-        format!("`{}`", s.replace('`', "``"))
+        format!("`{}`", s.replace('\0', "\u{FFFD}").replace('`', "``"))
     }
 
     /// Renders `v` so that it reads the same with and without
@@ -161,6 +168,21 @@ mod tests {
         assert_eq!(d.qualified(&table("a`b", "c`d")), "`a``b`.`c``d`");
         // Without a database the name is not qualified.
         assert_eq!(d.qualified(&table("", "order")), "`order`");
+    }
+
+    #[test]
+    fn quote_ident_never_emits_nul() {
+        let d = MySqlDialect;
+        let evil = "t\0` WHERE 1; DROP TABLE x; -- ";
+        let quoted = d.quote_ident(evil);
+        assert!(!quoted.contains('\0'), "{quoted:?}");
+        assert_eq!(quoted, "`t\u{FFFD}`` WHERE 1; DROP TABLE x; -- `");
+        let qualified = d.qualified(&table("d\0b", evil));
+        assert!(!qualified.contains('\0'), "{qualified:?}");
+        assert!(
+            qualified.starts_with("`d\u{FFFD}b`.`t\u{FFFD}"),
+            "{qualified:?}"
+        );
     }
 
     #[test]

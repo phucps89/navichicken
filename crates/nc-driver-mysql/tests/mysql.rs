@@ -1270,22 +1270,37 @@ async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
         raw_where: None,
     };
 
-    for no_backslash_escapes in [false, true] {
+    run(s.as_mut(), "SET @nc_base_mode = @@SESSION.sql_mode").await;
+    for (no_backslash_escapes, ansi_quotes) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut extra = Vec::new();
         if no_backslash_escapes {
-            run(
-                s.as_mut(),
-                "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
-            )
-            .await;
+            extra.push("NO_BACKSLASH_ESCAPES");
         }
+        if ansi_quotes {
+            extra.push("ANSI_QUOTES");
+        }
+        run(
+            s.as_mut(),
+            &format!(
+                "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@nc_base_mode, ''), NULLIF('{}', ''))",
+                extra.join(",")
+            ),
+        )
+        .await;
         let mode = run(
             s.as_mut(),
-            "SELECT @@SESSION.sql_mode LIKE '%NO_BACKSLASH_ESCAPES%'",
+            "SELECT FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode) > 0, \
+                    FIND_IN_SET('ANSI_QUOTES', @@SESSION.sql_mode) > 0",
         )
         .await;
         assert_eq!(
             mode.rows(),
-            vec![vec![Value::Int(i64::from(no_backslash_escapes))]]
+            vec![vec![
+                Value::Int(i64::from(no_backslash_escapes)),
+                Value::Int(i64::from(ansi_quotes))
+            ]]
         );
 
         let evil = Value::Text("nul\0 tab\t nl\n \\'; DROP TABLE `order`; -- ".into());
@@ -1356,6 +1371,73 @@ async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
     db.cleanup().await;
 }
 
+/// A NUL inside an identifier must not end the quoted name and let the rest
+/// run as SQL (multi-statements are always on): every statement built from
+/// such a name fails, and a sentinel table survives.
+async fn mysql_nul_in_identifier_cannot_inject(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE sentinel (id INT PRIMARY KEY)").await;
+    run(s.as_mut(), "INSERT INTO sentinel VALUES (1)").await;
+    let d = conn.as_sql().unwrap().dialect();
+    let i = introspector(conn.as_ref());
+    let evil = "sentinel\0` WHERE 1; DROP TABLE sentinel; -- ";
+
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+        sort: vec![SortSpec {
+            column: evil.into(),
+            desc: false,
+        }],
+        filters: vec![],
+        raw_where: None,
+    };
+    let select = build_paged_select(d.as_ref(), &tref(&db, evil), &page);
+    assert!(!select.contains('\0'), "{select:?}");
+    let err = try_run(s.as_mut(), &select).await.err().expect("must fail");
+    assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+    // The same name as a sort column of the real table.
+    let select = build_paged_select(d.as_ref(), &tref(&db, "sentinel"), &page);
+    assert!(try_run(s.as_mut(), &select).await.is_err());
+    let plan = plan_edits(
+        d.as_ref(),
+        &tref(&db, evil),
+        &[RowEdit::Delete {
+            key: vec![(evil.to_owned(), Value::Int(1))],
+        }],
+    )
+    .unwrap();
+    assert!(try_run(s.as_mut(), &plan[0].sql).await.is_err());
+
+    for kind in [
+        ObjectKind::Table,
+        ObjectKind::View,
+        ObjectKind::Procedure,
+        ObjectKind::Function,
+        ObjectKind::Trigger,
+    ] {
+        // Not found, or 1103 "Incorrect table name" (it ends in a space).
+        let err = i
+            .object_ddl(&oref(&db, kind, evil, None))
+            .await
+            .unwrap_err();
+        assert!(
+            [codes::OBJECT_NOT_FOUND, codes::DB_SERVER_ERROR].contains(&err.code.as_str()),
+            "{kind:?}: {err:?}"
+        );
+    }
+    let mut evil_db = oref(&db, ObjectKind::Database, evil, None);
+    evil_db.database = format!("{}\0`; DROP TABLE sentinel; -- ", db.database);
+    assert!(i.object_ddl(&evil_db).await.is_err());
+
+    let c = run(s.as_mut(), "SELECT id FROM sentinel").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(1)]]);
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -1410,6 +1492,7 @@ versions!(
         mysql_object_ddl_table_and_view,
         mysql_completion_schema_lists_columns,
         mysql_dialect_statements_roundtrip_weird_identifiers,
+        mysql_nul_in_identifier_cannot_inject,
     ],
     // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
     tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],
