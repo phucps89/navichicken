@@ -7,3 +7,23 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+specta = ["dep:specta", "nc-core/specta"]
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+nc-secrets = { path = "../nc-secrets" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+secrecy.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+specta = { workspace = true, optional = true, features = ["derive"] }
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite_migration = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
+nc-secrets = { path = "../nc-secrets", features = ["test-util"] }

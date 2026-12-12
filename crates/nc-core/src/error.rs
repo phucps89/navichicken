@@ -20,6 +20,12 @@ pub mod codes {
     pub const SECRETS_IO: &str = "secrets.io";
     pub const SECRETS_KEYCHAIN: &str = "secrets.keychain";
     pub const SECRETS_CORRUPT: &str = "secrets.corrupt";
+    pub const PROFILE_BAD_KEY: &str = "profile.bad_key";
+    pub const PROFILE_PASSPHRASE_REQUIRED: &str = "profile.passphrase_required";
+    pub const PROFILE_OS_KEYCHAIN_UNAVAILABLE: &str = "profile.os_keychain_unavailable";
+    pub const PROFILE_NOT_FOUND: &str = "profile.not_found";
+    pub const PROFILE_IO: &str = "profile.io";
+    pub const PROFILE_DB: &str = "profile.db";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
