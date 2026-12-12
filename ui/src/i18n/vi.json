@@ -1,0 +1,128 @@
+{
+  "app": {
+    "name": "Navichicken"
+  },
+  "common": {
+    "close": "Đóng"
+  },
+  "toolbar": {
+    "label": "Thanh công cụ chính",
+    "profile": "Profile: {{name}}",
+    "no_profile": "Chưa chọn profile",
+    "new_connection": "Kết nối mới",
+    "new_query": "Query mới",
+    "compare": "So sánh",
+    "clone": "Nhân bản",
+    "settings": "Cài đặt"
+  },
+  "tree": {
+    "title": "Kết nối",
+    "filter_placeholder": "Lọc…",
+    "empty": "Chưa có kết nối nào."
+  },
+  "tabs": {
+    "title": "Vùng làm việc",
+    "empty": "Mở một kết nối hoặc tạo query mới để bắt đầu."
+  },
+  "status": {
+    "not_connected": "Chưa kết nối",
+    "version": "Navichicken {{version}}"
+  },
+  "settings": {
+    "title": "Cài đặt",
+    "description": "Thay đổi được áp dụng ngay.",
+    "language": "Ngôn ngữ",
+    "theme": "Giao diện"
+  },
+  "language": {
+    "system": "Theo hệ thống",
+    "vi": "Tiếng Việt",
+    "en": "English"
+  },
+  "theme": {
+    "system": "Theo hệ thống",
+    "light": "Sáng",
+    "dark": "Tối"
+  },
+  "errors": {
+    "unknown": "Lỗi không xác định ({{code}}).",
+    "unexpected": "Đã xảy ra lỗi ngoài dự kiến.",
+    "details_label": "Chi tiết:",
+    "config": {
+      "invalid_uri": "URI kết nối không hợp lệ.",
+      "missing_host": "Hãy nhập địa chỉ máy chủ.",
+      "unix_socket_unsupported": "Hệ thống này không hỗ trợ Unix socket.",
+      "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP."
+    },
+    "driver": {
+      "not_registered": "Không có driver cho {{kind}}."
+    },
+    "db": {
+      "query_canceled": "Câu lệnh đã bị huỷ.",
+      "object_not_found": "Không tìm thấy đối tượng. Có thể nó đã bị xoá hoặc đổi tên.",
+      "read_only_transaction": "Máy chủ từ chối câu lệnh vì transaction đang ở chế độ chỉ đọc.",
+      "auth_failed": "Cơ sở dữ liệu từ chối tên đăng nhập hoặc mật khẩu.",
+      "unknown_database": "Database không tồn tại.",
+      "connect_failed": "Không kết nối được tới máy chủ cơ sở dữ liệu.",
+      "timeout": "Máy chủ cơ sở dữ liệu không phản hồi kịp.",
+      "server_error": "Máy chủ cơ sở dữ liệu báo lỗi.",
+      "not_implemented": "Tính năng này chưa được hỗ trợ."
+    },
+    "session": {
+      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
+      "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã."
+    },
+    "safety": {
+      "read_only_blocked": "Đã chặn: kết nối này ở chế độ chỉ đọc mà câu lệnh có thể làm thay đổi dữ liệu."
+    },
+    "edit": {
+      "missing_key": "Bảng không có khoá chính hoặc khoá duy nhất nên không thể sửa dòng một cách an toàn.",
+      "no_changes": "Không có thay đổi nào để lưu."
+    },
+    "tls": {
+      "ca_unreadable": "Không đọc được file chứng chỉ {{path}}.",
+      "handshake_failed": "Không thiết lập được kết nối TLS.",
+      "prefer_plaintext_fallback": "Máy chủ không hỗ trợ TLS nên kết nối không được mã hoá.",
+      "invalid_material": "Chứng chỉ hoặc khoá TLS không hợp lệ."
+    },
+    "secrets": {
+      "bad_passphrase": "Passphrase không đúng.",
+      "io": "Không đọc hoặc ghi được file khoá.",
+      "keychain": "Keychain của hệ điều hành báo lỗi.",
+      "corrupt": "Khoá đã lưu bị hỏng."
+    },
+    "profile": {
+      "bad_key": "Không mở khoá được profile: khoá bị thiếu hoặc không đúng.",
+      "passphrase_required": "Hãy nhập passphrase của profile.",
+      "os_keychain_unavailable": "Máy này không dùng được keychain của hệ điều hành. Hãy dùng profile được bảo vệ bằng passphrase.",
+      "not_found": "Không tìm thấy profile.",
+      "io": "Không đọc hoặc ghi được file dữ liệu của ứng dụng.",
+      "db": "Cơ sở dữ liệu của profile báo lỗi.",
+      "export": {
+        "weak_passphrase": "Passphrase dùng để export phải có ít nhất {{min}} ký tự.",
+        "ssh_key_unreadable": "Không đọc được file SSH key {{path}}."
+      },
+      "import": {
+        "bad_passphrase_or_corrupt": "Passphrase không đúng hoặc file đã bị hỏng.",
+        "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được."
+      }
+    },
+    "ssh": {
+      "connect_failed": "Không kết nối được tới máy chủ SSH.",
+      "auth_failed": "Xác thực SSH không thành công.",
+      "key_parse_failed": "Không đọc được SSH private key: sai định dạng hoặc sai passphrase.",
+      "key_passphrase_required": "SSH key được bảo vệ bằng passphrase. Hãy nhập passphrase để tiếp tục.",
+      "agent_unavailable": "Không có SSH agent nào đang chạy, hoặc không kết nối được tới agent.",
+      "timeout": "Máy chủ SSH không phản hồi kịp.",
+      "host_key_mismatch": "Cảnh báo: host key của máy chủ SSH đã thay đổi. Có thể có người đang chặn giữa đường truyền nên kết nối đã bị chặn lại.",
+      "host_key_rejected": "Host key của máy chủ SSH không được chấp nhận."
+    },
+    "run": {
+      "multiple_statements": "Ở đây mỗi lần chỉ chạy được một câu lệnh. Chưa có gì được thực thi.",
+      "copy_stdio_unsupported": "Trình soạn thảo không hỗ trợ COPY FROM STDIN và COPY TO STDOUT. Chưa có gì được thực thi."
+    },
+    "settings": {
+      "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."
+    }
+  }
+}

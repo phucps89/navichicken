@@ -1,0 +1,128 @@
+{
+  "app": {
+    "name": "Navichicken"
+  },
+  "common": {
+    "close": "Close"
+  },
+  "toolbar": {
+    "label": "Main toolbar",
+    "profile": "Profile: {{name}}",
+    "no_profile": "No profile",
+    "new_connection": "New connection",
+    "new_query": "New query",
+    "compare": "Compare",
+    "clone": "Clone",
+    "settings": "Settings"
+  },
+  "tree": {
+    "title": "Connections",
+    "filter_placeholder": "Filter…",
+    "empty": "No connections yet."
+  },
+  "tabs": {
+    "title": "Workspace",
+    "empty": "Open a connection or start a new query."
+  },
+  "status": {
+    "not_connected": "Not connected",
+    "version": "Navichicken {{version}}"
+  },
+  "settings": {
+    "title": "Settings",
+    "description": "Changes apply immediately.",
+    "language": "Language",
+    "theme": "Theme"
+  },
+  "language": {
+    "system": "System default",
+    "vi": "Tiếng Việt",
+    "en": "English"
+  },
+  "theme": {
+    "system": "System",
+    "light": "Light",
+    "dark": "Dark"
+  },
+  "errors": {
+    "unknown": "Unexpected error ({{code}}).",
+    "unexpected": "Something went wrong.",
+    "details_label": "Details:",
+    "config": {
+      "invalid_uri": "The connection URI is not valid.",
+      "missing_host": "Enter the server host.",
+      "unix_socket_unsupported": "Unix sockets are not supported on this system.",
+      "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP."
+    },
+    "driver": {
+      "not_registered": "No driver is available for {{kind}}."
+    },
+    "db": {
+      "query_canceled": "The query was cancelled.",
+      "object_not_found": "The object was not found. It may have been dropped or renamed.",
+      "read_only_transaction": "The server rejected the statement because the transaction is read-only.",
+      "auth_failed": "The database rejected the user name or password.",
+      "unknown_database": "The database does not exist.",
+      "connect_failed": "Cannot connect to the database server.",
+      "timeout": "The database server did not respond in time.",
+      "server_error": "The database server returned an error.",
+      "not_implemented": "This is not supported yet."
+    },
+    "session": {
+      "connection_lost": "The connection to the server was lost. The statement was not run again.",
+      "in_transaction": "Commit or roll back the open transaction first."
+    },
+    "safety": {
+      "read_only_blocked": "Blocked: this connection is read-only and the statement may change data."
+    },
+    "edit": {
+      "missing_key": "The table has no primary or unique key, so rows cannot be edited safely.",
+      "no_changes": "There are no changes to save."
+    },
+    "tls": {
+      "ca_unreadable": "Cannot read the certificate file {{path}}.",
+      "handshake_failed": "Could not establish a TLS connection.",
+      "prefer_plaintext_fallback": "The server does not support TLS, so the connection is not encrypted.",
+      "invalid_material": "The TLS certificate or key is not valid."
+    },
+    "secrets": {
+      "bad_passphrase": "Wrong passphrase.",
+      "io": "Cannot read or write the key file.",
+      "keychain": "The system keychain reported an error.",
+      "corrupt": "The stored key is damaged."
+    },
+    "profile": {
+      "bad_key": "Cannot unlock the profile: its key is missing or wrong.",
+      "passphrase_required": "Enter the profile passphrase.",
+      "os_keychain_unavailable": "The system keychain is not available on this computer. Use a profile protected by a passphrase.",
+      "not_found": "Profile not found.",
+      "io": "Cannot read or write the app's data files.",
+      "db": "The profile database reported an error.",
+      "export": {
+        "weak_passphrase": "The export passphrase must be at least {{min}} characters long.",
+        "ssh_key_unreadable": "Cannot read the SSH key file {{path}}."
+      },
+      "import": {
+        "bad_passphrase_or_corrupt": "Wrong passphrase, or the file is damaged.",
+        "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported."
+      }
+    },
+    "ssh": {
+      "connect_failed": "Cannot connect to the SSH server.",
+      "auth_failed": "SSH authentication failed.",
+      "key_parse_failed": "Cannot read the SSH private key. The format or the passphrase is wrong.",
+      "key_passphrase_required": "The SSH key is protected by a passphrase. Enter it to continue.",
+      "agent_unavailable": "No SSH agent is running, or it cannot be reached.",
+      "timeout": "The SSH server did not respond in time.",
+      "host_key_mismatch": "Warning: the SSH server's host key has changed. Someone may be intercepting the connection, so it was blocked.",
+      "host_key_rejected": "The SSH server's host key was not accepted."
+    },
+    "run": {
+      "multiple_statements": "Only one statement can be run at a time here. Nothing was executed.",
+      "copy_stdio_unsupported": "COPY FROM STDIN and COPY TO STDOUT are not supported in the editor. Nothing was executed."
+    },
+    "settings": {
+      "invalid_language": "Unsupported language: {{language}}."
+    }
+  }
+}

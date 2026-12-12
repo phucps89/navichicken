@@ -143,6 +143,17 @@ impl ProfileManager {
         Ok(())
     }
 
+    /// Load-modify-save of `app.json` under the same lock as profile create/rename/
+    /// delete, so changing UI preferences can never drop a concurrently added
+    /// profile. A broken `app.json` is an error and is left untouched.
+    pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> NcResult<AppSettings> {
+        let _guard = self.lock();
+        let mut settings = AppSettings::load(&self.paths)?;
+        f(&mut settings);
+        settings.save(&self.paths)?;
+        Ok(settings)
+    }
+
     pub fn rename(&self, id: ProfileId, name: &str) -> NcResult<()> {
         let _guard = self.lock();
         let mut settings = AppSettings::load(&self.paths)?;
@@ -289,6 +300,33 @@ mod tests {
             .unwrap();
         let e = m.open(meta.id, None).err().unwrap();
         assert_eq!(e.code, "profile.passphrase_required");
+    }
+
+    #[test]
+    fn update_settings_keeps_profiles_and_persists_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = mgr(dir.path(), true);
+        let meta = m.create("Work", NewProtection::OsKeychain).unwrap();
+        let out = m
+            .update_settings(|s| {
+                s.language = Some("vi".into());
+                s.theme = crate::Theme::Dark;
+            })
+            .unwrap();
+        assert_eq!(out.language.as_deref(), Some("vi"));
+        assert_eq!(out.profiles, vec![meta]);
+        assert_eq!(AppSettings::load(&AppPaths::new(dir.path())).unwrap(), out);
+    }
+
+    #[test]
+    fn update_settings_on_corrupt_registry_fails_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = mgr(dir.path(), true);
+        let paths = AppPaths::new(dir.path());
+        std::fs::write(paths.app_json(), b"{ not json").unwrap();
+        let e = m.update_settings(|s| s.language = None).unwrap_err();
+        assert_eq!(e.code, "profile.io");
+        assert_eq!(std::fs::read(paths.app_json()).unwrap(), b"{ not json");
     }
 
     #[test]

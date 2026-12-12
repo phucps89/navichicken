@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window: core defaults, the app's own commands and native open/save dialogs. No general fs access: files are read and written by Rust commands at paths picked in a dialog.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-get-app-info",
+    "allow-get-app-settings",
+    "allow-set-app-settings",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}

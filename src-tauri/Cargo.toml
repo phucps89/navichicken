@@ -1,0 +1,46 @@
+[package]
+name = "nc-app"
+description = "Navichicken desktop app: Tauri commands, state and logging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "nc_app"
+
+[[bin]]
+name = "navichicken"
+path = "src/main.rs"
+
+[features]
+# Enabled by `tauri build`: serve the bundled frontend instead of the dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+nc-core = { path = "../crates/nc-core", features = ["specta"] }
+nc-secrets = { path = "../crates/nc-secrets" }
+nc-profile = { path = "../crates/nc-profile", features = ["specta"] }
+nc-driver-mysql = { path = "../crates/nc-driver-mysql" }
+nc-driver-postgres = { path = "../crates/nc-driver-postgres" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+specta = { workspace = true, features = ["derive"] }
+# `devtools` is deliberately NOT enabled: Tauri then only opens devtools in debug builds.
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
+tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
+specta-typescript = "0.0.16"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+regex.workspace = true

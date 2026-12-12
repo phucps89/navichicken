@@ -7,6 +7,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Every Linux job that compiles the workspace builds nc-app (Tauri/WebKitGTK):
+  # libdbus for keyring's secret-service, the rest are Tauri's system deps.
+  LINUX_DEPS: >-
+    pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+    librsvg2-dev libxdo-dev libssl-dev patchelf
 
 jobs:
   rust:
@@ -22,12 +27,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      # keyring's sync-secret-service feature links libdbus (not vendored).
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The desktop app itself (dev mode: does not need ui/dist).
+      - run: cargo build -p nc-app
       - run: cargo test --workspace
       # Real OS keychain tests: macOS and Windows only (Linux runners have no secret service).
       - if: runner.os != 'Linux'
@@ -51,10 +57,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-test-images.sh
       - run: cargo test --workspace --features integration
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm exec eslint .
+      # check-i18n (vi/en key parity) + vitest.
+      - run: pnpm test
+      - run: pnpm audit --prod
+      # Generated TypeScript bindings must match the Rust commands and types.
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p nc-app -- --ignored export_bindings
+        working-directory: .
+      - run: git diff --exit-code ui/src/ipc/bindings.ts
+        working-directory: .
 
   deny:
     name: cargo deny

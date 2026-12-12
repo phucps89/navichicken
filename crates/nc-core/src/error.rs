@@ -70,6 +70,8 @@ pub mod codes {
     /// `COPY .. FROM STDIN` / `COPY .. TO STDOUT` needs a client-side data
     /// stream that the editor does not provide; nothing was executed.
     pub const RUN_COPY_STDIO_UNSUPPORTED: &str = "run.copy_stdio_unsupported";
+    /// `set_app_settings` was given a language the UI does not ship; `params.language`.
+    pub const SETTINGS_INVALID_LANGUAGE: &str = "settings.invalid_language";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
