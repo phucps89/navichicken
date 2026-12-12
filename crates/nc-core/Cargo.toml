@@ -23,6 +23,8 @@ regex.workspace = true
 async-trait.workspace = true
 bitflags.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }
+# Process-wide rustls crypto provider shared by every driver (see `tls::ensure_crypto_provider`).
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [dev-dependencies]
 insta.workspace = true

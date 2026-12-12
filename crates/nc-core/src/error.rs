@@ -57,6 +57,19 @@ pub mod codes {
     /// Warning: TLS mode `Prefer` could not complete a TLS handshake and the
     /// connection was made without TLS.
     pub const TLS_PREFER_PLAINTEXT_FALLBACK: &str = "tls.prefer_plaintext_fallback";
+    /// TLS settings could not be built; `params.what` names the part: `roots`,
+    /// `client_cert`, `client_key` (not valid PEM / not usable), `mode`
+    /// (`Disable` has no TLS settings) or `provider` (crypto provider).
+    pub const TLS_INVALID_MATERIAL: &str = "tls.invalid_material";
+    /// The operation needs a session without an open transaction (for example
+    /// switching the database of a Postgres session, which reopens it).
+    pub const SESSION_IN_TRANSACTION: &str = "session.in_transaction";
+    /// One `execute` call was given several statements where the driver can
+    /// only run one; nothing was executed.
+    pub const RUN_MULTIPLE_STATEMENTS: &str = "run.multiple_statements";
+    /// `COPY .. FROM STDIN` / `COPY .. TO STDOUT` needs a client-side data
+    /// stream that the editor does not provide; nothing was executed.
+    pub const RUN_COPY_STDIO_UNSUPPORTED: &str = "run.copy_stdio_unsupported";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

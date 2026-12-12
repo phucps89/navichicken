@@ -7,3 +7,29 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Needs a Docker daemon and the nc-test-sshd image. Off by default.
+integration = ["nc-testkit/integration"]
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+async-trait.workspace = true
+chrono.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = "0.14"
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+nc-testkit = { path = "../nc-testkit" }
+nc-tunnel = { path = "../nc-tunnel" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

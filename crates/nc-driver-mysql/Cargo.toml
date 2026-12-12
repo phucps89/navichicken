@@ -21,8 +21,8 @@ serde_json.workspace = true
 url.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
-# Same rustls as mysql_async uses: to recognise TLS failures inside io::Error and
-# to install the process crypto provider (see `connect::ensure_crypto_provider`).
+# Same rustls as mysql_async uses: to recognise TLS failures inside io::Error.
+# The process crypto provider is installed by `nc_core::tls::ensure_crypto_provider`.
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [dev-dependencies]

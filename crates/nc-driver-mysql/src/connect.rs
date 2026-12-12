@@ -96,16 +96,6 @@ fn effective_ssl_opts(params: &ConnectParams, tls_name: Option<&str>) -> Option<
     ssl_opts(params.config.tls.mode, params.tls.as_ref(), tls_name)
 }
 
-/// rustls needs a process-wide crypto provider when more than one backend is
-/// compiled in (any other crate enabling `ring` next to mysql_async's
-/// `aws-lc-rs` makes the TLS handshake panic otherwise). Installs aws-lc-rs
-/// unless the app already installed one.
-fn ensure_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-}
-
 /// Host name the server certificate is checked against.
 fn configured_host(endpoint: &Endpoint) -> Option<String> {
     match endpoint {
@@ -266,7 +256,7 @@ impl MySqlConnection {
             .and_then(|_| configured_host(&params.config.endpoint));
         let ssl = effective_ssl_opts(&params, tls_name.as_deref());
         if ssl.is_some() {
-            ensure_crypto_provider();
+            nc_core::tls::ensure_crypto_provider();
         }
 
         let mut warnings = Vec::new();

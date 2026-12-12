@@ -48,6 +48,20 @@ impl TlsMaterial {
     }
 }
 
+/// Installs aws-lc-rs as the process-wide rustls crypto provider, unless one
+/// is already installed (by the app or an earlier call). Idempotent and safe
+/// to call from several threads.
+///
+/// rustls needs a process default when more than one backend is compiled in
+/// (any crate enabling `ring` next to aws-lc-rs makes building a TLS config
+/// panic otherwise). Every driver calls this before it builds TLS settings.
+pub fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Losing a race against another installer is fine: a provider is set.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 fn read_pem(path: &Path) -> NcResult<Vec<u8>> {
     std::fs::read(path).map_err(|e| {
         NcError::new(codes::TLS_CA_UNREADABLE)
@@ -89,6 +103,19 @@ mod tests {
             mode,
             ..TlsConfig::default()
         }
+    }
+
+    #[test]
+    fn ensure_crypto_provider_is_idempotent() {
+        ensure_crypto_provider();
+        let first = rustls::crypto::CryptoProvider::get_default()
+            .map(std::sync::Arc::as_ptr)
+            .expect("installed");
+        ensure_crypto_provider();
+        let second = rustls::crypto::CryptoProvider::get_default()
+            .map(std::sync::Arc::as_ptr)
+            .expect("still installed");
+        assert_eq!(first, second, "an installed provider is never replaced");
     }
 
     #[test]

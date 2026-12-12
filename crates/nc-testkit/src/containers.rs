@@ -11,6 +11,8 @@
 //! * [`mysql_container`] always starts a container (ignores `NC_TEST_MYSQL_URL`).
 //! * [`mysql57_tls`] starts the `nc-test-mysql57-tls:latest` image: MySQL 5.7
 //!   whose TLS works with rustls (build it with `scripts/build-test-images.sh`).
+//! * [`postgres_tls`] starts a stock Postgres image with TLS switched on,
+//!   serving a certificate the test supplies.
 //! * [`sshd`] / [`sshd_with_host_key_b`] start the `nc-test-sshd:latest` image
 //!   (build it with `scripts/build-test-images.sh`).
 
@@ -308,6 +310,56 @@ pub async fn postgres(version: &str) -> TestDb {
         .start()
         .await
         .expect("start postgres container");
+    let host = container.get_host().await.expect("pg host").to_string();
+    let port = host_port(&container, 5432).await;
+    TestDb {
+        host,
+        port,
+        user: "postgres".into(),
+        password: "postgres".into(),
+        database: "postgres".into(),
+        network_alias: alias,
+        _container: Some(Box::new(container)),
+        external: None,
+    }
+}
+
+/// Init script for [`postgres_tls`]: runs once as the `postgres` user while
+/// the image initialises the cluster, so the key can be given the owner and
+/// mode the server insists on; the final server then starts with TLS on.
+const PG_TLS_INIT: &str = r#"#!/bin/sh
+set -e
+cp /nc-tls/server.crt "$PGDATA/server.crt"
+cp /nc-tls/server.key "$PGDATA/server.key"
+chmod 600 "$PGDATA/server.key"
+cat >> "$PGDATA/postgresql.conf" <<'CONF'
+ssl = on
+ssl_cert_file = 'server.crt'
+ssl_key_file = 'server.key'
+CONF
+"#;
+
+/// PostgreSQL `version` with TLS enabled, serving `cert_pem` (leaf first,
+/// optionally followed by intermediates) with `key_pem`. Plaintext
+/// connections are still accepted, so TLS modes can be compared on one server.
+/// Tests generate the certificate themselves (e.g. with `rcgen`) to choose
+/// the names it covers.
+pub async fn postgres_tls(version: &str, cert_pem: &str, key_pem: &str) -> TestDb {
+    ensure_network().await;
+    let alias = unique("nc-postgres-tls");
+    let container = Postgres::default()
+        .with_copy_to("/nc-tls/server.crt", cert_pem.as_bytes().to_vec())
+        .with_copy_to("/nc-tls/server.key", key_pem.as_bytes().to_vec())
+        .with_copy_to(
+            "/docker-entrypoint-initdb.d/10-nc-tls.sh",
+            PG_TLS_INIT.as_bytes().to_vec(),
+        )
+        .with_tag(version)
+        .with_container_name(&alias)
+        .with_network(NETWORK)
+        .start()
+        .await
+        .expect("start postgres tls container");
     let host = container.get_host().await.expect("pg host").to_string();
     let port = host_port(&container, 5432).await;
     TestDb {

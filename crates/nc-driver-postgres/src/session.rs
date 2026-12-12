@@ -1,0 +1,799 @@
+//! Editor sessions: one dedicated server connection each, streaming execution,
+//! cancellation through the server's cancel-request protocol, and transaction
+//! tracking.
+//!
+//! `execute` prepares the statement first (this parses it but runs nothing)
+//! to learn its column types, then runs it over the simple query protocol and
+//! parses each text cell by type ([`crate::values`]). When the server refuses
+//! to prepare it (utility statements, `$1` parameters, ..) it still runs, with
+//! every column as text. A text holding several statements is refused there
+//! (`run.multiple_statements`): the simple protocol would run them all. Inside
+//! a transaction block a failed prepare has already aborted the transaction,
+//! so its error is reported as is.
+
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use nc_core::sql::lexer::{TokenKind, tokenize};
+use nc_core::{
+    ExecEvent, ExecOptions, ExecSink, NcError, NcResult, QueryCanceller, SessionOptions, SqlFlavor,
+    SqlSession, Value, codes,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_postgres::tls::MakeTlsConnect;
+use tokio_postgres::types::Type;
+use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, SimpleQueryStream};
+
+use crate::connect::{Dial, Target, connect_error, db_error, error_text, open_client, setup_query};
+use crate::values::{column_meta, parse_typed};
+
+/// Upper bound for `is_alive`'s round trip.
+const ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUERY_CANCELED: &str = "57014";
+const READ_ONLY_SQL_TRANSACTION: &str = "25006";
+const INVALID_CATALOG_NAME: &str = "3D000";
+
+/// A PostgreSQL editor session. Obtain one with
+/// [`PgConnection::open_pg_session`](crate::PgConnection::open_pg_session)
+/// (or boxed through `SqlConnection::open_session`).
+pub struct PgSession {
+    /// `None` once the connection is lost; never reconnected.
+    client: Option<Client>,
+    in_tx: bool,
+    read_only: bool,
+    database: Option<String>,
+    target: Target,
+    canceller: Arc<PgCanceller>,
+}
+
+impl std::fmt::Debug for PgSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgSession")
+            .field("alive", &self.client.is_some())
+            .field("in_tx", &self.in_tx)
+            .field("read_only", &self.read_only)
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens a server connection for a session and makes it read-only if asked.
+async fn open_session_client(
+    target: &Target,
+    database: Option<&str>,
+    read_only: bool,
+) -> NcResult<Client> {
+    let client = open_client(target, database).await?;
+    if read_only {
+        setup_query(
+            &client,
+            "SET default_transaction_read_only = on",
+            target.timeout,
+        )
+        .await?;
+    }
+    Ok(client)
+}
+
+impl PgSession {
+    pub(crate) async fn start(target: Target, opts: SessionOptions) -> NcResult<Self> {
+        let client = open_session_client(&target, opts.database.as_deref(), opts.read_only).await?;
+        let canceller = Arc::new(PgCanceller {
+            token: Mutex::new(client.cancel_token()),
+            dial: target.dial.clone(),
+            tls: target.tls.clone(),
+            timeout: target.timeout,
+            runs: Arc::new(RunTracker::default()),
+        });
+        Ok(Self {
+            client: Some(client),
+            in_tx: false,
+            read_only: opts.read_only,
+            database: opts.database,
+            target,
+            canceller,
+        })
+    }
+
+    fn client(&self) -> NcResult<&Client> {
+        self.client.as_ref().ok_or_else(lost)
+    }
+
+    /// Maps an execution error; a dead connection poisons the session.
+    fn fail(&mut self, e: &tokio_postgres::Error) -> NcError {
+        let closed = self.client.as_ref().is_none_or(Client::is_closed);
+        match e.as_db_error() {
+            Some(db) if !closed && !is_fatal(db.severity()) => {
+                db_error(exec_code(db.code().code()), db)
+            }
+            _ => {
+                self.client = None;
+                self.in_tx = false;
+                lost().with_detail(error_text(e))
+            }
+        }
+    }
+
+    /// Runs one transaction-control command. It is not cancellable, but it
+    /// waits until any in-flight cancel request (meant for an earlier
+    /// `execute`) has been processed, so that request cannot hit it.
+    async fn simple(&mut self, sql: &str) -> NcResult<()> {
+        self.client()?;
+        self.canceller.runs.wait_for_pending_cancel().await;
+        let res = self.client()?.batch_execute(sql).await;
+        res.map_err(|e| self.fail(&e))
+    }
+}
+
+fn lost() -> NcError {
+    NcError::new(codes::SESSION_CONNECTION_LOST)
+}
+
+/// `FATAL` / `PANIC`: the server ends the connection after sending it.
+fn is_fatal(severity: &str) -> bool {
+    matches!(severity, "FATAL" | "PANIC")
+}
+
+/// Code for a server error while running a statement, by SQLSTATE.
+fn exec_code(sqlstate: &str) -> &'static str {
+    match sqlstate {
+        QUERY_CANCELED => codes::QUERY_CANCELED,
+        READ_ONLY_SQL_TRANSACTION => codes::READ_ONLY_TRANSACTION,
+        INVALID_CATALOG_NAME => codes::DB_UNKNOWN_DATABASE,
+        _ => codes::DB_SERVER_ERROR,
+    }
+}
+
+/// How a statement changes the session's transaction state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxEffect {
+    /// `BEGIN`, `START TRANSACTION`: open after success.
+    Start,
+    /// `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION`: closed
+    /// afterwards, even when it fails (a failed `COMMIT` rolls back).
+    End,
+    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: a new transaction starts
+    /// after success; on failure (outside a transaction) none is open.
+    Chain,
+}
+
+/// Lower-case leading words of `sql` (keywords only; strings, comments and
+/// quoted identifiers end the scan).
+fn leading_words(sql: &str, max: usize) -> Vec<String> {
+    tokenize(sql, SqlFlavor::Postgres)
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .take_while(|t| t.kind == TokenKind::Word)
+        .take(max)
+        .map(|t| t.text(sql).to_ascii_lowercase())
+        .collect()
+}
+
+/// Transaction effect of a statement typed in the editor. The server's own
+/// transaction status is not exposed by `tokio-postgres`, so the session
+/// tracks it from the statement's leading keywords.
+fn tx_effect(sql: &str) -> Option<TxEffect> {
+    let words = leading_words(sql, 8);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    match w.as_slice() {
+        ["begin", ..] | ["start", "transaction", ..] => Some(TxEffect::Start),
+        ["prepare", "transaction", ..] => Some(TxEffect::End),
+        ["commit" | "rollback", "prepared", ..] => None,
+        ["commit" | "end" | "rollback" | "abort", rest @ ..] => {
+            if rest.contains(&"to") {
+                // ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] x
+                None
+            } else if rest.windows(2).any(|p| p == ["and", "chain"]) {
+                Some(TxEffect::Chain)
+            } else {
+                Some(TxEffect::End)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `COPY .. FROM STDIN` / `COPY .. TO STDOUT`: the server would wait for (or
+/// send) a client data stream the simple-query API cannot handle.
+fn is_copy_stdio(sql: &str) -> bool {
+    let words: Vec<String> = tokenize(sql, SqlFlavor::Postgres)
+        .filter(|t| t.kind == TokenKind::Word)
+        .map(|t| t.text(sql).to_ascii_lowercase())
+        .collect();
+    words.first().is_some_and(|w| w == "copy")
+        && words.windows(2).any(|p| {
+            matches!(
+                (p[0].as_str(), p[1].as_str()),
+                ("from", "stdin") | ("to", "stdout")
+            )
+        })
+}
+
+/// Why a statement run failed.
+enum RunError {
+    Pg(tokio_postgres::Error),
+    Nc(NcError),
+}
+
+/// Streams the results of one statement into `sink`.
+async fn run_statement(
+    client: &Client,
+    sql: &str,
+    opts: &ExecOptions,
+    sink: &mut dyn ExecSink,
+    run: &RunGuard,
+    in_tx: bool,
+) -> Result<(), RunError> {
+    // Column types: preparing parses and analyses the statement, runs nothing.
+    let types: Option<Vec<Type>> = match client.prepare(sql).await {
+        Ok(stmt) => Some(stmt.columns().iter().map(|c| c.type_().clone()).collect()),
+        Err(e) if e.as_db_error().is_none() => return Err(RunError::Pg(e)),
+        Err(e)
+            if run.cancel_requested() || e.code().is_some_and(|c| c.code() == QUERY_CANCELED) =>
+        {
+            return Err(RunError::Pg(e));
+        }
+        Err(e) => {
+            // The simple protocol would run every statement in the text.
+            if nc_core::sql::split(sql, SqlFlavor::Postgres).len() > 1 {
+                return Err(RunError::Nc(NcError::new(codes::RUN_MULTIPLE_STATEMENTS)));
+            }
+            // Inside a transaction block the failed prepare has already
+            // aborted the transaction: running the text again would only
+            // report "current transaction is aborted" instead of the real
+            // error, which is the one the server gave for the prepare.
+            if in_tx {
+                return Err(RunError::Pg(e));
+            }
+            None
+        }
+    };
+    // A cancel that arrived while preparing hit nothing on the server (it was
+    // idle between the two requests); honour it instead of starting the run.
+    if run.cancel_requested() {
+        return Err(RunError::Nc(NcError::new(codes::QUERY_CANCELED)));
+    }
+    let stream = client.simple_query_raw(sql).await.map_err(RunError::Pg)?;
+    let mut stream = pin!(stream);
+    let batch_size = opts.fetch_batch.max(1);
+    let mut batch: Vec<Vec<Value>> = Vec::new();
+    let mut in_result = false;
+    while let Some(msg) = stream.next().await {
+        let event = match msg.map_err(RunError::Pg)? {
+            SimpleQueryMessage::RowDescription(cols) => {
+                in_result = true;
+                ExecEvent::ResultStart {
+                    columns: cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| column_meta(c.name(), column_type(&types, i)))
+                        .collect(),
+                }
+            }
+            SimpleQueryMessage::Row(row) => {
+                let values = (0..row.len())
+                    .map(|i| {
+                        let text = row.try_get(i).ok().flatten();
+                        match column_type(&types, i) {
+                            Some(ty) => parse_typed(ty, text),
+                            None => text.map_or(Value::Null, |t| Value::Text(t.to_owned())),
+                        }
+                    })
+                    .collect();
+                batch.push(values);
+                if batch.len() < batch_size {
+                    continue;
+                }
+                ExecEvent::Rows(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(batch_size),
+                ))
+            }
+            SimpleQueryMessage::CommandComplete(n) => {
+                if !batch.is_empty()
+                    && sink
+                        .on_event(ExecEvent::Rows(std::mem::take(&mut batch)))
+                        .is_break()
+                {
+                    return drain(stream).await;
+                }
+                // Row counts are reported for writes only (like MySQL), not
+                // for the rows a query returned.
+                let affected = (!in_result).then_some(n);
+                in_result = false;
+                ExecEvent::ResultEnd {
+                    affected,
+                    last_insert_id: None,
+                }
+            }
+            _ => continue,
+        };
+        if sink.on_event(event).is_break() {
+            return drain(stream).await;
+        }
+    }
+    Ok(())
+}
+
+fn column_type(types: &Option<Vec<Type>>, i: usize) -> Option<&Type> {
+    types.as_ref().and_then(|t| t.get(i))
+}
+
+/// Reads and discards the rest of the call. Server errors in the discarded
+/// part are ignored; a broken connection is still reported.
+async fn drain(mut stream: Pin<&mut SimpleQueryStream>) -> Result<(), RunError> {
+    while let Some(msg) = stream.next().await {
+        match msg {
+            Ok(_) => {}
+            Err(e) if e.as_db_error().is_some() => {}
+            Err(e) => return Err(RunError::Pg(e)),
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl SqlSession for PgSession {
+    async fn execute(
+        &mut self,
+        sql: &str,
+        opts: &ExecOptions,
+        sink: &mut dyn ExecSink,
+    ) -> NcResult<()> {
+        self.client()?;
+        if is_copy_stdio(sql) {
+            return Err(NcError::new(codes::RUN_COPY_STDIO_UNSUPPORTED));
+        }
+        let run = self.canceller.runs.begin().await;
+        let res = run_statement(self.client()?, sql, opts, sink, &run, self.in_tx).await;
+        drop(run);
+        let effect = tx_effect(sql);
+        match res {
+            Ok(()) => {
+                match effect {
+                    Some(TxEffect::Start | TxEffect::Chain) => self.in_tx = true,
+                    Some(TxEffect::End) => self.in_tx = false,
+                    None => {}
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(effect, Some(TxEffect::End | TxEffect::Chain)) {
+                    self.in_tx = false;
+                }
+                Err(match e {
+                    RunError::Pg(e) => self.fail(&e),
+                    RunError::Nc(e) => e,
+                })
+            }
+        }
+    }
+
+    fn canceller(&self) -> Arc<dyn QueryCanceller> {
+        self.canceller.clone()
+    }
+
+    async fn begin(&mut self) -> NcResult<()> {
+        self.simple("BEGIN").await?;
+        self.in_tx = true;
+        Ok(())
+    }
+
+    async fn commit(&mut self) -> NcResult<()> {
+        // A failed COMMIT ends the transaction as well (it rolls back).
+        let res = self.simple("COMMIT").await;
+        self.in_tx = false;
+        res
+    }
+
+    async fn rollback(&mut self) -> NcResult<()> {
+        let res = self.simple("ROLLBACK").await;
+        self.in_tx = false;
+        res
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx
+    }
+
+    /// Postgres has no `USE`: the session reopens its server connection on
+    /// `db` (keeping read-only mode). Refused while a transaction is open
+    /// (`session.in_transaction`); on failure the current connection is kept.
+    async fn use_database(&mut self, db: &str) -> NcResult<()> {
+        self.client()?;
+        if self.in_tx {
+            return Err(NcError::new(codes::SESSION_IN_TRANSACTION));
+        }
+        let client = open_session_client(&self.target, Some(db), self.read_only).await?;
+        // No statement runs while `&mut self` is borrowed here, but a cancel
+        // for the old backend may still be in flight: let it finish first.
+        self.canceller.runs.wait_for_pending_cancel().await;
+        *self
+            .canceller
+            .token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = client.cancel_token();
+        self.client = Some(client);
+        self.database = Some(db.to_owned());
+        Ok(())
+    }
+
+    async fn is_alive(&mut self) -> bool {
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        match tokio::time::timeout(ALIVE_TIMEOUT, client.check_connection()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) | Err(_) => {
+                self.client = None;
+                self.in_tx = false;
+                false
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ cancellation
+
+#[derive(Default)]
+struct RunState {
+    next_id: u64,
+    running: Option<u64>,
+    cancelled: Option<u64>,
+}
+
+/// Which statement is running, and whether a cancel was requested for it.
+///
+/// `gate` serialises "a statement starts" against "a cancel request is in
+/// flight": a new statement (or transaction command) cannot start until a
+/// pending cancel request has been processed by the server, so a cancel
+/// meant for one statement never hits the next one.
+#[derive(Default)]
+struct RunTracker {
+    gate: tokio::sync::Mutex<()>,
+    state: Mutex<RunState>,
+}
+
+impl RunTracker {
+    fn state(&self) -> std::sync::MutexGuard<'_, RunState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns once no cancel request is in flight.
+    async fn wait_for_pending_cancel(&self) {
+        drop(self.gate.lock().await);
+    }
+
+    /// Marks a statement as running until the returned guard is dropped.
+    async fn begin(self: &Arc<Self>) -> RunGuard {
+        let _gate = self.gate.lock().await;
+        let mut st = self.state();
+        st.next_id += 1;
+        let id = st.next_id;
+        st.running = Some(id);
+        RunGuard {
+            runs: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// If a statement is running, marks it cancelled and calls `send` while
+    /// holding the gate. A failed `send` leaves the statement unmarked.
+    async fn cancel_with<F>(&self, send: F) -> NcResult<()>
+    where
+        F: std::future::Future<Output = NcResult<()>>,
+    {
+        let _gate = self.gate.lock().await;
+        let id = {
+            let mut st = self.state();
+            let Some(id) = st.running else {
+                return Ok(());
+            };
+            st.cancelled = Some(id);
+            id
+        };
+        let res = send.await;
+        if res.is_err() {
+            let mut st = self.state();
+            if st.cancelled == Some(id) {
+                st.cancelled = None;
+            }
+        }
+        res
+    }
+}
+
+/// Clears the running marker even if `execute`'s future is dropped.
+struct RunGuard {
+    runs: Arc<RunTracker>,
+    id: u64,
+}
+
+impl RunGuard {
+    fn cancel_requested(&self) -> bool {
+        self.runs.state().cancelled == Some(self.id)
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut st = self.runs.state();
+        if st.running == Some(self.id) {
+            st.running = None;
+        }
+    }
+}
+
+/// Cancels the session's running statement with a Postgres cancel request,
+/// sent over a new connection to the same address and through the same TLS
+/// connector as the session (so it also works through a tunnel).
+struct PgCanceller {
+    /// Replaced when `use_database` reopens the session.
+    token: Mutex<CancelToken>,
+    dial: Dial,
+    tls: tokio_postgres_rustls::MakeRustlsConnect,
+    timeout: Duration,
+    runs: Arc<RunTracker>,
+}
+
+impl PgCanceller {
+    /// Sends the cancel request and waits until the server has closed the
+    /// request's connection, which it does only after signalling the backend.
+    /// Everything (connect, TLS, request, close) is bounded by `timeout`.
+    async fn send_cancel(&self) -> NcResult<()> {
+        let token = self
+            .token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let send = async {
+            match &self.dial {
+                Dial::Tcp {
+                    addr,
+                    port,
+                    tls_name,
+                } => {
+                    let stream = tokio::net::TcpStream::connect((addr.as_str(), *port))
+                        .await
+                        .map_err(|e| {
+                            NcError::new(codes::DB_CONNECT_FAILED).with_detail(e.to_string())
+                        })?;
+                    let _ = stream.set_nodelay(true);
+                    let mut tls = self.tls.clone();
+                    let connect = <_ as MakeTlsConnect<EofOnShutdown<tokio::net::TcpStream>>>::make_tls_connect(
+                        &mut tls, tls_name,
+                    )
+                    .map_err(|e| match e {})?;
+                    token
+                        .cancel_query_raw(EofOnShutdown::new(stream), connect)
+                        .await
+                        .map_err(|e| connect_error(&e))
+                }
+                #[cfg(unix)]
+                Dial::Unix { dir, port } => {
+                    let path = dir.join(format!(".s.PGSQL.{port}"));
+                    let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                        NcError::new(codes::DB_CONNECT_FAILED).with_detail(e.to_string())
+                    })?;
+                    token
+                        .cancel_query_raw(EofOnShutdown::new(stream), tokio_postgres::NoTls)
+                        .await
+                        .map_err(|e| connect_error(&e))
+                }
+                #[cfg(not(unix))]
+                Dial::Unix { .. } => Err(NcError::new(codes::CONFIG_UNIX_SOCKET_UNSUPPORTED)),
+            }
+        };
+        match tokio::time::timeout(self.timeout, send).await {
+            Ok(res) => res,
+            Err(_) => Err(crate::connect::timeout_error(self.timeout)),
+        }
+    }
+}
+
+#[async_trait]
+impl QueryCanceller for PgCanceller {
+    async fn cancel(&self) -> NcResult<()> {
+        self.runs.cancel_with(self.send_cancel()).await
+    }
+}
+
+/// A stream whose `shutdown` closes the write side and then waits for the
+/// peer to close (end of file), discarding anything it still sends.
+///
+/// `tokio-postgres` returns from a cancel request as soon as the request is
+/// written. The server signals the backend and only then closes the
+/// connection, so waiting for that close guarantees the signal was sent
+/// before the next statement may start.
+struct EofOnShutdown<S> {
+    inner: S,
+    write_closed: bool,
+}
+
+impl<S> EofOnShutdown<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            write_closed: false,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for EofOnShutdown<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EofOnShutdown<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.write_closed {
+            ready!(Pin::new(&mut self.inner).poll_shutdown(cx))?;
+            self.write_closed = true;
+        }
+        let mut buf = [0u8; 512];
+        loop {
+            let mut rb = ReadBuf::new(&mut buf);
+            match ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rb)) {
+                Ok(()) if rb.filled().is_empty() => return Poll::Ready(Ok(())),
+                Ok(()) => {}
+                // A reset also means the server is done with the request.
+                Err(_) => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn exec_errors_map_to_codes() {
+        assert_eq!(exec_code("57014"), codes::QUERY_CANCELED);
+        assert_eq!(exec_code("25006"), codes::READ_ONLY_TRANSACTION);
+        assert_eq!(exec_code("3D000"), codes::DB_UNKNOWN_DATABASE);
+        assert_eq!(exec_code("42P01"), codes::DB_SERVER_ERROR);
+        assert!(is_fatal("FATAL") && is_fatal("PANIC"));
+        assert!(!is_fatal("ERROR"));
+    }
+
+    #[test]
+    fn tx_effect_reads_leading_keywords() {
+        use TxEffect::*;
+        for (sql, want) in [
+            ("BEGIN", Some(Start)),
+            ("  begin work", Some(Start)),
+            (
+                "/* c */ -- x\n BEGIN ISOLATION LEVEL SERIALIZABLE",
+                Some(Start),
+            ),
+            ("START TRANSACTION READ ONLY", Some(Start)),
+            ("COMMIT", Some(End)),
+            ("end", Some(End)),
+            ("ROLLBACK WORK", Some(End)),
+            ("abort", Some(End)),
+            ("PREPARE TRANSACTION 'x'", Some(End)),
+            ("COMMIT AND CHAIN", Some(Chain)),
+            ("ROLLBACK TRANSACTION AND CHAIN", Some(Chain)),
+            ("COMMIT AND NO CHAIN", Some(End)),
+            ("ROLLBACK TO SAVEPOINT a", None),
+            ("ROLLBACK WORK TO a", None),
+            ("COMMIT PREPARED 'x'", None),
+            ("ROLLBACK PREPARED 'x'", None),
+            ("SAVEPOINT a", None),
+            ("SELECT 'BEGIN'", None),
+            ("start_x()", None),
+            ("DO $$ BEGIN END $$", None),
+            ("", None),
+        ] {
+            assert_eq!(tx_effect(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn copy_stdio_is_detected() {
+        assert!(is_copy_stdio("COPY t FROM STDIN"));
+        assert!(is_copy_stdio("copy t (a, b) from stdin with (format csv)"));
+        assert!(is_copy_stdio("COPY (SELECT 1) TO STDOUT"));
+        assert!(!is_copy_stdio("COPY t TO '/tmp/out.csv'"));
+        assert!(!is_copy_stdio("COPY t FROM '/tmp/stdin'"));
+        assert!(!is_copy_stdio("SELECT stdin FROM t"));
+    }
+
+    #[tokio::test]
+    async fn cancel_with_nothing_running_is_a_noop() {
+        let runs = Arc::new(RunTracker::default());
+        runs.cancel_with(async { panic!("nothing to send") })
+            .await
+            .expect("no-op");
+        let run = runs.begin().await;
+        assert!(
+            !run.cancel_requested(),
+            "an earlier cancel does not affect a new run"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_marks_only_the_running_statement() {
+        let runs = Arc::new(RunTracker::default());
+        let run = runs.begin().await;
+        runs.cancel_with(async { Ok(()) }).await.unwrap();
+        assert!(run.cancel_requested());
+        drop(run);
+        let next = runs.begin().await;
+        assert!(!next.cancel_requested());
+        drop(next);
+        assert!(runs.state().running.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_cancel_does_not_mark_the_run_cancelled() {
+        let runs = Arc::new(RunTracker::default());
+        let run = runs.begin().await;
+        let err = runs
+            .cancel_with(async { Err(NcError::new(codes::DB_CONNECT_FAILED)) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::DB_CONNECT_FAILED);
+        assert!(!run.cancel_requested());
+    }
+
+    #[tokio::test]
+    async fn statements_wait_for_an_in_flight_cancel() {
+        let runs = Arc::new(RunTracker::default());
+        let gate = runs.gate.lock().await; // a cancel request is in flight
+        let waiter = tokio::spawn({
+            let runs = Arc::clone(&runs);
+            async move { runs.begin().await.id }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(gate);
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_until_the_peer_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap(); // until the client's FIN
+            s.write_all(b"bye").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            buf
+        });
+        let mut s = EofOnShutdown::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        s.write_all(b"cancel").await.unwrap();
+        let started = std::time::Instant::now();
+        s.shutdown().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.await.unwrap(), b"cancel");
+    }
+}
