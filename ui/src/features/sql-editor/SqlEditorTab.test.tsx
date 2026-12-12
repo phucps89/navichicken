@@ -38,6 +38,8 @@ const SCRIPT = "-- Tiếng Việt 🐔 ghi chú\nSELECT 1;\nSELECT 'phở 🍜' 
 let runs: { script: string; mode: RunMode; confirmToken: string | null }[];
 let outcome: RunOutcome_Serialize;
 let runError: unknown;
+let released: string[];
+let sessionsOpened: { connId: string; database: string | null }[];
 
 const completed: RunOutcome_Serialize = {
   kind: "completed",
@@ -82,6 +84,8 @@ beforeEach(async () => {
   runs = [];
   outcome = completed;
   runError = null;
+  released = [];
+  sessionsOpened = [];
   useTabs.getState().restore("p1", [tab()]);
   useSessions.getState().reset();
   useSessions.getState().opened({
@@ -100,9 +104,12 @@ beforeEach(async () => {
       case "list_groups":
         return [];
       case "open_editor_session":
-        return "s1";
-      case "close_editor_session":
+        sessionsOpened.push({ connId: a.connId as string, database: a.database as string | null });
+        return `s${sessionsOpened.length}`;
       case "release_result":
+        released.push(a.resultId as string);
+        return null;
+      case "close_editor_session":
         return null;
       case "session_state":
         return { in_transaction: false, manual_tx: false, database: "shop" };
@@ -151,7 +158,12 @@ describe("SqlEditorTab", () => {
     // Not the byte offset, not the code point offset.
     expect(new TextEncoder().encode(SCRIPT.slice(0, offset)).length).not.toBe(offset);
     expect([...SCRIPT.slice(0, offset)].length).not.toBe(offset);
-    await screen.findByRole("tab", { name: t("results.result_n", { n: 1 }) });
+    // A run that returned rows opens its first result set.
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) })).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(screen.getByRole("cell", { name: "phở 🍜" })).toBeInTheDocument();
+    expect(screen.getByText(/Statement 1 · 1 row · 12 ms/)).toBeInTheDocument();
 
     // A selection runs the selected text, by UTF-16 offsets.
     const start = SCRIPT.indexOf("SELECT 'phở");
@@ -189,7 +201,7 @@ describe("SqlEditorTab", () => {
     press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
     // A statement failed: the messages are shown first.
     const messages = await screen.findByRole("tabpanel", { name: t("results.messages") });
-    expect(within(messages).getByText(t("results.affected", { n: 2, rows: 3, ms: 5 }))).toBeInTheDocument();
+    expect(within(messages).getByText(t("results.affected", { n: 2, count: 3, ms: 5 }))).toBeInTheDocument();
     expect(within(messages).getByText(new RegExp(t("errors.run.timeout_outcome_unknown", { secs: "30" }).slice(0, 40)))).toBeInTheDocument();
     expect(within(messages).getByText(t("results.done", { count: 3, ms: 30017, tx: t("editor.tx.autocommit") }))).toBeInTheDocument();
 
@@ -208,6 +220,57 @@ describe("SqlEditorTab", () => {
     await waitFor(() => expect(view.state.doc.toString()).toBe(formatted), { timeout: 4000 });
     expect(useTabs.getState().tabs[0]!.content).toBe(formatted);
     expect(runs).toHaveLength(0);
+  });
+
+  it("a run with only an error opens the messages; a rerun releases the previous results", async () => {
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) })).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(released).toEqual([]);
+
+    outcome = {
+      kind: "completed",
+      statements: [
+        {
+          index: 0,
+          results: [{ kind: "error", error: { code: "db.server_error", params: {}, detail: "syntax" }, elapsed_ms: 1 }],
+        },
+      ],
+      in_transaction: false,
+      warnings: [],
+    };
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(runs).toHaveLength(2));
+    // The first run's result buffer is dropped on the backend.
+    expect(released).toEqual(["r1"]);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: t("results.messages") })).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(screen.queryByRole("tab", { name: t("results.result_n", { n: 1 }) })).toBeNull();
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("syntax");
+    // English plurals: one statement, not "1 statements".
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("Done: 1 statement in 1 ms");
+  });
+
+  it("opens its session only once the tab is shown", async () => {
+    // A restored tab behind another one.
+    useTabs.getState().restore("p1", [{ ...tab(), id: "other" }, tab()]);
+    function Harness() {
+      const active = useTabs((s) => s.activeId === "t1");
+      return <SqlEditorTab tab={tab()} active={active} />;
+    }
+    renderWithProviders(<Harness />);
+    await screen.findByRole("toolbar", { name: t("editor.toolbar") });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sessionsOpened).toEqual([]);
+    act(() => useTabs.getState().activate("t1"));
+    await waitFor(() => expect(sessionsOpened).toEqual([{ connId: "c1", database: "shop" }]));
+    // Hiding it again keeps the session.
+    act(() => useTabs.getState().activate("other"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sessionsOpened).toHaveLength(1);
   });
 
   it("shows the statement a run-alone error names", async () => {

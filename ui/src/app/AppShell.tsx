@@ -74,6 +74,8 @@ function useGlobalShortcuts() {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (!mod || e.altKey || e.shiftKey || !profileOpen) return;
+      // A dialog is open: the shortcuts would act on the tabs behind it.
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const key = e.key.toLowerCase();
       if (key === "t") {
         e.preventDefault();

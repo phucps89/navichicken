@@ -60,6 +60,8 @@ export const commands = {
 	completionSchema: (connId: ConnectionId, db: string, schema: string | null, options?: InvokeOptions) => typedError<CompletionTable_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("completion_schema", { connId, db, schema }, options)),
 	saveTabs: (tabs: EditorTab_Deserialize[], options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_tabs", { tabs }, options)),
 	loadTabs: (options?: InvokeOptions) => typedError<EditorTab_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("load_tabs", undefined, options)),
+	/** The UI saved its tabs after [`EXIT_REQUESTED_EVENT`]: quit now. */
+	exitReady: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("exit_ready", undefined, options)),
 };
 
 /** Built-in Tauri events */

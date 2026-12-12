@@ -1,4 +1,5 @@
 import { AlertTriangle, Loader2 } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -18,8 +19,9 @@ function defaultTab(state: RunState): string {
 
 /**
  * Below the editor: one "Result N" tab per result set of the run, and
- * "Messages" (row counts, timings, warnings, errors). Remounted (`key`) for
- * every run so the selected tab follows the new results.
+ * "Messages" (row counts, timings, warnings, errors). When a run finishes,
+ * the panel switches to the first result set, or to Messages if a statement
+ * failed or nothing returned rows; afterwards the user's choice stays.
  */
 export function ResultPanel({
   state,
@@ -29,9 +31,19 @@ export function ResultPanel({
   onDismissConfirm: () => void;
 }) {
   const { t } = useTranslation();
+  const [selected, setSelected] = useState(() => defaultTab(state));
+  const [wasRunning, setWasRunning] = useState(state.running);
+  // Adjusted while rendering (not in an effect), when a run ends.
+  if (wasRunning !== state.running) {
+    setWasRunning(state.running);
+    if (!state.running) setSelected(defaultTab(state));
+  }
+  const exists = selected === MESSAGES || state.results.some((r) => `result-${r.n}` === selected);
+  const value = exists ? selected : MESSAGES;
+
   if (state.confirm) return <PendingConfirmation items={state.confirm} onCancel={onDismissConfirm} />;
   return (
-    <Tabs defaultValue={defaultTab(state)} className="h-full gap-0">
+    <Tabs value={value} onValueChange={setSelected} className="h-full gap-0">
       <div className="flex items-center gap-2 border-b px-2 py-1">
         <TabsList className="h-8">
           {state.results.map((r) => (
@@ -56,8 +68,8 @@ export function ResultPanel({
             <ResultTablePlaceholder view={r.view} label={t("results.result_n", { n: r.n })} />
           </div>
           <p className="border-t px-2 py-1 text-xs text-muted-foreground">
-            {t("results.footer", { statement: r.statement, rows: r.view.total_buffered, ms: r.view.elapsed_ms })}
-            {r.view.has_more ? ` · ${t("results.first_rows", { shown: r.view.first_page.length })}` : null}
+            {t("results.footer", { statement: r.statement, count: r.view.total_buffered, ms: r.view.elapsed_ms })}
+            {r.view.has_more ? ` · ${t("results.first_rows", { count: r.view.first_page.length })}` : null}
             {r.view.truncated ? ` · ${t("results.truncated")}` : null}
           </p>
         </TabsContent>
@@ -84,14 +96,14 @@ function MessageLine({ message: m }: { message: Message }) {
   let tone = "";
   switch (m.kind) {
     case "rows":
-      text = t("results.rows", { n: m.statement, rows: m.rows, ms: m.ms });
+      text = t("results.rows", { n: m.statement, count: m.rows, ms: m.ms });
       if (m.truncated) text += ` · ${t("results.truncated")}`;
       break;
     case "affected":
       text =
         m.lastInsertId === null
-          ? t("results.affected", { n: m.statement, rows: m.rows, ms: m.ms })
-          : t("results.affected_insert_id", { n: m.statement, rows: m.rows, ms: m.ms, id: m.lastInsertId });
+          ? t("results.affected", { n: m.statement, count: m.rows, ms: m.ms })
+          : t("results.affected_insert_id", { n: m.statement, count: m.rows, ms: m.ms, id: m.lastInsertId });
       break;
     case "error":
       text =

@@ -15,8 +15,6 @@ import { IDLE, type Message, resultIds, type RunState, summarize, totalMs } from
  */
 export function useRunner(sessionId: string | null, afterRun: () => void) {
   const [state, setState] = useState<RunState>(IDLE);
-  /** Bumped by every run, so the panel can reset its selected tab. */
-  const [runId, setRunId] = useState(0);
   const running = useRef(false);
   const held = useRef<string[]>([]);
 
@@ -27,7 +25,6 @@ export function useRunner(sessionId: string | null, afterRun: () => void) {
       // The previous results are replaced: let the backend drop their buffers.
       for (const id of held.current) call(commands.releaseResult(id)).catch(() => undefined);
       held.current = [];
-      setRunId((n) => n + 1);
       setState({ ...IDLE, running: true });
 
       const finished: StatementResults_Serialize[] = [];
@@ -95,5 +92,5 @@ export function useRunner(sessionId: string | null, afterRun: () => void) {
 
   const dismissConfirm = useCallback(() => setState((s) => ({ ...s, confirm: null })), []);
 
-  return { state, runId, run, cancel, dismissConfirm };
+  return { state, run, cancel, dismissConfirm };
 }

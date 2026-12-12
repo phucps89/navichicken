@@ -214,6 +214,19 @@ describe("Profiles in the shell", () => {
 
     fireEvent.keyDown(window, { key: "p", ctrlKey: true });
     expect(await screen.findByRole("dialog", { name: vi("quick_open.title") })).toBeInTheDocument();
+
+    // While a dialog is open the shortcuts leave the tabs alone.
+    fireEvent.keyDown(window, { key: "t", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "t", ctrlKey: true });
+    expect(within(tablist).queryAllByRole("tab", { hidden: true })).toHaveLength(0);
+    useUiStore.getState().setQuickOpen(false);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.keyDown(window, { key: "t", ctrlKey: true });
+    expect(await within(tablist).findByRole("tab")).toBeInTheDocument();
+    useUiStore.getState().setSettingsOpen(true);
+    await screen.findByRole("dialog");
+    fireEvent.keyDown(window, { key: "w", ctrlKey: true });
+    expect(within(tablist).getAllByRole("tab", { hidden: true })).toHaveLength(1);
   });
 
   it("without a profile the tree offers to create one", async () => {

@@ -40,11 +40,15 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
   const connectionOpen = link !== undefined;
   const database = tab.database ?? connection?.config.default_database ?? null;
 
-  const session = useEditorSession(tab.connId, database, connectionOpen);
+  // A tab opens its session the first time it is shown, so restoring many
+  // tabs does not open a session for each one at once.
+  const [shown, setShown] = useState(active);
+  if (active && !shown) setShown(true);
+  const session = useEditorSession(tab.connId, database, connectionOpen && shown);
   const refreshSession = session.refresh;
   const afterRun = useCallback(() => void refreshSession(), [refreshSession]);
   const runner = useRunner(session.sessionId, afterRun);
-  const completion = useCompletionSchema(tab.connId, database, connectionOpen);
+  const completion = useCompletionSchema(tab.connId, database, connectionOpen && shown);
   const [formatError, setFormatError] = useState<unknown>(null);
 
   const viewRef = useRef<EditorView | null>(null);
@@ -109,7 +113,7 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
         </Panel>
         <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" />
         <Panel id="results" minSize="10">
-          <ResultPanel key={runner.runId} state={runner.state} onDismissConfirm={runner.dismissConfirm} />
+          <ResultPanel state={runner.state} onDismissConfirm={runner.dismissConfirm} />
         </Panel>
       </Group>
     </div>

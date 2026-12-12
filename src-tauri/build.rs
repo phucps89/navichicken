@@ -48,6 +48,7 @@ const COMMANDS: &[&str] = &[
     "completion_schema",
     "save_tabs",
     "load_tabs",
+    "exit_ready",
 ];
 
 fn main() {

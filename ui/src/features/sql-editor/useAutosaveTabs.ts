@@ -4,20 +4,35 @@ import { useTabs } from "@/app/tabsStore";
 import { useActiveProfileId } from "@/features/profile/queries";
 import { commands } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
+import { useTauriEvent } from "@/ipc/events";
 import { cancelSave, flushTabs, fromEditorTab, scheduleSave, useAutosaveError } from "./autosave";
 
-export { AUTOSAVE_MS, flushTabs, toEditorTabs, useAutosaveError } from "./autosave";
+export { AUTOSAVE_MAX_WAIT_MS, AUTOSAVE_MS, flushTabs, toEditorTabs, useAutosaveError } from "./autosave";
+
+/** Emitted by the backend when the app is quitting; answered with `exit_ready` once the tabs are saved. */
+export const EXIT_REQUESTED_EVENT = "app-exit-requested";
 
 /**
  * Restores the open profile's editor tabs at start (and on every profile
- * switch), saves them [`AUTOSAVE_MS`] after the last change, and saves at
- * once when the window is closing.
+ * switch), saves them [`AUTOSAVE_MS`] after the last change (at least
+ * every [`AUTOSAVE_MAX_WAIT_MS`] while typing), and saves at once when the
+ * window is closing or the app is quitting.
  */
 export function useAutosaveTabs() {
   const profile = useActiveProfileId();
 
+  // Quitting (menu Quit, ⌘Q): save, then let the app exit. The backend
+  // exits on its own after a short timeout if this never answers.
+  useTauriEvent<null>(EXIT_REQUESTED_EVENT, () => {
+    void flushTabs()
+      .catch(() => undefined)
+      .then(() => call(commands.exitReady()))
+      .catch(() => undefined);
+  });
+
   useEffect(() => {
     cancelSave();
+    useAutosaveError.setState({ error: null, phase: null });
     useTabs.getState().restore(null, []);
     if (profile === null) return;
     let current = true;
@@ -26,7 +41,7 @@ export function useAutosaveTabs() {
         if (current) useTabs.getState().restore(profile, tabs.map(fromEditorTab));
       },
       (error: unknown) => {
-        if (current) useAutosaveError.setState({ error });
+        if (current) useAutosaveError.setState({ error, phase: "load" });
       },
     );
     return () => {

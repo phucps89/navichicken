@@ -47,6 +47,7 @@
     "allow-completion-schema",
     "allow-save-tabs",
     "allow-load-tabs",
+    "allow-exit-ready",
     "dialog:allow-open",
     "dialog:allow-save"
   ]

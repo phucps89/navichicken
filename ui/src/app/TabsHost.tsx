@@ -19,7 +19,7 @@ export function TabsHost() {
   const errorText = useErrorText();
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
-  const saveError = useAutosaveError((s) => s.error);
+  const autosave = useAutosaveError();
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">
@@ -28,9 +28,11 @@ export function TabsHost() {
           <TabButton key={tab.id} tab={tab} active={tab.id === activeId} />
         ))}
       </div>
-      {saveError ? (
+      {autosave.error ? (
         <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
-          {t("tabs.save_failed", { message: errorText(saveError) })}
+          {autosave.phase === "load"
+            ? t("tabs.load_failed", { message: errorText(autosave.error) })
+            : t("tabs.save_failed", { message: errorText(autosave.error) })}
         </p>
       ) : null}
       {tabs.length === 0 ? (

@@ -10,6 +10,7 @@
 
 use crate::commands::{connections, explorer, known_hosts, profile, query, session, tabs};
 use crate::engine::{ConnectionStatus, HostKeyPrompt};
+use crate::exit_gate;
 use crate::ipc;
 use tauri_specta::{Builder, ErrorHandlingMode, collect_commands};
 
@@ -61,6 +62,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             explorer::completion_schema,
             tabs::save_tabs,
             tabs::load_tabs,
+            exit_gate::exit_ready,
         ])
         // Payloads of the `host-key-prompt` and `connection-status` events.
         .typ::<HostKeyPrompt>()

@@ -3,6 +3,7 @@
 pub mod bindings;
 pub mod commands;
 pub mod engine;
+pub mod exit_gate;
 pub mod ipc;
 pub mod logging;
 pub mod state;
@@ -43,10 +44,12 @@ fn load_rds_ca(app: &tauri::App) -> Vec<u8> {
 
 /// The macOS menu bar: Tauri's default menu without "Close Window", whose
 /// ⌘W shortcut would close the app instead of the editor tab (the UI binds
-/// ⌘W to "close tab"). The window still closes with its close button.
+/// ⌘W to "close tab"); the window still closes with its close button. Quit
+/// is the app's own item, so quitting goes through [`exit_gate`] and the
+/// editor tabs are saved first (the built-in Quit terminates at once).
 #[cfg(target_os = "macos")]
 fn macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem as Item, Submenu};
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
     let pkg = app.package_info();
     let about = AboutMetadata {
         name: Some(pkg.name.clone()),
@@ -68,7 +71,13 @@ fn macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
                     &Item::hide(app, None)?,
                     &Item::hide_others(app, None)?,
                     &Item::separator(app)?,
-                    &Item::quit(app, None)?,
+                    &MenuItem::with_id(
+                        app,
+                        exit_gate::QUIT_MENU_ID,
+                        format!("Quit {}", pkg.name),
+                        true,
+                        Some("CmdOrCtrl+Q"),
+                    )?,
                 ],
             )?,
             &Submenu::with_items(
@@ -110,7 +119,11 @@ pub fn run() {
     let builder = bindings::builder();
     let app = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let app = app.menu(macos_menu);
+    let app = app.menu(macos_menu).on_menu_event(|app, event| {
+        if event.id() == exit_gate::QUIT_MENU_ID {
+            exit_gate::quit(app);
+        }
+    });
     app.plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
@@ -129,8 +142,20 @@ pub fn run() {
             let state = AppState::init(paths, rds_ca);
             state.events.attach(app.handle().clone());
             app.manage(state);
+            app.manage(exit_gate::ExitGate::default());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building the Tauri application")
+        .run(|app, event| {
+            // A user's exit request (not `AppHandle::exit`, which passes a code)
+            // waits for the UI to save its tabs.
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+                && exit_gate::on_quit(app)
+            {
+                api.prevent_exit();
+            }
+        });
 }
