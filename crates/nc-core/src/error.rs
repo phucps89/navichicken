@@ -1,0 +1,67 @@
+//! IPC-safe error model: `{ code, params, detail }`. No display text lives in the backend.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Error codes of the form `group.error_name`. Extended by later tasks.
+pub mod codes {
+    pub const CONFIG_INVALID_URI: &str = "config.invalid_uri";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct NcError {
+    pub code: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl NcError {
+    pub fn new(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            params: BTreeMap::new(),
+            detail: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_param(mut self, k: &str, v: impl ToString) -> Self {
+        self.params.insert(k.to_owned(), v.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn with_detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+}
+
+impl fmt::Display for NcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.code)
+    }
+}
+
+impl std::error::Error for NcError {}
+
+pub type NcResult<T> = Result<T, NcError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nc_error_builder() {
+        let e = NcError::new("ssh.auth_failed")
+            .with_param("user", "bob")
+            .with_detail("x");
+        assert_eq!(e.params["user"], "bob");
+        assert_eq!(e.detail.as_deref(), Some("x"));
+        assert_eq!(e.to_string(), "ssh.auth_failed");
+    }
+}

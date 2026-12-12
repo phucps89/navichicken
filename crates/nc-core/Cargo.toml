@@ -7,3 +7,17 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+specta = ["dep:specta"]
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+secrecy.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+specta = { workspace = true, optional = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json.workspace = true
