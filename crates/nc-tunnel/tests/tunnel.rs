@@ -455,3 +455,106 @@ async fn tunnel_agent_auth() {
     assert_forwards_to_sshd(tunnel.local_addr()).await;
     tunnel.close().await;
 }
+
+/// Accepts the first host key it sees, then reports a mismatch for every later call.
+#[derive(Default)]
+struct MismatchAfterFirst {
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl HostKeyVerifier for MismatchAfterFirst {
+    async fn verify(&self, _: &str, _: u16, _: &HostKeyInfo) -> Result<(), NcError> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            Ok(())
+        } else {
+            Err(NcError::new(codes::SSH_HOST_KEY_MISMATCH))
+        }
+    }
+}
+
+#[tokio::test]
+async fn tunnel_reconnect_host_key_mismatch_goes_down_without_retry() {
+    let sshd = containers::sshd().await;
+    let verifier = Arc::new(MismatchAfterFirst::default());
+    let tunnel = Tunnel::start(password_spec(&sshd), verifier.clone(), TIMEOUT)
+        .await
+        .expect("tunnel up");
+    let started = std::time::Instant::now();
+    kill_ssh_sessions(&sshd).await;
+    let st = wait_status(&tunnel, |s| matches!(s, TunnelStatus::Down(_))).await;
+    assert_eq!(
+        st,
+        TunnelStatus::Down(NcError::new(codes::SSH_HOST_KEY_MISMATCH))
+    );
+    // One reconnect attempt (after the 1 s backoff), not three.
+    assert_eq!(*verifier.calls.lock().unwrap(), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // Stays down: no further verifier prompts.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(*verifier.calls.lock().unwrap(), 2);
+    tunnel.close().await;
+}
+
+/// TCP proxy to the sshd that passes the server banner, then holds every
+/// further server byte for `hold`, so the key exchange outlives the timeout.
+async fn delayed_kex_proxy(sshd: &TestSshd, hold: Duration) -> u16 {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = (sshd.host.clone(), sshd.port);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = TcpStream::connect(upstream).await.unwrap();
+        let (mut cr, mut cw) = client.into_split();
+        let (mut sr, mut sw) = server.into_split();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut cr, &mut sw).await;
+        });
+        // Banner line straight through.
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while sr.read_exact(&mut byte).await.is_ok() {
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        if cw.write_all(&line).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(hold).await;
+        let _ = tokio::io::copy(&mut sr, &mut cw).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn tunnel_timeout_mid_handshake_never_calls_verifier() {
+    let sshd = containers::sshd().await;
+    let port = delayed_kex_proxy(&sshd, Duration::from_secs(2)).await;
+    let verifier = trust_all();
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: "127.0.0.1".into(),
+            port,
+            ..password_spec(&sshd).ssh
+        },
+        ..password_spec(&sshd)
+    };
+    let err = Tunnel::start(spec, verifier.clone(), Duration::from_millis(500))
+        .await
+        .err()
+        .expect("times out during kex");
+    assert_eq!(err.code, codes::SSH_TIMEOUT);
+    // Long after the proxy releases the key exchange: no orphan session may
+    // reach the verifier.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(verifier.calls.lock().unwrap().is_empty());
+}

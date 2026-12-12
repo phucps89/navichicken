@@ -7,19 +7,24 @@
 //! session is re-established (host key verified again) after 1 s, 2 s and
 //! 4 s; if all three attempts fail the status is `Down` and the listener closes.
 
+use std::future::Future;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use nc_core::{NcError, NcResult, SshConfig, codes};
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
 use secrecy::SecretString;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 
 use crate::auth::{self, Credentials};
 use crate::known_hosts::{HostKeyInfo, HostKeyVerifier};
@@ -32,6 +37,8 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
 ];
 /// Unanswered keepalives before the session is considered dead.
 const KEEPALIVE_MAX: usize = 3;
+/// How long `close` waits for the SSH disconnect to be flushed.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(1);
 
 /// Everything needed to open a tunnel. Secrets come from the profile's SecretStore.
 #[derive(Debug, Clone)]
@@ -129,9 +136,11 @@ impl Drop for Tunnel {
 }
 
 /// An authenticated session plus the token cancelled when it ends.
+/// Dropping it tears the SSH connection down (see [`CancellableStream`]).
 struct Session {
     handle: Arc<Handle<ClientHandler>>,
     lost: CancellationToken,
+    _teardown: DropGuard,
 }
 
 /// Opens sessions; kept by the supervisor for reconnects.
@@ -147,11 +156,19 @@ impl Connector {
         let ssh = &self.spec.ssh;
         let clock = Arc::new(VerifyClock::default());
         let lost = CancellationToken::new();
+        // russh runs the session in its own task, which outlives this future
+        // if it is dropped (timeout, close, abort) mid-handshake. Cancelling
+        // `teardown` stops that task: its socket fails and the verifier is
+        // skipped. It fires when this attempt fails or is dropped, or later
+        // when the `Session` is dropped.
+        let teardown = CancellationToken::new();
+        let teardown_guard = teardown.clone().drop_guard();
         let handler = ClientHandler {
             host: ssh.host.clone(),
             port: ssh.port,
             verifier: self.verifier.clone(),
             clock: clock.clone(),
+            teardown: teardown.clone(),
             _lost: lost.clone().drop_guard(),
         };
         let keepalive =
@@ -175,13 +192,13 @@ impl Connector {
                 .await
                 .map_err(|e| connect_failed(&e))?;
             let _ = tcp.set_nodelay(true);
-            let mut handle =
-                client::connect_stream(config, tcp, handler)
-                    .await
-                    .map_err(|e| match e {
-                        HandlerError::Rejected(e) => e,
-                        HandlerError::Ssh(e) => connect_failed(&e),
-                    })?;
+            let stream = CancellableStream::new(tcp, teardown.clone());
+            let mut handle = client::connect_stream(config, stream, handler)
+                .await
+                .map_err(|e| match e {
+                    HandlerError::Rejected(e) => e,
+                    HandlerError::Ssh(e) => connect_failed(&e),
+                })?;
             auth::authenticate(&mut handle, &ssh.username, &self.credentials).await?;
             Ok::<_, NcError>(handle)
         };
@@ -197,6 +214,7 @@ impl Connector {
         Ok(Session {
             handle: Arc::new(handle),
             lost,
+            _teardown: teardown_guard,
         })
     }
 }
@@ -267,6 +285,8 @@ struct ClientHandler {
     port: u16,
     verifier: Arc<dyn HostKeyVerifier>,
     clock: Arc<VerifyClock>,
+    /// Cancelled when the connect attempt / session is abandoned.
+    teardown: CancellationToken,
     /// The session task owns the handler: when it ends, `lost` is cancelled.
     _lost: DropGuard,
 }
@@ -278,12 +298,22 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Nobody waits for this connection any more: never prompt for it.
+        if self.teardown.is_cancelled() {
+            return Err(HandlerError::Ssh(russh::Error::Disconnect));
+        }
         let info = HostKeyInfo::from_public_key(&server_public_key.public_key())
             .map_err(HandlerError::Rejected)?;
         self.clock.pause();
-        let verdict = self.verifier.verify(&self.host, self.port, &info).await;
+        let verdict = tokio::select! {
+            v = self.verifier.verify(&self.host, self.port, &info) => Some(v),
+            () = self.teardown.cancelled() => None,
+        };
         self.clock.resume();
-        verdict.map_err(HandlerError::Rejected)?;
+        match verdict {
+            Some(v) => v.map_err(HandlerError::Rejected)?,
+            None => return Err(HandlerError::Ssh(russh::Error::Disconnect)),
+        }
         Ok(true)
     }
 }
@@ -305,6 +335,8 @@ async fn supervise(
                         .handle
                         .disconnect(russh::Disconnect::ByApplication, "", "en")
                         .await;
+                    // Let the session task flush the disconnect before teardown.
+                    let _ = tokio::time::timeout(DISCONNECT_GRACE, session.lost.cancelled()).await;
                     return;
                 }
                 () = session.lost.cancelled() => break,
@@ -346,7 +378,11 @@ async fn supervise(
                 }
                 Err(e) => {
                     tracing::warn!(code = %e.code, "ssh reconnect attempt failed");
+                    let retry = is_retryable(&e);
                     last_error = e;
+                    if !retry {
+                        break;
+                    }
                 }
             }
         }
@@ -360,6 +396,81 @@ async fn supervise(
                 return; // drops the listener
             }
         }
+    }
+}
+
+/// Whether a failed reconnect attempt is worth repeating. A changed or
+/// rejected host key (possible MITM) and refused credentials are final: no
+/// repeated prompts or login attempts.
+fn is_retryable(e: &NcError) -> bool {
+    !matches!(
+        e.code.as_str(),
+        codes::SSH_HOST_KEY_MISMATCH | codes::SSH_HOST_KEY_REJECTED | codes::SSH_AUTH_FAILED
+    )
+}
+
+/// A TCP stream whose I/O fails once `cancel` fires, waking a pending read,
+/// so the russh session task that owns it ends even mid key exchange.
+struct CancellableStream {
+    inner: TcpStream,
+    cancel: CancellationToken,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl CancellableStream {
+    fn new(inner: TcpStream, cancel: CancellationToken) -> Self {
+        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        Self {
+            inner,
+            cancel,
+            cancelled,
+        }
+    }
+
+    /// `Err` once cancelled; otherwise registers the task to be woken on cancel.
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.cancel.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready() {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "ssh connection abandoned",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl AsyncRead for CancellableStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CancellableStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -399,6 +510,19 @@ mod tests {
     use nc_core::SshAuth;
 
     struct TrustAll;
+
+    #[derive(Default)]
+    struct CountingVerifier {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HostKeyVerifier for CountingVerifier {
+        async fn verify(&self, _: &str, _: u16, _: &HostKeyInfo) -> Result<(), NcError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl HostKeyVerifier for TrustAll {
@@ -445,6 +569,51 @@ mod tests {
         assert_eq!(err.code, codes::SSH_TIMEOUT);
         assert!(started.elapsed() < Duration::from_secs(5));
         hold.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_kex_is_torn_down_after_timeout() {
+        // Sends an SSH banner, then never answers the key exchange.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"SSH-2.0-stall\r\n").await.unwrap();
+            let mut buf = [0u8; 4096];
+            // Returns once the client closes the socket.
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let verifier = Arc::new(CountingVerifier::default());
+        let err = Tunnel::start(spec_for(port), verifier.clone(), Duration::from_millis(300))
+            .await
+            .err()
+            .expect("must time out");
+        assert_eq!(err.code, codes::SSH_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("client socket closed after the timeout")
+            .unwrap();
+        assert_eq!(verifier.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fatal_errors_are_not_retried() {
+        for code in [
+            codes::SSH_HOST_KEY_MISMATCH,
+            codes::SSH_HOST_KEY_REJECTED,
+            codes::SSH_AUTH_FAILED,
+        ] {
+            assert!(!is_retryable(&NcError::new(code)), "{code}");
+        }
+        for code in [codes::SSH_CONNECT_FAILED, codes::SSH_TIMEOUT] {
+            assert!(is_retryable(&NcError::new(code)), "{code}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
