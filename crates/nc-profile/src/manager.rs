@@ -48,18 +48,28 @@ impl ProfileManager {
         self.paths.profiles_dir().join(format!(".{id}.deleting"))
     }
 
-    /// Best-effort removal of directories left behind by an interrupted delete.
+    /// Best-effort removal of directories left behind by an interrupted delete. A
+    /// tombstone whose profile is still registered (or an unreadable registry) is kept.
     fn sweep_tombstones(&self) {
         let Ok(entries) = std::fs::read_dir(self.paths.profiles_dir()) else {
+            return;
+        };
+        let Ok(settings) = AppSettings::load(&self.paths) else {
             return;
         };
         for e in entries.flatten() {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.')
-                && name.ends_with(".deleting")
-                && let Err(err) = std::fs::remove_dir_all(e.path())
-            {
+            let Some(id) = name
+                .strip_prefix('.')
+                .and_then(|n| n.strip_suffix(".deleting"))
+            else {
+                continue;
+            };
+            if settings.profiles.iter().any(|p| p.id.to_string() == id) {
+                continue;
+            }
+            if let Err(err) = std::fs::remove_dir_all(e.path()) {
                 tracing::warn!(error = %err, "cannot remove stale deleted-profile dir");
             }
         }
@@ -166,7 +176,13 @@ impl ProfileManager {
         if settings.last_profile == Some(id) {
             settings.last_profile = None;
         }
-        settings.save(&self.paths)?;
+        if let Err(e) = settings.save(&self.paths) {
+            // Still registered: put the data back so nothing is lost.
+            let _ = std::fs::rename(&tomb, self.paths.profile_dir(id));
+            return Err(e);
+        }
+        // If this fails the registry entry is already gone, so the keychain entry is
+        // orphaned; the error is returned so the caller can report it.
         let key_result = match (&self.os_vault, protection) {
             (Some(vault), Some(ProtectionKind::OsKeychain)) => vault.delete(id),
             _ => Ok(()),
@@ -455,5 +471,80 @@ mod tests {
             assert!(listed.iter().any(|p| p.id == id));
         }
         AppSettings::load(&AppPaths::new(dir.path())).unwrap();
+    }
+
+    /// Makes `app.json` unwritable (new files in the root fail) while leaving
+    /// `profiles/` writable. Returns false when permissions are not enforced (root).
+    #[cfg(unix)]
+    fn lock_root(root: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::File::create(root.join("probe")).is_err()
+    }
+
+    #[cfg(unix)]
+    fn unlock_root(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_rolls_back_dir_and_key_when_late_step_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path());
+        std::fs::create_dir_all(paths.profiles_dir()).unwrap();
+        let vault = Arc::new(CountingVault::default());
+        let m = ProfileManager::new(paths.clone(), Some(vault.clone() as Arc<dyn KeyVault>));
+        if !lock_root(dir.path()) {
+            unlock_root(dir.path());
+            return;
+        }
+        // Key stored and DB created, then the registry save fails.
+        let res = m.create("A", NewProtection::OsKeychain);
+        unlock_root(dir.path());
+        assert_eq!(res.err().unwrap().code, "profile.io");
+        assert!(vault.0.lock().unwrap().is_empty(), "key must be deleted");
+        assert_eq!(std::fs::read_dir(paths.profiles_dir()).unwrap().count(), 0);
+        assert!(m.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_registry_save_failure_restores_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, vault) = mgr(dir.path(), true);
+        let meta = m.create("A", NewProtection::OsKeychain).unwrap();
+        let paths = AppPaths::new(dir.path());
+        if !lock_root(dir.path()) {
+            unlock_root(dir.path());
+            return;
+        }
+        let res = m.delete(meta.id);
+        unlock_root(dir.path());
+        assert_eq!(res.err().unwrap().code, "profile.io");
+        assert!(paths.profile_db(meta.id).exists(), "profile dir restored");
+        assert_eq!(m.list(), vec![meta.clone()]);
+        assert!(vault.load(meta.id).unwrap().is_some(), "key untouched");
+        m.open(meta.id, None).unwrap();
+    }
+
+    #[test]
+    fn sweep_skips_tombstone_of_listed_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = mgr(dir.path(), true);
+        let listed = m.create("A", NewProtection::OsKeychain).unwrap();
+        let paths = AppPaths::new(dir.path());
+        let kept = paths
+            .profiles_dir()
+            .join(format!(".{}.deleting", listed.id));
+        let stale = paths
+            .profiles_dir()
+            .join(format!(".{}.deleting", ProfileId::new()));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        let _ = mgr(dir.path(), true); // construction sweeps
+        assert!(kept.exists());
+        assert!(!stale.exists());
     }
 }
