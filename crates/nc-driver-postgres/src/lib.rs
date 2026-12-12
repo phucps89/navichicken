@@ -1,8 +1,12 @@
 //! PostgreSQL driver for Navichicken, on top of `tokio-postgres` (rustls).
 //!
 //! * [`driver`]: the registered [`Driver`].
-//! * [`PgConnection`]: metadata pool (`deadpool-postgres`, max 2) + one
-//!   dedicated server connection per editor session ([`PgSession`]).
+//! * [`PgConnection`]: metadata pools (`deadpool-postgres`; one per
+//!   database, max 2 connections each, for at most 2 databases at a time) +
+//!   one dedicated server connection per editor session ([`PgSession`]).
+//! * [`PgDialect`]: identifier quoting and literals that do not depend on
+//!   `standard_conforming_strings`.
+//! * [`PgIntrospector`]: catalog lists, keys, DDL and completion data.
 //! * [`tls`]: rustls settings per [`TlsMode`].
 //! * [`values`]: text cells → [`nc_core::Value`] by column type.
 //!

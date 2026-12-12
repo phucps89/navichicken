@@ -31,11 +31,16 @@ pub fn to_value(v: MyValue, col: &Column) -> Value {
 }
 
 /// Describes a result column for the frontend.
+///
+/// `source_table` is the column's original table (`org_table`) in its
+/// database (`schema`), when the server names both: an expression has no
+/// table, and a temporary result (no database) is not a table one can edit.
 pub fn column_meta(col: &Column) -> ColumnMeta {
     let flags = col.flags();
     let org_table = col.org_table_str();
-    let source_table = (!org_table.is_empty()).then(|| TableRef {
-        database: col.schema_str().into_owned(),
+    let database = col.schema_str();
+    let source_table = (!org_table.is_empty() && !database.is_empty()).then(|| TableRef {
+        database: database.into_owned(),
         schema: None,
         name: org_table.into_owned(),
     });
@@ -520,5 +525,12 @@ mod tests {
         let expr = column_meta(&Column::new(ColumnType::MYSQL_TYPE_LONGLONG).with_name(b"1"));
         assert_eq!(expr.source_table, None);
         assert_eq!(expr.nullable, Some(true));
+        // A table without a database (a temporary result) is not a source.
+        let derived = column_meta(
+            &Column::new(ColumnType::MYSQL_TYPE_LONG)
+                .with_name(b"id")
+                .with_org_table(b"d"),
+        );
+        assert_eq!(derived.source_table, None);
     }
 }

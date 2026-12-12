@@ -13,6 +13,7 @@
 //! already aborted the transaction), the prepare's error is reported as is and
 //! nothing runs.
 
+use std::collections::HashMap;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
@@ -22,12 +23,12 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use nc_core::sql::lexer::{TokenKind, tokenize};
 use nc_core::{
-    ExecEvent, ExecOptions, ExecSink, NcError, NcResult, QueryCanceller, SessionOptions, SqlFlavor,
-    SqlSession, Value, codes,
+    ColumnMeta, ExecEvent, ExecOptions, ExecSink, NcError, NcResult, QueryCanceller,
+    SessionOptions, SqlFlavor, SqlSession, TableRef, Value, codes,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{Oid, Type};
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, SimpleQueryStream};
 
 use crate::connect::{Dial, Target, connect_error, db_error, error_text, open_client, setup_query};
@@ -43,12 +44,24 @@ const SYNTAX_ERROR: &str = "42601";
 /// A PostgreSQL editor session. Obtain one with
 /// [`PgConnection::open_pg_session`](crate::PgConnection::open_pg_session)
 /// (or boxed through `SqlConnection::open_session`).
+///
+/// Result columns read straight from a table carry it as
+/// [`ColumnMeta::source_table`](nc_core::ColumnMeta) (with the current
+/// database), and `is_primary_key` when the column is part of that table's
+/// primary key. `nullable` stays unknown: a result column can be NULL even
+/// when the table column is NOT NULL (outer joins).
 pub struct PgSession {
     /// `None` once the connection is lost; never reconnected.
     client: Option<Client>,
     in_tx: bool,
     read_only: bool,
-    database: Option<String>,
+    /// The database the session is connected to.
+    database: String,
+    /// Tables seen in results, by OID (see [`resolve_relations`]). OIDs
+    /// belong to one database, and DDL can rename a table: the cache is
+    /// dropped when the database changes and after any statement that is not
+    /// a plain query or DML (DDL, COMMIT, ROLLBACK, ..).
+    relations: HashMap<Oid, Relation>,
     target: Target,
     canceller: Arc<PgCanceller>,
 }
@@ -62,6 +75,112 @@ impl std::fmt::Debug for PgSession {
             .field("database", &self.database)
             .finish_non_exhaustive()
     }
+}
+
+/// A table (or view) that result columns come from.
+#[derive(Debug, Clone)]
+struct Relation {
+    schema: String,
+    name: String,
+    /// Column numbers (`attnum`) of the primary key.
+    primary_key: Vec<i16>,
+}
+
+/// A column of the prepared statement: its type and, when it is read
+/// straight from a table, the table's OID and the column's number.
+struct PreparedColumn {
+    ty: Type,
+    origin: Option<(Oid, i16)>,
+}
+
+impl PreparedColumn {
+    fn new(c: &tokio_postgres::Column) -> Self {
+        Self {
+            ty: c.type_().clone(),
+            origin: c.table_oid().zip(c.column_id()),
+        }
+    }
+}
+
+const RELATIONS_SQL: &str = "SELECT c.oid, n.nspname, c.relname, \
+            COALESCE(pk.conkey, '{}'::pg_catalog.int2[]) \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_catalog.pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p' \
+     WHERE c.oid = ANY ($1)";
+
+/// Looks up (once per session, see [`PgSession::relations`]) the tables of
+/// `columns` that are not cached yet. Runs on the session's own connection,
+/// inside its transaction, so it sees the tables the session itself created.
+async fn resolve_relations(
+    client: &Client,
+    columns: &[PreparedColumn],
+    cache: &mut HashMap<Oid, Relation>,
+) -> Result<(), tokio_postgres::Error> {
+    let mut missing: Vec<Oid> = columns
+        .iter()
+        .filter_map(|c| c.origin.map(|(oid, _)| oid))
+        .filter(|oid| !cache.contains_key(oid))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for row in client.query(RELATIONS_SQL, &[&missing]).await? {
+        cache.insert(
+            row.try_get(0)?,
+            Relation {
+                schema: row.try_get(1)?,
+                name: row.try_get(2)?,
+                primary_key: row.try_get(3)?,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Column description for the grid, with its source table when known.
+fn result_column(
+    name: &str,
+    col: Option<&PreparedColumn>,
+    relations: &HashMap<Oid, Relation>,
+    database: &str,
+) -> ColumnMeta {
+    let mut meta = column_meta(name, col.map(|c| &c.ty));
+    let origin = col.and_then(|c| c.origin);
+    if let Some((rel, attnum)) = origin.and_then(|(oid, att)| Some((relations.get(&oid)?, att))) {
+        meta.source_table = Some(TableRef {
+            database: database.to_owned(),
+            schema: Some(rel.schema.clone()),
+            name: rel.name.clone(),
+        });
+        meta.is_primary_key = rel.primary_key.contains(&attnum);
+    }
+    meta
+}
+
+/// Whether the table cache may outlive `sql`: plain queries, DML and
+/// statements that cannot change a table's name or a session's view of it.
+fn keeps_relation_cache(sql: &str) -> bool {
+    leading_words(sql, 1).first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "select"
+                | "with"
+                | "values"
+                | "table"
+                | "insert"
+                | "update"
+                | "delete"
+                | "explain"
+                | "show"
+                | "begin"
+                | "start"
+                | "savepoint"
+                | "release"
+        )
+    })
 }
 
 /// Opens a server connection for a session and makes it read-only if asked.
@@ -83,7 +202,12 @@ async fn open_session_client(
 }
 
 impl PgSession {
-    pub(crate) async fn start(target: Target, opts: SessionOptions) -> NcResult<Self> {
+    /// `default_db`: the connection's database, used when `opts` names none.
+    pub(crate) async fn start(
+        target: Target,
+        opts: SessionOptions,
+        default_db: String,
+    ) -> NcResult<Self> {
         let client = open_session_client(&target, opts.database.as_deref(), opts.read_only).await?;
         let canceller = Arc::new(PgCanceller {
             token: Mutex::new(client.cancel_token()),
@@ -96,7 +220,8 @@ impl PgSession {
             client: Some(client),
             in_tx: false,
             read_only: opts.read_only,
-            database: opts.database,
+            database: opts.database.unwrap_or(default_db),
+            relations: HashMap::new(),
             target,
             canceller,
         })
@@ -221,18 +346,33 @@ enum RunError {
     Nc(NcError),
 }
 
+/// Where a statement runs: the session's connection and what it knows about
+/// the database.
+struct RunContext<'a> {
+    client: &'a Client,
+    in_tx: bool,
+    database: &'a str,
+    relations: &'a mut HashMap<Oid, Relation>,
+}
+
 /// Streams the results of one statement into `sink`.
 async fn run_statement(
-    client: &Client,
+    ctx: RunContext<'_>,
     sql: &str,
     opts: &ExecOptions,
     sink: &mut dyn ExecSink,
     run: &RunGuard,
-    in_tx: bool,
 ) -> Result<(), RunError> {
-    // Column types: preparing parses and analyses the statement, runs nothing.
-    let types: Option<Vec<Type>> = match client.prepare(sql).await {
-        Ok(stmt) => Some(stmt.columns().iter().map(|c| c.type_().clone()).collect()),
+    let RunContext {
+        client,
+        in_tx,
+        database,
+        relations,
+    } = ctx;
+    // Column types and origins: preparing parses and analyses the statement,
+    // runs nothing.
+    let types: Option<Vec<PreparedColumn>> = match client.prepare(sql).await {
+        Ok(stmt) => Some(stmt.columns().iter().map(PreparedColumn::new).collect()),
         Err(e) if e.as_db_error().is_none() => return Err(RunError::Pg(e)),
         Err(e)
             if run.cancel_requested() || e.code().is_some_and(|c| c.code() == QUERY_CANCELED) =>
@@ -258,6 +398,11 @@ async fn run_statement(
             None
         }
     };
+    if let Some(cols) = &types {
+        resolve_relations(client, cols, relations)
+            .await
+            .map_err(RunError::Pg)?;
+    }
     // A cancel that arrived while preparing hit nothing on the server (it was
     // idle between the two requests); honour it instead of starting the run.
     if run.cancel_requested() {
@@ -276,7 +421,9 @@ async fn run_statement(
                     columns: cols
                         .iter()
                         .enumerate()
-                        .map(|(i, c)| column_meta(c.name(), column_type(&types, i)))
+                        .map(|(i, c)| {
+                            result_column(c.name(), prepared(&types, i), relations, database)
+                        })
                         .collect(),
                 }
             }
@@ -284,8 +431,8 @@ async fn run_statement(
                 let values = (0..row.len())
                     .map(|i| {
                         let text = row.try_get(i).ok().flatten();
-                        match column_type(&types, i) {
-                            Some(ty) => parse_typed(ty, text),
+                        match prepared(&types, i) {
+                            Some(c) => parse_typed(&c.ty, text),
                             None => text.map_or(Value::Null, |t| Value::Text(t.to_owned())),
                         }
                     })
@@ -325,7 +472,7 @@ async fn run_statement(
     Ok(())
 }
 
-fn column_type(types: &Option<Vec<Type>>, i: usize) -> Option<&Type> {
+fn prepared(types: &Option<Vec<PreparedColumn>>, i: usize) -> Option<&PreparedColumn> {
     types.as_ref().and_then(|t| t.get(i))
 }
 
@@ -355,8 +502,17 @@ impl SqlSession for PgSession {
             return Err(NcError::new(codes::RUN_COPY_STDIO_UNSUPPORTED));
         }
         let run = self.canceller.runs.begin().await;
-        let res = run_statement(self.client()?, sql, opts, sink, &run, self.in_tx).await;
+        let ctx = RunContext {
+            client: self.client.as_ref().ok_or_else(lost)?,
+            in_tx: self.in_tx,
+            database: &self.database,
+            relations: &mut self.relations,
+        };
+        let res = run_statement(ctx, sql, opts, sink, &run).await;
         drop(run);
+        if !keeps_relation_cache(sql) {
+            self.relations.clear();
+        }
         let effect = tx_effect(sql);
         match res {
             Ok(()) => {
@@ -393,12 +549,15 @@ impl SqlSession for PgSession {
         // A failed COMMIT ends the transaction as well (it rolls back).
         let res = self.simple("COMMIT").await;
         self.in_tx = false;
+        self.relations.clear();
         res
     }
 
     async fn rollback(&mut self) -> NcResult<()> {
         let res = self.simple("ROLLBACK").await;
         self.in_tx = false;
+        // A rolled-back rename is undone: forget what was seen inside.
+        self.relations.clear();
         res
     }
 
@@ -424,7 +583,8 @@ impl SqlSession for PgSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = client.cancel_token();
         self.client = Some(client);
-        self.database = Some(db.to_owned());
+        self.database = db.to_owned();
+        self.relations.clear();
         Ok(())
     }
 
@@ -726,6 +886,72 @@ mod tests {
         assert!(!is_copy_stdio("COPY t TO '/tmp/out.csv'"));
         assert!(!is_copy_stdio("COPY t FROM '/tmp/stdin'"));
         assert!(!is_copy_stdio("SELECT stdin FROM t"));
+    }
+
+    #[test]
+    fn relation_cache_survives_only_queries_and_dml() {
+        for sql in [
+            "SELECT * FROM t",
+            " /* c */ with x AS (SELECT 1) SELECT * FROM x",
+            "INSERT INTO t VALUES (1)",
+            "update t SET a = 1",
+            "DELETE FROM t",
+            "TABLE t",
+            "VALUES (1)",
+            "EXPLAIN SELECT 1",
+            "BEGIN",
+            "SAVEPOINT a",
+        ] {
+            assert!(keeps_relation_cache(sql), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE t RENAME TO u",
+            "DROP TABLE t",
+            "CREATE TABLE t (a int)",
+            "ROLLBACK",
+            "ROLLBACK TO SAVEPOINT a",
+            "COMMIT",
+            "CALL p()",
+            "DO $$ BEGIN END $$",
+            "",
+        ] {
+            assert!(!keeps_relation_cache(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn result_column_reports_source_table_and_primary_key() {
+        let relations = HashMap::from([(
+            42,
+            Relation {
+                schema: "my schema".into(),
+                name: "order".into(),
+                primary_key: vec![1, 3],
+            },
+        )]);
+        let col = |origin| PreparedColumn {
+            ty: Type::INT4,
+            origin,
+        };
+        let id = result_column("id", Some(&col(Some((42, 1)))), &relations, "shop");
+        assert_eq!(
+            id.source_table,
+            Some(TableRef {
+                database: "shop".into(),
+                schema: Some("my schema".into()),
+                name: "order".into()
+            })
+        );
+        assert!(id.is_primary_key);
+        assert_eq!(id.db_type, "int4");
+        let other = result_column("v", Some(&col(Some((42, 2)))), &relations, "shop");
+        assert!(other.source_table.is_some() && !other.is_primary_key);
+        // An expression, an unknown table, an unprepared statement.
+        for c in [Some(col(None)), Some(col(Some((7, 1)))), None] {
+            let m = result_column("x", c.as_ref(), &relations, "shop");
+            assert_eq!(m.source_table, None);
+            assert!(!m.is_primary_key);
+        }
     }
 
     #[tokio::test]

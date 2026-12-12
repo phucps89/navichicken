@@ -1,7 +1,8 @@
 //! Connection settings, error mapping and [`PgConnection`].
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,8 +21,12 @@ use crate::dialect::PgDialect;
 use crate::introspect::PgIntrospector;
 use crate::session::PgSession;
 
-/// Metadata pool size per connection (spec: at most 2).
+/// Metadata pool size per database (spec: at most 2 per connection; a
+/// Postgres connection is bound to one database, so this applies per
+/// database).
 const METADATA_POOL_MAX: usize = 2;
+/// Databases that keep a metadata pool at the same time.
+const METADATA_POOL_DATABASES: usize = 2;
 /// Sent as `application_name` (visible in `pg_stat_activity`).
 pub(crate) const APPLICATION_NAME: &str = "navichicken";
 const DEFAULT_PORT: u16 = 5432;
@@ -316,6 +321,148 @@ pub(crate) async fn setup_query(
     }
 }
 
+/// Metadata pools, one per database: a Postgres connection is bound to one
+/// database, so reading another database's catalog needs a connection to it.
+/// Pools for at most [`METADATA_POOL_DATABASES`] databases are kept (least
+/// recently used evicted, and closed); each has at most [`METADATA_POOL_MAX`]
+/// connections. A pool connects lazily, on first use.
+pub(crate) struct MetadataPools {
+    target: Target,
+    /// The database the profile connects to (resolved by the server when the
+    /// profile names none); used for an empty database name.
+    default_db: String,
+    state: Mutex<PoolsState>,
+}
+
+#[derive(Default)]
+struct PoolsState {
+    /// Most recently used first.
+    pools: VecDeque<(String, Pool)>,
+    closed: bool,
+}
+
+impl std::fmt::Debug for MetadataPools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataPools")
+            .field("default_db", &self.default_db)
+            .field("databases", &self.databases())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MetadataPools {
+    pub(crate) fn new(target: Target, default_db: String) -> Self {
+        Self {
+            target,
+            default_db,
+            state: Mutex::new(PoolsState::default()),
+        }
+    }
+
+    pub(crate) fn default_database(&self) -> &str {
+        &self.default_db
+    }
+
+    fn state(&self) -> MutexGuard<'_, PoolsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Databases that currently have a pool, most recently used first.
+    pub(crate) fn databases(&self) -> Vec<String> {
+        self.state()
+            .pools
+            .iter()
+            .map(|(db, _)| db.clone())
+            .collect()
+    }
+
+    fn resolve<'a>(&'a self, database: &'a str) -> &'a str {
+        if database.is_empty() {
+            &self.default_db
+        } else {
+            database
+        }
+    }
+
+    /// The pool for `database` (empty: the default database), created if
+    /// needed and marked most recently used.
+    fn pool(&self, database: &str) -> NcResult<Pool> {
+        let database = self.resolve(database);
+        let mut st = self.state();
+        if st.closed {
+            return Err(NcError::new(codes::DB_CONNECT_FAILED).with_param("reason", "closed"));
+        }
+        if let Some(i) = st.pools.iter().position(|(db, _)| db == database) {
+            let entry = st.pools.remove(i).expect("index from position");
+            let pool = entry.1.clone();
+            st.pools.push_front(entry);
+            return Ok(pool);
+        }
+        let pool = self.build_pool(database)?;
+        st.pools.push_front((database.to_owned(), pool.clone()));
+        while st.pools.len() > METADATA_POOL_DATABASES {
+            if let Some((_, evicted)) = st.pools.pop_back() {
+                // Idle connections close now; ones in use when returned.
+                evicted.close();
+            }
+        }
+        Ok(pool)
+    }
+
+    fn build_pool(&self, database: &str) -> NcResult<Pool> {
+        let mut config = self.target.config.clone();
+        config.dbname(database);
+        let manager = Manager::from_config(
+            config,
+            self.target.tls.clone(),
+            ManagerConfig {
+                // Runs a test query before handing out a pooled connection,
+                // so a connection dropped by the network is replaced.
+                recycling_method: RecyclingMethod::Verified,
+            },
+        );
+        let timeout = self.target.timeout;
+        Pool::builder(manager)
+            .max_size(METADATA_POOL_MAX)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(timeout))
+            .create_timeout(Some(timeout))
+            .recycle_timeout(Some(timeout))
+            .build()
+            .map_err(|e| NcError::new(codes::DB_CONNECT_FAILED).with_detail(e.to_string()))
+    }
+
+    /// A connection to `database` (empty: the default database), bounded by
+    /// the connect timeout. A database the server does not know does not
+    /// keep a pool (it would only evict a useful one).
+    pub(crate) async fn client(&self, database: &str) -> NcResult<deadpool_postgres::Object> {
+        let pool = self.pool(database)?;
+        let res = pool_client(&pool, self.target.timeout).await;
+        if res
+            .as_ref()
+            .is_err_and(|e| e.code == codes::DB_UNKNOWN_DATABASE)
+        {
+            let database = self.resolve(database);
+            let mut st = self.state();
+            if let Some(i) = st.pools.iter().position(|(db, _)| db == database)
+                && let Some((_, p)) = st.pools.remove(i)
+            {
+                p.close();
+            }
+        }
+        res
+    }
+
+    /// Closes every pool; later calls fail.
+    pub(crate) fn close(&self) {
+        let mut st = self.state();
+        st.closed = true;
+        for (_, pool) in st.pools.drain(..) {
+            pool.close();
+        }
+    }
+}
+
 /// Takes a connection from the metadata pool (bounded by `limit`).
 pub(crate) async fn pool_client(
     pool: &Pool,
@@ -331,15 +478,16 @@ pub(crate) async fn pool_client(
     }
 }
 
-/// An open PostgreSQL connection: a small metadata pool, plus one dedicated
-/// server connection per editor session (see [`PgConnection::open_pg_session`]).
+/// An open PostgreSQL connection: small metadata pools (see
+/// [`MetadataPools`]), plus one dedicated server connection per editor
+/// session (see [`PgConnection::open_pg_session`]).
 pub struct PgConnection {
     target: Target,
-    pool: Pool,
+    pools: Arc<MetadataPools>,
     server: ServerInfo,
     warnings: Vec<NcError>,
     dialect: Arc<PgDialect>,
-    introspector: Arc<PgIntrospector>,
+    pub(crate) introspector: Arc<PgIntrospector>,
 }
 
 impl std::fmt::Debug for PgConnection {
@@ -393,44 +541,35 @@ impl PgConnection {
             }
             Err(e) => return Err(e),
         };
-        let rows = setup_query(&client, "SHOW server_version", timeout).await?;
+        let rows = setup_query(
+            &client,
+            "SELECT pg_catalog.current_setting('server_version'), pg_catalog.current_database()",
+            timeout,
+        )
+        .await?;
         drop(client);
-        let version = rows
+        let (version, database) = rows
             .iter()
             .find_map(|m| match m {
-                SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+                SimpleQueryMessage::Row(r) => Some((
+                    r.get(0).unwrap_or_default().to_owned(),
+                    r.get(1).unwrap_or_default().to_owned(),
+                )),
                 _ => None,
             })
             .unwrap_or_default();
 
-        let manager = Manager::from_config(
-            target.config.clone(),
-            target.tls.clone(),
-            ManagerConfig {
-                // Runs a test query before handing out a pooled connection,
-                // so a connection dropped by the network is replaced.
-                recycling_method: RecyclingMethod::Verified,
-            },
-        );
-        let pool = Pool::builder(manager)
-            .max_size(METADATA_POOL_MAX)
-            .runtime(Runtime::Tokio1)
-            .wait_timeout(Some(timeout))
-            .create_timeout(Some(timeout))
-            .recycle_timeout(Some(timeout))
-            .build()
-            .map_err(|e| NcError::new(codes::DB_CONNECT_FAILED).with_detail(e.to_string()))?;
-
+        let pools = Arc::new(MetadataPools::new(target.clone(), database));
         Ok(Self {
             target,
-            pool,
+            introspector: Arc::new(PgIntrospector::new(pools.clone())),
+            pools,
             server: ServerInfo {
                 product: "PostgreSQL".to_owned(),
                 version,
             },
             warnings,
             dialect: Arc::new(PgDialect),
-            introspector: Arc::new(PgIntrospector),
         })
     }
 
@@ -438,7 +577,12 @@ impl PgConnection {
     /// `opts.database` (default: the configured database). With `read_only`
     /// the server itself rejects writes (`default_transaction_read_only`).
     pub async fn open_pg_session(&self, opts: SessionOptions) -> NcResult<PgSession> {
-        PgSession::start(self.target.clone(), opts).await
+        PgSession::start(
+            self.target.clone(),
+            opts,
+            self.pools.default_database().to_owned(),
+        )
+        .await
     }
 }
 
@@ -446,7 +590,7 @@ impl PgConnection {
 impl Connection for PgConnection {
     async fn ping(&self) -> NcResult<Duration> {
         let started = Instant::now();
-        let client = pool_client(&self.pool, self.target.timeout).await?;
+        let client = self.pools.client("").await?;
         setup_query(&client, "SELECT 1", self.target.timeout).await?;
         Ok(started.elapsed())
     }
@@ -456,7 +600,7 @@ impl Connection for PgConnection {
     }
 
     async fn close(&self) {
-        self.pool.close();
+        self.pools.close();
     }
 
     fn warnings(&self) -> Vec<NcError> {
@@ -650,6 +794,37 @@ mod tests {
         let d = format!("{t:?}");
         assert!(!d.contains("s3cret"), "{d}");
         assert!(d.contains("db"));
+    }
+
+    #[tokio::test]
+    async fn metadata_pools_keep_two_databases_lru() {
+        let (config, dial) = pg_config(&params(tcp("db", 5432))).unwrap();
+        let target = Target {
+            config,
+            tls: crate::tls::connector(TlsMode::Require, None).unwrap(),
+            dial,
+            timeout: Duration::from_secs(1),
+        };
+        let pools = MetadataPools::new(target, "shop".into());
+        assert!(pools.databases().is_empty(), "pools are created on use");
+        let a = pools.pool("a").unwrap();
+        let b = pools.pool("b").unwrap();
+        assert_eq!(pools.databases(), ["b", "a"]);
+        assert_eq!(a.status().max_size, 2);
+        pools.pool("a").unwrap();
+        assert_eq!(pools.databases(), ["a", "b"]);
+        // A third database evicts (and closes) the least recently used one.
+        let shop = pools.pool("").unwrap();
+        assert_eq!(pools.databases(), ["shop", "a"]);
+        assert!(b.is_closed());
+        assert!(!a.is_closed() && !shop.is_closed());
+        // The default database by name is the same pool as the empty name.
+        pools.pool("shop").unwrap();
+        assert_eq!(pools.databases(), ["shop", "a"]);
+        pools.close();
+        assert!(a.is_closed() && shop.is_closed());
+        assert!(pools.databases().is_empty());
+        assert_eq!(pools.pool("a").unwrap_err().code, codes::DB_CONNECT_FAILED);
     }
 
     fn local_params(port: u16, mode: TlsMode) -> ConnectParams {

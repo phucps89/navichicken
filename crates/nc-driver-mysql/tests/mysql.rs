@@ -1585,6 +1585,53 @@ async fn mysql_nul_in_identifier_cannot_inject(version: &str) {
     db.cleanup().await;
 }
 
+/// `(database, name)` of each result column's source table.
+fn sources(cols: &[ColumnMeta]) -> Vec<Option<(String, String)>> {
+    cols.iter()
+        .map(|c| {
+            c.source_table.as_ref().map(|t| {
+                assert_eq!(t.schema, None, "{t:?}");
+                (t.database.clone(), t.name.clone())
+            })
+        })
+        .collect()
+}
+
+async fn mysql_result_columns_report_source_table(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE `my-src` (id INT PRIMARY KEY, `tên` VARCHAR(10) NULL)",
+    )
+    .await;
+    run(s.as_mut(), "CREATE TABLE other (id INT NOT NULL)").await;
+    let src = |name: &str| Some((db.database.clone(), name.to_owned()));
+
+    let c = run(s.as_mut(), "SELECT * FROM `my-src`").await;
+    assert_eq!(
+        sources(c.result_starts()[0]),
+        vec![src("my-src"), src("my-src")]
+    );
+
+    let c = run(
+        s.as_mut(),
+        "SELECT m.id, m.id + 1 AS expr, o.id AS oid, NOW() FROM `my-src` m JOIN other o ON 1 = 1",
+    )
+    .await;
+    assert_eq!(
+        sources(c.result_starts()[0]),
+        vec![src("my-src"), None, src("other"), None]
+    );
+    assert_eq!(
+        sources(run(s.as_mut(), "SELECT 1").await.result_starts()[0]),
+        [None]
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -1640,6 +1687,7 @@ versions!(
         mysql_completion_schema_lists_columns,
         mysql_dialect_statements_roundtrip_weird_identifiers,
         mysql_nul_in_identifier_cannot_inject,
+        mysql_result_columns_report_source_table,
     ],
     // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
     tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],
