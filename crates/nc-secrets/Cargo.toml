@@ -18,7 +18,7 @@ secrecy.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-age = "0.11"
+age = "0.13"
 getrandom = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
