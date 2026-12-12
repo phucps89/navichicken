@@ -1,6 +1,9 @@
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (not a vulnerability); no patched version; migration to jiff/time tracked as Phase 1 follow-up" },
+]
 
 [licenses]
 version = 2
