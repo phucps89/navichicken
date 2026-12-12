@@ -14,6 +14,8 @@
 //! - Sessions report the lexer mode set with [`FakeDriver::set_lexer_mode`]
 //!   (the flavor's default otherwise); running a statement registered with
 //!   [`FakeDriver::change_lexer_mode_on`] changes it.
+//! - A statement registered with [`FakeDriver::multi_results_on`] returns
+//!   several result sets, like a MySQL `CALL`.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
@@ -74,6 +76,7 @@ struct State {
     lexer_mode: Option<LexerMode>,
     lexer_mode_changes: Vec<(String, LexerMode)>,
     lexer_mode_refreshes: usize,
+    multi_results: Vec<(String, Vec<TableRef>, Option<NcError>)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -195,6 +198,22 @@ impl FakeDriver {
     /// How many times `refresh_lexer_mode` was called, across all sessions.
     pub fn lexer_mode_refreshes(&self) -> usize {
         lock(&self.state).lexer_mode_refreshes
+    }
+
+    /// Running exactly `sql` returns one result set per table in `tables`
+    /// (all columns, all rows), then a row count, as a MySQL `CALL` of a
+    /// procedure with several `SELECT`s does. With `fail_after`, the
+    /// statement fails with that error once the result sets were sent.
+    pub fn multi_results_on(
+        &self,
+        sql: &str,
+        tables: Vec<TableRef>,
+        fail_after: Option<NcError>,
+    ) -> &Self {
+        lock(&self.state)
+            .multi_results
+            .push((sql.to_owned(), tables, fail_after));
+        self
     }
 
     /// The next execute on any session fails with `err` (the SQL is still recorded).
@@ -576,6 +595,24 @@ impl FakeSession {
             affected: Some(affected),
             last_insert_id,
         };
+        let multi = lock(&self.state)
+            .multi_results
+            .iter()
+            .find(|(s, ..)| s == sql)
+            .map(|(_, tables, err)| (tables.clone(), err.clone()));
+        if let Some((tables, err)) = multi {
+            let all = lock(&self.state).tables.clone();
+            for name in &tables {
+                let table = all.iter().find(|t| &t.table == name);
+                stream_rows(table, sql, opts, sink)?;
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            // The OK packet that ends a MySQL CALL.
+            let _ = sink.on_event(done);
+            return Ok(());
+        }
         match classify(sql) {
             Stmt::Begin => self.set_tx(TxEvent::Begin),
             Stmt::Commit => self.set_tx(TxEvent::Commit),

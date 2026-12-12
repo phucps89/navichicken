@@ -20,7 +20,7 @@ pub use host_keys::{
 };
 pub use run::{
     ConfirmItem, ConfirmReasonView, IpcFullValue, ResultStore, RunEvent, RunMode, RunOutcome,
-    SessionStateView, StatementResultView,
+    SessionStateView, StatementResultView, StatementResults,
 };
 pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection};
 

@@ -579,10 +579,20 @@ export type ResultId = string;
 export type RunEvent = RunEvent_Serialize | RunEvent_Deserialize;
 
 /**  Progress of a run, streamed to the editor. */
-export type RunEvent_Deserialize = { kind: "statement_started"; index: number } | { kind: "statement_finished"; index: number; result: StatementResultView_Deserialize };
+export type RunEvent_Deserialize = { kind: "statement_started"; index: number } | 
+/**
+ *  Every view the statement produced: one per result set, plus an
+ *  `Error` last if it failed (after any result sets it had sent).
+ */
+{ kind: "statement_finished"; index: number; results: StatementResultView_Deserialize[] };
 
 /**  Progress of a run, streamed to the editor. */
-export type RunEvent_Serialize = { kind: "statement_started"; index: number } | { kind: "statement_finished"; index: number; result: StatementResultView_Serialize };
+export type RunEvent_Serialize = { kind: "statement_started"; index: number } | 
+/**
+ *  Every view the statement produced: one per result set, plus an
+ *  `Error` last if it failed (after any result sets it had sent).
+ */
+{ kind: "statement_finished"; index: number; results: StatementResultView_Serialize[] };
 
 /**
  *  Which statements of the editor's text to run. Offsets are UTF-16 code
@@ -607,7 +617,9 @@ export type RunOutcome_Deserialize =
  *  Confirm `items`, then run the same script again with `token`.
  *  Nothing was executed.
  */
-{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Deserialize[] } | { kind: "completed"; results: StatementResultView_Deserialize[]; in_transaction: boolean; 
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Deserialize[] } | { kind: "completed"; 
+/**  One entry per statement that ran (or failed), in order. */
+statements: StatementResults_Deserialize[]; in_transaction: boolean; 
 /**
  *  E.g. `session.reopened_transaction_lost` when the session had to
  *  be reopened first.
@@ -622,7 +634,9 @@ export type RunOutcome_Serialize =
  *  Confirm `items`, then run the same script again with `token`.
  *  Nothing was executed.
  */
-{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Serialize[] } | { kind: "completed"; results: StatementResultView_Serialize[]; in_transaction: boolean; 
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Serialize[] } | { kind: "completed"; 
+/**  One entry per statement that ran (or failed), in order. */
+statements: StatementResults_Serialize[]; in_transaction: boolean; 
 /**
  *  E.g. `session.reopened_transaction_lost` when the session had to
  *  be reopened first.
@@ -710,10 +724,10 @@ export type SshConfig = {
 	keepalive_secs: number,
 };
 
-/**  What one statement produced. */
+/**  One result of a statement: a result set, a row count, or the error. */
 export type StatementResultView = StatementResultView_Serialize | StatementResultView_Deserialize;
 
-/**  What one statement produced. */
+/**  One result of a statement: a result set, a row count, or the error. */
 export type StatementResultView_Deserialize = { kind: "rows"; 
 /**  Pass to `fetch_page` / `fetch_cell` / `release_result`. */
 result_id: ResultId; columns: ColumnMeta_Deserialize[]; 
@@ -736,7 +750,7 @@ truncated: boolean; elapsed_ms: number;
  */
 editable_table?: TableRef_Deserialize | null } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
 
-/**  What one statement produced. */
+/**  One result of a statement: a result set, a row count, or the error. */
 export type StatementResultView_Serialize = { kind: "rows"; 
 /**  Pass to `fetch_page` / `fetch_cell` / `release_result`. */
 result_id: ResultId; columns: ColumnMeta_Serialize[]; 
@@ -758,6 +772,31 @@ truncated: boolean; elapsed_ms: number;
  *  (or a unique NOT NULL key) is among them: the grid may edit rows.
  */
 editable_table: TableRef_Serialize | null } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
+
+/**  What one statement of a run produced, in server order. */
+export type StatementResults = StatementResults_Serialize | StatementResults_Deserialize;
+
+/**  What one statement of a run produced, in server order. */
+export type StatementResults_Deserialize = {
+	/**  Index among the statements being run. */
+	index: number,
+	/**
+	 *  Never empty: a statement without result sets gets one `Affected` (or
+	 *  `Error`) view.
+	 */
+	results: StatementResultView_Deserialize[],
+};
+
+/**  What one statement of a run produced, in server order. */
+export type StatementResults_Serialize = {
+	/**  Index among the statements being run. */
+	index: number,
+	/**
+	 *  Never empty: a statement without result sets gets one `Affected` (or
+	 *  `Error`) view.
+	 */
+	results: StatementResultView_Serialize[],
+};
 
 /**  A table (or view) addressed by database, optional schema and name. */
 export type TableRef = TableRef_Serialize | TableRef_Deserialize;

@@ -177,11 +177,29 @@ impl H {
     }
 }
 
-fn completed(out: RunOutcome) -> Vec<StatementResultView> {
+/// Every statement's views, in order.
+fn completed_all(out: RunOutcome) -> Vec<StatementResults> {
     match out {
-        RunOutcome::Completed { results, .. } => results,
+        RunOutcome::Completed { statements, .. } => {
+            for (i, s) in statements.iter().enumerate() {
+                assert_eq!(s.index as usize, i);
+                assert!(!s.results.is_empty());
+            }
+            statements
+        }
         other => panic!("expected Completed, got {other:?}"),
     }
+}
+
+/// The one view of each statement (for statements with a single result).
+fn completed(out: RunOutcome) -> Vec<StatementResultView> {
+    completed_all(out)
+        .into_iter()
+        .map(|mut s| {
+            assert_eq!(s.results.len(), 1, "statement {}: {:?}", s.index, s.results);
+            s.results.remove(0)
+        })
+        .collect()
 }
 
 fn token_of(out: &RunOutcome) -> (String, Vec<ConfirmItem>) {
@@ -280,8 +298,11 @@ async fn run_all_executes_every_statement_in_order() {
         .iter()
         .map(|e| match e {
             RunEvent::StatementStarted { index } => (*index, false),
-            RunEvent::StatementFinished { index, result } => {
-                assert_eq!(result, &results[*index as usize]);
+            RunEvent::StatementFinished {
+                index,
+                results: views,
+            } => {
+                assert_eq!(views, &[results[*index as usize].clone()]);
                 (*index, true)
             }
         })
@@ -1086,6 +1107,117 @@ async fn reopened_session_warning_reaches_the_next_completed_run() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A MySQL `CALL` returning two result sets shows both, each with its own
+/// result id and its own `editable_table` check.
+#[tokio::test]
+async fn multi_result_statement_shows_every_result_set() {
+    let notes = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "notes".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_table(users(), user_cols(), user_rows())
+        .with_table(
+            notes.clone(),
+            vec![col("body", 1, false)],
+            vec![vec![Value::Text("a".into())], vec![Value::Text("b".into())]],
+        );
+    fake.multi_results_on("CALL report()", vec![users(), notes.clone()], None);
+    fake.multi_results_on(
+        "CALL broken()",
+        vec![notes],
+        Some(NcError::new(codes::DB_SERVER_ERROR).with_detail("boom")),
+    );
+    let h = harness_with(fake, None);
+    let sid = h.session(Environment::Dev, false).await;
+    let (out, events) = h
+        .run_with(sid, "CALL report(); SELECT 1", RunMode::All, None)
+        .await
+        .unwrap();
+    let statements = completed_all(out);
+    assert_eq!(statements.len(), 2);
+    let call = &statements[0].results;
+    assert_eq!(call.len(), 2, "both result sets, no extra row-count view");
+    let (first, page, total, ..) = rows_view(&call[0]);
+    assert_eq!((page.len(), total), (3, 3));
+    let (second, page, total, ..) = rows_view(&call[1]);
+    assert_eq!((page.len(), total), (2, 2));
+    assert_ne!(first, second);
+    assert_eq!(editable(&call[0]).0, Some(users()));
+    assert_eq!(editable(&call[1]).0, None, "no key in that result");
+    assert_eq!(h.engine.fetch_page(first, 0, 10).unwrap().len(), 3);
+    assert_eq!(
+        h.engine.fetch_page(second, 0, 10).unwrap()[1],
+        [IpcValue::Text("b".into())]
+    );
+    // One event per statement, carrying all of its views.
+    let finished: Vec<(u32, usize)> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::StatementFinished { index, results } => Some((*index, results.len())),
+            RunEvent::StatementStarted { .. } => None,
+        })
+        .collect();
+    assert_eq!(finished, [(0, 2), (1, 1)]);
+    // History: one entry for the statement, counting rows of every set.
+    let history = h.history();
+    assert_eq!(history[0].sql, "CALL report()");
+    assert_eq!(history[0].rows, Some(5));
+
+    // A failure after some result sets: those sets, then the error.
+    let statements = completed_all(h.run(sid, "CALL broken(); SELECT 2").await);
+    assert_eq!(statements.len(), 1, "stops on the error");
+    let views = &statements[0].results;
+    assert_eq!(views.len(), 2);
+    assert_eq!(rows_view(&views[0]).2, 2);
+    assert_eq!(error_code(&views[1]), Some(codes::DB_SERVER_ERROR));
+    let last = h.history().pop().unwrap();
+    assert_eq!((last.ok, last.rows), (false, None));
+}
+
+/// The refusal says which statement to run on its own.
+#[tokio::test]
+async fn lexer_mode_change_error_says_which_statement() {
+    let h = harness();
+    let sid = h.session(Environment::Dev, false).await;
+    let err = h
+        .run_with(
+            sid,
+            "SELECT 1; SET sql_mode = 'ANSI_QUOTES'; SELECT 2",
+            RunMode::All,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE);
+    assert_eq!(err.params["statement_index"], "1");
+    assert_eq!(
+        err.params["statement_preview"],
+        "SET sql_mode = 'ANSI_QUOTES'"
+    );
+    assert_eq!(err.params["hint"], "run_statement_alone");
+    // The preview is cut and redacted.
+    let long = format!(
+        "SET sql_mode = '', PASSWORD = 'hunter2', @pad = '{}'; SELECT 1",
+        "x".repeat(300)
+    );
+    let err = h
+        .run_with(sid, &long, RunMode::All, None)
+        .await
+        .unwrap_err();
+    let preview = &err.params["statement_preview"];
+    assert!(!preview.contains("hunter2"), "{preview}");
+    assert!(preview.chars().count() <= 100, "{preview}");
+    // The cut lands inside a password: it must still not leak.
+    let secret = "s3cr3t".repeat(30);
+    let cut = format!("SET sql_mode = '', PASSWORD = '{secret}'; SELECT 1");
+    let err = h.run_with(sid, &cut, RunMode::All, None).await.unwrap_err();
+    let preview = &err.params["statement_preview"];
+    assert!(!preview.contains("s3cr3t"), "{preview}");
+    assert!(h.fake.executed().is_empty());
 }
 
 #[test]

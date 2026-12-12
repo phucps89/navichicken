@@ -19,6 +19,19 @@
 //!    by the connection's query timeout; the results stay in the
 //!    [`ResultStore`] until released, and each statement is recorded in the
 //!    (redacted) query history.
+//!
+//! A statement can return several result sets (a MySQL `CALL`, or a
+//! `DELIMITER` block the server runs as several statements). Each one gets
+//! its own [`StatementResultView`] (and `result_id`, and `editable_table`
+//! check); [`RunEvent::StatementFinished`] carries all of a statement's
+//! views at once, in server order (see [`StatementResults`]).
+//!
+//! Note for the Phase 3 "run SQL file" feature: the rule that a lexer-mode
+//! change must run last is acceptable for the editor (the user runs the
+//! statement on its own), but a file runner must not refuse dumps that set
+//! `sql_mode` up front. It has to run the file statement by statement and
+//! re-split the rest after each statement that changes the lexer mode (with
+//! the mode re-read from the server), never send a pre-split tail.
 
 use super::sessions::{CANCEL_GRACE, EditorSession, blocking};
 use super::{Engine, EngineCtx};
@@ -73,10 +86,22 @@ pub enum RunEvent {
     StatementStarted {
         index: u32,
     },
+    /// Every view the statement produced: one per result set, plus an
+    /// `Error` last if it failed (after any result sets it had sent).
     StatementFinished {
         index: u32,
-        result: StatementResultView,
+        results: Vec<StatementResultView>,
     },
+}
+
+/// What one statement of a run produced, in server order.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct StatementResults {
+    /// Index among the statements being run.
+    pub index: u32,
+    /// Never empty: a statement without result sets gets one `Affected` (or
+    /// `Error`) view.
+    pub results: Vec<StatementResultView>,
 }
 
 /// Why a statement needs confirming (IPC form of [`nc_core::ConfirmReason`]).
@@ -102,7 +127,7 @@ pub struct ConfirmItem {
     pub type_name: Option<String>,
 }
 
-/// What one statement produced.
+/// One result of a statement: a result set, a row count, or the error.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StatementResultView {
@@ -150,7 +175,8 @@ pub enum RunOutcome {
         items: Vec<ConfirmItem>,
     },
     Completed {
-        results: Vec<StatementResultView>,
+        /// One entry per statement that ran (or failed), in order.
+        statements: Vec<StatementResults>,
         in_transaction: bool,
         /// E.g. `session.reopened_transaction_lost` when the session had to
         /// be reopened first.
@@ -272,8 +298,7 @@ impl Engine {
             (i < last && changes_lexer_mode(&s.text, flavor, lexer))
                 || changes_lexer_mode_midway(&s.text, flavor, lexer)
         }) {
-            return Err(NcError::new(codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE)
-                .with_param("statement_index", i));
+            return Err(lexer_mode_change_error(i, &spans[i]));
         }
 
         let config = session.config();
@@ -321,7 +346,7 @@ impl Engine {
             .map(|s| Duration::from_secs(u64::from(s)));
         let canceller: Arc<dyn QueryCanceller> = entry.canceller.clone();
         let introspector = session.sql_connection().ok().map(|c| c.introspector());
-        let mut results = Vec::with_capacity(spans.len());
+        let mut statements = Vec::with_capacity(spans.len());
         for (i, span) in spans.iter().enumerate() {
             let index = index_u32(i);
             on_event(RunEvent::StatementStarted { index });
@@ -337,28 +362,33 @@ impl Engine {
             )
             .await;
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let (view, failure) = match res {
-                Ok(()) => (
-                    self.result_view(session_id, introspector.clone(), buffer, elapsed_ms)
-                        .await,
-                    None,
-                ),
-                Err(e) => (
-                    StatementResultView::Error {
-                        error: IpcError::from(e.clone()),
-                        elapsed_ms,
-                    },
-                    Some(e),
-                ),
-            };
+            let failure = res.err();
+            let mut views = self
+                .result_views(
+                    session_id,
+                    introspector.clone(),
+                    buffer,
+                    elapsed_ms,
+                    failure.is_some(),
+                )
+                .await;
+            if let Some(e) = &failure {
+                views.push(StatementResultView::Error {
+                    error: IpcError::from(e.clone()),
+                    elapsed_ms,
+                });
+            }
             let place = (session.conn_id, session.database().map(str::to_owned));
-            self.record_history(ctx, place, span, executed_at, &view)
+            self.record_history(ctx, place, span, executed_at, elapsed_ms, &views)
                 .await;
             on_event(RunEvent::StatementFinished {
                 index,
-                result: view.clone(),
+                results: views.clone(),
             });
-            results.push(view);
+            statements.push(StatementResults {
+                index,
+                results: views,
+            });
             if let Some(e) = failure
                 && (!continue_on_error || e.code == codes::SESSION_CONNECTION_LOST)
             {
@@ -374,15 +404,18 @@ impl Engine {
                         NcError::new(codes::RUN_LEXER_MODE_CHANGED)
                             .with_param("statement_index", i + 1)
                     });
-                    let view = StatementResultView::Error {
+                    let views = vec![StatementResultView::Error {
                         error: IpcError::from(error),
                         elapsed_ms: 0,
-                    };
+                    }];
                     on_event(RunEvent::StatementFinished {
                         index: index_u32(i + 1),
-                        result: view.clone(),
+                        results: views.clone(),
                     });
-                    results.push(view);
+                    statements.push(StatementResults {
+                        index: index_u32(i + 1),
+                        results: views,
+                    });
                     break;
                 }
             }
@@ -392,34 +425,60 @@ impl Engine {
             .map(IpcError::from)
             .collect();
         Ok(RunOutcome::Completed {
-            results,
+            statements,
             in_transaction: session.in_transaction(),
             warnings,
         })
     }
 
-    /// The view of one statement's buffer: its first result set, or (for a
-    /// statement without one) what its last result reported. The rows go to
-    /// the [`ResultStore`].
-    async fn result_view(
+    /// The views of one statement's buffer: one `Rows` per result set, each
+    /// stored in the [`ResultStore`] with its own `editable_table` check. A
+    /// statement without result sets gets one `Affected` per row count it
+    /// reported (at least one). The row counts that follow result sets (the
+    /// OK packet ending a MySQL `CALL`) are not shown. After a failure
+    /// (`partial`), only the result sets that arrived are kept.
+    async fn result_views(
         &self,
         session_id: SessionId,
         introspector: Option<Arc<dyn SchemaIntrospector>>,
         buffer: ResultBuffer,
         elapsed_ms: u64,
-    ) -> StatementResultView {
-        let mut results = buffer.into_results();
-        let Some(pos) = results.iter().position(|r| !r.columns.is_empty()) else {
-            let last = results.pop().unwrap_or_default();
-            return StatementResultView::Affected {
-                rows: last.affected.unwrap_or(0),
-                last_insert_id: last.last_insert_id,
-                elapsed_ms,
-            };
+        partial: bool,
+    ) -> Vec<StatementResultView> {
+        let results = buffer.into_results();
+        if results.iter().any(|r| !r.columns.is_empty()) {
+            let mut views = Vec::new();
+            for result in results.into_iter().filter(|r| !r.columns.is_empty()) {
+                views.push(
+                    self.rows_view(session_id, introspector.as_deref(), result, elapsed_ms)
+                        .await,
+                );
+            }
+            return views;
+        }
+        if partial {
+            return Vec::new();
+        }
+        let affected = |r: &BufferedResult| StatementResultView::Affected {
+            rows: r.affected.unwrap_or(0),
+            last_insert_id: r.last_insert_id,
+            elapsed_ms,
         };
-        let result = results.swap_remove(pos);
+        if results.is_empty() {
+            return vec![affected(&BufferedResult::default())];
+        }
+        results.iter().map(affected).collect()
+    }
+
+    async fn rows_view(
+        &self,
+        session_id: SessionId,
+        introspector: Option<&dyn SchemaIntrospector>,
+        result: BufferedResult,
+        elapsed_ms: u64,
+    ) -> StatementResultView {
         let editable_table = match introspector {
-            Some(i) => editable_table(i.as_ref(), &result.columns).await,
+            Some(i) => editable_table(i, &result.columns).await,
             None => None,
         };
         let first_page = result
@@ -452,19 +511,23 @@ impl Engine {
         (connection_id, database): (ConnectionId, Option<String>),
         span: &StatementSpan,
         executed_at: chrono::DateTime<chrono::Utc>,
-        view: &StatementResultView,
+        duration_ms: u64,
+        views: &[StatementResultView],
     ) {
-        let (ok, rows, duration_ms) = match view {
-            StatementResultView::Rows {
-                total_buffered,
-                elapsed_ms,
-                ..
-            } => (true, Some(*total_buffered), *elapsed_ms),
-            StatementResultView::Affected {
-                rows, elapsed_ms, ..
-            } => (true, Some(*rows), *elapsed_ms),
-            StatementResultView::Error { elapsed_ms, .. } => (false, None, *elapsed_ms),
-        };
+        // Rows: buffered rows plus affected rows over every result.
+        let ok = !views
+            .iter()
+            .any(|v| matches!(v, StatementResultView::Error { .. }));
+        let rows = ok.then(|| {
+            views
+                .iter()
+                .map(|v| match v {
+                    StatementResultView::Rows { total_buffered, .. } => *total_buffered,
+                    StatementResultView::Affected { rows, .. } => *rows,
+                    StatementResultView::Error { .. } => 0,
+                })
+                .sum()
+        });
         let entry = HistoryEntry {
             id: None,
             connection_id: Some(connection_id),
@@ -576,6 +639,27 @@ impl Engine {
             database: session.database().map(str::to_owned),
         })
     }
+}
+
+/// Characters of the offending statement quoted in
+/// `run.lexer_mode_change_must_run_alone`.
+const HINT_PREVIEW_CHARS: usize = 100;
+
+/// `run.lexer_mode_change_must_run_alone` with what the UI needs to tell the
+/// user which statement to run on its own: `statement_index` (0-based, among
+/// the statements being run), `statement_preview` (its start, redacted) and
+/// `hint = "run_statement_alone"`.
+fn lexer_mode_change_error(i: usize, span: &StatementSpan) -> NcError {
+    // Redact the whole statement first: a cut inside a quoted password
+    // would hide it from the redaction patterns.
+    let preview: String = nc_core::redact_sql(&span.text)
+        .chars()
+        .take(HINT_PREVIEW_CHARS)
+        .collect();
+    NcError::new(codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE)
+        .with_param("statement_index", i)
+        .with_param("statement_preview", preview)
+        .with_param("hint", "run_statement_alone")
 }
 
 fn index_u32(i: usize) -> u32 {
