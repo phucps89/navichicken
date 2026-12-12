@@ -7,12 +7,14 @@ mod migrations;
 mod paths;
 mod repo;
 mod settings;
+mod transfer;
 
 pub use db::ProfileDb;
 pub use manager::{NewProtection, OpenProfile, ProfileManager};
 pub use paths::AppPaths;
 pub use repo::*;
 pub use settings::{AppSettings, ProfileMeta, ProtectionKind, Theme};
+pub use transfer::*;
 
 use nc_core::{NcError, codes};
 

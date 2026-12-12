@@ -3,7 +3,7 @@ use crate::ProfileDb;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use nc_core::NcResult;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -46,6 +46,32 @@ impl KnownHostRepo {
         upsert_on(&db.conn(), h)
     }
 
+    pub(crate) fn upsert_on(conn: &Connection, h: &KnownHost) -> NcResult<()> {
+        upsert_on(conn, h)
+    }
+
+    /// Every stored host key, ordered by host, port and key type.
+    pub(crate) fn list_on(conn: &Connection) -> NcResult<Vec<KnownHost>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT host, port, key_type, fingerprint, public_key FROM known_hosts
+                 ORDER BY host, port, key_type",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(KnownHost {
+                    host: r.get(0)?,
+                    port: r.get(1)?,
+                    key_type: r.get(2)?,
+                    fingerprint_sha256: r.get(3)?,
+                    public_key_b64: r.get(4)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
     /// Imports `known_hosts` content. Hashed (`|1|`) entries and `@cert-authority` /
     /// `@revoked` lines are skipped. Returns the number of host entries stored.
     pub fn import_openssh(db: &ProfileDb, content: &str) -> NcResult<usize> {
@@ -63,7 +89,7 @@ impl KnownHostRepo {
     }
 }
 
-fn upsert_on(conn: &rusqlite::Connection, h: &KnownHost) -> NcResult<()> {
+fn upsert_on(conn: &Connection, h: &KnownHost) -> NcResult<()> {
     conn.execute(
         "INSERT INTO known_hosts (host, port, key_type, fingerprint, public_key)
          VALUES (?1, ?2, ?3, ?4, ?5)

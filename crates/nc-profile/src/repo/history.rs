@@ -3,7 +3,7 @@ use super::{db_err, fmt_ts, parse_conn_id, parse_ts};
 use crate::ProfileDb;
 use chrono::{DateTime, Utc};
 use nc_core::{ConnectionId, NcResult, redact_sql};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,29 +39,40 @@ impl HistoryRepo {
         if !ProfileSettingsRepo::history_enabled(db)? {
             return Ok(());
         }
-        db.conn()
-            .execute(
-                "INSERT INTO query_history
-                   (connection_id, database, sql, executed_at, duration_ms, ok, rows)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    e.connection_id.map(|c| c.to_string()),
-                    e.database,
-                    redact_sql(&e.sql).as_ref(),
-                    fmt_ts(e.executed_at),
-                    i64::try_from(e.duration_ms).unwrap_or(i64::MAX),
-                    e.ok,
-                    e.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)),
-                ],
-            )
-            .map_err(db_err)?;
+        Self::insert_on(&db.conn(), &e)
+    }
+
+    /// Inserts the entry (SQL redacted) with a fresh id, ignoring the history setting.
+    pub(crate) fn insert_on(conn: &Connection, e: &HistoryEntry) -> NcResult<()> {
+        conn.execute(
+            "INSERT INTO query_history
+               (connection_id, database, sql, executed_at, duration_ms, ok, rows)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                e.connection_id.map(|c| c.to_string()),
+                e.database,
+                redact_sql(&e.sql).as_ref(),
+                fmt_ts(e.executed_at),
+                i64::try_from(e.duration_ms).unwrap_or(i64::MAX),
+                e.ok,
+                e.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)),
+            ],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
     /// Case-insensitive substring match on the SQL, newest first.
     pub fn search(db: &ProfileDb, text: &str, limit: u32) -> NcResult<Vec<HistoryEntry>> {
+        Self::search_on(&db.conn(), text, limit)
+    }
+
+    pub(crate) fn search_on(
+        conn: &Connection,
+        text: &str,
+        limit: u32,
+    ) -> NcResult<Vec<HistoryEntry>> {
         let pattern = format!("%{}%", escape_like(text));
-        let conn = db.conn();
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, database, sql, executed_at, duration_ms, ok, rows

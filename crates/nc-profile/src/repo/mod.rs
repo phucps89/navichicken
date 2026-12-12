@@ -10,11 +10,13 @@ mod tabs;
 mod tests;
 
 pub use connections::ConnectionRepo;
+pub(crate) use connections::copy_name;
 pub use groups::{Group, GroupRepo};
 pub use history::{HistoryEntry, HistoryRepo};
 pub use known_hosts::{KnownHost, KnownHostRepo};
 pub use saved_queries::{SavedQuery, SavedQueryRepo};
 pub use secrets::ProfileDbSecretStore;
+pub(crate) use secrets::{delete_secrets_for_on, secrets_for_on, set_secret_on};
 pub use settings::ProfileSettingsRepo;
 pub use tabs::{EditorTab, TabRepo};
 

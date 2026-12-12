@@ -1435,6 +1435,7 @@ version = "0.1.0"
 name = "nc-profile"
 version = "0.1.0"
 dependencies = [
+ "age",
  "base64",
  "chrono",
  "nc-core",

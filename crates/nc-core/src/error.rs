@@ -26,6 +26,11 @@ pub mod codes {
     pub const PROFILE_NOT_FOUND: &str = "profile.not_found";
     pub const PROFILE_IO: &str = "profile.io";
     pub const PROFILE_DB: &str = "profile.db";
+    pub const PROFILE_EXPORT_WEAK_PASSPHRASE: &str = "profile.export.weak_passphrase";
+    pub const PROFILE_EXPORT_SSH_KEY_UNREADABLE: &str = "profile.export.ssh_key_unreadable";
+    pub const PROFILE_IMPORT_BAD_PASSPHRASE_OR_CORRUPT: &str =
+        "profile.import.bad_passphrase_or_corrupt";
+    pub const PROFILE_IMPORT_UNSUPPORTED_VERSION: &str = "profile.import.unsupported_version";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

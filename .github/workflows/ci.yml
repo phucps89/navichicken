@@ -34,6 +34,13 @@ jobs:
         run: cargo test -p nc-secrets -- --include-ignored
         env:
           NC_TEST_OS_KEYCHAIN: "1"
+      # Line coverage gate (>= 80%) for the core crates; one OS is enough.
+      - if: runner.os == 'Linux'
+        run: rustup component add llvm-tools-preview
+      - if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - if: runner.os == 'Linux'
+        run: cargo llvm-cov -p nc-core -p nc-secrets -p nc-profile --fail-under-lines 80
 
   deny:
     name: cargo deny

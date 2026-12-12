@@ -1,7 +1,7 @@
 use super::{db_err, parse_group_id};
 use crate::ProfileDb;
 use nc_core::{ConnectionConfig, GroupId, NcResult};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,7 +17,10 @@ pub struct GroupRepo;
 
 impl GroupRepo {
     pub fn list(db: &ProfileDb) -> NcResult<Vec<Group>> {
-        let conn = db.conn();
+        Self::list_on(&db.conn())
+    }
+
+    pub(crate) fn list_on(conn: &Connection) -> NcResult<Vec<Group>> {
         let mut stmt = conn
             .prepare("SELECT id, name, parent_id, sort FROM groups ORDER BY sort, name, id")
             .map_err(db_err)?;
@@ -45,19 +48,22 @@ impl GroupRepo {
     }
 
     pub fn upsert(db: &ProfileDb, g: &Group) -> NcResult<()> {
-        db.conn()
-            .execute(
-                "INSERT INTO groups (id, name, parent_id, sort) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name,
-                   parent_id = excluded.parent_id, sort = excluded.sort",
-                params![
-                    g.id.to_string(),
-                    g.name,
-                    g.parent_id.map(|p| p.to_string()),
-                    g.sort
-                ],
-            )
-            .map_err(db_err)?;
+        Self::upsert_on(&db.conn(), g)
+    }
+
+    pub(crate) fn upsert_on(conn: &Connection, g: &Group) -> NcResult<()> {
+        conn.execute(
+            "INSERT INTO groups (id, name, parent_id, sort) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+               parent_id = excluded.parent_id, sort = excluded.sort",
+            params![
+                g.id.to_string(),
+                g.name,
+                g.parent_id.map(|p| p.to_string()),
+                g.sort
+            ],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 

@@ -27,6 +27,7 @@ tempfile.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
 rusqlite_migration = "2"
+age = "0.11"
 
 [dev-dependencies]
 tempfile.workspace = true

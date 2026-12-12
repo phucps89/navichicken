@@ -2,7 +2,7 @@ use super::{db_err, fmt_ts, parse_conn_id, parse_ts};
 use crate::ProfileDb;
 use chrono::{DateTime, Utc};
 use nc_core::{ConnectionId, NcResult};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -24,7 +24,13 @@ pub struct SavedQueryRepo;
 impl SavedQueryRepo {
     /// With `Some(c)`: queries bound to `c` plus unbound ones. With `None`: all.
     pub fn list(db: &ProfileDb, connection_id: Option<ConnectionId>) -> NcResult<Vec<SavedQuery>> {
-        let conn = db.conn();
+        Self::list_on(&db.conn(), connection_id)
+    }
+
+    pub(crate) fn list_on(
+        conn: &Connection,
+        connection_id: Option<ConnectionId>,
+    ) -> NcResult<Vec<SavedQuery>> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, connection_id, database, sql, updated_at FROM saved_queries
@@ -64,23 +70,26 @@ impl SavedQueryRepo {
     }
 
     pub fn upsert(db: &ProfileDb, q: &SavedQuery) -> NcResult<()> {
-        db.conn()
-            .execute(
-                "INSERT INTO saved_queries (id, name, connection_id, database, sql, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name,
-                   connection_id = excluded.connection_id, database = excluded.database,
-                   sql = excluded.sql, updated_at = excluded.updated_at",
-                params![
-                    q.id.to_string(),
-                    q.name,
-                    q.connection_id.map(|c| c.to_string()),
-                    q.database,
-                    q.sql,
-                    fmt_ts(q.updated_at)
-                ],
-            )
-            .map_err(db_err)?;
+        Self::upsert_on(&db.conn(), q)
+    }
+
+    pub(crate) fn upsert_on(conn: &Connection, q: &SavedQuery) -> NcResult<()> {
+        conn.execute(
+            "INSERT INTO saved_queries (id, name, connection_id, database, sql, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+               connection_id = excluded.connection_id, database = excluded.database,
+               sql = excluded.sql, updated_at = excluded.updated_at",
+            params![
+                q.id.to_string(),
+                q.name,
+                q.connection_id.map(|c| c.to_string()),
+                q.database,
+                q.sql,
+                fmt_ts(q.updated_at)
+            ],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
