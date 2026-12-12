@@ -16,8 +16,7 @@ serde.workspace = true
 uuid.workspace = true
 secrecy.workspace = true
 url.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
 percent-encoding.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }
-
-[dev-dependencies]
-serde_json.workspace = true
