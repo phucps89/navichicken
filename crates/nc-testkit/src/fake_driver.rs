@@ -1,0 +1,647 @@
+//! In-memory SQL driver used as a test double for everything above the driver traits.
+//!
+//! Behaviour:
+//! - `SELECT`-like statements (`select`, `with`, `show`, ...) whose `FROM` names a
+//!   configured table stream that table's rows in `fetch_batch` batches; other reads
+//!   return one empty result.
+//! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state.
+//! - Every other statement is a write that reports `affected = Some(0)`; on a
+//!   read-only session it fails with `db.read_only_transaction`.
+//!
+//! All handles cloned from one `FakeDriver` share state, so a test can keep a
+//! handle to inject failures and inspect what ran after giving the driver away.
+
+use async_trait::async_trait;
+use nc_core::{
+    Capabilities, ColumnInfo, ColumnMeta, CompletionTable, ConnectParams, Connection,
+    ConnectionConfig, DataSourceKind, Driver, DriverInfo, ExecEvent, ExecOptions, ExecSink,
+    NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, Paradigm, QueryCanceller,
+    SchemaIntrospector, ServerInfo, SessionOptions, SqlConnection, SqlDialect, SqlFlavor,
+    SqlSession, TableKeys, TableRef, Value, codes,
+};
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// A transaction state change seen by the fake, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxEvent {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+#[derive(Debug, Clone)]
+struct FakeTable {
+    table: TableRef,
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Vec<Value>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    tables: Vec<FakeTable>,
+    executed: Vec<String>,
+    transactions: Vec<TxEvent>,
+    sessions_opened: Vec<SessionOptions>,
+    fail_next: Option<NcError>,
+    slow: Option<Duration>,
+    /// Executes left before the next execute drops the session's connection.
+    drop_after: Option<usize>,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn lock(state: &Shared) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn connection_lost() -> NcError {
+    NcError::new(codes::SESSION_CONNECTION_LOST)
+}
+
+fn flavor_of(kind: DataSourceKind) -> SqlFlavor {
+    match kind {
+        DataSourceKind::MySql => SqlFlavor::MySql,
+        DataSourceKind::Postgres => SqlFlavor::Postgres,
+    }
+}
+
+fn info_for(kind: DataSourceKind) -> DriverInfo {
+    DriverInfo {
+        kind,
+        display_name: "Fake",
+        default_port: match kind {
+            DataSourceKind::MySql => 3306,
+            DataSourceKind::Postgres => 5432,
+        },
+        paradigm: Paradigm::Sql,
+        capabilities: Capabilities::QUERY
+            | Capabilities::BROWSE
+            | Capabilities::EDIT_DATA
+            | Capabilities::TRANSACTIONS
+            | Capabilities::CANCEL_QUERY,
+    }
+}
+
+/// Configurable in-memory SQL driver. Defaults to the MySQL kind and flavor.
+#[derive(Debug, Clone)]
+pub struct FakeDriver {
+    info: DriverInfo,
+    state: Shared,
+}
+
+impl Default for FakeDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeDriver {
+    pub fn new() -> Self {
+        Self {
+            info: info_for(DataSourceKind::MySql),
+            state: Shared::default(),
+        }
+    }
+
+    /// Reports `kind` (and uses its SQL flavor for the dialect).
+    #[must_use]
+    pub fn with_kind(mut self, kind: DataSourceKind) -> Self {
+        self.info = info_for(kind);
+        self
+    }
+
+    /// Adds a table that reads, introspection and completion will see.
+    #[must_use]
+    pub fn with_table(
+        self,
+        table: TableRef,
+        columns: Vec<ColumnInfo>,
+        rows: Vec<Vec<Value>>,
+    ) -> Self {
+        lock(&self.state).tables.push(FakeTable {
+            table,
+            columns,
+            rows,
+        });
+        self
+    }
+
+    /// The next execute on any session fails with `err` (the SQL is still recorded).
+    pub fn fail_next_execute(&self, err: NcError) -> &Self {
+        lock(&self.state).fail_next = Some(err);
+        self
+    }
+
+    /// Every execute waits `delay` before answering; cancelling ends the wait with
+    /// `db.query_canceled`.
+    pub fn slow_execute(&self, delay: Duration) -> &Self {
+        lock(&self.state).slow = Some(delay);
+        self
+    }
+
+    /// After `n_executes` more executes, the next execute finds its connection gone:
+    /// it fails with `session.connection_lost` without running, and that session stays
+    /// dead. Fires once; new sessions work normally.
+    pub fn drop_connection_after(&self, n_executes: usize) -> &Self {
+        lock(&self.state).drop_after = Some(n_executes);
+        self
+    }
+
+    /// Every SQL text sent to the server, in order, across all sessions.
+    pub fn executed(&self) -> Vec<String> {
+        lock(&self.state).executed.clone()
+    }
+
+    /// Every transaction state change, in order, across all sessions.
+    pub fn transactions(&self) -> Vec<TxEvent> {
+        lock(&self.state).transactions.clone()
+    }
+
+    /// Options of every session opened, in order.
+    pub fn sessions_opened(&self) -> Vec<SessionOptions> {
+        lock(&self.state).sessions_opened.clone()
+    }
+}
+
+#[async_trait]
+impl Driver for FakeDriver {
+    fn info(&self) -> &DriverInfo {
+        &self.info
+    }
+
+    fn validate(&self, _cfg: &ConnectionConfig) -> NcResult<()> {
+        Ok(())
+    }
+
+    async fn connect(&self, _params: ConnectParams) -> NcResult<Box<dyn Connection>> {
+        Ok(Box::new(FakeConnection {
+            flavor: flavor_of(self.info.kind),
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+struct FakeConnection {
+    flavor: SqlFlavor,
+    state: Shared,
+}
+
+#[async_trait]
+impl Connection for FakeConnection {
+    async fn ping(&self) -> NcResult<Duration> {
+        Ok(Duration::ZERO)
+    }
+
+    async fn server_info(&self) -> NcResult<ServerInfo> {
+        Ok(ServerInfo {
+            product: "Fake".into(),
+            version: "1.0.0".into(),
+        })
+    }
+
+    async fn close(&self) {}
+
+    fn as_sql(&self) -> Option<&dyn SqlConnection> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SqlConnection for FakeConnection {
+    fn dialect(&self) -> Arc<dyn SqlDialect> {
+        Arc::new(FakeDialect {
+            flavor: self.flavor,
+        })
+    }
+
+    fn introspector(&self) -> Arc<dyn SchemaIntrospector> {
+        Arc::new(FakeIntrospector {
+            dialect: FakeDialect {
+                flavor: self.flavor,
+            },
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>> {
+        lock(&self.state).sessions_opened.push(opts.clone());
+        Ok(Box::new(FakeSession {
+            state: Arc::clone(&self.state),
+            database: opts.database,
+            read_only: opts.read_only,
+            in_tx: false,
+            alive: true,
+            cancel: Arc::new(Notify::new()),
+        }))
+    }
+}
+
+struct FakeCanceller {
+    cancel: Arc<Notify>,
+}
+
+#[async_trait]
+impl QueryCanceller for FakeCanceller {
+    async fn cancel(&self) -> NcResult<()> {
+        // Like `KILL QUERY`: only affects a statement that is running now.
+        self.cancel.notify_waiters();
+        Ok(())
+    }
+}
+
+struct FakeSession {
+    state: Shared,
+    database: Option<String>,
+    read_only: bool,
+    in_tx: bool,
+    alive: bool,
+    cancel: Arc<Notify>,
+}
+
+/// What a statement does, judged from its first keyword.
+enum Stmt {
+    Begin,
+    Commit,
+    Rollback,
+    Read,
+    Write,
+}
+
+fn classify(sql: &str) -> Stmt {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(';')
+        .to_ascii_lowercase();
+    match first.as_str() {
+        "begin" | "start" => Stmt::Begin,
+        "commit" | "end" => Stmt::Commit,
+        "rollback" => Stmt::Rollback,
+        "select" | "with" | "show" | "values" | "table" | "explain" | "describe" | "desc" => {
+            Stmt::Read
+        }
+        _ => Stmt::Write,
+    }
+}
+
+/// The table named right after `FROM`, matched case-insensitively; a qualifier
+/// must equal the table's schema or database.
+fn find_table<'a>(tables: &'a [FakeTable], sql: &str) -> Option<&'a FakeTable> {
+    let mut tokens = sql
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
+        .filter(|t| !t.is_empty());
+    tokens.find(|t| t.eq_ignore_ascii_case("from"))?;
+    let target = tokens.next()?.replace(['`', '"'], "");
+    let mut parts: Vec<&str> = target.split('.').collect();
+    let name = parts.pop()?;
+    let qualifier = parts.pop();
+    tables.iter().find(|t| {
+        t.table.name.eq_ignore_ascii_case(name)
+            && qualifier.is_none_or(|q| {
+                t.table.database.eq_ignore_ascii_case(q)
+                    || t.table
+                        .schema
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(q))
+            })
+    })
+}
+
+fn column_meta(table: &FakeTable) -> Vec<ColumnMeta> {
+    table
+        .columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name.clone(),
+            db_type: c.db_type.clone(),
+            nullable: Some(c.nullable),
+            is_primary_key: c.is_primary_key,
+            source_table: Some(table.table.clone()),
+        })
+        .collect()
+}
+
+impl FakeSession {
+    /// Checks connection health and injected faults, recording the SQL when it
+    /// reaches the server. Returns the configured delay.
+    fn admit(&mut self, sql: &str) -> NcResult<Option<Duration>> {
+        if !self.alive {
+            return Err(connection_lost());
+        }
+        let mut st = lock(&self.state);
+        if st.drop_after == Some(0) {
+            st.drop_after = None;
+            self.alive = false;
+            return Err(connection_lost());
+        }
+        st.executed.push(sql.to_owned());
+        if let Some(n) = st.drop_after.as_mut() {
+            *n -= 1;
+        }
+        if let Some(e) = st.fail_next.take() {
+            return Err(e);
+        }
+        Ok(st.slow)
+    }
+
+    fn set_tx(&mut self, ev: TxEvent) {
+        self.in_tx = ev == TxEvent::Begin;
+        lock(&self.state).transactions.push(ev);
+    }
+
+    fn run(&mut self, sql: &str, opts: &ExecOptions, sink: &mut dyn ExecSink) -> NcResult<()> {
+        let done = ExecEvent::ResultEnd {
+            affected: Some(0),
+            last_insert_id: None,
+        };
+        match classify(sql) {
+            Stmt::Begin => self.set_tx(TxEvent::Begin),
+            Stmt::Commit => self.set_tx(TxEvent::Commit),
+            Stmt::Rollback => self.set_tx(TxEvent::Rollback),
+            Stmt::Write if self.read_only => {
+                return Err(NcError::new(codes::READ_ONLY_TRANSACTION));
+            }
+            Stmt::Write => {}
+            Stmt::Read => {
+                let table = find_table(&lock(&self.state).tables, sql).cloned();
+                return stream_rows(table.as_ref(), opts, sink);
+            }
+        }
+        let _ = sink.on_event(done);
+        Ok(())
+    }
+}
+
+fn stream_rows(
+    table: Option<&FakeTable>,
+    opts: &ExecOptions,
+    sink: &mut dyn ExecSink,
+) -> NcResult<()> {
+    let (columns, rows) = table.map_or((Vec::new(), &[][..]), |t| (column_meta(t), &t.rows[..]));
+    if sink.on_event(ExecEvent::ResultStart { columns }).is_break() {
+        return Ok(());
+    }
+    for batch in rows.chunks(opts.fetch_batch.max(1)) {
+        if let ControlFlow::Break(()) = sink.on_event(ExecEvent::Rows(batch.to_vec())) {
+            return Ok(());
+        }
+    }
+    let _ = sink.on_event(ExecEvent::ResultEnd {
+        affected: None,
+        last_insert_id: None,
+    });
+    Ok(())
+}
+
+#[async_trait]
+impl SqlSession for FakeSession {
+    async fn execute(
+        &mut self,
+        sql: &str,
+        opts: &ExecOptions,
+        sink: &mut dyn ExecSink,
+    ) -> NcResult<()> {
+        // Register for cancellation before anything can yield.
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = cancel.notified();
+        if let Some(delay) = self.admit(sql)? {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = cancelled => return Err(NcError::new(codes::QUERY_CANCELED)),
+            }
+        }
+        self.run(sql, opts, sink)
+    }
+
+    fn canceller(&self) -> Arc<dyn QueryCanceller> {
+        Arc::new(FakeCanceller {
+            cancel: Arc::clone(&self.cancel),
+        })
+    }
+
+    async fn begin(&mut self) -> NcResult<()> {
+        self.set_tx(TxEvent::Begin);
+        Ok(())
+    }
+
+    async fn commit(&mut self) -> NcResult<()> {
+        self.set_tx(TxEvent::Commit);
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> NcResult<()> {
+        self.set_tx(TxEvent::Rollback);
+        Ok(())
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx
+    }
+
+    async fn use_database(&mut self, db: &str) -> NcResult<()> {
+        if !self.alive {
+            return Err(connection_lost());
+        }
+        self.database = Some(db.to_owned());
+        Ok(())
+    }
+
+    async fn is_alive(&mut self) -> bool {
+        self.alive
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FakeDialect {
+    flavor: SqlFlavor,
+}
+
+impl SqlDialect for FakeDialect {
+    fn flavor(&self) -> SqlFlavor {
+        self.flavor
+    }
+
+    fn quote_ident(&self, s: &str) -> String {
+        let q = match self.flavor {
+            SqlFlavor::MySql => '`',
+            SqlFlavor::Postgres => '"',
+        };
+        let escaped = s.replace(q, &format!("{q}{q}"));
+        format!("{q}{escaped}{q}")
+    }
+
+    fn render_literal(&self, v: &Value) -> String {
+        match v {
+            Value::Null => "NULL".into(),
+            Value::Bool(b) => match self.flavor {
+                SqlFlavor::MySql => u8::from(*b).to_string(),
+                SqlFlavor::Postgres => b.to_string().to_ascii_uppercase(),
+            },
+            Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => {
+                v.to_display_string()
+            }
+            Value::Bytes(_) => {
+                let hex = v.to_display_string();
+                format!("X'{}'", hex.trim_start_matches("0x"))
+            }
+            other => format!("'{}'", other.to_display_string().replace('\'', "''")),
+        }
+    }
+
+    fn qualified(&self, t: &TableRef) -> String {
+        let owner = match self.flavor {
+            SqlFlavor::MySql => Some(t.database.as_str()),
+            SqlFlavor::Postgres => t.schema.as_deref(),
+        };
+        match owner {
+            Some(o) => format!("{}.{}", self.quote_ident(o), self.quote_ident(&t.name)),
+            None => self.quote_ident(&t.name),
+        }
+    }
+}
+
+struct FakeIntrospector {
+    dialect: FakeDialect,
+    state: Shared,
+}
+
+impl FakeIntrospector {
+    fn tables(&self) -> Vec<FakeTable> {
+        lock(&self.state).tables.clone()
+    }
+
+    fn table(&self, t: &TableRef) -> NcResult<FakeTable> {
+        self.tables()
+            .into_iter()
+            .find(|f| &f.table == t)
+            .ok_or_else(|| NcError::new(codes::OBJECT_NOT_FOUND).with_param("name", &t.name))
+    }
+}
+
+#[async_trait]
+impl SchemaIntrospector for FakeIntrospector {
+    async fn list_databases(&self) -> NcResult<Vec<String>> {
+        let dbs: BTreeSet<String> = self
+            .tables()
+            .into_iter()
+            .map(|t| t.table.database)
+            .collect();
+        Ok(dbs.into_iter().collect())
+    }
+
+    async fn list_schemas(&self, db: &str) -> NcResult<Vec<String>> {
+        let schemas: BTreeSet<String> = self
+            .tables()
+            .into_iter()
+            .filter(|t| t.table.database == db)
+            .filter_map(|t| t.table.schema)
+            .collect();
+        Ok(schemas.into_iter().collect())
+    }
+
+    async fn list_objects(&self, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>> {
+        let object = |kind, schema: Option<String>, name: String| ObjectRef {
+            kind,
+            database: scope.database.clone(),
+            schema,
+            name,
+            parent: None,
+        };
+        Ok(match scope.kind {
+            ObjectKind::Database => self
+                .list_databases()
+                .await?
+                .into_iter()
+                .map(|db| ObjectRef {
+                    database: db.clone(),
+                    ..object(ObjectKind::Database, None, db)
+                })
+                .collect(),
+            ObjectKind::Schema => self
+                .list_schemas(&scope.database)
+                .await?
+                .into_iter()
+                .map(|s| object(ObjectKind::Schema, Some(s.clone()), s))
+                .collect(),
+            ObjectKind::Table => self
+                .tables()
+                .into_iter()
+                .filter(|t| t.table.database == scope.database && t.table.schema == scope.schema)
+                .map(|t| object(ObjectKind::Table, t.table.schema, t.table.name))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    async fn list_columns(&self, table: &TableRef) -> NcResult<Vec<ColumnInfo>> {
+        Ok(self.table(table)?.columns)
+    }
+
+    async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys> {
+        let mut pk: Vec<ColumnInfo> = self
+            .table(table)?
+            .columns
+            .into_iter()
+            .filter(|c| c.is_primary_key)
+            .collect();
+        pk.sort_by_key(|c| c.ordinal);
+        Ok(TableKeys {
+            primary: pk.into_iter().map(|c| c.name).collect(),
+            unique_not_null: Vec::new(),
+        })
+    }
+
+    async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
+        let t = TableRef {
+            database: obj.database.clone(),
+            schema: obj.schema.clone(),
+            name: obj.name.clone(),
+        };
+        if obj.kind != ObjectKind::Table {
+            return Err(NcError::new(codes::OBJECT_NOT_FOUND).with_param("name", &obj.name));
+        }
+        let table = self.table(&t)?;
+        let cols: Vec<String> = table
+            .columns
+            .iter()
+            .map(|c| {
+                let null = if c.nullable { "" } else { " NOT NULL" };
+                format!(
+                    "  {} {}{null}",
+                    self.dialect.quote_ident(&c.name),
+                    c.db_type
+                )
+            })
+            .collect();
+        Ok(format!(
+            "CREATE TABLE {} (\n{}\n)",
+            self.dialect.qualified(&t),
+            cols.join(",\n")
+        ))
+    }
+
+    async fn completion_schema(
+        &self,
+        db: &str,
+        schema: Option<&str>,
+    ) -> NcResult<Vec<CompletionTable>> {
+        Ok(self
+            .tables()
+            .into_iter()
+            .filter(|t| {
+                t.table.database == db
+                    && schema.is_none_or(|s| t.table.schema.as_deref() == Some(s))
+            })
+            .map(|t| CompletionTable {
+                schema: t.table.schema,
+                name: t.table.name,
+                columns: t.columns.into_iter().map(|c| c.name).collect(),
+            })
+            .collect())
+    }
+}

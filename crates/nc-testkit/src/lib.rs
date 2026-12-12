@@ -1,5 +1,5 @@
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_compiles() {}
-}
+//! Test doubles and fixtures shared by Navichicken crates.
+
+mod fake_driver;
+
+pub use fake_driver::{FakeDriver, TxEvent};

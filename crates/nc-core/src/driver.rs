@@ -1,0 +1,197 @@
+//! Plug-in contract every datasource driver implements (spec §6.1). The app layer
+//! only talks to these traits, so they must stay object-safe.
+
+use crate::config::{ConnectionConfig, DataSourceKind};
+use crate::error::NcResult;
+use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
+use crate::schema::{ColumnInfo, CompletionTable, ObjectRef, ObjectScope, TableKeys, TableRef};
+use crate::secret::ResolvedSecrets;
+use crate::sql::SqlFlavor;
+use crate::tls::TlsMaterial;
+use crate::value::Value;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paradigm {
+    Sql,
+    KeyValue,
+    Document,
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Capabilities: u64 {
+        /// Run arbitrary statements.
+        const QUERY           = 1 << 0;
+        /// Object tree.
+        const BROWSE          = 1 << 1;
+        /// Edit data in the grid.
+        const EDIT_DATA       = 1 << 2;
+        /// Table designer, DDL generation.
+        const DDL             = 1 << 3;
+        /// Takes part in schema compare.
+        const SCHEMA_DIFF     = 1 << 4;
+        const CLONE           = 1 << 5;
+        const TRANSACTIONS    = 1 << 6;
+        const CANCEL_QUERY    = 1 << 7;
+        /// Read-only is enforced on the server side.
+        const READ_ONLY_GUARD = 1 << 8;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverInfo {
+    pub kind: DataSourceKind,
+    pub display_name: &'static str,
+    pub default_port: u16,
+    pub paradigm: Paradigm,
+    pub capabilities: Capabilities,
+}
+
+/// Everything a driver needs to open a connection.
+#[derive(Debug, Clone)]
+pub struct ConnectParams {
+    pub config: ConnectionConfig,
+    /// Local address of an SSH tunnel to dial instead of the configured endpoint.
+    /// TLS certificates are still checked against the original host where possible.
+    pub tcp_override: Option<SocketAddr>,
+    pub secrets: ResolvedSecrets,
+    pub tls: Option<TlsMaterial>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ServerInfo {
+    pub product: String,
+    pub version: String,
+}
+
+#[async_trait]
+pub trait Driver: Send + Sync {
+    fn info(&self) -> &DriverInfo;
+    /// Checks a configuration before it is saved (missing host, bad port, invalid option...).
+    fn validate(&self, cfg: &ConnectionConfig) -> NcResult<()>;
+    async fn connect(&self, params: ConnectParams) -> NcResult<Box<dyn Connection>>;
+}
+
+#[async_trait]
+pub trait Connection: Send + Sync {
+    async fn ping(&self) -> NcResult<Duration>;
+    async fn server_info(&self) -> NcResult<ServerInfo>;
+    async fn close(&self);
+    fn as_sql(&self) -> Option<&dyn SqlConnection> {
+        None
+    }
+}
+
+/// Options for a new editor session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionOptions {
+    pub database: Option<String>,
+    pub read_only: bool,
+}
+
+#[async_trait]
+pub trait SqlConnection: Send + Sync {
+    fn dialect(&self) -> Arc<dyn SqlDialect>;
+    fn introspector(&self) -> Arc<dyn SchemaIntrospector>;
+    /// Each editor tab gets its own session (keeps current database, session
+    /// variables and transaction).
+    async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>>;
+}
+
+/// One server-side session. Only `Send` is required: the app owns each session
+/// exclusively (behind a mutex) and cancels through [`SqlSession::canceller`].
+#[async_trait]
+pub trait SqlSession: Send {
+    /// Runs `sql` (one statement or a server-side multi-result call), streaming
+    /// results into `sink`. Stops reading and returns `Ok(())` when `sink` breaks.
+    async fn execute(
+        &mut self,
+        sql: &str,
+        opts: &ExecOptions,
+        sink: &mut dyn ExecSink,
+    ) -> NcResult<()>;
+    /// A handle that cancels the running statement without borrowing the session.
+    fn canceller(&self) -> Arc<dyn QueryCanceller>;
+    async fn begin(&mut self) -> NcResult<()>;
+    async fn commit(&mut self) -> NcResult<()>;
+    async fn rollback(&mut self) -> NcResult<()>;
+    fn in_transaction(&self) -> bool;
+    async fn use_database(&mut self, db: &str) -> NcResult<()>;
+    /// Whether the underlying connection still works. Never reconnects.
+    async fn is_alive(&mut self) -> bool;
+}
+
+/// Dialect-specific SQL rendering. Splitting and classification use the shared
+/// functions in [`crate::sql`] with [`SqlDialect::flavor`].
+pub trait SqlDialect: Send + Sync {
+    fn flavor(&self) -> SqlFlavor;
+    fn quote_ident(&self, s: &str) -> String;
+    fn render_literal(&self, v: &Value) -> String;
+    fn qualified(&self, t: &TableRef) -> String;
+}
+
+#[async_trait]
+pub trait SchemaIntrospector: Send + Sync {
+    async fn list_databases(&self) -> NcResult<Vec<String>>;
+    async fn list_schemas(&self, db: &str) -> NcResult<Vec<String>>;
+    async fn list_objects(&self, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>>;
+    async fn list_columns(&self, table: &TableRef) -> NcResult<Vec<ColumnInfo>>;
+    async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys>;
+    async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String>;
+    async fn completion_schema(
+        &self,
+        db: &str,
+        schema: Option<&str>,
+    ) -> NcResult<Vec<CompletionTable>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compile-time check that every driver trait is usable as a trait object.
+    #[allow(dead_code)]
+    struct ObjectSafe<'a> {
+        driver: Arc<dyn Driver>,
+        conn: Box<dyn Connection>,
+        session: Box<dyn SqlSession>,
+        dialect: Arc<dyn SqlDialect>,
+        introspector: Arc<dyn SchemaIntrospector>,
+        canceller: Arc<dyn QueryCanceller>,
+        sink: &'a mut dyn ExecSink,
+        sql: Option<&'a dyn SqlConnection>,
+    }
+
+    /// Sessions must be movable into spawned tasks.
+    #[allow(dead_code)]
+    fn assert_send<T: Send>() {}
+    #[allow(dead_code)]
+    fn sessions_are_send() {
+        assert_send::<Box<dyn SqlSession>>();
+        assert_send::<Box<dyn Connection>>();
+    }
+
+    #[test]
+    fn capabilities_combine() {
+        let c = Capabilities::QUERY | Capabilities::CANCEL_QUERY;
+        assert!(c.contains(Capabilities::CANCEL_QUERY));
+        assert!(!c.contains(Capabilities::DDL));
+        assert_eq!(Capabilities::READ_ONLY_GUARD.bits(), 1 << 8);
+    }
+
+    #[test]
+    fn server_info_serde_roundtrip() {
+        let s = ServerInfo {
+            product: "MySQL".into(),
+            version: "8.0.36".into(),
+        };
+        let back: ServerInfo = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s, back);
+    }
+}

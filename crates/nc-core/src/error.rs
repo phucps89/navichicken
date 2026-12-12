@@ -7,6 +7,11 @@ use std::fmt;
 /// Error codes of the form `group.error_name`. Extended by later tasks.
 pub mod codes {
     pub const CONFIG_INVALID_URI: &str = "config.invalid_uri";
+    pub const DRIVER_NOT_REGISTERED: &str = "driver.not_registered";
+    pub const QUERY_CANCELED: &str = "db.query_canceled";
+    pub const OBJECT_NOT_FOUND: &str = "db.object_not_found";
+    pub const READ_ONLY_TRANSACTION: &str = "db.read_only_transaction";
+    pub const SESSION_CONNECTION_LOST: &str = "session.connection_lost";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
