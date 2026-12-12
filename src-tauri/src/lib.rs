@@ -2,6 +2,7 @@
 
 pub mod bindings;
 pub mod commands;
+pub mod engine;
 pub mod ipc;
 pub mod logging;
 pub mod state;
@@ -68,7 +69,9 @@ pub fn run() {
             log_panics();
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting");
             let rds_ca = load_rds_ca(app);
-            app.manage(AppState::init(paths, rds_ca));
+            let state = AppState::init(paths, rds_ca);
+            state.events.attach(app.handle().clone());
+            app.manage(state);
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,0 +1,720 @@
+//! Open connections and editor sessions.
+//!
+//! Lost connections (spec §8.4, Review Focus #5): when a driver reports
+//! `session.connection_lost`, the editor session is marked dead and the
+//! statement is never re-run. The next run opens a fresh session; if a
+//! transaction was open when the old one died, that run gets the warning
+//! `session.reopened_transaction_lost`. Metadata pools reconnect on their own
+//! (the drivers' pools already do).
+
+use super::connect::{
+    self, CLOSE_GRACE, ConnectInput, Established, StepLog, TestReport, TestStepKind, db_timeout,
+};
+use super::host_keys::{AppHostKeyVerifier, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompts, PromptSink};
+use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
+use crate::commands::connections::SecretsUpdate;
+use crate::ipc::error::IpcError;
+use async_trait::async_trait;
+use nc_core::{
+    Connection, ConnectionConfig, ConnectionId, DriverRegistry, ExecOptions, ExecSink, NcError,
+    NcResult, QueryCanceller, ServerInfo, SessionId, SessionOptions, SqlSession, codes,
+};
+use nc_profile::{ConnectionRepo, OpenProfile};
+use nc_tunnel::{Tunnel, TunnelStatus};
+use serde::Serialize;
+use specta::Type;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+/// How long closing waits for a running statement to be cancelled.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// What the UI shows for an open connection (the status bar shows
+/// `server.product` and `server.version`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ConnectionStatusView {
+    pub conn_id: ConnectionId,
+    pub server: ServerInfo,
+    pub via_tunnel: bool,
+    /// Non-fatal problems noticed while connecting (`Connection::warnings`),
+    /// e.g. `tls.prefer_plaintext_fallback`.
+    pub warnings: Vec<IpcError>,
+}
+
+/// A connection that is open, with its SSH tunnel when it has one.
+pub struct OpenConnection {
+    pub config: ConnectionConfig,
+    pub conn: Box<dyn Connection>,
+    tunnel: Mutex<Option<Tunnel>>,
+    tunnel_status: Option<watch::Receiver<TunnelStatus>>,
+    pub server: ServerInfo,
+    pub warnings: Vec<NcError>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl OpenConnection {
+    fn new(config: ConnectionConfig, est: Established, server: ServerInfo) -> Self {
+        let warnings = est.conn.warnings();
+        Self {
+            config,
+            tunnel_status: est.tunnel.as_ref().map(Tunnel::status),
+            tunnel: Mutex::new(est.tunnel),
+            conn: est.conn,
+            server,
+            warnings,
+        }
+    }
+
+    pub fn via_tunnel(&self) -> bool {
+        self.tunnel_status.is_some()
+    }
+
+    /// The tunnel gave up reconnecting: nothing can go through any more.
+    pub fn is_down(&self) -> bool {
+        self.tunnel_status
+            .as_ref()
+            .is_some_and(|rx| matches!(*rx.borrow(), TunnelStatus::Down(_)))
+    }
+
+    pub fn view(&self) -> ConnectionStatusView {
+        ConnectionStatusView {
+            conn_id: self.config.id,
+            server: self.server.clone(),
+            via_tunnel: self.via_tunnel(),
+            warnings: self.warnings.iter().cloned().map(IpcError::from).collect(),
+        }
+    }
+
+    /// Closes the connection, then the tunnel. Bounded: a server that does
+    /// not answer is abandoned after [`CLOSE_GRACE`].
+    async fn shutdown(&self) {
+        let _ = tokio::time::timeout(CLOSE_GRACE, self.conn.close()).await;
+        let tunnel = lock(&self.tunnel).take();
+        if let Some(t) = tunnel {
+            t.close().await;
+        }
+    }
+}
+
+/// The canceller of an editor session. It stays the same object when the
+/// session is reopened after a lost connection, so a copy handed out
+/// earlier keeps cancelling the current server-side session.
+pub struct SessionCanceller {
+    current: Mutex<Arc<dyn QueryCanceller>>,
+}
+
+impl SessionCanceller {
+    fn new(inner: Arc<dyn QueryCanceller>) -> Self {
+        Self {
+            current: Mutex::new(inner),
+        }
+    }
+
+    fn replace(&self, inner: Arc<dyn QueryCanceller>) {
+        *lock(&self.current) = inner;
+    }
+}
+
+#[async_trait]
+impl QueryCanceller for SessionCanceller {
+    async fn cancel(&self) -> NcResult<()> {
+        let inner = lock(&self.current).clone();
+        inner.cancel().await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Alive,
+    /// The connection was lost; `transaction_lost` when a transaction was open.
+    Dead {
+        transaction_lost: bool,
+    },
+}
+
+/// One editor tab's server-side session (keeps the current database,
+/// session variables and transaction).
+pub struct EditorSession {
+    pub id: SessionId,
+    pub conn_id: ConnectionId,
+    conn: Arc<OpenConnection>,
+    session: Box<dyn SqlSession>,
+    /// Cancels the statement running on this session; usable without
+    /// locking the session.
+    pub canceller: Arc<dyn QueryCanceller>,
+    swap: Arc<SessionCanceller>,
+    /// Manual transaction mode (Task 21).
+    pub manual_tx: bool,
+    database: Option<String>,
+    health: Health,
+}
+
+fn connection_lost(transaction_lost: bool) -> NcError {
+    NcError::new(codes::SESSION_CONNECTION_LOST).with_param("transaction_lost", transaction_lost)
+}
+
+impl EditorSession {
+    fn options(&self) -> SessionOptions {
+        SessionOptions {
+            database: self.database.clone(),
+            read_only: self.conn.config.read_only,
+        }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.health != Health::Alive
+    }
+
+    /// The database the session uses (as asked for; `None` = server default).
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.conn.config.read_only
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        !self.is_dead() && self.session.in_transaction()
+    }
+
+    /// Call before each run. A dead session is replaced by a new one (same
+    /// database, same read-only setting); returns the warning
+    /// `session.reopened_transaction_lost` when the old one died inside a
+    /// transaction. Never re-runs anything.
+    pub async fn prepare_run(&mut self) -> NcResult<Vec<NcError>> {
+        let Health::Dead { transaction_lost } = self.health else {
+            return Ok(Vec::new());
+        };
+        let sql = self
+            .conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let session = sql.open_session(self.options()).await?;
+        self.swap.replace(session.canceller());
+        self.session = session;
+        self.health = Health::Alive;
+        tracing::info!(session_id = %self.id, conn_id = %self.conn_id, "editor session reopened");
+        Ok(if transaction_lost {
+            vec![NcError::new(codes::SESSION_REOPENED_TRANSACTION_LOST)]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn ensure_alive(&self) -> NcResult<()> {
+        match self.health {
+            Health::Alive => Ok(()),
+            Health::Dead { transaction_lost } => Err(connection_lost(transaction_lost)),
+        }
+    }
+
+    /// Marks the session dead when `res` says the connection is gone.
+    fn note<T>(&mut self, had_transaction: bool, res: NcResult<T>) -> NcResult<T> {
+        match res {
+            Err(e) if e.code == codes::SESSION_CONNECTION_LOST => {
+                self.health = Health::Dead {
+                    transaction_lost: had_transaction,
+                };
+                tracing::warn!(session_id = %self.id, conn_id = %self.conn_id, "editor session lost");
+                Err(e.with_param("transaction_lost", had_transaction))
+            }
+            other => other,
+        }
+    }
+
+    /// Runs one statement. On a dead session it fails with
+    /// `session.connection_lost` without reaching the server (call
+    /// [`Self::prepare_run`] first to reopen it).
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        opts: &ExecOptions,
+        sink: &mut dyn ExecSink,
+    ) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.execute(sql, opts, sink).await;
+        self.note(had_tx, res)
+    }
+
+    pub async fn begin(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.begin().await;
+        self.note(had_tx, res)
+    }
+
+    pub async fn commit(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.commit().await;
+        self.note(had_tx, res)
+    }
+
+    pub async fn rollback(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.rollback().await;
+        self.note(had_tx, res)
+    }
+
+    /// Switches the current database; a reopened session uses it too.
+    pub async fn use_database(&mut self, db: &str) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.use_database(db).await;
+        self.note(had_tx, res)?;
+        self.database = Some(db.to_owned());
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SessionEntry {
+    conn_id: ConnectionId,
+    session: Arc<tokio::sync::Mutex<EditorSession>>,
+    canceller: Arc<SessionCanceller>,
+}
+
+/// Open connections and editor sessions of the open profile.
+///
+/// Locks are std mutexes held only for map updates, taken in the order
+/// `connections` → `epoch` → `editor_sessions`. An editor session itself is
+/// behind a tokio mutex, held while a statement runs.
+pub struct Engine {
+    connections: Mutex<HashMap<ConnectionId, Arc<OpenConnection>>>,
+    editor_sessions: Mutex<HashMap<SessionId, SessionEntry>>,
+    /// Cancelled (and replaced) by [`Engine::close_all`]: connection attempts
+    /// started before it are abandoned.
+    epoch: Mutex<CancellationToken>,
+    prompts: Arc<HostKeyPrompts>,
+    prompt_sink: Arc<dyn PromptSink>,
+    status_sink: Arc<dyn StatusSink>,
+    host_key_timeout: Duration,
+    // Result buffers arrive with Task 21.
+    /// How many times [`Engine::close_all`] ran (tests check profile switches call it).
+    #[cfg(test)]
+    pub(crate) close_all_calls: std::sync::atomic::AtomicUsize,
+}
+
+/// Runs `f` in the background on the current tokio runtime (Tauri's outside one).
+fn spawn_detached(f: impl Future<Output = ()> + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(f);
+        }
+        Err(_) => {
+            tauri::async_runtime::spawn(f);
+        }
+    }
+}
+
+/// Runs blocking profile-database work off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> NcResult<T> + Send + 'static,
+) -> NcResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))?
+}
+
+/// Cancels the sessions' running statements, drops them, then closes the
+/// connections and reports each as closed.
+async fn shutdown(
+    connections: Vec<Arc<OpenConnection>>,
+    sessions: Vec<SessionEntry>,
+    sink: Arc<dyn StatusSink>,
+) {
+    for s in &sessions {
+        let _ = tokio::time::timeout(CANCEL_GRACE, s.canceller.cancel()).await;
+    }
+    drop(sessions);
+    for c in connections {
+        c.shutdown().await;
+        tracing::info!(conn_id = %c.config.id, "connection closed");
+        sink.connection_status(ConnectionStatus {
+            conn_id: c.config.id,
+            status: ConnectionState::Closed,
+        });
+    }
+}
+
+impl Engine {
+    pub fn new(prompt_sink: Arc<dyn PromptSink>, status_sink: Arc<dyn StatusSink>) -> Self {
+        Self {
+            connections: Mutex::default(),
+            editor_sessions: Mutex::default(),
+            epoch: Mutex::new(CancellationToken::new()),
+            prompts: Arc::default(),
+            prompt_sink,
+            status_sink,
+            host_key_timeout: HOST_KEY_PROMPT_TIMEOUT,
+            #[cfg(test)]
+            close_all_calls: Default::default(),
+        }
+    }
+
+    /// The context for operations on `profile`. Call it while `profile` is
+    /// known to be the open one (under the `open_profile` lock): connections
+    /// opened through it are abandoned if [`Engine::close_all`] runs later.
+    pub fn context(
+        &self,
+        profile: Arc<OpenProfile>,
+        registry: DriverRegistry,
+        rds_ca: Arc<Vec<u8>>,
+    ) -> EngineCtx {
+        EngineCtx {
+            profile,
+            registry,
+            rds_ca,
+            epoch: lock(&self.epoch).clone(),
+        }
+    }
+
+    /// Overrides how long a host key prompt waits (default 120 s).
+    #[must_use]
+    pub fn with_host_key_timeout(mut self, timeout: Duration) -> Self {
+        self.host_key_timeout = timeout;
+        self
+    }
+
+    /// Pending host key prompts (answered through [`Engine::answer_host_key`]).
+    pub fn prompts(&self) -> &Arc<HostKeyPrompts> {
+        &self.prompts
+    }
+
+    pub fn answer_host_key(&self, prompt_id: &str, trust: bool) -> NcResult<()> {
+        self.prompts.answer(prompt_id, trust)
+    }
+
+    fn verifier(&self, ctx: &EngineCtx) -> Arc<AppHostKeyVerifier> {
+        Arc::new(AppHostKeyVerifier::new(
+            ctx.profile.db.clone(),
+            self.prompts.clone(),
+            self.prompt_sink.clone(),
+            self.host_key_timeout,
+        ))
+    }
+
+    pub fn connection(&self, id: ConnectionId) -> Option<Arc<OpenConnection>> {
+        lock(&self.connections).get(&id).cloned()
+    }
+
+    /// Opens a saved connection: reads its secrets, loads TLS material,
+    /// starts the SSH tunnel (host key prompt if needed) and connects through
+    /// it, all within the connect timeout (time spent answering a host key
+    /// prompt excluded). Opening an open connection returns its status.
+    pub async fn open(&self, ctx: &EngineCtx, id: ConnectionId) -> NcResult<ConnectionStatusView> {
+        if let Some(c) = self.connection(id) {
+            if !c.is_down() {
+                return Ok(c.view());
+            }
+            self.close(id).await;
+        }
+        let epoch = ctx.epoch.clone();
+        if epoch.is_cancelled() {
+            return Err(NcError::new(codes::SESSION_CLOSED));
+        }
+        let db = ctx.profile.db.clone();
+        let (config, secrets) = blocking(move || {
+            let config = ConnectionRepo::get(&db, id)?.ok_or_else(|| {
+                NcError::new(codes::CONFIG_CONNECTION_NOT_FOUND).with_param("id", id)
+            })?;
+            let secrets = connect::stored_secrets(&db, id)?;
+            Ok((config, secrets))
+        })
+        .await?;
+        let driver = ctx.registry.get(config.kind)?;
+        let input = ConnectInput {
+            config: config.clone(),
+            secrets,
+            driver,
+            rds_ca: ctx.rds_ca.clone(),
+            verifier: self.verifier(ctx),
+        };
+        let attempt = async {
+            let est = connect::establish(input, &mut StepLog::default()).await?;
+            let info = tokio::time::timeout(est.budget.remaining(), est.conn.server_info()).await;
+            match info {
+                Ok(Ok(server)) => Ok(OpenConnection::new(config.clone(), est, server)),
+                Ok(Err(e)) => {
+                    est.shutdown().await;
+                    Err(e)
+                }
+                Err(_) => {
+                    est.shutdown().await;
+                    Err(db_timeout(&config))
+                }
+            }
+        };
+        let opened = tokio::select! {
+            res = attempt => Arc::new(res?),
+            () = epoch.cancelled() => return Err(NcError::new(codes::SESSION_CLOSED)),
+        };
+
+        enum Outcome {
+            Inserted(Option<Arc<OpenConnection>>),
+            AlreadyOpen(ConnectionStatusView),
+            Abandoned,
+        }
+        let outcome = {
+            let mut map = lock(&self.connections);
+            if epoch.is_cancelled() {
+                // The profile switched while connecting.
+                Outcome::Abandoned
+            } else if let Some(existing) = map.get(&id).filter(|c| !c.is_down()) {
+                // A concurrent open of the same connection won.
+                Outcome::AlreadyOpen(existing.view())
+            } else {
+                Outcome::Inserted(map.insert(id, opened.clone()))
+            }
+        };
+        let (result, to_close) = match outcome {
+            Outcome::Inserted(replaced) => {
+                self.watch_tunnel(&opened);
+                tracing::info!(conn_id = %id, via_tunnel = opened.via_tunnel(), "connection opened");
+                (Ok(opened.view()), replaced)
+            }
+            Outcome::AlreadyOpen(view) => (Ok(view), Some(opened)),
+            Outcome::Abandoned => (Err(NcError::new(codes::SESSION_CLOSED)), Some(opened)),
+        };
+        if let Some(c) = to_close {
+            spawn_detached(async move { c.shutdown().await });
+        }
+        result
+    }
+
+    /// Reports the tunnel's state changes as `connection-status` events.
+    fn watch_tunnel(&self, conn: &OpenConnection) {
+        let Some(mut rx) = conn.tunnel_status.clone() else {
+            return;
+        };
+        let conn_id = conn.config.id;
+        let sink = self.status_sink.clone();
+        spawn_detached(async move {
+            // Ends when the tunnel stops (its sender is dropped).
+            while rx.changed().await.is_ok() {
+                let status = match rx.borrow_and_update().clone() {
+                    TunnelStatus::Up => ConnectionState::Connected,
+                    TunnelStatus::Reconnecting => ConnectionState::Reconnecting,
+                    TunnelStatus::Down(e) => ConnectionState::Down {
+                        error: IpcError::from(e),
+                    },
+                };
+                sink.connection_status(ConnectionStatus { conn_id, status });
+            }
+        });
+    }
+
+    /// Removes a connection and its editor sessions from the maps.
+    fn take(&self, id: ConnectionId) -> (Option<Arc<OpenConnection>>, Vec<SessionEntry>) {
+        let mut conns = lock(&self.connections);
+        let conn = conns.remove(&id);
+        let mut sessions = lock(&self.editor_sessions);
+        let ids: Vec<SessionId> = sessions
+            .iter()
+            .filter(|(_, s)| s.conn_id == id)
+            .map(|(sid, _)| *sid)
+            .collect();
+        let taken = ids.iter().filter_map(|sid| sessions.remove(sid)).collect();
+        (conn, taken)
+    }
+
+    /// Closes every editor session of the connection, then the connection
+    /// and its tunnel. Closing a connection that is not open does nothing.
+    pub async fn close(&self, id: ConnectionId) {
+        let (conn, sessions) = self.take(id);
+        shutdown(
+            conn.into_iter().collect(),
+            sessions,
+            self.status_sink.clone(),
+        )
+        .await;
+    }
+
+    /// Closes every connection and session, and drops pending host key
+    /// prompts (each counts as refused). All of them belong to the open
+    /// profile, so this runs whenever that profile is switched or deleted.
+    ///
+    /// Called while the `AppState::open_profile` write lock is held: it never
+    /// touches `open_profile` and does not wait for servers. Connection
+    /// attempts in progress are abandoned, and the actual closing runs in the
+    /// background.
+    pub fn close_all(&self) {
+        #[cfg(test)]
+        self.close_all_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.prompts.clear();
+        let (connections, sessions) = {
+            let mut conns = lock(&self.connections);
+            let mut epoch = lock(&self.epoch);
+            epoch.cancel();
+            *epoch = CancellationToken::new();
+            let connections: Vec<_> = conns.drain().map(|(_, c)| c).collect();
+            let sessions: Vec<_> = lock(&self.editor_sessions)
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            (connections, sessions)
+        };
+        if connections.is_empty() && sessions.is_empty() {
+            return;
+        }
+        spawn_detached(shutdown(connections, sessions, self.status_sink.clone()));
+    }
+
+    /// Runs Test Connection on unsaved settings: each phase in order,
+    /// stopping at the first that fails. Secrets come from `secrets`, `Keep`
+    /// meaning the saved value. Nothing is written to the profile except a
+    /// host key the user chose to trust.
+    pub async fn test(
+        &self,
+        ctx: &EngineCtx,
+        config: ConnectionConfig,
+        secrets: SecretsUpdate,
+    ) -> NcResult<TestReport> {
+        let driver = ctx.registry.get(config.kind)?;
+        driver.validate(&config)?;
+        let db = ctx.profile.db.clone();
+        let id = config.id;
+        let secrets = blocking(move || connect::input_secrets(&db, id, secrets)).await?;
+        let mut log = StepLog::default();
+        let input = ConnectInput {
+            config: config.clone(),
+            secrets,
+            driver,
+            rds_ca: ctx.rds_ca.clone(),
+            verifier: self.verifier(ctx),
+        };
+        let est = match connect::establish(input, &mut log).await {
+            Ok(est) => est,
+            Err(e) if log.is_empty() => return Err(e),
+            Err(_) => return Ok(log.into_report(None)),
+        };
+        let started = tokio::time::Instant::now();
+        let limit = Duration::from_secs(u64::from(config.timeouts.connect_secs.max(1)));
+        let ping = match tokio::time::timeout(limit, est.conn.ping()).await {
+            Ok(res) => res,
+            Err(_) => Err(db_timeout(&config)),
+        };
+        let server = match ping {
+            Ok(_) => {
+                log.ok(TestStepKind::Ping, started.elapsed(), Vec::new());
+                tokio::time::timeout(limit, est.conn.server_info())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            Err(e) => {
+                log.fail(TestStepKind::Ping, started.elapsed(), &e);
+                None
+            }
+        };
+        est.shutdown().await;
+        Ok(log.into_report(server))
+    }
+
+    /// Opens an editor session on an open connection. `read_only` comes from
+    /// the connection's settings.
+    pub async fn open_editor_session(
+        &self,
+        conn_id: ConnectionId,
+        database: Option<String>,
+    ) -> NcResult<SessionId> {
+        let not_open =
+            || NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id);
+        let conn = self.connection(conn_id).ok_or_else(not_open)?;
+        let sql = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let session = sql
+            .open_session(SessionOptions {
+                database: database.clone(),
+                read_only: conn.config.read_only,
+            })
+            .await?;
+        let id = SessionId::new();
+        let swap = Arc::new(SessionCanceller::new(session.canceller()));
+        let editor = EditorSession {
+            id,
+            conn_id,
+            conn: conn.clone(),
+            session,
+            canceller: swap.clone(),
+            swap: swap.clone(),
+            manual_tx: false,
+            database,
+            health: Health::Alive,
+        };
+        let conns = lock(&self.connections);
+        // Closed while the session was opening.
+        if !conns.get(&conn_id).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+            return Err(not_open());
+        }
+        lock(&self.editor_sessions).insert(
+            id,
+            SessionEntry {
+                conn_id,
+                session: Arc::new(tokio::sync::Mutex::new(editor)),
+                canceller: swap,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Closes an editor session, cancelling its running statement. Closing a
+    /// session that is not open does nothing.
+    pub async fn close_editor_session(&self, id: SessionId) {
+        let entry = lock(&self.editor_sessions).remove(&id);
+        if let Some(entry) = entry {
+            let _ = tokio::time::timeout(CANCEL_GRACE, entry.canceller.cancel()).await;
+        }
+    }
+
+    fn entry(&self, id: SessionId) -> NcResult<SessionEntry> {
+        lock(&self.editor_sessions)
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| NcError::new(codes::SESSION_NOT_FOUND).with_param("id", id))
+    }
+
+    /// The session, to lock for a run.
+    pub fn editor_session(
+        &self,
+        id: SessionId,
+    ) -> NcResult<Arc<tokio::sync::Mutex<EditorSession>>> {
+        Ok(self.entry(id)?.session)
+    }
+
+    /// Cancels the session's running statement without locking the session.
+    pub fn canceller(&self, id: SessionId) -> NcResult<Arc<dyn QueryCanceller>> {
+        Ok(self.entry(id)?.canceller)
+    }
+
+    /// Runs one statement on an editor session (reopening it first if its
+    /// connection was lost). Returns warnings such as
+    /// `session.reopened_transaction_lost`.
+    pub async fn execute(
+        &self,
+        id: SessionId,
+        sql: &str,
+        opts: &ExecOptions,
+        sink: &mut dyn ExecSink,
+    ) -> NcResult<Vec<NcError>> {
+        let session = self.editor_session(id)?;
+        let mut session = session.lock().await;
+        let warnings = session.prepare_run().await?;
+        session.execute(sql, opts, sink).await?;
+        Ok(warnings)
+    }
+}

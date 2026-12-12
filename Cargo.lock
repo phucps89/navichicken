@@ -3797,11 +3797,14 @@ dependencies = [
 name = "nc-app"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "nc-core",
  "nc-driver-mysql",
  "nc-driver-postgres",
  "nc-profile",
  "nc-secrets",
+ "nc-testkit",
+ "nc-tunnel",
  "percent-encoding",
  "regex",
  "secrecy",
@@ -3814,10 +3817,13 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-specta",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -35,8 +35,11 @@
       "new_connection": "Tạo kết nối…",
       "new_group": "Tạo nhóm…",
       "new_subgroup": "Tạo nhóm con…",
-      "rename": "Đổi tên…"
-    }
+      "rename": "Đổi tên…",
+      "close": "Đóng kết nối"
+    },
+    "connected": "Đã kết nối",
+    "connecting": "Đang kết nối…"
   },
   "tabs": {
     "title": "Vùng làm việc",
@@ -44,7 +47,12 @@
   },
   "status": {
     "not_connected": "Chưa kết nối",
-    "version": "Navichicken {{version}}"
+    "version": "Navichicken {{version}}",
+    "server": "{{product}} {{version}}",
+    "via_ssh": "qua SSH",
+    "reconnecting": "Đang kết nối lại…",
+    "down": "Đã mất kết nối",
+    "warnings": "Cảnh báo: {{count}}"
   },
   "settings": {
     "title": "Cài đặt",
@@ -74,7 +82,9 @@
       "name_required": "Hãy nhập tên.",
       "group_not_found": "Nhóm này không còn tồn tại.",
       "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó.",
-      "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS."
+      "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS.",
+      "ssh_needs_tcp": "SSH tunnel cần host và port (hoặc URI chỉ có một host). Không thể đi qua tunnel bằng Unix socket.",
+      "connection_not_found": "Kết nối này không còn trong profile."
     },
     "driver": {
       "not_registered": "Không có driver cho {{kind}}."
@@ -92,7 +102,11 @@
     },
     "session": {
       "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
-      "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã."
+      "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã.",
+      "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
+      "not_found": "Session của editor này đã đóng.",
+      "connection_not_open": "Kết nối chưa được mở.",
+      "closed": "Kết nối đã bị đóng trong lúc đang mở."
     },
     "safety": {
       "read_only_blocked": "Đã chặn: kết nối này ở chế độ chỉ đọc mà câu lệnh có thể làm thay đổi dữ liệu."
@@ -139,7 +153,9 @@
       "agent_unavailable": "Không có SSH agent nào đang chạy, hoặc không kết nối được tới agent.",
       "timeout": "Máy chủ SSH không phản hồi kịp.",
       "host_key_mismatch": "Cảnh báo: host key của máy chủ SSH đã thay đổi. Có thể có người đang nghe lén hoặc can thiệp vào đường truyền, nên kết nối đã bị chặn.",
-      "host_key_rejected": "Host key của máy chủ SSH không được chấp nhận."
+      "host_key_rejected": "Host key của máy chủ SSH không được chấp nhận.",
+      "host_key_prompt_expired": "Câu hỏi về host key này không còn hiệu lực (đã được trả lời, đã hết giờ, hoặc profile đã được đổi).",
+      "known_hosts_unreadable": "Không đọc được file known hosts {{path}}."
     },
     "run": {
       "multiple_statements": "Ở đây mỗi lần chỉ chạy được một câu lệnh. Chưa có gì được thực thi.",
@@ -273,6 +289,50 @@
       "options": "Tuỳ chọn driver",
       "options_hint": "Mỗi dòng một cặp key=value.",
       "save": "Lưu"
+    },
+    "open_failed": "Không mở được “{{name}}”",
+    "test": {
+      "button": "Kiểm tra kết nối",
+      "title": "Kiểm tra kết nối",
+      "running": "Đang kiểm tra…",
+      "passed": "Tất cả các bước đều thành công.",
+      "failed": "Quá trình kiểm tra dừng ở bước bị lỗi.",
+      "server": "Máy chủ: {{product}} {{version}}",
+      "elapsed": "{{ms}} ms",
+      "ok": "Thành công",
+      "not_ok": "Lỗi",
+      "step": {
+        "SshConnect": "Kết nối SSH",
+        "SshHostKey": "Host key SSH",
+        "SshAuth": "Xác thực SSH",
+        "Tls": "Kết nối và TLS",
+        "DbAuth": "Đăng nhập database",
+        "Ping": "Ping"
+      }
     }
+  },
+  "host_key": {
+    "title": "Tin cậy máy chủ SSH này?",
+    "description": "Đây là lần đầu kết nối tới {{host}}:{{port}}. Hãy kiểm tra fingerprint bên dưới có khớp với key của máy chủ không trước khi tin cậy.",
+    "key_type": "Loại key",
+    "fingerprint": "Fingerprint (SHA256)",
+    "trust": "Tin cậy",
+    "mismatch_title": "Host key SSH đã thay đổi",
+    "mismatch_description": "Máy chủ SSH {{host}}:{{port}} gửi một host key khác với key đã lưu. Có thể có người đang can thiệp vào đường truyền, nên kết nối đã bị chặn.",
+    "expected": "Fingerprint đã lưu",
+    "presented": "Fingerprint nhận được",
+    "mismatch_hint": "Nếu key của máy chủ được thay có chủ đích, hãy xoá key cũ trong Cài đặt → Known hosts rồi kết nối lại."
+  },
+  "known_hosts": {
+    "title": "Known hosts",
+    "description": "Các máy chủ SSH được tin cậy trong profile này.",
+    "no_profile": "Hãy mở một profile để quản lý known hosts của nó.",
+    "empty": "Chưa có known host nào.",
+    "import": "Import ~/.ssh/known_hosts",
+    "imported": "Đã import host key: {{count}}",
+    "host": "Host",
+    "key_type": "Loại key",
+    "fingerprint": "Fingerprint",
+    "delete": "Xoá host key của {{host}}"
   }
 }

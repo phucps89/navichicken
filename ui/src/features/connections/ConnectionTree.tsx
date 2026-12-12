@@ -17,7 +17,15 @@ import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
 import { envStyles } from "@/features/safety/envStyles";
 import { useConnectionsUi } from "./connectionsStore";
-import { useConnections, useDuplicateConnection, useGroups, useSaveConnection } from "./queries";
+import {
+  useCloseConnection,
+  useConnections,
+  useDuplicateConnection,
+  useGroups,
+  useOpenConnection,
+  useSaveConnection,
+} from "./queries";
+import { type LinkState, useSessions } from "./sessionStore";
 import { buildTree, type TreeNode } from "./tree";
 
 /** Drag payload type: the id of the dragged connection. */
@@ -236,6 +244,10 @@ function ConnectionRow({
   const { config } = connection;
   const env = envStyles(config.environment);
   const edit = () => openForm({ mode: "edit", connection });
+  const link = useSessions((s) => s.open[config.id]?.link);
+  const opening = useSessions((s) => s.opening[config.id] === true);
+  const openConnection = useOpenConnection();
+  const closeConnection = useCloseConnection();
 
   return (
     <ContextMenu>
@@ -268,6 +280,7 @@ function ConnectionRow({
         >
           <Database className="size-4 shrink-0 text-muted-foreground" />
           <span className="truncate">{config.name}</span>
+          <LinkDot link={link} opening={opening} />
           {config.read_only ? (
             <Lock className="size-3 shrink-0 text-muted-foreground" aria-label={t("tree.read_only")} />
           ) : null}
@@ -277,8 +290,13 @@ function ConnectionRow({
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
-        {/* Sessions arrive with the query engine; until then a connection cannot be opened. */}
-        <ContextMenuItem disabled>{t("tree.menu.open")}</ContextMenuItem>
+        {link ? (
+          <ContextMenuItem onSelect={() => closeConnection.mutate(config.id)}>{t("tree.menu.close")}</ContextMenuItem>
+        ) : (
+          <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
+            {t("tree.menu.open")}
+          </ContextMenuItem>
+        )}
         <ContextMenuItem onSelect={edit}>{t("tree.menu.edit")}</ContextMenuItem>
         <ContextMenuItem onSelect={() => actions.duplicate(config.id)}>{t("tree.menu.duplicate")}</ContextMenuItem>
         <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete-connection", connection })}>
@@ -291,4 +309,27 @@ function ConnectionRow({
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+const LINK_DOT: Record<LinkState, { className: string; label: string }> = {
+  connected: { className: "bg-green-500", label: "tree.connected" },
+  reconnecting: { className: "bg-amber-500", label: "status.reconnecting" },
+  down: { className: "bg-destructive", label: "status.down" },
+};
+
+/** Whether the connection is open (green), reconnecting (amber), down (red) or opening. */
+function LinkDot({ link, opening }: { link: LinkState | undefined; opening: boolean }) {
+  const { t } = useTranslation();
+  if (opening) {
+    return (
+      <span
+        className="size-2 shrink-0 animate-pulse rounded-full bg-muted-foreground"
+        role="img"
+        aria-label={t("tree.connecting")}
+      />
+    );
+  }
+  if (!link) return null;
+  const dot = LINK_DOT[link];
+  return <span className={cn("size-2 shrink-0 rounded-full", dot.className)} role="img" aria-label={t(dot.label)} />;
 }

@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { KnownHostsSection } from "@/features/known-hosts/KnownHostsSection";
 import type { Theme } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { useUiStore } from "@/stores/ui";
@@ -32,7 +33,7 @@ export function SettingsDialog() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("settings.title")}</DialogTitle>
           <DialogDescription>{t("settings.description")}</DialogDescription>
@@ -56,6 +57,7 @@ export function SettingsDialog() {
             {errorText(save.error)}
           </p>
         ) : null}
+        <KnownHostsSection />
       </DialogContent>
     </Dialog>
   );

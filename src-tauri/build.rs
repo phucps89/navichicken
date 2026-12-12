@@ -22,6 +22,15 @@ const COMMANDS: &[&str] = &[
     "save_group",
     "delete_group",
     "parse_connection_uri",
+    "open_connection",
+    "close_connection",
+    "test_connection",
+    "answer_host_key",
+    "open_editor_session",
+    "close_editor_session",
+    "list_known_hosts",
+    "delete_known_host",
+    "import_known_hosts",
 ];
 
 fn main() {

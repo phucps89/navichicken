@@ -10,6 +10,9 @@
 //!   read-only session it fails with `db.read_only_transaction`.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
+//! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
+//!   to take a while ([`FakeDriver::slow_connect`]); every attempt's
+//!   [`ConnectParams`] is recorded.
 //!
 //! All handles cloned from one `FakeDriver` share state, so a test can keep a
 //! handle to inject failures and inspect what ran after giving the driver away.
@@ -53,6 +56,11 @@ struct State {
     slow: Option<Duration>,
     /// Executes left before the next execute drops the session's connection.
     drop_after: Option<usize>,
+    connects: Vec<ConnectParams>,
+    fail_next_connect: Option<NcError>,
+    slow_connect: Option<Duration>,
+    connect_warnings: Vec<NcError>,
+    closed_connections: usize,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -154,6 +162,34 @@ impl FakeDriver {
         self
     }
 
+    /// The next `connect` fails with `err` (after any [`Self::slow_connect`] delay).
+    pub fn fail_next_connect(&self, err: NcError) -> &Self {
+        lock(&self.state).fail_next_connect = Some(err);
+        self
+    }
+
+    /// Every `connect` waits `delay` (on the tokio clock) before answering.
+    pub fn slow_connect(&self, delay: Duration) -> &Self {
+        lock(&self.state).slow_connect = Some(delay);
+        self
+    }
+
+    /// Connections opened from now on report `warnings` from `Connection::warnings`.
+    pub fn connect_warnings(&self, warnings: Vec<NcError>) -> &Self {
+        lock(&self.state).connect_warnings = warnings;
+        self
+    }
+
+    /// Parameters of every `connect` call, failed ones included, in order.
+    pub fn connect_params(&self) -> Vec<ConnectParams> {
+        lock(&self.state).connects.clone()
+    }
+
+    /// How many times `Connection::close` was called.
+    pub fn closed_connections(&self) -> usize {
+        lock(&self.state).closed_connections
+    }
+
     /// Every SQL text sent to the server, in order, across all sessions.
     pub fn executed(&self) -> Vec<String> {
         lock(&self.state).executed.clone()
@@ -180,10 +216,23 @@ impl Driver for FakeDriver {
         Ok(())
     }
 
-    async fn connect(&self, _params: ConnectParams) -> NcResult<Box<dyn Connection>> {
+    async fn connect(&self, params: ConnectParams) -> NcResult<Box<dyn Connection>> {
+        let delay = {
+            let mut st = lock(&self.state);
+            st.connects.push(params);
+            st.slow_connect
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut st = lock(&self.state);
+        if let Some(e) = st.fail_next_connect.take() {
+            return Err(e);
+        }
         Ok(Box::new(FakeConnection {
             flavor: flavor_of(self.info.kind),
             state: Arc::clone(&self.state),
+            warnings: st.connect_warnings.clone(),
         }))
     }
 }
@@ -191,6 +240,7 @@ impl Driver for FakeDriver {
 struct FakeConnection {
     flavor: SqlFlavor,
     state: Shared,
+    warnings: Vec<NcError>,
 }
 
 #[async_trait]
@@ -206,7 +256,13 @@ impl Connection for FakeConnection {
         })
     }
 
-    async fn close(&self) {}
+    async fn close(&self) {
+        lock(&self.state).closed_connections += 1;
+    }
+
+    fn warnings(&self) -> Vec<NcError> {
+        self.warnings.clone()
+    }
 
     fn as_sql(&self) -> Option<&dyn SqlConnection> {
         Some(self)

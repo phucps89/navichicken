@@ -51,6 +51,22 @@ impl KnownHostRepo {
     }
 
     /// Every stored host key, ordered by host, port and key type.
+    pub fn list(db: &ProfileDb) -> NcResult<Vec<KnownHost>> {
+        Self::list_on(&db.conn())
+    }
+
+    /// Forgets one host key (no error when it is not stored).
+    pub fn delete(db: &ProfileDb, host: &str, port: u16, key_type: &str) -> NcResult<()> {
+        db.conn()
+            .execute(
+                "DELETE FROM known_hosts WHERE host = ?1 AND port = ?2 AND key_type = ?3",
+                params![host, port, key_type],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Every stored host key, ordered by host, port and key type.
     pub(crate) fn list_on(conn: &Connection) -> NcResult<Vec<KnownHost>> {
         let mut stmt = conn
             .prepare(

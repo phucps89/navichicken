@@ -35,8 +35,11 @@
       "new_connection": "New connection…",
       "new_group": "New group…",
       "new_subgroup": "New subgroup…",
-      "rename": "Rename…"
-    }
+      "rename": "Rename…",
+      "close": "Close connection"
+    },
+    "connected": "Connected",
+    "connecting": "Connecting…"
   },
   "tabs": {
     "title": "Workspace",
@@ -44,7 +47,12 @@
   },
   "status": {
     "not_connected": "Not connected",
-    "version": "Navichicken {{version}}"
+    "version": "Navichicken {{version}}",
+    "server": "{{product}} {{version}}",
+    "via_ssh": "via SSH",
+    "reconnecting": "Reconnecting…",
+    "down": "Disconnected",
+    "warnings": "Warnings: {{count}}"
   },
   "settings": {
     "title": "Settings",
@@ -74,7 +82,9 @@
       "name_required": "Enter a name.",
       "group_not_found": "The group no longer exists.",
       "group_cycle": "A group cannot be moved into itself or one of its subgroups.",
-      "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead."
+      "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead.",
+      "ssh_needs_tcp": "An SSH tunnel needs a host and port (or a URI with a single host). Unix sockets cannot be tunnelled.",
+      "connection_not_found": "The connection no longer exists in this profile."
     },
     "driver": {
       "not_registered": "No driver is available for {{kind}}."
@@ -92,7 +102,11 @@
     },
     "session": {
       "connection_lost": "The connection to the server was lost. The statement was not run again.",
-      "in_transaction": "Commit or roll back the open transaction first."
+      "in_transaction": "Commit or roll back the open transaction first.",
+      "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
+      "not_found": "This editor session is closed.",
+      "connection_not_open": "The connection is not open.",
+      "closed": "The connection was closed while it was opening."
     },
     "safety": {
       "read_only_blocked": "Blocked: this connection is read-only and the statement may change data."
@@ -139,7 +153,9 @@
       "agent_unavailable": "No SSH agent is running, or it cannot be reached.",
       "timeout": "The SSH server did not respond in time.",
       "host_key_mismatch": "Warning: the SSH server's host key has changed. Someone may be intercepting the connection, so it was blocked.",
-      "host_key_rejected": "The SSH server's host key was not accepted."
+      "host_key_rejected": "The SSH server's host key was not accepted.",
+      "host_key_prompt_expired": "This host key question is no longer open (it was answered, timed out, or the profile was switched).",
+      "known_hosts_unreadable": "Cannot read the known hosts file {{path}}."
     },
     "run": {
       "multiple_statements": "Only one statement can be run at a time here. Nothing was executed.",
@@ -273,6 +289,50 @@
       "options": "Driver options",
       "options_hint": "One key=value per line.",
       "save": "Save"
+    },
+    "open_failed": "Cannot open “{{name}}”",
+    "test": {
+      "button": "Test connection",
+      "title": "Connection test",
+      "running": "Testing…",
+      "passed": "All steps passed.",
+      "failed": "The test stopped at the failed step.",
+      "server": "Server: {{product}} {{version}}",
+      "elapsed": "{{ms}} ms",
+      "ok": "Passed",
+      "not_ok": "Failed",
+      "step": {
+        "SshConnect": "SSH connection",
+        "SshHostKey": "SSH host key",
+        "SshAuth": "SSH authentication",
+        "Tls": "Connection and TLS",
+        "DbAuth": "Database login",
+        "Ping": "Ping"
+      }
     }
+  },
+  "host_key": {
+    "title": "Trust this SSH server?",
+    "description": "This is the first connection to {{host}}:{{port}}. Check that the fingerprint below matches the server's key before trusting it.",
+    "key_type": "Key type",
+    "fingerprint": "Fingerprint (SHA256)",
+    "trust": "Trust",
+    "mismatch_title": "SSH host key changed",
+    "mismatch_description": "The SSH server {{host}}:{{port}} presented a different host key than the one saved. Someone may be intercepting the connection, so it was blocked.",
+    "expected": "Saved fingerprint",
+    "presented": "Presented fingerprint",
+    "mismatch_hint": "If the server's key was changed on purpose, delete the old key in Settings → Known hosts, then connect again."
+  },
+  "known_hosts": {
+    "title": "Known hosts",
+    "description": "SSH servers trusted in this profile.",
+    "no_profile": "Open a profile to manage its known hosts.",
+    "empty": "No known hosts yet.",
+    "import": "Import ~/.ssh/known_hosts",
+    "imported": "Host keys imported: {{count}}",
+    "host": "Host",
+    "key_type": "Key type",
+    "fingerprint": "Fingerprint",
+    "delete": "Delete host key of {{host}}"
   }
 }

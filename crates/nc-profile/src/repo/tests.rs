@@ -212,6 +212,32 @@ fn known_hosts_import_openssh_skips_hashed_and_markers() {
 }
 
 #[test]
+fn known_hosts_list_and_delete_one_key() {
+    let (_d, db) = db();
+    let mk = |host: &str, port: u16, key_type: &str| KnownHost {
+        host: host.into(),
+        port,
+        key_type: key_type.into(),
+        fingerprint_sha256: format!("SHA256:{host}{port}{key_type}"),
+        public_key_b64: "AAAA".into(),
+    };
+    let a = mk("b.example", 22, "ssh-ed25519");
+    let b = mk("a.example", 2222, "ssh-rsa");
+    let c = mk("a.example", 2222, "ssh-ed25519");
+    for h in [&a, &b, &c] {
+        KnownHostRepo::upsert(&db, h).unwrap();
+    }
+    assert_eq!(
+        KnownHostRepo::list(&db).unwrap(),
+        vec![c.clone(), b.clone(), a.clone()]
+    );
+    KnownHostRepo::delete(&db, "a.example", 2222, "ssh-rsa").unwrap();
+    assert_eq!(KnownHostRepo::list(&db).unwrap(), vec![c, a]);
+    // Deleting a key that is not stored is not an error.
+    KnownHostRepo::delete(&db, "nope", 22, "ssh-rsa").unwrap();
+}
+
+#[test]
 fn saved_queries_crud_and_filter() {
     let (_d, db) = db();
     let c1 = ConnectionId::new();

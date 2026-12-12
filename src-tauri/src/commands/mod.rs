@@ -5,7 +5,9 @@
 //! I/O), so the wrappers run them on the blocking thread pool via [`blocking`].
 
 pub mod connections;
+pub mod known_hosts;
 pub mod profile;
+pub mod session;
 mod uri;
 
 use crate::ipc::error::IpcError;

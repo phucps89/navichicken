@@ -42,7 +42,8 @@ import {
   suggestsRdsTls,
   textToOptions,
 } from "./formModel";
-import { useGroups, useParseUri, useSaveConnection } from "./queries";
+import { useGroups, useParseUri, useSaveConnection, useTestConnection } from "./queries";
+import { TestConnectionPanel } from "./TestConnectionPanel";
 import { groupPaths } from "./tree";
 
 type SecretName = keyof SecretFlags;
@@ -153,6 +154,7 @@ export function ConnectionForm({
   const [optionsText, setOptionsText] = useState(() => optionsToText(config.options));
   const [uri, setUri] = useState("");
   const save = useSaveConnection();
+  const test = useTestConnection();
   const parse = useParseUri();
   const { data: groups } = useGroups();
 
@@ -225,21 +227,21 @@ export function ConnectionForm({
   /** A field that is not shown (any more) is left as stored, whatever was typed into it. */
   const secretToSend = (name: SecretName) => (shown[name] ? secretUpdate(secrets[name]) : "Keep");
 
+  /** The form as a save / test input: settings plus what to do with each secret. */
+  const input = () => ({
+    config: { ...config, options: textToOptions(optionsText) },
+    secrets: {
+      db_password: secretToSend("db_password"),
+      ssh_password: secretToSend("ssh_password"),
+      ssh_key_passphrase: secretToSend("ssh_key_passphrase"),
+      ssh_private_key: secretToSend("ssh_private_key"),
+      tls_client_key: secretToSend("tls_client_key"),
+    },
+  });
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    save.mutate(
-      {
-        config: { ...config, options: textToOptions(optionsText) },
-        secrets: {
-          db_password: secretToSend("db_password"),
-          ssh_password: secretToSend("ssh_password"),
-          ssh_key_passphrase: secretToSend("ssh_key_passphrase"),
-          ssh_private_key: secretToSend("ssh_private_key"),
-          tls_client_key: secretToSend("tls_client_key"),
-        },
-      },
-      { onSuccess: onDone },
-    );
+    save.mutate(input(), { onSuccess: onDone });
   };
 
   const secretProps = (name: SecretName) => ({
@@ -653,7 +655,17 @@ export function ConnectionForm({
           {errorText(save.error)}
         </p>
       ) : null}
+      <TestConnectionPanel report={test.data} pending={test.isPending} error={test.error} />
       <DialogFooter>
+        <Button
+          type="button"
+          variant="outline"
+          className="sm:mr-auto"
+          disabled={test.isPending}
+          onClick={() => test.mutate(input())}
+        >
+          {t("connections.test.button")}
+        </Button>
         <Button type="button" variant="outline" onClick={onDone}>
           {t("common.cancel")}
         </Button>

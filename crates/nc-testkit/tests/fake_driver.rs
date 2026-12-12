@@ -388,3 +388,46 @@ async fn fake_driver_is_usable_as_trait_object() {
     assert!(!conn.server_info().await.unwrap().product.is_empty());
     conn.close().await;
 }
+
+#[tokio::test]
+async fn fake_driver_fail_next_connect_fails_once_and_records_params() {
+    let driver = FakeDriver::new();
+    driver.fail_next_connect(NcError::new(codes::DB_AUTH_FAILED));
+    let mut p = params();
+    p.tcp_override = Some("127.0.0.1:40000".parse().unwrap());
+    let e = driver.connect(p.clone()).await.err().unwrap();
+    assert_eq!(e.code, codes::DB_AUTH_FAILED);
+    driver.connect(p).await.unwrap();
+    let seen = driver.connect_params();
+    assert_eq!(seen.len(), 2, "failed attempts are recorded too");
+    assert_eq!(
+        seen[1].tcp_override,
+        Some("127.0.0.1:40000".parse().unwrap())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fake_driver_slow_connect_waits() {
+    let driver = FakeDriver::new();
+    driver.slow_connect(Duration::from_secs(30));
+    let started = tokio::time::Instant::now();
+    driver.connect(params()).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn fake_driver_connection_warnings_and_close_count() {
+    let driver = FakeDriver::new();
+    driver.connect_warnings(vec![NcError::new(codes::TLS_PREFER_PLAINTEXT_FALLBACK)]);
+    let conn = driver.connect(params()).await.unwrap();
+    assert_eq!(
+        conn.warnings()
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect::<Vec<_>>(),
+        [codes::TLS_PREFER_PLAINTEXT_FALLBACK]
+    );
+    assert_eq!(driver.closed_connections(), 0);
+    conn.close().await;
+    assert_eq!(driver.closed_connections(), 1);
+}

@@ -118,6 +118,24 @@ impl fmt::Debug for ParsedUri {
     }
 }
 
+/// Takes a password typed inside a URI endpoint out of the URI and makes it
+/// the DB password update (unless the input already sets that password).
+pub(crate) fn move_uri_password(
+    config: &mut ConnectionConfig,
+    secrets: &mut SecretsUpdate,
+) -> NcResult<()> {
+    if let Endpoint::Uri { uri } = &mut config.endpoint {
+        let (clean, password) = split_uri_password(uri)?;
+        *uri = clean;
+        if let Some(pw) = password
+            && matches!(secrets.db_password, SecretUpdate::Keep)
+        {
+            secrets.db_password = SecretUpdate::Set(pw);
+        }
+    }
+    Ok(())
+}
+
 fn flags(store: &dyn SecretStore, id: ConnectionId) -> NcResult<SecretFlags> {
     let has = |kind| {
         store.has(&SecretKey {
@@ -169,15 +187,7 @@ pub fn save(state: &AppState, input: ConnectionInput) -> NcResult<ConnectionView
     } = input;
     config.name = require_name(&config.name)?;
     // A password typed inside a URI goes to the secret store, never into the config.
-    if let Endpoint::Uri { uri } = &mut config.endpoint {
-        let (clean, password) = split_uri_password(uri)?;
-        *uri = clean;
-        if let Some(pw) = password
-            && matches!(secrets.db_password, SecretUpdate::Keep)
-        {
-            secrets.db_password = SecretUpdate::Set(pw);
-        }
-    }
+    move_uri_password(&mut config, &mut secrets)?;
     if let Some(gid) = config.group_id
         && !GroupRepo::list(&p.db)?.iter().any(|g| g.id == gid)
     {

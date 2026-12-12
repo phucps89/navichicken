@@ -3,11 +3,18 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { NameDialog } from "@/components/NameDialog";
 import { ConnectionFormDialog } from "./ConnectionForm";
 import { useConnectionsUi } from "./connectionsStore";
+import { HostKeyDialog } from "./HostKeyDialog";
+import { OpenFailureDialog } from "./OpenFailureDialog";
 import { useDeleteConnection, useDeleteGroup, useSaveGroup } from "./queries";
+import { useConnectionEvents } from "./useConnectionEvents";
 
-/** The connection form plus the group and delete dialogs opened from the tree. */
+/**
+ * The connection form, the group and delete dialogs opened from the tree, and
+ * what opening a connection may show: host key prompts and open failures.
+ */
 export function ConnectionDialogs() {
   const { t } = useTranslation();
+  useConnectionEvents();
   const dialog = useConnectionsUi((s) => s.dialog);
   const show = useConnectionsUi((s) => s.show);
   const saveGroup = useSaveGroup();
@@ -24,6 +31,8 @@ export function ConnectionDialogs() {
   return (
     <>
       <ConnectionFormDialog />
+      <HostKeyDialog />
+      <OpenFailureDialog />
       <NameDialog
         open={naming}
         title={dialog?.kind === "rename-group" ? t("groups.rename_title") : t("groups.new_title")}

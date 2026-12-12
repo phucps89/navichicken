@@ -23,6 +23,17 @@ export const commands = {
 	saveGroup: (group: Group_Deserialize, options?: InvokeOptions) => typedError<Group_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_group", { group }, options)),
 	deleteGroup: (id: GroupId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_group", { id }, options)),
 	parseConnectionUri: (kind: DataSourceKind, uri: string, options?: InvokeOptions) => typedError<ParsedUri_Serialize, IpcError_Serialize>(__TAURI_INVOKE("parse_connection_uri", { kind, uri }, options)),
+	openConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionStatusView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("open_connection", { id }, options)),
+	closeConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("close_connection", { id }, options)),
+	testConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<TestReport_Serialize, IpcError_Serialize>(__TAURI_INVOKE("test_connection", { input }, options)),
+	/** The user's answer to a `host-key-prompt` event. */
+	answerHostKey: (promptId: string, trust: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("answer_host_key", { promptId, trust }, options)),
+	openEditorSession: (connId: ConnectionId, database: string | null, options?: InvokeOptions) => typedError<SessionId, IpcError_Serialize>(__TAURI_INVOKE("open_editor_session", { connId, database }, options)),
+	closeEditorSession: (id: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("close_editor_session", { id }, options)),
+	listKnownHosts: (options?: InvokeOptions) => typedError<KnownHost[], IpcError_Serialize>(__TAURI_INVOKE("list_known_hosts", undefined, options)),
+	deleteKnownHost: (host: string, port: number, keyType: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_known_host", { host, port, keyType }, options)),
+	/** Imports `~/.ssh/known_hosts`; returns the number of host keys stored. */
+	importKnownHosts: (options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("import_known_hosts", undefined, options)),
 };
 
 /** Built-in Tauri events */
@@ -163,6 +174,85 @@ export type ConnectionInput_Serialize = {
 	secrets: SecretsUpdate_Serialize,
 };
 
+export type ConnectionState = ConnectionState_Serialize | ConnectionState_Deserialize;
+
+export type ConnectionState_Deserialize = 
+/**  The SSH tunnel is back up after a reconnect. */
+{ state: "connected" } | 
+/**  The SSH session dropped; the tunnel is reconnecting. */
+{ state: "reconnecting" } | 
+/**
+ *  The tunnel gave up reconnecting: the connection is unusable until it
+ *  is opened again.
+ */
+{ state: "down"; error: IpcError_Deserialize } | 
+/**  The connection was closed (by the user or a profile switch). */
+{ state: "closed" };
+
+export type ConnectionState_Serialize = 
+/**  The SSH tunnel is back up after a reconnect. */
+{ state: "connected" } | 
+/**  The SSH session dropped; the tunnel is reconnecting. */
+{ state: "reconnecting" } | 
+/**
+ *  The tunnel gave up reconnecting: the connection is unusable until it
+ *  is opened again.
+ */
+{ state: "down"; error: IpcError_Serialize } | 
+/**  The connection was closed (by the user or a profile switch). */
+{ state: "closed" };
+
+/**  A change in an open connection's state, pushed to the UI. */
+export type ConnectionStatus = ConnectionStatus_Serialize | ConnectionStatus_Deserialize;
+
+/**
+ *  What the UI shows for an open connection (the status bar shows
+ *  `server.product` and `server.version`).
+ */
+export type ConnectionStatusView = ConnectionStatusView_Serialize | ConnectionStatusView_Deserialize;
+
+/**
+ *  What the UI shows for an open connection (the status bar shows
+ *  `server.product` and `server.version`).
+ */
+export type ConnectionStatusView_Deserialize = {
+	conn_id: ConnectionId,
+	server: ServerInfo,
+	via_tunnel: boolean,
+	/**
+	 *  Non-fatal problems noticed while connecting (`Connection::warnings`),
+	 *  e.g. `tls.prefer_plaintext_fallback`.
+	 */
+	warnings: IpcError_Deserialize[],
+};
+
+/**
+ *  What the UI shows for an open connection (the status bar shows
+ *  `server.product` and `server.version`).
+ */
+export type ConnectionStatusView_Serialize = {
+	conn_id: ConnectionId,
+	server: ServerInfo,
+	via_tunnel: boolean,
+	/**
+	 *  Non-fatal problems noticed while connecting (`Connection::warnings`),
+	 *  e.g. `tls.prefer_plaintext_fallback`.
+	 */
+	warnings: IpcError_Serialize[],
+};
+
+/**  A change in an open connection's state, pushed to the UI. */
+export type ConnectionStatus_Deserialize = {
+	conn_id: ConnectionId,
+	status: ConnectionState_Deserialize,
+};
+
+/**  A change in an open connection's state, pushed to the UI. */
+export type ConnectionStatus_Serialize = {
+	conn_id: ConnectionId,
+	status: ConnectionState_Serialize,
+};
+
 /**  A saved connection as the UI sees it. */
 export type ConnectionView = ConnectionView_Serialize | ConnectionView_Deserialize;
 
@@ -223,6 +313,18 @@ export type Group_Serialize = {
 	sort: number,
 };
 
+/**  Asks the user whether to trust a host key seen for the first time. */
+export type HostKeyPrompt = {
+	/**  Pass back to `answer_host_key`. */
+	prompt_id: string,
+	host: string,
+	port: number,
+	/**  SSH algorithm, e.g. `ssh-ed25519`. */
+	key_type: string,
+	/**  `SHA256:<base64>`, as printed by `ssh-keygen -lf`. */
+	fingerprint: string,
+};
+
 /**
  *  Error returned by every command. `code` is a stable `group.name` key the UI
  *  translates (`errors.<code>`); `detail` is the original DB/SSH message, shown
@@ -250,6 +352,14 @@ export type IpcError_Serialize = {
 	code: string,
 	params: { [key in string]: string },
 	detail: string | null,
+};
+
+export type KnownHost = {
+	host: string,
+	port: number,
+	key_type: string,
+	fingerprint_sha256: string,
+	public_key_b64: string,
 };
 
 /**  How a new profile's key is protected. `Debug` never shows the passphrase. */
@@ -369,6 +479,13 @@ export type SecretsUpdate_Serialize = {
 	tls_client_key: SecretUpdate,
 };
 
+export type ServerInfo = {
+	product: string,
+	version: string,
+};
+
+export type SessionId = string;
+
 export type SshAuth = "Password" | { PrivateKeyFile: {
 	path: string,
 } } | "PrivateKeyStored" | "Agent";
@@ -379,6 +496,81 @@ export type SshConfig = {
 	username: string,
 	auth: SshAuth,
 	keepalive_secs: number,
+};
+
+/**
+ *  Result of Test Connection: the phases that ran, stopping at the first
+ *  one that failed.
+ */
+export type TestReport = TestReport_Serialize | TestReport_Deserialize;
+
+/**
+ *  Result of Test Connection: the phases that ran, stopping at the first
+ *  one that failed.
+ */
+export type TestReport_Deserialize = {
+	steps: TestStep_Deserialize[],
+	/**  Product and version, when every step passed. */
+	server?: ServerInfo | null,
+};
+
+/**
+ *  Result of Test Connection: the phases that ran, stopping at the first
+ *  one that failed.
+ */
+export type TestReport_Serialize = {
+	steps: TestStep_Serialize[],
+	/**  Product and version, when every step passed. */
+	server: ServerInfo | null,
+};
+
+export type TestStep = TestStep_Serialize | TestStep_Deserialize;
+
+/**
+ *  One phase of a connection attempt, in the order they run. The SSH phases
+ *  only appear for connections with an SSH tunnel.
+ */
+export type TestStepKind = 
+/**  TCP connection and SSH handshake with the bastion. */
+"SshConnect" | 
+/**  The bastion's host key against the profile's known hosts. */
+"SshHostKey" | 
+/**  SSH authentication (password, key or agent). */
+"SshAuth" | 
+/**
+ *  Reaching the database server and the TLS handshake (or the
+ *  plaintext connection when TLS is off).
+ */
+"Tls" | 
+/**  Logging in to the database. */
+"DbAuth" | 
+/**  A round trip on the new connection. */
+"Ping";
+
+export type TestStep_Deserialize = {
+	step: TestStepKind,
+	ok: boolean,
+	/**
+	 *  Time spent in this phase. `Tls` and `DbAuth` happen inside one driver
+	 *  call: its time is reported on `DbAuth` (or on the phase that failed).
+	 */
+	elapsed_ms: number,
+	error?: IpcError_Deserialize | null,
+	/**  Non-fatal problems, e.g. `tls.prefer_plaintext_fallback` on `Tls`. */
+	warnings: IpcError_Deserialize[],
+};
+
+export type TestStep_Serialize = {
+	step: TestStepKind,
+	ok: boolean,
+	/**
+	 *  Time spent in this phase. `Tls` and `DbAuth` happen inside one driver
+	 *  call: its time is reported on `DbAuth` (or on the phase that failed).
+	 */
+	elapsed_ms: number,
+	error: IpcError_Serialize | null,
+	/**  Non-fatal problems, e.g. `tls.prefer_plaintext_fallback` on `Tls`. */
+	warnings: IpcError_Serialize[],
 };
 
 export type Theme = "system" | "light" | "dark";

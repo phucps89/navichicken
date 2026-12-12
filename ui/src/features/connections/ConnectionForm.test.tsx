@@ -62,6 +62,14 @@ beforeEach(async () => {
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "parse_connection_uri":
         return parsed;
+      case "test_connection":
+        return {
+          steps: [
+            { step: "Tls", ok: true, elapsed_ms: 1, error: null, warnings: [] },
+            { step: "DbAuth", ok: false, elapsed_ms: 9, error: { code: "db.auth_failed", params: {}, detail: null }, warnings: [] },
+          ],
+          server: null,
+        };
       case "save_connection": {
         const input = (args as { input: { config: ConnectionConfig_Serialize } }).input;
         return { config: input.config, secrets: noSecrets };
@@ -244,6 +252,22 @@ describe("ConnectionForm", () => {
     const onDone = edit({ config: config(), secrets: noSecrets });
     await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
     expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.config.missing_host"));
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("Test connection sends the form as it is and shows the report, saving nothing", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({ config: config(), secrets: { ...noSecrets, db_password: true } });
+    await user.type(screen.getByLabelText(t("connections.form.password")), "typed-pw");
+    await user.click(screen.getByRole("button", { name: t("connections.test.button") }));
+    const panel = await screen.findByRole("region", { name: t("connections.test.title") });
+    await waitFor(() => expect(panel).toHaveTextContent(t("errors.db.auth_failed")));
+    const test = calls.find((c) => c.cmd === "test_connection")!;
+    const input = test.args.input as { config: ConnectionConfig_Serialize; secrets: Record<string, unknown> };
+    expect(input.config.id).toBe("c1");
+    expect(input.secrets.db_password).toEqual({ Set: "typed-pw" });
+    expect(input.secrets.ssh_password).toBe("Keep");
+    expect(calls.some((c) => c.cmd === "save_connection")).toBe(false);
     expect(onDone).not.toHaveBeenCalled();
   });
 });

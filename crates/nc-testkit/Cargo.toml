@@ -20,7 +20,7 @@ uuid = { workspace = true, optional = true }
 
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "test-util"] }
 [features]
 # Needs a Docker daemon (or NC_TEST_MYSQL_URL). Off by default.
 integration = ["dep:testcontainers", "dep:testcontainers-modules", "dep:mysql_async", "dep:uuid", "tokio/rt-multi-thread", "tokio/net", "tokio/process"]

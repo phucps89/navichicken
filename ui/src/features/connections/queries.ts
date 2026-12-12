@@ -1,7 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { commands, type ConnectionInput_Deserialize, type DataSourceKind, type Group_Serialize } from "@/ipc/bindings";
+import {
+  commands,
+  type ConnectionInput_Deserialize,
+  type ConnectionView_Serialize,
+  type DataSourceKind,
+  type Group_Serialize,
+} from "@/ipc/bindings";
 import { call } from "@/ipc/client";
 import { useActiveProfileId } from "@/features/profile/queries";
+import { useSessions } from "./sessionStore";
 
 /** Keyed by profile, so a profile switch never shows the previous profile's data. */
 export const connectionKeys = {
@@ -75,5 +82,32 @@ export function useParseUri() {
   return useMutation({
     ...SECRET_MUTATION,
     mutationFn: ({ kind, uri }: { kind: DataSourceKind; uri: string }) => call(commands.parseConnectionUri(kind, uri)),
+  });
+}
+
+/** Opens a saved connection (an SSH host key prompt may appear meanwhile). */
+export function useOpenConnection() {
+  const { setOpening, opened, setFailure } = useSessions.getState();
+  return useMutation({
+    mutationFn: (c: ConnectionView_Serialize) => call(commands.openConnection(c.config.id)),
+    onMutate: (c) => setOpening(c.config.id, true),
+    onSuccess: (view) => opened(view),
+    onError: (error, c) => setFailure({ name: c.config.name, error }),
+    onSettled: (_data, _error, c) => setOpening(c.config.id, false),
+  });
+}
+
+export function useCloseConnection() {
+  return useMutation({
+    mutationFn: (id: string) => call(commands.closeConnection(id)),
+    onSuccess: (_data, id) => useSessions.getState().closed(id),
+  });
+}
+
+/** Test Connection on the form's current settings (may carry typed secrets). */
+export function useTestConnection() {
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: (input: ConnectionInput_Deserialize) => call(commands.testConnection(input)),
   });
 }

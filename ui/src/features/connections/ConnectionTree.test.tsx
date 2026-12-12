@@ -7,6 +7,7 @@ import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { ConnectionTree } from "./ConnectionTree";
 import { useConnectionsUi } from "./connectionsStore";
+import { useSessions } from "./sessionStore";
 
 const t = i18n.getFixedT("en");
 
@@ -36,6 +37,7 @@ beforeEach(async () => {
   await i18n.changeLanguage("en");
   calls = [];
   useConnectionsUi.setState({ filter: "", collapsed: {}, form: null, dialog: null });
+  useSessions.getState().reset();
   mockIPC((cmd, args) => {
     calls.push({ cmd, args: args as Record<string, unknown> });
     switch (cmd) {
@@ -47,6 +49,10 @@ beforeEach(async () => {
         return [prod];
       case "save_connection":
         return conn;
+      case "open_connection":
+        return { conn_id: "c1", server: { product: "PostgreSQL", version: "16.4" }, via_tunnel: false, warnings: [] };
+      case "close_connection":
+        return null;
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
@@ -105,5 +111,22 @@ describe("ConnectionTree", () => {
     await user.click(await screen.findByRole("menuitem", { name: t("tree.menu.edit") }));
     expect(useConnectionsUi.getState().form).toEqual({ mode: "edit", connection: conn });
     expect(screen.queryByRole("menuitem", { name: t("tree.menu.edit") })).not.toBeInTheDocument();
+  });
+
+  it("Open in the context menu opens the connection, then offers Close", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    fireEvent.contextMenu(row);
+    await user.click(await screen.findByRole("menuitem", { name: t("tree.menu.open") }));
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "open_connection", args: { id: "c1" } }));
+    expect(await within(row).findByRole("img", { name: t("tree.connected") })).toHaveClass("bg-green-500");
+    expect(useSessions.getState().active).toBe("c1");
+
+    fireEvent.contextMenu(row);
+    await user.click(await screen.findByRole("menuitem", { name: t("tree.menu.close") }));
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "close_connection", args: { id: "c1" } }));
+    await waitFor(() => expect(within(row).queryByRole("img", { name: t("tree.connected") })).not.toBeInTheDocument());
+    expect(useSessions.getState().active).toBe(null);
   });
 });

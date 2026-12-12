@@ -21,6 +21,15 @@
     "allow-save-group",
     "allow-delete-group",
     "allow-parse-connection-uri",
+    "allow-open-connection",
+    "allow-close-connection",
+    "allow-test-connection",
+    "allow-answer-host-key",
+    "allow-open-editor-session",
+    "allow-close-editor-session",
+    "allow-list-known-hosts",
+    "allow-delete-known-host",
+    "allow-import-known-hosts",
     "dialog:allow-open",
     "dialog:allow-save"
   ]

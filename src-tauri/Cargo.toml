@@ -19,6 +19,8 @@ path = "src/main.rs"
 [features]
 # Enabled by `tauri build`: serve the bundled frontend instead of the dev server.
 custom-protocol = ["tauri/custom-protocol"]
+# Needs a Docker daemon and the nc-test-* images. Off by default.
+integration = ["nc-testkit/integration"]
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
@@ -29,6 +31,11 @@ nc-secrets = { path = "../crates/nc-secrets" }
 nc-profile = { path = "../crates/nc-profile", features = ["specta"] }
 nc-driver-mysql = { path = "../crates/nc-driver-mysql" }
 nc-driver-postgres = { path = "../crates/nc-driver-postgres" }
+nc-tunnel = { path = "../crates/nc-tunnel" }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tokio-util = "0.7"
+uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -50,3 +57,5 @@ tempfile.workspace = true
 # Fast passphrase vault (low scrypt work factor) for profile tests.
 nc-secrets = { path = "../crates/nc-secrets", features = ["test-util"] }
 regex.workspace = true
+nc-testkit = { path = "../crates/nc-testkit" }
+tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "test-util"] }

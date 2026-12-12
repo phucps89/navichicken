@@ -2,10 +2,14 @@
 //! `export_bindings` test writes the matching TypeScript to
 //! `ui/src/ipc/bindings.ts`. CI re-runs the export and fails on any diff.
 //!
+//! Events are emitted by name (`crate::engine::*_EVENT`); their payload
+//! types are exported with `.typ::<T>()`.
+//!
 //! Adding a command: register it in [`builder`], list it in `build.rs`
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
-use crate::commands::{connections, profile};
+use crate::commands::{connections, known_hosts, profile, session};
+use crate::engine::{ConnectionStatus, HostKeyPrompt};
 use crate::ipc;
 use tauri_specta::{Builder, ErrorHandlingMode, collect_commands};
 
@@ -31,7 +35,19 @@ pub fn builder() -> Builder<tauri::Wry> {
             connections::save_group,
             connections::delete_group,
             connections::parse_connection_uri,
+            session::open_connection,
+            session::close_connection,
+            session::test_connection,
+            session::answer_host_key,
+            session::open_editor_session,
+            session::close_editor_session,
+            known_hosts::list_known_hosts,
+            known_hosts::delete_known_host,
+            known_hosts::import_known_hosts,
         ])
+        // Payloads of the `host-key-prompt` and `connection-status` events.
+        .typ::<HostKeyPrompt>()
+        .typ::<ConnectionStatus>()
         // Commands resolve to `{ status: "ok", data } | { status: "error", error }`;
         // `ui/src/ipc/client.ts` turns the error branch into an exception.
         .error_handling(ErrorHandlingMode::Result)

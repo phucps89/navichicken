@@ -90,6 +90,25 @@ pub mod codes {
     /// Unexpected internal failure of the app (for example a background task
     /// that panicked); `detail` carries the technical message.
     pub const APP_INTERNAL: &str = "app.internal";
+    /// An answer was given to a host key prompt that is no longer waiting
+    /// (already answered, timed out, or dropped by a profile switch).
+    pub const SSH_HOST_KEY_PROMPT_EXPIRED: &str = "ssh.host_key_prompt_expired";
+    /// The OpenSSH `known_hosts` file could not be read; `params.path`.
+    pub const SSH_KNOWN_HOSTS_UNREADABLE: &str = "ssh.known_hosts_unreadable";
+    /// An SSH tunnel needs a TCP endpoint (host and port, or a single-host
+    /// URI); a Unix socket or a multi-host URI cannot be tunnelled.
+    pub const CONFIG_SSH_NEEDS_TCP: &str = "config.ssh_needs_tcp";
+    /// The connection is not (or no longer) saved in the open profile.
+    pub const CONFIG_CONNECTION_NOT_FOUND: &str = "config.connection_not_found";
+    /// Warning: the editor session had been lost with a transaction open; a new
+    /// session was opened and the earlier transaction's changes are gone.
+    pub const SESSION_REOPENED_TRANSACTION_LOST: &str = "session.reopened_transaction_lost";
+    /// No editor session with this id (closed, or its connection was closed).
+    pub const SESSION_NOT_FOUND: &str = "session.not_found";
+    /// The operation needs an open connection, and this one is not open.
+    pub const SESSION_CONNECTION_NOT_OPEN: &str = "session.connection_not_open";
+    /// The connection was closed (or the profile switched) while it was opening.
+    pub const SESSION_CLOSED: &str = "session.closed";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
