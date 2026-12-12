@@ -30,8 +30,9 @@ pub enum SafetyDecision {
 ///
 /// 1. read-only connection and a write (including [`StatementKind::Unknown`]
 ///    and every danger): [`SafetyDecision::Block`];
-/// 2. `DROP DATABASE` / `DROP TABLE` on Prod: [`SafetyDecision::ConfirmTypeName`]
-///    with the object's name;
+/// 2. on Prod, a danger with a [`DangerReason::confirm_name`] (`DROP
+///    DATABASE`, `DROP TABLE`, Postgres `DROP SCHEMA`):
+///    [`SafetyDecision::ConfirmTypeName`] with that name;
 /// 3. any other danger, in every environment: [`SafetyDecision::Confirm`];
 /// 4. write, DDL or unknown on Prod: confirm with [`ConfirmReason::ProdWrite`];
 /// 5. otherwise [`SafetyDecision::Allow`].
@@ -43,15 +44,16 @@ pub fn evaluate(kind: &StatementKind, env: Environment, read_only: bool) -> Safe
     }
     let prod = env == Environment::Prod;
     match kind {
-        StatementKind::Dangerous(
-            reason @ (DangerReason::DropDatabase { name } | DangerReason::DropTable { name }),
-        ) if prod => SafetyDecision::ConfirmTypeName {
-            reason: ConfirmReason::Dangerous(reason.clone()),
-            name: name.clone(),
-        },
-        StatementKind::Dangerous(reason) => SafetyDecision::Confirm {
-            reason: ConfirmReason::Dangerous(reason.clone()),
-        },
+        StatementKind::Dangerous(reason) => {
+            let confirm = ConfirmReason::Dangerous(reason.clone());
+            match reason.confirm_name().filter(|_| prod) {
+                Some(name) => SafetyDecision::ConfirmTypeName {
+                    reason: confirm,
+                    name: name.to_owned(),
+                },
+                None => SafetyDecision::Confirm { reason: confirm },
+            }
+        }
         StatementKind::Write | StatementKind::Ddl | StatementKind::Unknown if prod => {
             SafetyDecision::Confirm {
                 reason: ConfirmReason::ProdWrite,
@@ -167,6 +169,38 @@ mod tests {
     }
 
     #[test]
+    fn pg_drop_schema_on_prod_requires_typing_the_name() {
+        let reason = DangerReason::DropOther {
+            kind: "schema".into(),
+            name: "shop".into(),
+        };
+        let kind = StatementKind::Dangerous(reason.clone());
+        assert_eq!(
+            evaluate(&kind, Prod, false),
+            SafetyDecision::ConfirmTypeName {
+                reason: ConfirmReason::Dangerous(reason.clone()),
+                name: "shop".into(),
+            }
+        );
+        assert_eq!(
+            evaluate(&kind, Dev, false),
+            SafetyDecision::Confirm {
+                reason: ConfirmReason::Dangerous(reason),
+            }
+        );
+        let view = DangerReason::DropOther {
+            kind: "view".into(),
+            name: "v".into(),
+        };
+        assert_eq!(
+            evaluate(&StatementKind::Dangerous(view.clone()), Prod, false),
+            SafetyDecision::Confirm {
+                reason: ConfirmReason::Dangerous(view),
+            }
+        );
+    }
+
+    #[test]
     fn other_dangers_confirm_everywhere_without_typing() {
         let reasons = [
             DangerReason::DropDatabase {
@@ -174,18 +208,19 @@ mod tests {
             },
             DangerReason::DropTable { name: "t".into() },
             DangerReason::DropOther {
-                kind: "VIEW".into(),
+                kind: "view".into(),
                 name: "v".into(),
+            },
+            DangerReason::DropOther {
+                kind: "schema".into(),
+                name: "s".into(),
             },
             DangerReason::Truncate { name: "t".into() },
             DangerReason::DeleteWithoutWhere { table: "t".into() },
             DangerReason::UpdateWithoutWhere { table: "t".into() },
         ];
         for reason in reasons {
-            let type_name = matches!(
-                reason,
-                DangerReason::DropDatabase { .. } | DangerReason::DropTable { .. }
-            );
+            let type_name = reason.confirm_name().is_some();
             for env in [Dev, Staging, Prod, Other] {
                 if type_name && env == Prod {
                     continue;
