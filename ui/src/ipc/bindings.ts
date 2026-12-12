@@ -745,8 +745,11 @@ has_more: boolean;
 /**  The buffer's cap was hit: the server had more rows. */
 truncated: boolean; elapsed_ms: number; 
 /**
- *  Set when every column comes from this table and its primary key
- *  (or a unique NOT NULL key) is among them: the grid may edit rows.
+ *  Set when the statement is a plain query over this one table (no
+ *  join, self-join, union or subquery in `FROM`; see
+ *  [`single_table_select`]), every column comes from it, and its
+ *  primary key (or a unique NOT NULL key) is among them by source
+ *  column: the grid may edit rows. Never set for a `CALL`'s results.
  */
 editable_table?: TableRef_Deserialize | null } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
 
@@ -768,8 +771,11 @@ has_more: boolean;
 /**  The buffer's cap was hit: the server had more rows. */
 truncated: boolean; elapsed_ms: number; 
 /**
- *  Set when every column comes from this table and its primary key
- *  (or a unique NOT NULL key) is among them: the grid may edit rows.
+ *  Set when the statement is a plain query over this one table (no
+ *  join, self-join, union or subquery in `FROM`; see
+ *  [`single_table_select`]), every column comes from it, and its
+ *  primary key (or a unique NOT NULL key) is among them by source
+ *  column: the grid may edit rows. Never set for a `CALL`'s results.
  */
 editable_table: TableRef_Serialize | null } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
 

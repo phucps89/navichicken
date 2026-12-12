@@ -4,12 +4,17 @@
 //! Every script goes through [`Engine::run_script`], which decides what may
 //! reach the server before anything is sent:
 //!
-//! 1. The session's [`LexerMode`] is re-read from the server, and the script
-//!    is split and classified with it, so a statement hidden behind a
-//!    backslash or a double quote is seen exactly when the server sees it. A
-//!    statement that changes that mode must be the last one run
-//!    (`run.lexer_mode_change_must_run_alone`); a transaction end that
-//!    changes it mid-run stops the run (`run.lexer_mode_changed`).
+//! 1. The session's [`LexerMode`] and client charset are re-read from the
+//!    server, and the script is split and classified with them, so a
+//!    statement hidden behind a backslash or a double quote is seen exactly
+//!    when the server sees it. Under a charset that is not ASCII-safe (GBK,
+//!    SJIS, ..) nothing runs but a pure-ASCII charset change on its own
+//!    (`run.unsafe_client_charset`). A statement that changes those settings
+//!    (or may: `EXECUTE`, `DO`, `set_config`, `U&"..."`) must be the last one
+//!    run (`run.lexer_mode_change_must_run_alone`). The settings are re-read
+//!    after every statement but the last; a change made by something no rule
+//!    sees (a function, a transaction end reverting `SET LOCAL`) stops the
+//!    run before the next statement (`run.lexer_mode_changed`).
 //! 2. Each statement is classified and judged by [`evaluate`] with the
 //!    connection's environment and read-only flag. One blocked statement
 //!    blocks the whole script; statements needing confirmation make the run
@@ -38,8 +43,9 @@ use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
 use base64::Engine as _;
 use nc_core::sql::{
-    DangerReason, StatementSpan, changes_lexer_mode, changes_lexer_mode_midway, classify_with,
-    ends_transaction, split_with, statement_at, utf16_to_byte,
+    DangerReason, StatementSpan, changes_client_charset, changes_lexer_mode,
+    changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, single_table_select,
+    split_with, statement_at, utf16_to_byte,
 };
 use nc_core::{
     BufferedResult, ColumnMeta, ConfirmReason, ConnectionId, ExecOptions, IpcValue, LexerMode,
@@ -147,8 +153,11 @@ pub enum StatementResultView {
         /// The buffer's cap was hit: the server had more rows.
         truncated: bool,
         elapsed_ms: u64,
-        /// Set when every column comes from this table and its primary key
-        /// (or a unique NOT NULL key) is among them: the grid may edit rows.
+        /// Set when the statement is a plain query over this one table (no
+        /// join, self-join, union or subquery in `FROM`; see
+        /// [`single_table_select`]), every column comes from it, and its
+        /// primary key (or a unique NOT NULL key) is among them by source
+        /// column: the grid may edit rows. Never set for a `CALL`'s results.
         editable_table: Option<TableRef>,
     },
     Affected {
@@ -288,7 +297,24 @@ impl Engine {
         session.pending_warnings.extend(reopened);
         let flavor = session.flavor();
         let lexer = session.refresh_lexer_mode().await?;
+        let charset = session.client_charset();
         let spans = pick_statements(&script, flavor, lexer, &mode)?;
+        // Under a charset like GBK or SJIS a multibyte character can end in
+        // the byte of a backslash or a quote: refuse everything but a
+        // pure-ASCII charset change run on its own (ASCII text reads the same
+        // in every one of them).
+        if let Some(cs) = &charset
+            && !client_charset_is_ascii_safe(flavor, cs)
+        {
+            let fixing = spans.len() == 1
+                && spans[0].text.is_ascii()
+                && changes_client_charset(&spans[0].text, flavor, lexer);
+            if !fixing {
+                return Err(
+                    NcError::new(codes::RUN_UNSAFE_CLIENT_CHARSET).with_param("charset", cs)
+                );
+            }
+        }
 
         // A mode change must be the last statement the server runs: the last
         // span, and the last statement inside its span (MySQL `DELIMITER`
@@ -322,7 +348,13 @@ impl Engine {
             .filter_map(|(i, (d, span))| confirm_item(i, d, span))
             .collect();
         if !items.is_empty() {
-            let token = confirmation_token(session_id, &script, &mode, lexer, &spans);
+            let token = confirmation_token(
+                session_id,
+                &script,
+                &mode,
+                (lexer, charset.as_deref()),
+                &spans,
+            );
             let confirmed = confirm_token.as_deref() == Some(token.as_str())
                 && issued.as_deref() == Some(token.as_str());
             if !confirmed {
@@ -366,7 +398,9 @@ impl Engine {
             let mut views = self
                 .result_views(
                     session_id,
-                    introspector.clone(),
+                    introspector
+                        .clone()
+                        .filter(|_| single_table_select(&span.text, flavor, lexer)),
                     buffer,
                     elapsed_ms,
                     failure.is_some(),
@@ -395,14 +429,20 @@ impl Engine {
                 break;
             }
             let last = i + 1 == spans.len();
-            if !last && ends_transaction(&span.text, flavor, lexer) {
-                // A transaction end can revert a `SET LOCAL` of the lexing
-                // settings: the rest was split for the old ones.
+            if !last {
+                // The rest was split for the settings read before the run.
+                // A statement can change them in ways no rule can see (a
+                // function calling set_config, a transaction end reverting a
+                // SET LOCAL, a procedure): re-read them before going on.
                 let now = session.refresh_lexer_mode().await;
-                if now.as_ref().ok() != Some(&lexer) {
+                let same = now.as_ref().ok() == Some(&lexer) && session.client_charset() == charset;
+                if !same {
                     let error = now.err().unwrap_or_else(|| {
                         NcError::new(codes::RUN_LEXER_MODE_CHANGED)
                             .with_param("statement_index", i + 1)
+                    });
+                    on_event(RunEvent::StatementStarted {
+                        index: index_u32(i + 1),
                     });
                     let views = vec![StatementResultView::Error {
                         error: IpcError::from(error),
@@ -724,13 +764,13 @@ fn confirm_item(i: usize, decision: &SafetyDecision, span: &StatementSpan) -> Op
 }
 
 /// SHA-256 (hex) over the session, the script, the run mode, the lexer mode
-/// and the exact statement spans: any change asks for confirmation again.
+/// and client charset, and the exact statement spans: any change asks for confirmation again.
 /// Each field is length-prefixed so no two inputs share an encoding.
 fn confirmation_token(
     session_id: SessionId,
     script: &str,
     mode: &RunMode,
-    lexer: LexerMode,
+    (lexer, charset): (LexerMode, Option<&str>),
     spans: &[StatementSpan],
 ) -> String {
     let mut h = Sha256::new();
@@ -749,6 +789,7 @@ fn confirmation_token(
         RunMode::AtCursor { offset_utf16 } => format!("at_cursor:{offset_utf16}"),
     };
     field(mode.as_bytes());
+    field(charset.unwrap_or("").as_bytes());
     field(&[
         u8::from(lexer.backslash_escapes),
         u8::from(lexer.ansi_quotes),
@@ -791,7 +832,9 @@ async fn execute_bounded(
         Ok(res) => res,
         Err(_) => {
             session.abandon();
-            Err(timed_out())
+            // It may have run to completion: the UI must say so (never re-run
+            // a write blindly).
+            Err(timed_out().with_param("outcome_unknown", true))
         }
     }
 }

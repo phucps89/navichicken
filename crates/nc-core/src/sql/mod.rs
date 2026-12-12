@@ -22,10 +22,10 @@ mod offset;
 mod split;
 
 pub use classify::{
-    DangerReason, StatementKind, changes_lexer_mode, changes_lexer_mode_midway, classify,
-    classify_with, ends_transaction,
+    DangerReason, StatementKind, changes_client_charset, changes_lexer_mode,
+    changes_lexer_mode_midway, classify, classify_with, single_table_select,
 };
-pub use lexer::LexerMode;
+pub use lexer::{LexerMode, client_charset_is_ascii_safe};
 pub use offset::{byte_to_utf16, utf16_to_byte};
 pub use split::{StatementSpan, split, split_with, statement_at};
 
@@ -197,7 +197,6 @@ mod lexer_mode_tests {
             assert!(changes_lexer_mode(sql, Postgres, p), "{sql}");
         }
         for (sql, flavor, mode) in [
-            ("SET NAMES utf8mb4", MySql, m),
             ("SET @x = 1", MySql, m),
             ("SELECT @@sql_mode", MySql, m),
             ("SHOW VARIABLES LIKE 'sql_mode'", MySql, m),
@@ -231,36 +230,148 @@ mod lexer_mode_tests {
             "SET sql_mode = ''",
             "SET sql_mode = '';",
             "SELECT 1; SET sql_mode = ''",
-            "SET NAMES utf8mb4; SELECT 1",
             "",
         ] {
             assert!(!changes_lexer_mode_midway(sql, MySql, m), "{sql}");
         }
     }
 
+    /// Charset changes and code the classifier cannot see count as lexer
+    /// mode changes (fix round 1, findings 1 and 2).
     #[test]
-    fn statements_that_end_a_transaction() {
+    fn charset_and_dynamic_statements_change_the_lexer_mode() {
+        let m = LexerMode::for_flavor(MySql);
         let p = LexerMode::for_flavor(Postgres);
         for sql in [
-            "COMMIT",
-            "commit work",
-            "END",
-            "ROLLBACK",
-            "ROLLBACK TO SAVEPOINT a",
-            "ABORT",
-            "PREPARE TRANSACTION 'x'",
-            "COMMIT PREPARED 'x'",
+            "SET NAMES gbk",
+            "SET NAMES utf8mb4",
+            "set names 'sjis' COLLATE sjis_bin",
+            "SET CHARACTER SET gbk",
+            "SET CHARSET big5",
+            "SET @x = 1, NAMES gbk",
+            "SET SESSION character_set_client = gbk",
+            "SET @@character_set_connection = gbk",
+            "SET @@session.character_set_results = gbk",
+            "/*!40101 SET NAMES gbk */",
+            "EXECUTE s",
+            "execute s USING @a",
+            "DO RELEASE_LOCK('x')",
         ] {
-            assert!(ends_transaction(sql, Postgres, p), "{sql}");
+            assert!(changes_lexer_mode(sql, MySql, m), "{sql}");
         }
         for sql in [
-            "BEGIN",
-            "SAVEPOINT a",
+            "SET client_encoding = 'SJIS'",
+            "SET NAMES 'SJIS'",
+            "RESET client_encoding",
+            "SELECT set_config('client_encoding', 'SJIS', false)",
+            "DO $$ BEGIN PERFORM set_config('standard_conforming_strings','off',false); END $$",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "SET U&\"standard\\005fconforming_strings\" = off",
+            "SELECT U&\"d\\0061ta\" FROM t",
+            "EXECUTE q(1)",
+        ] {
+            assert!(changes_lexer_mode(sql, Postgres, p), "{sql}");
+        }
+        for (sql, flavor, mode) in [
+            ("SELECT @@character_set_client", MySql, m),
+            ("SHOW VARIABLES LIKE 'character_set_client'", MySql, m),
+            ("SHOW client_encoding", Postgres, p),
+            ("SELECT names FROM t", MySql, m),
+            ("PREPARE s FROM 'SELECT 1'", MySql, m),
+        ] {
+            assert!(!changes_lexer_mode(sql, flavor, mode), "{sql}");
+        }
+        assert!(changes_lexer_mode_midway(
+            "PREPARE s FROM 'SET SESSION sql_mode = ''NO_BACKSLASH_ESCAPES'''; EXECUTE s; SELECT 1",
+            MySql,
+            m
+        ));
+    }
+
+    #[test]
+    fn client_charset_changes() {
+        let m = LexerMode::for_flavor(MySql);
+        let p = LexerMode::for_flavor(Postgres);
+        assert!(changes_client_charset("SET NAMES utf8mb4", MySql, m));
+        assert!(changes_client_charset(
+            "SET character_set_client = gbk",
+            MySql,
+            m
+        ));
+        assert!(changes_client_charset(
+            "SET client_encoding = 'UTF8'",
+            Postgres,
+            p
+        ));
+        assert!(!changes_client_charset("SET sql_mode = ''", MySql, m));
+        assert!(!changes_client_charset("SELECT 1", Postgres, p));
+    }
+
+    #[test]
+    fn ascii_unsafe_client_charsets() {
+        for cs in ["gbk", "GBK", "big5", "cp932", "gb18030", "sjis"] {
+            assert!(!client_charset_is_ascii_safe(MySql, cs), "{cs}");
+        }
+        for cs in [
+            "utf8mb4", "utf8mb3", "latin1", "ascii", "ujis", "euckr", "binary",
+        ] {
+            assert!(client_charset_is_ascii_safe(MySql, cs), "{cs}");
+        }
+        for cs in [
+            "SJIS",
+            "SHIFT_JIS_2004",
+            "BIG5",
+            "GBK",
+            "UHC",
+            "GB18030",
+            "JOHAB",
+            "WIN932",
+            "Windows-936",
+        ] {
+            assert!(!client_charset_is_ascii_safe(Postgres, cs), "{cs}");
+        }
+        for cs in ["UTF8", "LATIN1", "EUC_JP", "SQL_ASCII", "WIN1252"] {
+            assert!(client_charset_is_ascii_safe(Postgres, cs), "{cs}");
+        }
+    }
+
+    #[test]
+    fn single_table_selects() {
+        let m = LexerMode::for_flavor(MySql);
+        let p = LexerMode::for_flavor(Postgres);
+        for sql in [
+            "SELECT * FROM users",
+            "select id, name from shop.users u where id > 5 order by 1 limit 10",
+            "SELECT u.id FROM `users` AS u WHERE u.id IN (SELECT user_id FROM orders)",
+            "SELECT EXTRACT(YEAR FROM d), id FROM t",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t;",
+        ] {
+            assert!(single_table_select(sql, MySql, m), "{sql}");
+        }
+        assert!(single_table_select(
+            "SELECT * FROM \"Shop\".\"Users\" x WHERE x.id = 1",
+            Postgres,
+            p
+        ));
+        for sql in [
+            "SELECT a.id, b.email FROM users a JOIN users b ON b.id = a.id + 1",
+            "SELECT * FROM users a, users b",
+            "SELECT * FROM users NATURAL JOIN orders",
+            "SELECT * FROM users LEFT JOIN orders USING (id)",
+            "SELECT * FROM (SELECT * FROM users) x",
+            "SELECT * FROM users UNION SELECT * FROM users",
+            "SELECT * FROM generate_series(1, 3)",
             "SELECT 1",
-            "PREPARE q AS SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT * FROM t; SELECT * FROM u",
+            "SELECT * INTO @x FROM t",
+            "/*!50000 SELECT * FROM t */",
+            "SELECT * FROM t STRAIGHT_JOIN u",
+            "TABLE users",
             "",
         ] {
-            assert!(!ends_transaction(sql, Postgres, p), "{sql}");
+            assert!(!single_table_select(sql, MySql, m), "{sql}");
         }
     }
 }

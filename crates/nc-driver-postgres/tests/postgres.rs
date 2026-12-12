@@ -955,6 +955,14 @@ async fn pg_session_refreshes_lexer_mode(version: &str) {
     run(s.as_mut(), "ROLLBACK").await;
     run(s.as_mut(), "RESET standard_conforming_strings").await;
     assert_eq!(s.refresh_lexer_mode().await.unwrap(), scs_on);
+    // The client encoding is read along with it.
+    assert_eq!(s.client_charset().as_deref(), Some("UTF8"));
+    run(s.as_mut(), "SET client_encoding = 'SJIS'").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("SJIS"));
+    run(s.as_mut(), "SET client_encoding = 'UTF8'").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("UTF8"));
     conn.close().await;
 }
 

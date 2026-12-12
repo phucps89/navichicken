@@ -39,6 +39,8 @@ pub struct MySqlSession {
     /// `sql_mode` has `ANSI_QUOTES` (`".."` is an identifier). No status
     /// flag reports it, so it is re-read by `refresh_lexer_mode`.
     ansi_quotes: bool,
+    /// `@@character_set_client`, as last read.
+    client_charset: Option<String>,
     canceller: Arc<MySqlCanceller>,
 }
 
@@ -79,10 +81,11 @@ impl MySqlSession {
                 .await
                 .map_err(|e| connect_error(&e))?;
         }
-        let sql_mode: Option<String> = conn
-            .query_first("SELECT @@SESSION.sql_mode")
+        let settings: Option<(Option<String>, Option<String>)> = conn
+            .query_first(LEXING_SETTINGS_QUERY)
             .await
             .map_err(|e| connect_error(&e))?;
+        let (sql_mode, client_charset) = settings.unwrap_or_default();
         let canceller = Arc::new(MySqlCanceller {
             pool,
             connection_id: conn.id(),
@@ -96,6 +99,7 @@ impl MySqlSession {
             in_tx: false,
             no_backslash_escapes: !mode.backslash_escapes,
             ansi_quotes: mode.ansi_quotes,
+            client_charset,
             canceller,
         })
     }
@@ -153,6 +157,9 @@ impl MySqlSession {
         }
     }
 }
+
+/// The session settings that decide how the server lexes a statement.
+const LEXING_SETTINGS_QUERY: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client";
 
 fn lost() -> NcError {
     NcError::new(codes::SESSION_CONNECTION_LOST)
@@ -350,17 +357,23 @@ impl SqlSession for MySqlSession {
     async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
         self.conn()?;
         self.canceller.wait_for_pending_kill().await;
-        let res: Result<Option<String>, _> =
-            self.conn()?.query_first("SELECT @@SESSION.sql_mode").await;
+        let res: Result<Option<(Option<String>, Option<String>)>, _> =
+            self.conn()?.query_first(LEXING_SETTINGS_QUERY).await;
         match res {
-            Ok(sql_mode) => {
+            Ok(settings) => {
+                let (sql_mode, client_charset) = settings.unwrap_or_default();
                 let mode = lexer_mode_of(sql_mode.as_deref().unwrap_or(""));
                 self.no_backslash_escapes = !mode.backslash_escapes;
                 self.ansi_quotes = mode.ansi_quotes;
+                self.client_charset = client_charset;
                 Ok(mode)
             }
             Err(e) => Err(self.fail(&e)),
         }
+    }
+
+    fn client_charset(&self) -> Option<String> {
+        self.client_charset.clone()
     }
 
     async fn is_alive(&mut self) -> bool {

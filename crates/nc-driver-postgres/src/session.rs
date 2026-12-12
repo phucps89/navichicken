@@ -74,6 +74,8 @@ pub struct PgSession {
     /// `standard_conforming_strings` as last read by `refresh_lexer_mode`
     /// (`on`, the server default, until then).
     standard_conforming_strings: bool,
+    /// `client_encoding` as last read by `refresh_lexer_mode`.
+    client_encoding: Option<String>,
     target: Target,
     canceller: Arc<PgCanceller>,
 }
@@ -250,6 +252,7 @@ impl PgSession {
             database: opts.database.unwrap_or(default_db),
             relations: HashMap::new(),
             standard_conforming_strings: true,
+            client_encoding: None,
             target,
             canceller,
         })
@@ -640,7 +643,10 @@ impl SqlSession for PgSession {
         self.canceller.runs.wait_for_pending_cancel().await;
         let res = self
             .client()?
-            .simple_query("SHOW standard_conforming_strings")
+            .simple_query(
+                "SELECT current_setting('standard_conforming_strings'), \
+                 current_setting('client_encoding')",
+            )
             .await;
         let messages = match res {
             Ok(m) => m,
@@ -655,13 +661,21 @@ impl SqlSession for PgSession {
             }
             Err(e) => return Err(self.fail(&e)),
         };
-        let value = messages.iter().find_map(|m| match m {
-            SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+        let row = messages.iter().find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => {
+                Some((r.get(0).map(str::to_owned), r.get(1).map(str::to_owned)))
+            }
             _ => None,
         });
+        let (scs, encoding) = row.unwrap_or_default();
         // Anything but a clear `off` keeps the server default (`on`).
-        self.standard_conforming_strings = !value.is_some_and(|v| v.eq_ignore_ascii_case("off"));
+        self.standard_conforming_strings = !scs.is_some_and(|v| v.eq_ignore_ascii_case("off"));
+        self.client_encoding = encoding;
         Ok(self.lexer_mode())
+    }
+
+    fn client_charset(&self) -> Option<String> {
+        self.client_encoding.clone()
     }
 
     async fn is_alive(&mut self) -> bool {

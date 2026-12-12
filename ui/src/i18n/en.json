@@ -164,10 +164,12 @@
       "no_statement": "There is no statement to run here.",
       "timeout": "The statement ran longer than {{secs}} s and was cancelled.",
       "lexer_mode_change_must_run_alone": "A statement that changes sql_mode or standard_conforming_strings must be the last one run. Run it on its own: {{statement_preview}} — nothing was executed.",
-      "lexer_mode_changed": "The server's string settings changed during the run (a transaction ended); the remaining statements were not executed. Run them again.",
+      "lexer_mode_changed": "The server's string or character set settings changed during the run; the remaining statements were not executed. Run them again.",
       "result_not_found": "This result is no longer available. Run the query again.",
       "cell_not_found": "That cell is outside the result.",
-      "cell_too_large": "The value is too large to open ({{len}} bytes; the limit is 64 MB)."
+      "cell_too_large": "The value is too large to open ({{len}} bytes; the limit is 64 MB).",
+      "unsafe_client_charset": "The session's client character set is {{charset}}, in which a character can hide a quote or backslash from the safety check. Run SET NAMES utf8mb4 (MySQL) or SET client_encoding = 'UTF8' (PostgreSQL) on its own, or reconnect. Nothing was executed.",
+      "timeout_outcome_unknown": "The statement ran longer than {{secs}} s and could not be stopped in time. It may have completed: check the data before running it again."
     },
     "settings": {
       "invalid_language": "Unsupported language: {{language}}."

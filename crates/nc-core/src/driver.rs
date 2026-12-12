@@ -163,6 +163,15 @@ pub trait SqlSession: Send {
     async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
         Ok(self.lexer_mode())
     }
+    /// The client character set the server decodes statements with (MySQL
+    /// `@@character_set_client`, Postgres `client_encoding`), as last read
+    /// by [`SqlSession::refresh_lexer_mode`]. `None` when the driver does not
+    /// report one (it cannot be changed from SQL then). The app refuses to
+    /// run scripts under a charset that is not ASCII-safe
+    /// ([`crate::sql::client_charset_is_ascii_safe`]).
+    fn client_charset(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Dialect-specific SQL rendering. Splitting and classification use the shared

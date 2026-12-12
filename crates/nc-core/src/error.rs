@@ -112,7 +112,9 @@ pub mod codes {
     /// Nothing to run: the script (or selection) holds no statement.
     pub const RUN_NO_STATEMENT: &str = "run.no_statement";
     /// A statement ran longer than the connection's query timeout and was
-    /// cancelled; `params.secs`.
+    /// cancelled; `params.secs`. With `params.outcome_unknown = "true"` it
+    /// could not be stopped in time and may have completed (the UI shows
+    /// `errors.run.timeout_outcome_unknown`: check before running it again).
     pub const RUN_TIMEOUT: &str = "run.timeout";
     /// A statement that changes how SQL is lexed (MySQL `sql_mode`, Postgres
     /// `standard_conforming_strings`) must be the last statement run;
@@ -127,6 +129,11 @@ pub mod codes {
     pub const RUN_CELL_NOT_FOUND: &str = "run.cell_not_found";
     /// The cell is larger than `fetch_cell` returns (64 MB); `params.len`.
     pub const RUN_CELL_TOO_LARGE: &str = "run.cell_too_large";
+    /// The session's client character set (`params.charset`) is not
+    /// ASCII-safe (GBK, SJIS, ..): a multibyte character can hide a quote or a
+    /// backslash from the splitter. Only a pure-ASCII statement changing the
+    /// charset, run on its own, is accepted until it is changed back.
+    pub const RUN_UNSAFE_CLIENT_CHARSET: &str = "run.unsafe_client_charset";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

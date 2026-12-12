@@ -16,6 +16,10 @@
 //!   [`FakeDriver::change_lexer_mode_on`] changes it.
 //! - A statement registered with [`FakeDriver::multi_results_on`] returns
 //!   several result sets, like a MySQL `CALL`.
+//! - Sessions report the client charset set with
+//!   [`FakeDriver::set_client_charset`] (none otherwise); a statement
+//!   registered with [`FakeDriver::change_client_charset_on`] changes it.
+//! - With [`FakeDriver::ignore_cancel`], slow executes cannot be cancelled.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
@@ -77,6 +81,9 @@ struct State {
     lexer_mode_changes: Vec<(String, LexerMode)>,
     lexer_mode_refreshes: usize,
     multi_results: Vec<(String, Vec<TableRef>, Option<NcError>)>,
+    client_charset: Option<String>,
+    charset_changes: Vec<(String, String)>,
+    ignore_cancel: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -204,6 +211,28 @@ impl FakeDriver {
     /// (all columns, all rows), then a row count, as a MySQL `CALL` of a
     /// procedure with several `SELECT`s does. With `fail_after`, the
     /// statement fails with that error once the result sets were sent.
+    /// Sessions report `charset` as their client character set.
+    pub fn set_client_charset(&self, charset: &str) -> &Self {
+        lock(&self.state).client_charset = Some(charset.to_owned());
+        self
+    }
+
+    /// Running exactly `sql` makes sessions report `charset`, as a
+    /// server-side `SET NAMES` would.
+    pub fn change_client_charset_on(&self, sql: &str, charset: &str) -> &Self {
+        lock(&self.state)
+            .charset_changes
+            .push((sql.to_owned(), charset.to_owned()));
+        self
+    }
+
+    /// Slow executes ([`Self::slow_execute`]) no longer stop when cancelled,
+    /// like a statement the server cannot interrupt.
+    pub fn ignore_cancel(&self) -> &Self {
+        lock(&self.state).ignore_cancel = true;
+        self
+    }
+
     pub fn multi_results_on(
         &self,
         sql: &str,
@@ -493,11 +522,11 @@ fn projection(table: &FakeTable, sql: &str) -> Option<Vec<Item>> {
                 [c, as_kw, a] if as_kw.eq_ignore_ascii_case("as") => (*c, *a),
                 _ => return Item::Expr(item.trim().to_owned()),
             };
-            match table
-                .columns
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(col))
-            {
+            match table.columns.iter().position(|c| {
+                // `a.id`: the qualifier (table or alias) is not checked.
+                let bare = col.rsplit('.').next().unwrap_or(col);
+                c.name.eq_ignore_ascii_case(bare)
+            }) {
                 Some(index) => Item::Column {
                     index,
                     name: alias.to_owned(),
@@ -564,6 +593,9 @@ impl FakeSession {
     fn admit(&mut self, sql: &str) -> NcResult<Option<Duration>> {
         self.ensure_alive()?;
         let mut st = lock(&self.state);
+        if let Some((_, cs)) = st.charset_changes.iter().find(|(s, _)| s == sql) {
+            st.client_charset = Some(cs.clone());
+        }
         if let Some((_, mode)) = st.lexer_mode_changes.iter().find(|(s, _)| s == sql) {
             st.lexer_mode = Some(*mode);
         }
@@ -671,6 +703,10 @@ impl SqlSession for FakeSession {
         let cancel = Arc::clone(&self.cancel);
         let cancelled = cancel.notified();
         if let Some(delay) = self.admit(sql)? {
+            if lock(&self.state).ignore_cancel {
+                tokio::time::sleep(delay).await;
+                return self.run(sql, opts, sink);
+            }
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = cancelled => return Err(NcError::new(codes::QUERY_CANCELED)),
@@ -725,6 +761,10 @@ impl SqlSession for FakeSession {
         lock(&self.state)
             .lexer_mode
             .unwrap_or_else(|| LexerMode::for_flavor(self.flavor))
+    }
+
+    fn client_charset(&self) -> Option<String> {
+        lock(&self.state).client_charset.clone()
     }
 
     async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {

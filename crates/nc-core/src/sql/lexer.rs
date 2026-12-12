@@ -124,6 +124,48 @@ impl LexerMode {
     }
 }
 
+/// Whether the lexer can read statements sent in client character set
+/// `charset` (as the server names it: MySQL `@@character_set_client`,
+/// Postgres `client_encoding`). It cannot when a multibyte character of that
+/// charset may end in the byte of `\` (0x5C) or `'` (0x27): the server then
+/// sees that byte as part of the character, not as an escape or a quote, and
+/// string boundaries move. Those are MySQL `big5`, `cp932`, `gbk`,
+/// `gb18030`, `sjis`, and Postgres `SJIS`, `SHIFT_JIS_2004`, `BIG5`, `GBK`,
+/// `UHC`, `GB18030`, `JOHAB` (with their aliases). Matching ignores case,
+/// `_` and `-`.
+pub fn client_charset_is_ascii_safe(flavor: SqlFlavor, charset: &str) -> bool {
+    const MYSQL: &[&str] = &["big5", "cp932", "gbk", "gb18030", "sjis"];
+    const POSTGRES: &[&str] = &[
+        "sjis",
+        "shiftjis",
+        "shiftjis2004",
+        "mskanji",
+        "win932",
+        "windows932",
+        "big5",
+        "win950",
+        "windows950",
+        "gbk",
+        "win936",
+        "windows936",
+        "uhc",
+        "win949",
+        "windows949",
+        "gb18030",
+        "johab",
+    ];
+    let name: String = charset
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let unsafe_list = match flavor {
+        SqlFlavor::MySql => MYSQL,
+        SqlFlavor::Postgres => POSTGRES,
+    };
+    !unsafe_list.contains(&name.as_str())
+}
+
 /// One token: its kind and its byte span `start..end` in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {

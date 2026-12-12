@@ -215,6 +215,11 @@ impl EditorSession {
         self.note(had_tx, res)
     }
 
+    /// The client character set as last read by [`Self::refresh_lexer_mode`].
+    pub fn client_charset(&self) -> Option<String> {
+        self.session.client_charset()
+    }
+
     /// Gives up on the server-side session after a statement could not be
     /// stopped: its state is unknown, so the next run opens a new one.
     pub(super) fn abandon(&mut self) {

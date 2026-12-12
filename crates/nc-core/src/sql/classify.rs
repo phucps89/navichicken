@@ -192,23 +192,33 @@ pub fn classify_with(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> Statemen
 }
 
 /// Whether running `stmt` may change the server settings that decide how a
-/// script is lexed ([`LexerMode`]): MySQL `sql_mode`, Postgres
-/// `standard_conforming_strings`. Statements after such a statement would be
-/// read by the server under settings the splitter did not use, so a script
-/// holding one must end with it.
+/// script is lexed: MySQL `sql_mode` and Postgres
+/// `standard_conforming_strings` ([`LexerMode`]), and the client character
+/// set (see [`changes_client_charset`]). Statements after such a statement
+/// would be read by the server under settings the splitter did not use, so
+/// a script holding one must end with it.
 ///
 /// Deliberately broad (a false positive only makes the user run the
-/// statement on its own): any statement naming `sql_mode` or
-/// `standard_conforming_strings` (as a word or quoted identifier, `@@` and
-/// `SESSION.` forms included) other than a plain `SELECT` / `SHOW` of it;
-/// Postgres `RESET ALL` and `DISCARD`; and any call of `set_config`. MySQL
-/// executable comments count (mysqldump's `/*!40101 SET SQL_MODE=.. */`).
-/// `SET NAMES` does not.
+/// statement on its own):
+/// - any statement naming `sql_mode` or `standard_conforming_strings` (as a
+///   word or quoted identifier, `@@` and `SESSION.` forms included) other
+///   than a plain `SELECT` / `SHOW` of it;
+/// - every statement [`changes_client_charset`] reports (`SET NAMES`, ..);
+/// - Postgres `RESET ALL` and `DISCARD`, and any call of `set_config`;
+/// - statements that run code the classifier cannot see: `EXECUTE` (a MySQL
+///   prepared `SET sql_mode`), `DO` (a Postgres block calling
+///   `set_config`), and any statement holding a Postgres Unicode-escape
+///   identifier `U&"..."` (which can spell any setting name).
+///
+/// MySQL executable comments count (mysqldump's `/*!40101 SET SQL_MODE=..
+/// */`). A function that changes a setting from inside a query (`SELECT
+/// f()`) is not seen here; the app re-reads the settings after every
+/// statement for that.
 pub fn changes_lexer_mode(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
     let mut toks = Vec::new();
     collect(stmt, 0, flavor, mode, false, &mut toks);
     toks.split(|t| t.kind == TokenKind::Terminator)
-        .any(changes_lexer_mode_one)
+        .any(|p| changes_lexer_mode_one(p, flavor))
 }
 
 /// Whether `stmt` itself holds a statement that changes the [`LexerMode`]
@@ -227,45 +237,146 @@ pub fn changes_lexer_mode_midway(stmt: &str, flavor: SqlFlavor, mode: LexerMode)
     parts
         .iter()
         .take(parts.len().saturating_sub(1))
-        .any(|p| changes_lexer_mode_one(p))
+        .any(|p| changes_lexer_mode_one(p, flavor))
 }
 
-fn changes_lexer_mode_one(toks: &[Tok<'_>]) -> bool {
-    let rest = &toks[toks
+/// Whether running `stmt` may change the client character set, the encoding
+/// the server reads the statement bytes in: MySQL `SET NAMES`, `SET
+/// CHARACTER SET`, `SET CHARSET` (also inside a longer `SET` list), anything
+/// naming `character_set_client`, `character_set_connection` or
+/// `character_set_results`; Postgres `SET NAMES`, anything naming
+/// `client_encoding`, and `set_config`. In a charset such as GBK or SJIS a
+/// multibyte character can end in the byte of `\` or `'`, which moves string
+/// boundaries; the app refuses to run anything but a pure-ASCII charset
+/// change while such a charset is active.
+pub fn changes_client_charset(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+    let mut toks = Vec::new();
+    collect(stmt, 0, flavor, mode, false, &mut toks);
+    toks.split(|t| t.kind == TokenKind::Terminator)
+        .any(changes_client_charset_one)
+}
+
+/// Settings that decide where strings end.
+const LEXER_SETTINGS: &[&str] = &["SQL_MODE", "STANDARD_CONFORMING_STRINGS"];
+
+/// Settings that decide how the server decodes the statement bytes.
+const CHARSET_SETTINGS: &[&str] = &[
+    "CHARACTER_SET_CLIENT",
+    "CHARACTER_SET_CONNECTION",
+    "CHARACTER_SET_RESULTS",
+    "CLIENT_ENCODING",
+];
+
+/// The statement without leading `(`.
+fn skip_parens<'t, 'a>(toks: &'t [Tok<'a>]) -> &'t [Tok<'a>] {
+    &toks[toks
         .iter()
         .position(|t| !t.is_punct("("))
-        .unwrap_or(toks.len())..];
+        .unwrap_or(toks.len())..]
+}
+
+fn changes_client_charset_one(toks: &[Tok<'_>]) -> bool {
+    let rest = skip_parens(toks);
     let Some(first) = rest.first() else {
         return false;
     };
     if toks.iter().any(|t| t.names("SET_CONFIG")) {
         return true;
     }
-    let second = rest.get(1);
-    if first.is("DISCARD") || (first.is("RESET") && second.is_some_and(|t| t.is("ALL"))) {
-        return true;
-    }
-    !first.is_any(&["SELECT", "SHOW"])
-        && toks
-            .iter()
-            .any(|t| t.names_any(&["SQL_MODE", "STANDARD_CONFORMING_STRINGS"]))
+    let set_names = first.is("SET")
+        && rest.iter().enumerate().any(|(i, t)| {
+            t.is_any(&["NAMES", "CHARSET"])
+                || (t.is("CHARACTER") && rest.get(i + 1).is_some_and(|n| n.is("SET")))
+        });
+    set_names
+        || (!first.is_any(&["SELECT", "SHOW"])
+            && toks.iter().any(|t| t.names_any(CHARSET_SETTINGS)))
 }
 
-/// Whether `stmt` ends a transaction or rolls part of one back (`COMMIT`,
-/// `END`, `ROLLBACK [TO]`, `ABORT`, `PREPARE TRANSACTION`, `COMMIT /
-/// ROLLBACK PREPARED`). In Postgres that reverts settings made with `SET
-/// LOCAL` (or inside the rolled-back part), so the [`LexerMode`] may differ
-/// afterwards.
-pub fn ends_transaction(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+fn changes_lexer_mode_one(toks: &[Tok<'_>], flavor: SqlFlavor) -> bool {
+    let rest = skip_parens(toks);
+    let Some(first) = rest.first() else {
+        return false;
+    };
+    if changes_client_charset_one(toks)
+        || first.is_any(&["EXECUTE", "DO", "DISCARD"])
+        || (0..toks.len()).any(|i| is_unicode_ident(toks, i, flavor))
+    {
+        return true;
+    }
+    if first.is("RESET") && rest.get(1).is_some_and(|t| t.is("ALL")) {
+        return true;
+    }
+    !first.is_any(&["SELECT", "SHOW"]) && toks.iter().any(|t| t.names_any(LEXER_SETTINGS))
+}
+
+/// Whether `stmt` is one plain query over exactly one table: a single
+/// `SELECT` whose top-level `FROM` names one table (optionally aliased),
+/// followed only by `WHERE` / `GROUP BY` / `HAVING` / `ORDER BY` / `LIMIT`
+/// / `OFFSET` / `FETCH` / `FOR` / `WINDOW` / `LOCK` clauses: no join (`JOIN`
+/// or a comma), no subquery or function in `FROM`, no `UNION` /
+/// `INTERSECT` / `EXCEPT` / `MINUS`, no `INTO`, no MySQL executable comment.
+/// Subqueries elsewhere (in `WHERE`) are fine.
+///
+/// The grid only edits such results: with two references to one table (a
+/// self-join) every column still reports that table, but the key columns may
+/// come from the other reference, and an edit would hit the wrong row.
+pub fn single_table_select(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
     let mut toks = Vec::new();
-    collect(stmt, 0, flavor, mode, false, &mut toks);
-    toks.split(|t| t.kind == TokenKind::Terminator).any(|toks| {
-        let Some(first) = toks.first() else {
-            return false;
-        };
-        first.is_any(&["COMMIT", "END", "ROLLBACK", "ABORT"])
-            || (first.is("PREPARE") && toks.get(1).is_some_and(|t| t.is("TRANSACTION")))
-    })
+    if collect(stmt, 0, flavor, mode, false, &mut toks) {
+        return false;
+    }
+    let mut parts = toks
+        .split(|t| t.kind == TokenKind::Terminator)
+        .filter(|p| !p.is_empty());
+    let (Some(toks), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if !toks.first().is_some_and(|t| t.is("SELECT")) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut from = None;
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            if t.is_any(&["UNION", "INTERSECT", "EXCEPT", "MINUS", "INTO"]) {
+                return false;
+            }
+            if t.is("FROM") {
+                if from.is_some() {
+                    return false;
+                }
+                from = Some(i);
+            }
+        }
+    }
+    let Some(from) = from else {
+        return false;
+    };
+    const CLAUSES: &[&str] = &[
+        "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "LOCK",
+    ];
+    let Some((_, mut i)) = qualified_name(toks, from + 1, flavor) else {
+        return false;
+    };
+    let alias = |t: &Tok<'_>| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent);
+    match toks.get(i) {
+        Some(t) if t.is_any(CLAUSES) => {}
+        Some(t) if t.is("AS") => {
+            if !toks.get(i + 1).is_some_and(alias) {
+                return false;
+            }
+            i += 2;
+        }
+        Some(t) if alias(t) => i += 1,
+        Some(_) => return false,
+        None => {}
+    }
+    toks.get(i).is_none_or(|t| t.is_any(CLAUSES))
 }
 
 /// A token that carries meaning: not whitespace, a comment or a directive.

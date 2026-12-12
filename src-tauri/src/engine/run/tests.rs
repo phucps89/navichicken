@@ -318,10 +318,11 @@ async fn run_all_executes_every_statement_in_order() {
             (2, true)
         ]
     );
-    // The lexer mode is read from the server for every run.
-    assert_eq!(h.fake.lexer_mode_refreshes(), 1);
+    // The lexer mode is read from the server for every run, and again after
+    // every statement but the last.
+    assert_eq!(h.fake.lexer_mode_refreshes(), 3);
     h.run(sid, "SELECT 1").await;
-    assert_eq!(h.fake.lexer_mode_refreshes(), 2);
+    assert_eq!(h.fake.lexer_mode_refreshes(), 4);
 }
 
 #[tokio::test]
@@ -703,7 +704,13 @@ async fn lexer_mode_change_must_run_alone() {
         h.run(sid, "SELECT 1; SET sql_mode = 'NO_BACKSLASH_ESCAPES'")
             .await,
     );
-    completed(h.run(sid, "SET NAMES utf8mb4; SELECT 1").await);
+    // A client charset change is a lexer mode change too (fix round 1).
+    let err = h
+        .run_with(sid, "SET NAMES utf8mb4; SELECT 1", RunMode::All, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE);
+    completed(h.run(sid, "SET NAMES utf8mb4").await);
     let (_, items) = token_of(&h.run(sid, "SELECT '\\'; DELETE FROM t; -- '").await);
     assert_eq!(items[0].statement_index, 1);
 }
@@ -1146,8 +1153,11 @@ async fn multi_result_statement_shows_every_result_set() {
     let (second, page, total, ..) = rows_view(&call[1]);
     assert_eq!((page.len(), total), (2, 2));
     assert_ne!(first, second);
-    assert_eq!(editable(&call[0]).0, Some(users()));
-    assert_eq!(editable(&call[1]).0, None, "no key in that result");
+    // The queries behind a CALL's results cannot be checked for a single
+    // table reference (a self-join would look the same), so none is
+    // editable even though the first result has the key.
+    assert_eq!(editable(&call[0]).0, None);
+    assert_eq!(editable(&call[1]).0, None);
     assert_eq!(h.engine.fetch_page(first, 0, 10).unwrap().len(), 3);
     assert_eq!(
         h.engine.fetch_page(second, 0, 10).unwrap()[1],
@@ -1218,6 +1228,209 @@ async fn lexer_mode_change_error_says_which_statement() {
     let preview = &err.params["statement_preview"];
     assert!(!preview.contains("s3cr3t"), "{preview}");
     assert!(h.fake.executed().is_empty());
+}
+
+// ------------------------------------------------------------ fix round 1
+
+/// Review finding 1 (MySQL): in GBK the byte after 丿's lead byte swallows
+/// the backslash, so the server would run the hidden DELETE.
+#[tokio::test]
+async fn unsafe_client_charset_refuses_mysql_gbk() {
+    let h = harness();
+    h.fake.set_client_charset("utf8mb4");
+    h.fake.change_client_charset_on("SET NAMES gbk", "gbk");
+    h.fake
+        .change_client_charset_on("SET NAMES utf8mb4", "utf8mb4");
+    let sid = h.session(Environment::Prod, false).await;
+    let attack = "SET NAMES gbk; SELECT '丿\\'; DELETE FROM t; -- '";
+    let err = h
+        .run_with(sid, attack, RunMode::All, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE);
+    assert!(h.fake.executed().is_empty());
+    // Run alone, the charset change goes through (a read: no prompt) ...
+    completed(h.run(sid, "SET NAMES gbk").await);
+    // ... and from then on nothing else runs until it is undone.
+    for script in [
+        "SELECT '丿\\'; DELETE FROM t; -- '",
+        "SELECT 1",
+        "SET /* 丿 */ NAMES utf8mb4",
+    ] {
+        let err = h
+            .run_with(sid, script, RunMode::All, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::RUN_UNSAFE_CLIENT_CHARSET, "{script}");
+        assert_eq!(err.params["charset"], "gbk");
+    }
+    assert_eq!(h.fake.executed(), ["SET NAMES gbk"]);
+    // A pure-ASCII charset change, alone, is the way out.
+    completed(h.run(sid, "SET NAMES utf8mb4").await);
+    completed(h.run(sid, "SELECT 1").await);
+    assert_eq!(
+        h.fake.executed(),
+        ["SET NAMES gbk", "SET NAMES utf8mb4", "SELECT 1"]
+    );
+}
+
+/// Review finding 1 (Postgres): one statement, so prepare-first does not
+/// help; the SJIS client encoding must be refused.
+#[tokio::test]
+async fn unsafe_client_charset_refuses_pg_sjis() {
+    let h = harness_with(FakeDriver::new().with_kind(DataSourceKind::Postgres), None);
+    h.fake.set_client_charset("UTF8");
+    h.fake
+        .change_client_charset_on("SET client_encoding = 'SJIS'", "SJIS");
+    let sid = h
+        .session_for(&config(DataSourceKind::Postgres, Environment::Prod, false))
+        .await;
+    completed(h.run(sid, "SET client_encoding = 'SJIS'").await);
+    let attack =
+        "WITH x AS (SELECT E'ぁ\\'), d AS (DELETE FROM t RETURNING 1) SELECT 1 --')SELECT 1";
+    let err = h
+        .run_with(sid, attack, RunMode::All, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_UNSAFE_CLIENT_CHARSET);
+    assert_eq!(err.params["charset"], "SJIS");
+    assert_eq!(h.fake.executed(), ["SET client_encoding = 'SJIS'"]);
+}
+
+/// Review finding 2: settings changed by code the classifier cannot see.
+#[tokio::test]
+async fn dynamic_mode_changes_must_run_alone() {
+    let h = harness();
+    let sid = h.session(Environment::Dev, false).await;
+    let prepared = "PREPARE s FROM 'SET SESSION sql_mode = ''NO_BACKSLASH_ESCAPES'''; EXECUTE s; SELECT '\\'; DELETE FROM t; -- '";
+    let err = h
+        .run_with(sid, prepared, RunMode::All, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE);
+    assert_eq!(err.params["statement_index"], "1");
+
+    let pg = harness_with(FakeDriver::new().with_kind(DataSourceKind::Postgres), None);
+    let psid = pg
+        .session_for(&config(DataSourceKind::Postgres, Environment::Dev, false))
+        .await;
+    for script in [
+        "DO $$ BEGIN PERFORM set_config('standard_conforming_strings','off',false); END $$; SELECT '\\''; DROP TABLE t; --'",
+        "SET U&\"standard\\005fconforming_strings\" = off; SELECT '\\''; DROP TABLE t; --'",
+    ] {
+        let err = pg
+            .run_with(psid, script, RunMode::All, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE,
+            "{script}"
+        );
+    }
+    assert!(h.fake.executed().is_empty());
+    assert!(pg.fake.executed().is_empty());
+}
+
+/// Review finding 2: a function that changes a setting is invisible to the
+/// static rule; the settings are re-read after every statement.
+#[tokio::test]
+async fn settings_changed_by_a_statement_stop_the_run() {
+    let h = harness_with(FakeDriver::new().with_kind(DataSourceKind::Postgres), None);
+    h.fake.change_lexer_mode_on("SELECT f()", PG_SCS_OFF);
+    let sid = h
+        .session_for(&config(DataSourceKind::Postgres, Environment::Dev, false))
+        .await;
+    let (out, events) = h
+        .run_with(
+            sid,
+            "SELECT f(); SELECT '\\''; DROP TABLE t; --'",
+            RunMode::All,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.fake.executed(), ["SELECT f()"]);
+    let results = completed(out);
+    assert_eq!(results.len(), 2);
+    assert_eq!(error_code(&results[1]), Some(codes::RUN_LEXER_MODE_CHANGED));
+    // The synthetic result is announced like any statement.
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|e| match e {
+            RunEvent::StatementStarted { index } => format!("start {index}"),
+            RunEvent::StatementFinished { index, .. } => format!("end {index}"),
+        })
+        .collect();
+    assert_eq!(kinds, ["start 0", "end 0", "start 1", "end 1"]);
+
+    // A charset change made by a call stops the run as well.
+    let m = harness();
+    m.fake.set_client_charset("utf8mb4");
+    m.fake.change_client_charset_on("CALL p()", "gbk");
+    let msid = m.session(Environment::Dev, false).await;
+    let results = completed(m.run(msid, "CALL p(); SELECT 1").await);
+    assert_eq!(error_code(&results[1]), Some(codes::RUN_LEXER_MODE_CHANGED));
+    assert_eq!(m.fake.executed(), ["CALL p()"]);
+}
+
+/// Review finding 3: a self-join reports one source table for every
+/// column, but the key may come from the other reference.
+#[tokio::test]
+async fn self_join_is_not_editable() {
+    let h = harness();
+    let sid = h.session(Environment::Dev, false).await;
+    let view = completed(
+        h.run(
+            sid,
+            "SELECT a.id, b.email FROM users a JOIN users b ON b.id = a.id + 1",
+        )
+        .await,
+    )
+    .remove(0);
+    let (table, sources) = editable(&view);
+    assert_eq!(sources, [Some("id".into()), Some("email".into())]);
+    assert_eq!(table, None);
+    // The same columns from a single reference stay editable.
+    let view = completed(h.run(sid, "SELECT a.id, a.email FROM users a").await).remove(0);
+    assert_eq!(editable(&view).0, Some(users()));
+}
+
+/// Review item 4: a statement that could not be stopped may have finished.
+#[tokio::test(start_paused = true)]
+async fn timeout_that_cannot_stop_reports_outcome_unknown() {
+    let h = harness();
+    let mut cfg = config(DataSourceKind::MySql, Environment::Dev, false);
+    cfg.timeouts.query_secs = Some(5);
+    let sid = h.session_for(&cfg).await;
+    h.fake.slow_execute(Duration::from_secs(3600));
+    h.fake.ignore_cancel();
+    let results = completed(h.run(sid, "UPDATE t SET a = 1 WHERE id = 1").await);
+    match &results[0] {
+        StatementResultView::Error { error, .. } => {
+            assert_eq!(error.code, codes::RUN_TIMEOUT);
+            assert_eq!(error.params["outcome_unknown"], "true");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The session was given up: the next run opens a new one.
+    h.fake.slow_execute(Duration::ZERO);
+    let before = h.fake.sessions_opened().len();
+    completed(h.run(sid, "SELECT 1").await);
+    assert_eq!(h.fake.sessions_opened().len(), before + 1);
+
+    // A statement that does stop is not "outcome unknown".
+    let h = harness();
+    let sid = h.session_for(&cfg).await;
+    h.fake.slow_execute(Duration::from_secs(3600));
+    let results = completed(h.run(sid, "SELECT 1").await);
+    match &results[0] {
+        StatementResultView::Error { error, .. } => {
+            assert_eq!(error.code, codes::RUN_TIMEOUT);
+            assert!(!error.params.contains_key("outcome_unknown"));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

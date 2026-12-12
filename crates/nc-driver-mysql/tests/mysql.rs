@@ -747,6 +747,14 @@ async fn mysql_session_refreshes_lexer_mode(version: &str) {
     run(&mut s, "SET SESSION sql_mode = ''").await;
     assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, false));
     assert_eq!(s.flavor(), SqlFlavor::MySql);
+    // The client charset is read along with it.
+    assert_eq!(s.client_charset().as_deref(), Some("utf8mb4"));
+    run(&mut s, "SET NAMES gbk").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("gbk"));
+    run(&mut s, "SET NAMES utf8mb4").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("utf8mb4"));
     Connection::close(&conn).await;
     db.cleanup().await;
 }

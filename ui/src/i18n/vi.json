@@ -164,10 +164,12 @@
       "no_statement": "Không có câu lệnh nào để chạy ở đây.",
       "timeout": "Câu lệnh chạy quá {{secs}} giây nên đã bị huỷ.",
       "lexer_mode_change_must_run_alone": "Câu lệnh đổi sql_mode hoặc standard_conforming_strings phải là câu chạy sau cùng. Hãy chạy riêng câu này: {{statement_preview}} — chưa có gì được thực thi.",
-      "lexer_mode_changed": "Thiết lập chuỗi của máy chủ đã đổi trong lúc chạy (một transaction vừa kết thúc); các câu còn lại chưa được thực thi. Hãy chạy lại chúng.",
+      "lexer_mode_changed": "Thiết lập chuỗi hoặc bảng mã của máy chủ đã đổi trong lúc chạy; các câu còn lại chưa được thực thi. Hãy chạy lại chúng.",
       "result_not_found": "Kết quả này không còn nữa. Hãy chạy lại query.",
       "cell_not_found": "Ô này nằm ngoài kết quả.",
-      "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB)."
+      "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB).",
+      "unsafe_client_charset": "Bảng mã ký tự phía client của session là {{charset}}, trong đó một ký tự có thể che dấu nháy hoặc dấu gạch chéo ngược khỏi bước kiểm tra an toàn. Hãy chạy riêng SET NAMES utf8mb4 (MySQL) hoặc SET client_encoding = 'UTF8' (PostgreSQL), hoặc kết nối lại. Chưa có gì được thực thi.",
+      "timeout_outcome_unknown": "Câu lệnh chạy quá {{secs}} giây và không dừng kịp. Có thể nó đã chạy xong: hãy kiểm tra dữ liệu trước khi chạy lại."
     },
     "settings": {
       "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."
