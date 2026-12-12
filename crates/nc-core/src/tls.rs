@@ -1,8 +1,10 @@
 //! TLS material resolved for one connection attempt (loading is added later).
 
-use crate::config::TlsMode;
+use crate::config::{TlsConfig, TlsMode};
+use crate::error::{NcError, NcResult, codes};
 use secrecy::SecretString;
 use std::fmt;
+use std::path::Path;
 
 /// PEM material handed to a driver. Not IPC-facing; `Debug` never prints the key.
 #[derive(Clone)]
@@ -11,6 +13,47 @@ pub struct TlsMaterial {
     pub roots_pem: Vec<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<SecretString>,
+}
+
+impl TlsMaterial {
+    /// Resolves TLS material for a connection attempt. `Disable` yields `None`.
+    ///
+    /// Roots are the configured CA file (if any) followed by the RDS bundle (when
+    /// `use_rds_bundle` is set and a bundle is supplied). An unreadable CA or client
+    /// certificate file fails with `tls.ca_unreadable`.
+    pub fn load(
+        cfg: &TlsConfig,
+        rds_bundle: Option<&[u8]>,
+        client_key: Option<SecretString>,
+    ) -> NcResult<Option<Self>> {
+        if cfg.mode == TlsMode::Disable {
+            return Ok(None);
+        }
+        let mut roots_pem = Vec::new();
+        if let Some(path) = &cfg.ca_cert_path {
+            roots_pem.push(read_pem(path)?);
+        }
+        if cfg.use_rds_bundle
+            && let Some(bundle) = rds_bundle
+        {
+            roots_pem.push(bundle.to_vec());
+        }
+        let client_cert_pem = cfg.client_cert_path.as_deref().map(read_pem).transpose()?;
+        Ok(Some(Self {
+            mode: cfg.mode,
+            roots_pem,
+            client_cert_pem,
+            client_key_pem: client_key,
+        }))
+    }
+}
+
+fn read_pem(path: &Path) -> NcResult<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
+        NcError::new(codes::TLS_CA_UNREADABLE)
+            .with_param("path", path.display())
+            .with_detail(e.to_string())
+    })
 }
 
 impl fmt::Debug for TlsMaterial {
@@ -39,6 +82,64 @@ impl fmt::Debug for TlsMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TlsConfig;
+
+    fn cfg(mode: TlsMode) -> TlsConfig {
+        TlsConfig {
+            mode,
+            ..TlsConfig::default()
+        }
+    }
+
+    #[test]
+    fn tls_disable_returns_none() {
+        let mut c = cfg(TlsMode::Disable);
+        c.use_rds_bundle = true;
+        assert!(
+            TlsMaterial::load(&c, Some(b"bundle"), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tls_rds_bundle_added_to_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, b"CA-PEM").unwrap();
+        let mut c = cfg(TlsMode::VerifyFull);
+        c.ca_cert_path = Some(ca);
+        c.use_rds_bundle = true;
+        let m = TlsMaterial::load(&c, Some(b"RDS-PEM"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.mode, TlsMode::VerifyFull);
+        assert_eq!(m.roots_pem, vec![b"CA-PEM".to_vec(), b"RDS-PEM".to_vec()]);
+        assert!(m.client_cert_pem.is_none());
+    }
+
+    #[test]
+    fn tls_missing_ca_file_errors() {
+        let mut c = cfg(TlsMode::VerifyCa);
+        c.ca_cert_path = Some("/definitely/not/here/ca.pem".into());
+        let e = TlsMaterial::load(&c, None, None).unwrap_err();
+        assert_eq!(e.code, crate::codes::TLS_CA_UNREADABLE);
+    }
+
+    #[test]
+    fn tls_client_cert_and_key_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("c.pem");
+        std::fs::write(&cert, b"CERT").unwrap();
+        let mut c = cfg(TlsMode::Require);
+        c.client_cert_path = Some(cert);
+        let m = TlsMaterial::load(&c, None, Some(SecretString::from("KEY")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.client_cert_pem.as_deref(), Some(&b"CERT"[..]));
+        assert!(m.client_key_pem.is_some());
+        assert!(m.roots_pem.is_empty());
+    }
 
     #[test]
     fn tls_material_debug_hides_client_key() {

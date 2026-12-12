@@ -26,6 +26,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Real OS keychain tests: macOS and Windows only (Linux runners have no secret service).
+      - if: runner.os != 'Linux'
+        run: cargo test -p nc-secrets -- --include-ignored
+        env:
+          NC_TEST_OS_KEYCHAIN: "1"
 
   deny:
     name: cargo deny

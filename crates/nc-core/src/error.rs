@@ -15,6 +15,11 @@ pub mod codes {
     pub const SAFETY_READ_ONLY_BLOCKED: &str = "safety.read_only_blocked";
     pub const EDIT_MISSING_KEY: &str = "edit.missing_key";
     pub const EDIT_NO_CHANGES: &str = "edit.no_changes";
+    pub const TLS_CA_UNREADABLE: &str = "tls.ca_unreadable";
+    pub const SECRETS_BAD_PASSPHRASE: &str = "secrets.bad_passphrase";
+    pub const SECRETS_IO: &str = "secrets.io";
+    pub const SECRETS_KEYCHAIN: &str = "secrets.keychain";
+    pub const SECRETS_CORRUPT: &str = "secrets.corrupt";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

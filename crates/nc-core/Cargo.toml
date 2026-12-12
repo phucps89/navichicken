@@ -27,3 +27,4 @@ specta = { workspace = true, optional = true, features = ["derive"] }
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
