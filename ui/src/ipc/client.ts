@@ -19,20 +19,30 @@ export class IpcErrorException extends Error {
   }
 }
 
-/** Unwraps a command result, throwing [`IpcErrorException`] on the error branch. */
+/** `{ code: string, ... }`, normalised to a full IpcError; anything else is `null`. */
+function toIpcError(value: unknown): IpcError | null {
+  if (!value || typeof value !== "object" || typeof (value as IpcError).code !== "string") return null;
+  const e = value as Partial<IpcError> & { code: string };
+  const params = e.params && typeof e.params === "object" ? e.params : {};
+  return { code: e.code, params, detail: typeof e.detail === "string" ? e.detail : null };
+}
+
+/**
+ * Unwraps a command result. A command's own error (`{ code, params, detail }`)
+ * throws [`IpcErrorException`]. Anything else in the error branch is a Tauri-level
+ * rejection (ACL denial, bad arguments, missing state), which Tauri sends as a
+ * plain string: it throws a plain `Error` carrying that message.
+ */
 export async function call<T>(p: Promise<Result<T, IpcError>>): Promise<T> {
   const r = await p;
   if (r.status === "ok") return r.data;
-  throw new IpcErrorException(r.error);
+  const ipc = toIpcError(r.error);
+  if (ipc) throw new IpcErrorException(ipc);
+  throw new Error(typeof r.error === "string" ? r.error : JSON.stringify(r.error));
 }
 
 function asIpcError(err: unknown): IpcError | null {
-  if (err instanceof IpcErrorException) return err.error;
-  if (err && typeof err === "object" && typeof (err as IpcError).code === "string") {
-    const e = err as Partial<IpcError> & { code: string };
-    return { code: e.code, params: e.params ?? {}, detail: e.detail ?? null };
-  }
-  return null;
+  return toIpcError(err instanceof IpcErrorException ? err.error : err);
 }
 
 /**

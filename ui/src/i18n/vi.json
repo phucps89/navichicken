@@ -114,7 +114,7 @@
       "key_passphrase_required": "SSH key được bảo vệ bằng passphrase. Hãy nhập passphrase để tiếp tục.",
       "agent_unavailable": "Không có SSH agent nào đang chạy, hoặc không kết nối được tới agent.",
       "timeout": "Máy chủ SSH không phản hồi kịp.",
-      "host_key_mismatch": "Cảnh báo: host key của máy chủ SSH đã thay đổi. Có thể có người đang chặn giữa đường truyền nên kết nối đã bị chặn lại.",
+      "host_key_mismatch": "Cảnh báo: host key của máy chủ SSH đã thay đổi. Có thể có người đang nghe lén hoặc can thiệp vào đường truyền, nên kết nối đã bị chặn.",
       "host_key_rejected": "Host key của máy chủ SSH không được chấp nhận."
     },
     "run": {

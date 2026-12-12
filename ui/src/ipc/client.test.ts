@@ -50,6 +50,29 @@ describe("ipc client", () => {
     expect(result.current("plain string")).toContain("plain string");
   });
 
+  it("tauri-level rejections (plain strings) keep their message", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    // ACL denials, bad arguments, missing state: Tauri rejects with a string,
+    // which the generated binding puts in the error branch unchanged.
+    const p = call(Promise.resolve({ status: "error" as const, error: "not allowed by ACL" as unknown as IpcError }));
+    const caught: unknown = await p.catch((e: unknown) => e);
+    expect(caught).not.toBeInstanceOf(IpcErrorException);
+    expect(caught).toBeInstanceOf(Error);
+    const text = result.current(caught);
+    expect(text).toContain("not allowed by ACL");
+    expect(text).toContain(i18n.t("errors.unexpected"));
+    expect(text).not.toContain("undefined");
+  });
+
+  it("a malformed IpcErrorException still produces text", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const bogus = new IpcErrorException({ oops: true } as unknown as IpcError);
+    expect(result.current(bogus)).not.toContain("undefined");
+    expect(result.current(bogus)).toContain(i18n.t("errors.unexpected"));
+  });
+
   it("params never act as i18next options", async () => {
     await i18n.changeLanguage("en");
     const { result } = renderHook(() => useErrorText());
