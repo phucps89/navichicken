@@ -28,9 +28,11 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             format!(r"(?i)(\bCONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(?:{QUOTED}|\S+)"),
             "${1}'***'",
         ),
-        // scheme://user:pass@host
+        // scheme://user:pass@host. The password runs to the LAST `@` of the token, so
+        // unencoded `@` and `/` inside it cannot leak. Conservative: a `host:port/..?x=a@b`
+        // URL with a later `@` is over-redacted.
         (
-            r"(?i)(\b[a-z][a-z0-9+.\-]*://[^\s:/@]*:)[^\s/@]+@".to_owned(),
+            r"(?i)(\b[a-z][a-z0-9+.\-]*://[^\s:/@]*:)\S*@".to_owned(),
             "${1}***@",
         ),
         // ?password=... style URI parameters
@@ -191,6 +193,23 @@ mod tests {
             "postgres://bob@host:5432/db"
         );
         assert_eq!(redact_uri("not a uri"), "not a uri");
+    }
+
+    #[test]
+    fn redact_uri_password_with_at_sign() {
+        let out = redact_uri("postgres://bob:p@ss@host/db");
+        assert_eq!(out, "postgres://bob:***@host/db");
+        assert_eq!(
+            redact_sql("dial postgres://bob:p@ss@host/db failed"),
+            "dial postgres://bob:***@host/db failed"
+        );
+    }
+
+    #[test]
+    fn redact_uri_password_with_slash() {
+        let out = redact_uri("mysql://bob:p/ss@host/db");
+        assert_eq!(out, "mysql://bob:***@host/db");
+        assert!(!out.contains("ss"));
     }
 
     #[test]
