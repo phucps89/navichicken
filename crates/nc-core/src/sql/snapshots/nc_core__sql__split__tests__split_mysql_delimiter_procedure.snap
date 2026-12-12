@@ -6,11 +6,13 @@ expression: spans
     StatementSpan {
         start: 13,
         end: 72,
+        line_end: 74,
         text: "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 'x;$$';\nEND",
     },
     StatementSpan {
         start: 87,
         end: 95,
+        line_end: 96,
         text: "SELECT 1",
     },
 ]

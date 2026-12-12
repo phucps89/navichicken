@@ -10,10 +10,17 @@ use super::lexer::{TokenKind, tokenize};
 /// neither whitespace nor a comment and ends after its last such token, so it
 /// is trimmed and carries no terminator (`;` or MySQL `DELIMITER` string).
 /// Comments between those tokens are kept.
+///
+/// `line_end` is the byte offset of the end of the line the statement finishes
+/// on, terminator included: the position of the next `\n` after the
+/// terminator (after `end` when there is none), or the script length. It lets
+/// [`statement_at`] tell "after this statement on its last line" from "on a
+/// later line". `end <= line_end` always.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementSpan {
     pub start: usize,
     pub end: usize,
+    pub line_end: usize,
     pub text: String,
 }
 
@@ -28,21 +35,26 @@ pub struct StatementSpan {
 pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
     let mut spans = Vec::new();
     let mut open: Option<(usize, usize)> = None;
-    let mut flush = |open: &mut Option<(usize, usize)>| {
+    // `terminator_end`: end of the terminator closing the statement, if any.
+    let mut flush = |open: &mut Option<(usize, usize)>, terminator_end: Option<usize>| {
         if let Some((start, end)) = open.take() {
             // Only an unterminated string/comment at the end of the script
             // can end in whitespace; drop it so `text` is always trimmed.
             let end = start + script[start..end].trim_end().len();
+            let last = terminator_end.unwrap_or(end);
+            let line_end = script[last..].find('\n').map_or(script.len(), |i| last + i);
             spans.push(StatementSpan {
                 start,
                 end,
+                line_end,
                 text: script[start..end].to_owned(),
             });
         }
     };
     for token in tokenize(script, flavor) {
         match token.kind {
-            TokenKind::Terminator | TokenKind::DelimiterDirective => flush(&mut open),
+            TokenKind::Terminator => flush(&mut open, Some(token.end)),
+            TokenKind::DelimiterDirective => flush(&mut open, None),
             TokenKind::Whitespace | TokenKind::Comment => {}
             _ => {
                 let start = open.map_or(token.start, |(start, _)| start);
@@ -50,21 +62,33 @@ pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
             }
         }
     }
-    flush(&mut open);
+    flush(&mut open, None);
     spans
 }
 
 /// The statement to run for a cursor at `byte_offset` (convert a UTF-16
 /// offset from the editor with [`super::utf16_to_byte`] first).
 ///
-/// `spans` must come from [`split`] (sorted, non-overlapping). Returns the
-/// last statement starting at or before the cursor: the one containing it,
-/// or, when the cursor sits in the whitespace/comments between two
-/// statements (including right after a `;`), the one before. A cursor before
-/// the first statement gets the first one. `None` only when `spans` is empty.
+/// `spans` must come from [`split`] (sorted, non-overlapping). Picks:
+///
+/// - the statement containing the cursor (`start..=end`);
+/// - in the gap between two statements (whitespace, comments, terminator):
+///   the previous statement while the cursor is still on the line where it
+///   finishes (e.g. right after its `;`, or in a trailing `-- note`), otherwise
+///   the next statement (a comment line above a statement runs that
+///   statement); with no next statement, the previous one;
+/// - before the first statement: the first one.
+///
+/// `None` only when `spans` is empty.
 pub fn statement_at(spans: &[StatementSpan], byte_offset: usize) -> Option<&StatementSpan> {
-    let after = spans.partition_point(|s| s.start <= byte_offset);
-    spans.get(after.saturating_sub(1))
+    let next = spans.partition_point(|s| s.start <= byte_offset);
+    let Some(prev) = next.checked_sub(1).map(|i| &spans[i]) else {
+        return spans.first();
+    };
+    if byte_offset <= prev.line_end {
+        return Some(prev);
+    }
+    spans.get(next).or(Some(prev))
 }
 
 #[cfg(test)]
@@ -129,12 +153,18 @@ mod tests {
         assert_eq!(spans[1].text, "SELECT 1");
         insta::assert_debug_snapshot!("split_mysql_delimiter_procedure", spans);
 
-        // Lower case, indented, other delimiter, statement left open before
-        // the directive and a delimiter line without a statement before it.
-        let script = "SELECT 0\n  delimiter //\nSELECT 1; SELECT 2//\n//\ndelimiter ;\nSELECT 3";
+        // Lower case, indented, other delimiter, and a delimiter line without
+        // a statement before it.
+        let script = "SELECT 0;\n  delimiter //\nSELECT 1; SELECT 2//\n//\ndelimiter ;\nSELECT 3";
         assert_eq!(
             texts(script, SqlFlavor::MySql),
             ["SELECT 0", "SELECT 1; SELECT 2", "SELECT 3"]
+        );
+
+        // Inside an open statement `delimiter` is just a word.
+        assert_eq!(
+            texts("SELECT 0\n  delimiter //\nFROM t;", SqlFlavor::MySql),
+            ["SELECT 0\n  delimiter //\nFROM t"]
         );
     }
 
@@ -187,11 +217,13 @@ mod tests {
                     StatementSpan {
                         start: 0,
                         end: 8,
+                        line_end: 9,
                         text: "SELECT 1".into()
                     },
                     StatementSpan {
                         start: 12,
                         end: 20,
+                        line_end: 22,
                         text: "SELECT 2".into()
                     },
                 ]
@@ -246,21 +278,47 @@ mod tests {
 
     #[test]
     fn statement_at_cursor_between_statements_picks_previous() {
-        let script = "  SELECT 1;\n\n  SELECT 2;  ";
+        // The gap is on the line where the previous statement finishes.
+        let script = "  SELECT 1;   -- note\nSELECT 2;  SELECT 3;  \n\n";
         let spans = split(script, SqlFlavor::MySql);
         let at = |off: usize| statement_at(&spans, off).map(|s| s.text.as_str());
-        let second = script.rfind("SELECT").unwrap();
+        let note = script.find("--").unwrap();
+        let newline = script.find('\n').unwrap();
+        let third = script.rfind("SELECT").unwrap();
 
         assert_eq!(at(0), Some("SELECT 1"), "before the first statement");
         assert_eq!(at(2), Some("SELECT 1"));
         assert_eq!(at(10), Some("SELECT 1"), "on the `;`");
         assert_eq!(at(11), Some("SELECT 1"), "right after the `;`");
-        assert_eq!(at(12), Some("SELECT 1"), "blank line between");
-        assert_eq!(at(second - 1), Some("SELECT 1"), "indent of the next line");
-        assert_eq!(at(second), Some("SELECT 2"));
-        assert_eq!(at(script.len()), Some("SELECT 2"));
-        assert_eq!(at(script.len() + 10), Some("SELECT 2"));
+        assert_eq!(at(12), Some("SELECT 1"), "spaces after the `;`");
+        assert_eq!(at(note + 3), Some("SELECT 1"), "in a trailing comment");
+        assert_eq!(at(newline), Some("SELECT 1"), "end of that line");
+        assert_eq!(at(newline + 1), Some("SELECT 2"));
+        assert_eq!(at(third - 1), Some("SELECT 2"), "between two on one line");
+        assert_eq!(at(third), Some("SELECT 3"));
+        assert_eq!(at(script.len()), Some("SELECT 3"), "nothing follows");
+        assert_eq!(at(script.len() + 10), Some("SELECT 3"));
         assert_eq!(statement_at(&[], 0), None);
+    }
+
+    #[test]
+    fn statement_at_cursor_on_leading_comment_picks_next() {
+        let script = "SELECT 1;\n\n-- the second one\n  SELECT 2;\nSELECT 3\n;\n-- tail";
+        let spans = split(script, SqlFlavor::Postgres);
+        let at = |off: usize| statement_at(&spans, off).map(|s| s.text.as_str());
+        let blank = script.find("\n\n").unwrap() + 1;
+        let comment = script.find("-- the").unwrap();
+        let second = script.find("SELECT 2").unwrap();
+        let semicolon_line = script.rfind(';').unwrap();
+
+        assert_eq!(at(blank), Some("SELECT 2"), "blank line above");
+        assert_eq!(at(comment), Some("SELECT 2"), "start of the comment line");
+        assert_eq!(at(comment + 5), Some("SELECT 2"), "inside the comment");
+        assert_eq!(at(second - 1), Some("SELECT 2"), "indent");
+        // The terminator's line counts as the statement's last line.
+        assert_eq!(at(semicolon_line + 1), Some("SELECT 3"));
+        // A comment after the last statement has nothing below: previous.
+        assert_eq!(at(script.len()), Some("SELECT 3"));
     }
 
     #[test]
@@ -349,6 +407,7 @@ mod tests {
                     prop_assert!(s.is_char_boundary(span.end));
                     prop_assert_eq!(span.text.as_str(), &s[span.start..span.end]);
                     prop_assert_eq!(span.text.trim(), span.text.as_str());
+                    prop_assert!(span.end <= span.line_end && span.line_end <= s.len());
                     prev_end = span.end;
                 }
                 for off in 0..=s.len() + 1 {

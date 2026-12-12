@@ -9,7 +9,7 @@
 //! The lexer is the single place that knows where strings, quoted identifiers
 //! and comments begin and end in each [`SqlFlavor`]. Code that needs keywords
 //! (the statement splitter, the statement classifier) reads [`TokenKind::Word`]
-//! tokens and skips [`TokenKind::String`], [`TokenKind::Comment`] and
+//! tokens and skips [`TokenKind::StringLit`], [`TokenKind::Comment`] and
 //! [`TokenKind::Whitespace`].
 //!
 //! Flavor rules:
@@ -21,8 +21,11 @@
 //!   non-nesting `/* */`. `/*! .. */` and `/*M! .. */` are executable comments
 //!   the server runs. The client directive `DELIMITER xx` (case-insensitive,
 //!   at the start of a line after optional spaces/tabs, followed by blanks and a
-//!   non-empty argument) changes the statement terminator from then on, as the
-//!   `mysql` command-line client does. The active terminator is matched
+//!   non-empty argument, and only while no statement is open, i.e. nothing but
+//!   whitespace and comments since the start or the last terminator) changes
+//!   the statement terminator from then on, as the `mysql` command-line client
+//!   does. Inside an open statement `delimiter` is an ordinary word (a column
+//!   may be called that). The active terminator is matched
 //!   anywhere outside strings, identifiers and comments, even inside a word
 //!   (`END$$`).
 //! - **Postgres**: `'..'` (doubled quote only), `E'..'` (backslash escapes too),
@@ -46,7 +49,7 @@ pub enum TokenKind {
     QuotedIdent,
     /// String literal, quotes (and Postgres `E` prefix / dollar tags) included:
     /// `'x'`, MySQL `"x"`, Postgres `E'x'`, `$$x$$`, `$tag$x$tag$`.
-    String,
+    StringLit,
     /// Comment the server ignores: `-- x`, MySQL `# x`, `/* x */`. Line
     /// comments stop before the line break.
     Comment,
@@ -93,6 +96,9 @@ pub struct Lexer<'a> {
     delimiter: &'a str,
     /// Only blanks seen since the start of the current line.
     at_line_start: bool,
+    /// A token other than whitespace/comments was seen since the start or
+    /// the last terminator / `DELIMITER` directive.
+    statement_open: bool,
 }
 
 /// Tokenizes `src` as `flavor` in a single pass. See the module docs for the
@@ -104,6 +110,7 @@ pub fn tokenize(src: &str, flavor: SqlFlavor) -> Lexer<'_> {
         flavor,
         delimiter: ";",
         at_line_start: true,
+        statement_open: false,
     }
 }
 
@@ -128,6 +135,11 @@ impl Iterator for Lexer<'_> {
             }
         } else {
             self.at_line_start = false;
+        }
+        match kind {
+            TokenKind::Whitespace | TokenKind::Comment => {}
+            TokenKind::Terminator | TokenKind::DelimiterDirective => self.statement_open = false,
+            _ => self.statement_open = true,
         }
         Some(token)
     }
@@ -195,7 +207,7 @@ impl<'a> Lexer<'a> {
     fn scan(&mut self) -> TokenKind {
         let mysql = self.flavor == SqlFlavor::MySql;
         if mysql {
-            if self.at_line_start && self.delimiter_directive() {
+            if self.at_line_start && !self.statement_open && self.delimiter_directive() {
                 return TokenKind::DelimiterDirective;
             }
             if self.at_mysql_delimiter() {
@@ -218,11 +230,11 @@ impl<'a> Lexer<'a> {
             }
             '\'' => {
                 self.quoted(b'\'', mysql);
-                TokenKind::String
+                TokenKind::StringLit
             }
             '"' if mysql => {
                 self.quoted(b'"', true);
-                TokenKind::String
+                TokenKind::StringLit
             }
             '"' => {
                 self.quoted(b'"', false);
@@ -235,7 +247,7 @@ impl<'a> Lexer<'a> {
             'E' | 'e' if !mysql && next == Some(b'\'') => {
                 self.pos += 1;
                 self.quoted(b'\'', true);
-                TokenKind::String
+                TokenKind::StringLit
             }
             '-' if next == Some(b'-') && (!mysql || self.mysql_dash_comment()) => {
                 self.eat_line();
@@ -246,7 +258,7 @@ impl<'a> Lexer<'a> {
                 TokenKind::Comment
             }
             '/' if next == Some(b'*') => self.block_comment(),
-            '$' if !mysql && self.dollar_quote() => TokenKind::String,
+            '$' if !mysql && self.dollar_quote() => TokenKind::StringLit,
             '0'..='9' => {
                 self.pos += 1;
                 self.eat_while(|c| c == '_' || c == '.' || c.is_alphanumeric());
@@ -351,7 +363,8 @@ impl<'a> Lexer<'a> {
         true
     }
 
-    /// MySQL `DELIMITER xx` at the start of a line. On a match consumes the
+    /// MySQL `DELIMITER xx` at the start of a line, outside any open
+    /// statement (the caller checks both). On a match consumes the
     /// directive (up to the end of the line, trailing blanks excluded), makes
     /// `xx` the terminator and returns true; otherwise consumes nothing.
     fn delimiter_directive(&mut self) -> bool {
@@ -404,9 +417,9 @@ mod tests {
                 (Word, "SELECT"),
                 (QuotedIdent, "`a``b`"),
                 (Punct, ","),
-                (String, "'it''s'"),
+                (StringLit, "'it''s'"),
                 (Punct, ","),
-                (String, "\"x\\\"y\""),
+                (StringLit, "\"x\\\"y\""),
                 (Punct, ","),
                 (Number, "1.5"),
                 (Comment, "-- c"),
@@ -445,11 +458,11 @@ mod tests {
                 (Word, "SELECT"),
                 (QuotedIdent, "\"a\"\"b\""),
                 (Punct, ","),
-                (String, "'c:\\'"),
+                (StringLit, "'c:\\'"),
                 (Punct, ","),
-                (String, "E'x\\'y'"),
+                (StringLit, "E'x\\'y'"),
                 (Punct, ","),
-                (String, "$t$ ; $$ $t$"),
+                (StringLit, "$t$ ; $$ $t$"),
                 (Punct, ","),
                 (Punct, "$"),
                 (Number, "1"),
@@ -503,6 +516,16 @@ mod tests {
             toks("SELECT\ndelimiter, x FROM t", SqlFlavor::MySql)[..3],
             [(Word, "SELECT"), (Word, "delimiter"), (Punct, ",")]
         );
+        // After a terminator a new line may hold a directive again.
+        assert_eq!(
+            toks("SELECT 1;\nDELIMITER $$", SqlFlavor::MySql)[3],
+            (DelimiterDirective, "DELIMITER $$")
+        );
+        // Comments do not open a statement.
+        assert_eq!(
+            toks("-- c\n/* d */\nDELIMITER $$", SqlFlavor::MySql)[2],
+            (DelimiterDirective, "DELIMITER $$")
+        );
         // Postgres has no DELIMITER directive.
         assert_eq!(
             toks("DELIMITER $$", SqlFlavor::Postgres)[0],
@@ -511,12 +534,21 @@ mod tests {
     }
 
     #[test]
+    fn delimiter_word_inside_open_statement_is_not_directive() {
+        let src = "SELECT id,\n       delimiter AS d\nFROM t;";
+        let kinds = toks(src, SqlFlavor::MySql);
+        assert!(kinds.iter().all(|(k, _)| *k != DelimiterDirective));
+        assert_eq!(kinds[3], (Word, "delimiter"));
+        assert_eq!(kinds.last(), Some(&(Terminator, ";")));
+    }
+
+    #[test]
     fn lex_unterminated_constructs_run_to_end() {
-        assert_eq!(toks("'abc", SqlFlavor::MySql), vec![(String, "'abc")]);
+        assert_eq!(toks("'abc", SqlFlavor::MySql), vec![(StringLit, "'abc")]);
         assert_eq!(toks("/* abc", SqlFlavor::MySql), vec![(Comment, "/* abc")]);
         assert_eq!(
             toks("$x$ abc $x", SqlFlavor::Postgres),
-            vec![(String, "$x$ abc $x")]
+            vec![(StringLit, "$x$ abc $x")]
         );
         assert_eq!(
             toks("/* /* */", SqlFlavor::Postgres),
@@ -538,7 +570,7 @@ mod tests {
         #[test]
         fn proptest_tokens_tile_the_input(
             s in prop_oneof![
-                any::<std::string::String>(),
+                any::<String>(),
                 "(DELIMITER |delimiter )?[a-zE$;'\"`#/*\\\\\\- \n\r\t🐔đ]{0,40}",
             ],
             pg in any::<bool>(),

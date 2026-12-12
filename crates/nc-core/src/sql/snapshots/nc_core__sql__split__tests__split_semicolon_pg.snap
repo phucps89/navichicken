@@ -6,11 +6,13 @@ expression: spans
     StatementSpan {
         start: 0,
         end: 102,
+        line_end: 103,
         text: "SELECT 'a;b', E'c\\';d', \"e;f\" FROM t -- x;y\n/* r; /* nested; */ s; */ WHERE a = 'it''s;' AND b = $$;$$",
     },
     StatementSpan {
         start: 104,
         end: 112,
+        line_end: 113,
         text: "SELECT 2",
     },
 ]
