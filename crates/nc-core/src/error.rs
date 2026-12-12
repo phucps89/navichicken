@@ -41,6 +41,9 @@ pub mod codes {
     pub const SSH_HOST_KEY_REJECTED: &str = "ssh.host_key_rejected";
     pub const CONFIG_MISSING_HOST: &str = "config.missing_host";
     pub const CONFIG_UNIX_SOCKET_UNSUPPORTED: &str = "config.unix_socket_unsupported";
+    /// A TLS mode that requires TLS (`Require`/`VerifyCa`/`VerifyFull`) was
+    /// combined with a Unix socket, where the driver does not use TLS.
+    pub const CONFIG_TLS_UNSUPPORTED_ON_SOCKET: &str = "config.tls_unsupported_on_socket";
     pub const DB_AUTH_FAILED: &str = "db.auth_failed";
     pub const DB_UNKNOWN_DATABASE: &str = "db.unknown_database";
     pub const DB_CONNECT_FAILED: &str = "db.connect_failed";

@@ -13,7 +13,7 @@ use nc_core::{
     SqlSession, Value, codes,
 };
 
-use crate::connect::{connect_error, pool_conn, server_error};
+use crate::connect::{connect_error, pool_conn, server_error, timeout_error};
 use crate::values::{column_meta, to_value};
 
 const ER_UNKNOWN_THREAD: u16 = 1094;
@@ -132,8 +132,12 @@ impl MySqlSession {
         exec_error(e)
     }
 
-    /// Runs one simple command (no result rows expected).
+    /// Runs one simple command (no result rows expected). It is not
+    /// cancellable, but it waits until any in-flight `KILL QUERY` (meant for
+    /// an earlier `execute`) has completed, so the KILL cannot hit it.
     async fn simple(&mut self, sql: &str) -> NcResult<()> {
+        self.conn()?;
+        self.canceller.wait_for_pending_kill().await;
         let res = self.conn()?.query_drop(sql).await;
         match res {
             Ok(()) => {
@@ -345,6 +349,27 @@ impl MySqlCanceller {
         self.run.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns once no `KILL QUERY` is in flight.
+    async fn wait_for_pending_kill(&self) {
+        drop(self.gate.lock().await);
+    }
+
+    /// Sends `KILL QUERY` over the metadata pool. Both getting a pooled
+    /// connection and the KILL itself are bounded by `timeout` (a stale pooled
+    /// connection on a black-holed network would otherwise hang for minutes
+    /// while `gate` is held).
+    async fn send_kill(&self) -> NcResult<()> {
+        let mut conn = pool_conn(&self.pool, self.timeout).await?;
+        let kill = conn.query_drop(format!("KILL QUERY {}", self.connection_id));
+        match tokio::time::timeout(self.timeout, kill).await {
+            Ok(Ok(())) => Ok(()),
+            // The session's connection is already gone: nothing to cancel.
+            Ok(Err(mysql_async::Error::Server(s))) if s.code == ER_UNKNOWN_THREAD => Ok(()),
+            Ok(Err(e)) => Err(exec_error(&e)),
+            Err(_) => Err(timeout_error(self.timeout)),
+        }
+    }
+
     /// Marks a statement as running until the returned guard is finished or dropped.
     async fn begin_run(self: &Arc<Self>) -> RunGuard {
         let _gate = self.gate.lock().await;
@@ -385,23 +410,23 @@ impl Drop for RunGuard {
 impl QueryCanceller for MySqlCanceller {
     async fn cancel(&self) -> NcResult<()> {
         let _gate = self.gate.lock().await;
-        {
+        let id = {
             let mut st = self.state();
             let Some(id) = st.running else {
                 return Ok(());
             };
             st.cancelled = Some(id);
+            id
+        };
+        let res = self.send_kill().await;
+        if res.is_err() {
+            // The statement was not stopped: do not report it as cancelled.
+            let mut st = self.state();
+            if st.cancelled == Some(id) {
+                st.cancelled = None;
+            }
         }
-        let mut conn = pool_conn(&self.pool, self.timeout).await?;
-        match conn
-            .query_drop(format!("KILL QUERY {}", self.connection_id))
-            .await
-        {
-            Ok(()) => Ok(()),
-            // The session's connection is already gone: nothing to cancel.
-            Err(mysql_async::Error::Server(s)) if s.code == ER_UNKNOWN_THREAD => Ok(()),
-            Err(e) => Err(exec_error(&e)),
-        }
+        res
     }
 }
 
@@ -474,12 +499,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_marks_the_running_statement() {
+    async fn failed_kill_does_not_mark_the_run_cancelled() {
         let c = canceller();
         let run = c.begin_run().await;
-        // The KILL cannot be delivered (no server), but the run is marked.
+        // The KILL cannot be delivered (no server at 127.0.0.1:1).
         let err = c.cancel().await.unwrap_err();
         assert_eq!(err.code, codes::DB_CONNECT_FAILED, "{err:?}");
-        assert!(run.finish());
+        assert!(!run.finish(), "the statement was not stopped");
+        assert!(c.state().cancelled.is_none());
+    }
+
+    #[tokio::test]
+    async fn simple_commands_wait_for_an_in_flight_kill() {
+        let c = canceller();
+        let gate = c.gate.lock().await; // a KILL is in flight
+        let waiter = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { c.wait_for_pending_kill().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(gate);
+        waiter.await.unwrap();
     }
 }

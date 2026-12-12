@@ -86,6 +86,16 @@ pub(crate) fn ssl_opts(
     Some(ssl)
 }
 
+/// TLS settings for a connection attempt. A Unix socket (not replaced by a
+/// tunnel) is a local transport without TLS; `validate_config` has already
+/// rejected the modes that require TLS there, so `Prefer` connects plainly.
+fn effective_ssl_opts(params: &ConnectParams, tls_name: Option<&str>) -> Option<SslOpts> {
+    if params.tcp_override.is_none() && crate::uses_socket(&params.config.endpoint) {
+        return None;
+    }
+    ssl_opts(params.config.tls.mode, params.tls.as_ref(), tls_name)
+}
+
 /// rustls needs a process-wide crypto provider when more than one backend is
 /// compiled in (any other crate enabling `ring` next to mysql_async's
 /// `aws-lc-rs` makes the TLS handshake panic otherwise). Installs aws-lc-rs
@@ -195,7 +205,7 @@ pub(crate) fn server_error(code: &str, s: &mysql_async::ServerError) -> NcError 
         .with_detail(s.message.clone())
 }
 
-fn timeout_error(limit: Duration) -> NcError {
+pub(crate) fn timeout_error(limit: Duration) -> NcError {
     NcError::new(codes::DB_TIMEOUT).with_param("secs", limit.as_secs())
 }
 
@@ -254,7 +264,7 @@ impl MySqlConnection {
         let tls_name = params
             .tcp_override
             .and_then(|_| configured_host(&params.config.endpoint));
-        let ssl = ssl_opts(mode, params.tls.as_ref(), tls_name.as_deref());
+        let ssl = effective_ssl_opts(&params, tls_name.as_deref());
         if ssl.is_some() {
             ensure_crypto_provider();
         }
@@ -514,6 +524,35 @@ mod tests {
             configured_host(&p.config.endpoint).as_deref(),
             Some("db.example")
         );
+    }
+
+    #[test]
+    fn socket_endpoints_connect_without_tls() {
+        let mut p = params(Endpoint::Uri {
+            uri: "mysql://app@localhost/shop?socket=%2Ftmp%2Fmysql.sock".into(),
+        });
+        p.config.tls.mode = TlsMode::Prefer;
+        assert!(effective_ssl_opts(&p, None).is_none());
+        p.config.endpoint = Endpoint::UnixSocket {
+            path: "/tmp/mysql.sock".into(),
+        };
+        assert!(effective_ssl_opts(&p, None).is_none());
+        // Over TCP, Prefer does try TLS.
+        p.config.endpoint = Endpoint::Tcp {
+            host: "db".into(),
+            port: 3306,
+        };
+        assert!(effective_ssl_opts(&p, None).is_some());
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_required_tls_on_socket() {
+        let mut p = params(Endpoint::Uri {
+            uri: "mysql://app@localhost/shop?socket=%2Ftmp%2Fnc-none.sock".into(),
+        });
+        p.config.tls.mode = TlsMode::VerifyFull;
+        let e = MySqlConnection::connect(p).await.unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_TLS_UNSUPPORTED_ON_SOCKET);
     }
 
     #[test]

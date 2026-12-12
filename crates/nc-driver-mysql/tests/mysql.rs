@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,6 +23,9 @@ use nc_driver_mysql::MySqlConnection;
 use nc_testkit::containers::{self, TestDb};
 use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
 use secrecy::SecretString;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 
 // ---------------------------------------------------------------- helpers
 
@@ -349,6 +353,83 @@ async fn mysql_cancel_long_query(version: &str) {
     assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     select_one(s.as_mut()).await;
     conn.close().await;
+    db.cleanup().await;
+}
+
+/// TCP proxy that turns into a black hole (bytes held back, no RST, like a
+/// dead zero-trust link) as soon as a client sends bytes containing `trigger`.
+async fn black_hole_proxy(host: String, port: u16, trigger: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let local_port = listener.local_addr().unwrap().port();
+    let frozen = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect((host.as_str(), port)).await else {
+                continue;
+            };
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            tokio::spawn(pump(cr, sw, Arc::clone(&frozen), Some(trigger)));
+            tokio::spawn(pump(sr, cw, Arc::clone(&frozen), None));
+        }
+    });
+    local_port
+}
+
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    frozen: Arc<AtomicBool>,
+    trigger: Option<&'static [u8]>,
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if trigger.is_some_and(|t| buf[..n].windows(t.len()).any(|w| w == t)) {
+            frozen.store(true, Ordering::SeqCst);
+        }
+        while frozen.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The KILL itself disappears into a black hole: `cancel` must still return
+/// (`db.timeout`, bounded by the connect timeout) and release its gate.
+async fn mysql_cancel_is_bounded_on_blackholed_network(version: &str) {
+    let db = containers::mysql(version).await;
+    let port = black_hole_proxy(db.host.clone(), db.port, b"KILL QUERY").await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.endpoint = Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port,
+    };
+    p.config.timeouts.connect_secs = 2;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("connect");
+    let mut s = default_session(conn.as_ref()).await;
+    let canceller = s.canceller();
+    let running = tokio::spawn(async move {
+        let r = try_run(s.as_mut(), "SELECT SLEEP(30)").await;
+        (s, r)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    let err = canceller.cancel().await.expect_err("KILL never answered");
+    let elapsed = started.elapsed();
+    assert_eq!(err.code, codes::DB_TIMEOUT, "{err:?}");
+    assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    // The gate was released: a second cancel is bounded as well.
+    let started = Instant::now();
+    let _ = canceller.cancel().await;
+    assert!(started.elapsed() < Duration::from_secs(6));
+    running.abort();
     db.cleanup().await;
 }
 
@@ -879,6 +960,7 @@ versions!(
         mysql_multi_result_sets_from_procedure,
         mysql_large_result_respects_sink_break,
         mysql_cancel_long_query,
+        mysql_cancel_is_bounded_on_blackholed_network,
         mysql_read_only_session_rejects_dml,
         mysql_update_same_value_reports_found_rows,
         mysql_exotic_types_roundtrip,

@@ -28,4 +28,4 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 [dev-dependencies]
 nc-testkit = { path = "../nc-testkit" }
 nc-tunnel = { path = "../nc-tunnel" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util"] }

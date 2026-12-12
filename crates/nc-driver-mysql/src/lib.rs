@@ -13,6 +13,16 @@
 //! hard-coded and there is no way to send `COM_SET_OPTION`), so the server
 //! would run several `;`-separated statements passed in one `execute` call.
 //! The app splits scripts itself and passes one statement per call.
+//!
+//! Known limitations:
+//! * TLS needs an ECDHE cipher suite (rustls has no finite-field DHE). The
+//!   stock `mysql:5.7` Docker image (OpenSSL 1.0.2) offers only DHE, so TLS
+//!   cannot be negotiated with it: `Require`/`VerifyCa`/`VerifyFull` fail with
+//!   `tls.handshake_failed`, and `Prefer` falls back to plaintext with the
+//!   warning `tls.prefer_plaintext_fallback`.
+//! * Unix sockets never use TLS: `Disable`/`Prefer` connect without it, and
+//!   `Require`/`VerifyCa`/`VerifyFull` are rejected with
+//!   `config.tls_unsupported_on_socket`.
 
 mod connect;
 mod dialect;
@@ -25,7 +35,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nc_core::{
     Capabilities, ConnectParams, Connection, ConnectionConfig, DataSourceKind, Driver, DriverInfo,
-    Endpoint, NcError, NcResult, Paradigm, codes,
+    Endpoint, NcError, NcResult, Paradigm, TlsMode, codes,
 };
 
 pub use connect::MySqlConnection;
@@ -70,8 +80,35 @@ impl Driver for MySqlDriver {
     }
 }
 
+/// Whether the endpoint connects over a Unix socket (`UnixSocket`, or a
+/// `mysql://` URI with a `socket=` parameter). mysql_async never runs TLS on a
+/// socket even when asked to, so TLS settings are handled explicitly.
+pub(crate) fn uses_socket(endpoint: &Endpoint) -> bool {
+    match endpoint {
+        Endpoint::UnixSocket { .. } => true,
+        Endpoint::Uri { uri } => url::Url::parse(uri)
+            .is_ok_and(|u| u.query_pairs().any(|(k, v)| k == "socket" && !v.is_empty())),
+        Endpoint::Tcp { .. } => false,
+    }
+}
+
 /// Checks the endpoint of a MySQL configuration.
 pub(crate) fn validate_config(cfg: &ConnectionConfig) -> NcResult<()> {
+    validate_endpoint(cfg)?;
+    // A socket is a local transport: Disable/Prefer simply connect without
+    // TLS, but a mode that demands TLS cannot be honoured.
+    if uses_socket(&cfg.endpoint)
+        && matches!(
+            cfg.tls.mode,
+            TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull
+        )
+    {
+        return Err(NcError::new(codes::CONFIG_TLS_UNSUPPORTED_ON_SOCKET));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(cfg: &ConnectionConfig) -> NcResult<()> {
     match &cfg.endpoint {
         Endpoint::Tcp { host, port } => {
             if host.trim().is_empty() || *port == 0 {
@@ -191,6 +228,51 @@ mod tests {
                 Some(codes::CONFIG_MISSING_HOST)
             );
         }
+    }
+
+    fn code_with_tls(endpoint: Endpoint, mode: TlsMode) -> Option<String> {
+        let mut c = cfg(endpoint);
+        c.tls.mode = mode;
+        driver().validate(&c).err().map(|e| e.code)
+    }
+
+    #[test]
+    fn socket_endpoints_reject_modes_that_require_tls() {
+        let uri_socket = || Endpoint::Uri {
+            uri: "mysql://app@localhost/shop?socket=%2Ftmp%2Fmysql.sock".into(),
+        };
+        let unix = || Endpoint::UnixSocket {
+            path: "/tmp/mysql.sock".into(),
+        };
+        for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            assert_eq!(
+                code_with_tls(uri_socket(), mode).as_deref(),
+                Some(codes::CONFIG_TLS_UNSUPPORTED_ON_SOCKET),
+                "{mode:?}"
+            );
+            if !cfg!(windows) {
+                assert_eq!(
+                    code_with_tls(unix(), mode).as_deref(),
+                    Some(codes::CONFIG_TLS_UNSUPPORTED_ON_SOCKET),
+                    "{mode:?}"
+                );
+            }
+        }
+        for mode in [TlsMode::Disable, TlsMode::Prefer] {
+            assert_eq!(code_with_tls(uri_socket(), mode), None, "{mode:?}");
+            if !cfg!(windows) {
+                assert_eq!(code_with_tls(unix(), mode), None, "{mode:?}");
+            }
+        }
+        // TCP endpoints accept every mode.
+        let tcp = Endpoint::Tcp {
+            host: "db".into(),
+            port: 3306,
+        };
+        assert_eq!(code_with_tls(tcp, TlsMode::VerifyFull), None);
+        assert!(!uses_socket(&Endpoint::Uri {
+            uri: "mysql://app@db/shop?socket=".into()
+        }));
     }
 
     #[test]
