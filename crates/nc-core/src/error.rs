@@ -83,6 +83,10 @@ pub mod codes {
     pub const CONFIG_GROUP_NOT_FOUND: &str = "config.group_not_found";
     /// A group would become its own ancestor.
     pub const CONFIG_GROUP_CYCLE: &str = "config.group_cycle";
+    /// A connection URI carries a secret in a query parameter the app cannot
+    /// store as a secret (`params.param`, e.g. `sslpassword`): use the
+    /// corresponding form field instead.
+    pub const CONFIG_URI_SECRET_PARAM_UNSUPPORTED: &str = "config.uri_secret_param_unsupported";
     /// Unexpected internal failure of the app (for example a background task
     /// that panicked); `detail` carries the technical message.
     pub const APP_INTERNAL: &str = "app.internal";

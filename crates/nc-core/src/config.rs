@@ -129,15 +129,32 @@ pub struct ConnectionConfig {
     pub options: BTreeMap<String, String>,
 }
 
-/// Splits the password out of a URI. Returns the URI without the password and the
-/// percent-decoded password, if any.
+/// Query parameters that carry a secret the app has no place for (no matching
+/// [`crate::SecretKind`]): a URI holding one is refused rather than stored.
+const UNSUPPORTED_SECRET_PARAMS: &[&str] = &["sslpassword"];
+
+/// Splits the password out of a URI: the user-info password and every
+/// `password=` query parameter are removed. Returns the URI without them and
+/// the percent-decoded password, if any (the user-info one wins; an empty
+/// value counts as none). A URI carrying another secret parameter
+/// (`sslpassword`) is refused with `config.uri_secret_param_unsupported`.
 pub fn split_uri_password(uri: &str) -> NcResult<(String, Option<SecretString>)> {
     let invalid = |e: &dyn std::fmt::Display| {
         NcError::new(codes::CONFIG_INVALID_URI).with_detail(e.to_string())
     };
     let mut url = url::Url::parse(uri).map_err(|e| invalid(&e))?;
+    if let Some((k, _)) = url
+        .query_pairs()
+        .find(|(k, _)| UNSUPPORTED_SECRET_PARAMS.contains(&k.as_ref()))
+    {
+        return Err(NcError::new(codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED).with_param("param", k));
+    }
+    let in_query = url.query_pairs().any(|(k, _)| k == "password");
     let Some(raw) = url.password().map(str::to_owned) else {
-        return Ok((uri.to_owned(), None));
+        if !in_query {
+            return Ok((uri.to_owned(), None));
+        }
+        return strip_query_password(url, None);
     };
     let decoded = percent_decode_str(&raw)
         .decode_utf8()
@@ -145,7 +162,32 @@ pub fn split_uri_password(uri: &str) -> NcResult<(String, Option<SecretString>)>
         .into_owned();
     url.set_password(None)
         .map_err(|()| NcError::new(codes::CONFIG_INVALID_URI))?;
-    Ok((url.into(), Some(SecretString::from(decoded))))
+    strip_query_password(url, Some(decoded))
+}
+
+/// Removes every `password=` pair; the first non-empty one is the password
+/// unless `password` already holds the user-info one.
+fn strip_query_password(
+    mut url: url::Url,
+    password: Option<String>,
+) -> NcResult<(String, Option<SecretString>)> {
+    let mut password = password.filter(|p| !p.is_empty());
+    let mut kept = Vec::new();
+    for (k, v) in url.query_pairs() {
+        if k == "password" {
+            if password.is_none() && !v.is_empty() {
+                password = Some(v.into_owned());
+            }
+        } else {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(&kept);
+    }
+    Ok((url.into(), password.map(SecretString::from)))
 }
 
 #[cfg(test)]
@@ -227,6 +269,30 @@ mod tests {
         let (u, p) = split_uri_password("mongodb+srv://u@cluster0.x.net/db").unwrap();
         assert_eq!(u, "mongodb+srv://u@cluster0.x.net/db");
         assert!(p.is_none());
+    }
+
+    #[test]
+    fn split_uri_password_strips_password_query_parameter() {
+        let (u, p) =
+            split_uri_password("postgres://u@h1,h2/db?password=q%26s&application_name=x").unwrap();
+        assert_eq!(u, "postgres://u@h1,h2/db?application_name=x");
+        assert_eq!(p.unwrap().expose_secret(), "q&s");
+
+        // The user-info password wins; every `password=` is removed anyway.
+        let (u, p) = split_uri_password("postgres://u:info@h/db?password=q&password=r").unwrap();
+        assert_eq!(u, "postgres://u@h/db");
+        assert_eq!(p.unwrap().expose_secret(), "info");
+
+        let (u, p) = split_uri_password("mysql://u@h/db?password=").unwrap();
+        assert_eq!(u, "mysql://u@h/db");
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn split_uri_password_rejects_sslpassword() {
+        let e = split_uri_password("postgres://u@h/db?sslpassword=k").unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+        assert_eq!(e.params["param"], "sslpassword");
     }
 
     #[test]

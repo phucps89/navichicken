@@ -138,6 +138,77 @@ describe("ConnectionForm", () => {
     expect(screen.getByLabelText(t("connections.form.uri"))).toHaveValue("");
   });
 
+  it("a failed paste leaves neither the URI nor its password in the form", async () => {
+    const user = userEvent.setup();
+    mockIPC((cmd) => {
+      if (cmd === "list_groups") return [];
+      if (cmd === "parse_connection_uri") throw { code: "config.invalid_uri", params: {}, detail: null };
+      throw { code: "test.unknown_command", params: {}, detail: cmd };
+    });
+    renderWithProviders(<ConnectionForm initial={null} onDone={vitest.fn()} />);
+    const uri = screen.getByLabelText(t("connections.form.uri"));
+    await user.click(uri);
+    await user.paste("mysql://u:leaky-pw@h:bad/db");
+    expect(await screen.findByText(t("errors.config.invalid_uri"))).toBeInTheDocument();
+    expect(uri).toHaveValue("");
+
+    // A URI typed and applied by hand is cleared the same way.
+    await user.type(uri, "mysql://u:typed-pw@h:bad/db{Enter}");
+    await waitFor(() => expect(uri).toHaveValue(""));
+    const inputs = [...document.querySelectorAll("input, textarea")] as HTMLInputElement[];
+    expect(inputs.map((i) => i.value).join(" ")).not.toMatch(/leaky-pw|typed-pw/);
+    expect(document.body.textContent).not.toMatch(/leaky-pw|typed-pw/);
+  });
+
+  it("secrets typed into fields that are then hidden are not sent", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({
+      config: config({ ssh: { host: "bastion", port: 22, username: "ops", auth: "Password", keepalive_secs: 30 } }),
+      secrets: noSecrets,
+    });
+    await user.type(screen.getByLabelText(t("connections.form.password")), "db-pw");
+    await user.selectOptions(screen.getByLabelText(t("connections.form.auth_method")), "None");
+
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_ssh") }));
+    await user.type(screen.getByLabelText(t("connections.form.ssh_password")), "ssh-pw");
+    await user.selectOptions(screen.getByLabelText(t("connections.form.ssh_auth")), "PrivateKeyStored");
+    await user.type(screen.getByLabelText(t("connections.form.ssh_private_key")), "KEY");
+    await user.type(screen.getByLabelText(t("connections.form.ssh_key_passphrase")), "kp");
+    await user.click(screen.getByLabelText(t("connections.form.ssh_enabled")));
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    const input = calls.find((c) => c.cmd === "save_connection")!.args.input as {
+      config: ConnectionConfig_Serialize;
+      secrets: Record<string, unknown>;
+    };
+    expect(input.config.ssh).toBeNull();
+    expect(input.config.auth.method).toBe("None");
+    expect(input.secrets).toEqual({
+      db_password: "Keep",
+      ssh_password: "Keep",
+      ssh_key_passphrase: "Keep",
+      ssh_private_key: "Keep",
+      tls_client_key: "Keep",
+    });
+  });
+
+  it("only the shown SSH secret of the chosen method is sent", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({
+      config: config({ ssh: { host: "bastion", port: 22, username: "ops", auth: "Password", keepalive_secs: 30 } }),
+      secrets: noSecrets,
+    });
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_ssh") }));
+    await user.type(screen.getByLabelText(t("connections.form.ssh_password")), "ssh-pw");
+    await user.selectOptions(screen.getByLabelText(t("connections.form.ssh_auth")), "Agent");
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    const secrets = (calls.find((c) => c.cmd === "save_connection")!.args.input as { secrets: Record<string, unknown> })
+      .secrets;
+    expect(secrets.ssh_password).toBe("Keep");
+  });
+
   it("ConnectionForm_rds_host_suggests_verify_full", async () => {
     const user = userEvent.setup();
     edit({

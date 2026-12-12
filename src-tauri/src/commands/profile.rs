@@ -146,6 +146,13 @@ pub fn open(
         .open_profile
         .write()
         .unwrap_or_else(|e| e.into_inner());
+    // A concurrent open of the same profile may have won while this one was
+    // unlocking: keep its sessions and drop this second handle.
+    if let Some(cur) = slot.as_ref()
+        && cur.meta.id == id
+    {
+        return Ok(cur.meta.clone());
+    }
     state.engine.close_all();
     *slot = Some(Arc::new(opened));
     match state

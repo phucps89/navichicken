@@ -91,6 +91,18 @@ function sshAuthType(a: SshAuth): "Password" | "PrivateKeyFile" | "PrivateKeySto
   return typeof a === "string" ? a : "PrivateKeyFile";
 }
 
+/** Which secret fields the form shows for these settings. */
+function shownSecrets(c: ConnectionConfig_Serialize): Record<SecretName, boolean> {
+  const ssh = c.ssh ? sshAuthType(c.ssh.auth) : null;
+  return {
+    db_password: c.auth.method === "Password",
+    ssh_password: ssh === "Password",
+    ssh_private_key: ssh === "PrivateKeyStored",
+    ssh_key_passphrase: ssh === "PrivateKeyFile" || ssh === "PrivateKeyStored",
+    tls_client_key: true,
+  };
+}
+
 /** Store dialog around [`ConnectionForm`] (new connection or edit). */
 export function ConnectionFormDialog() {
   const { t } = useTranslation();
@@ -154,6 +166,8 @@ export function ConnectionForm({
   const applyUri = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
+    // The URI may hold a password: whatever happens, it does not stay in the field.
+    setUri("");
     parse.mutate(
       { kind: kindOfUri(trimmed, config.kind), uri: trimmed },
       {
@@ -170,8 +184,6 @@ export function ConnectionForm({
           }));
           setOptionsText(optionsToText(p.config.options));
           if (p.password) setSecret("db_password", { value: p.password, clear: false });
-          // The pasted text may hold a password: do not keep it around.
-          setUri("");
         },
       },
     );
@@ -180,8 +192,8 @@ export function ConnectionForm({
   const onPasteUri = (e: ClipboardEvent<HTMLInputElement>) => {
     const text = e.clipboardData.getData("text/plain");
     if (!text) return;
+    // Parsed straight from the clipboard: the raw URI never enters the field.
     e.preventDefault();
-    setUri(text);
     applyUri(text);
   };
 
@@ -209,17 +221,21 @@ export function ConnectionForm({
     if (typeof path === "string") apply(path);
   };
 
+  const shown = shownSecrets(config);
+  /** A field that is not shown (any more) is left as stored, whatever was typed into it. */
+  const secretToSend = (name: SecretName) => (shown[name] ? secretUpdate(secrets[name]) : "Keep");
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
     save.mutate(
       {
         config: { ...config, options: textToOptions(optionsText) },
         secrets: {
-          db_password: secretUpdate(secrets.db_password),
-          ssh_password: secretUpdate(secrets.ssh_password),
-          ssh_key_passphrase: secretUpdate(secrets.ssh_key_passphrase),
-          ssh_private_key: secretUpdate(secrets.ssh_private_key),
-          tls_client_key: secretUpdate(secrets.tls_client_key),
+          db_password: secretToSend("db_password"),
+          ssh_password: secretToSend("ssh_password"),
+          ssh_key_passphrase: secretToSend("ssh_key_passphrase"),
+          ssh_private_key: secretToSend("ssh_private_key"),
+          tls_client_key: secretToSend("tls_client_key"),
         },
       },
       { onSuccess: onDone },
@@ -411,7 +427,7 @@ export function ConnectionForm({
               </NativeSelect>
             </Field>
           </div>
-          {config.auth.method === "Password" ? (
+          {shown.db_password ? (
             <SecretInput
               {...secretProps("db_password")}
               label={t("connections.form.password")}
@@ -493,7 +509,7 @@ export function ConnectionForm({
                   </NativeSelect>
                 </Field>
               </div>
-              {sshAuth === "Password" ? (
+              {shown.ssh_password ? (
                 <SecretInput
                   {...secretProps("ssh_password")}
                   label={t("connections.form.ssh_password")}
@@ -509,7 +525,7 @@ export function ConnectionForm({
                   onBrowse={() => browse((path) => updateSsh({ auth: { PrivateKeyFile: { path } } }))}
                 />
               ) : null}
-              {sshAuth === "PrivateKeyStored" ? (
+              {shown.ssh_private_key ? (
                 <SecretInput
                   {...secretProps("ssh_private_key")}
                   label={t("connections.form.ssh_private_key")}
@@ -517,7 +533,7 @@ export function ConnectionForm({
                   multiline
                 />
               ) : null}
-              {sshAuth === "PrivateKeyFile" || sshAuth === "PrivateKeyStored" ? (
+              {shown.ssh_key_passphrase ? (
                 <SecretInput
                   {...secretProps("ssh_key_passphrase")}
                   label={t("connections.form.ssh_key_passphrase")}

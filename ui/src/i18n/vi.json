@@ -73,7 +73,8 @@
       "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP.",
       "name_required": "Hãy nhập tên.",
       "group_not_found": "Nhóm này không còn tồn tại.",
-      "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó."
+      "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó.",
+      "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS."
     },
     "driver": {
       "not_registered": "Không có driver cho {{kind}}."

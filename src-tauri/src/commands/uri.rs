@@ -99,6 +99,11 @@ pub(crate) fn parse(kind: DataSourceKind, default_port: u16, uri: &str) -> NcRes
                 }
                 continue;
             }
+            // No secret kind holds it: refuse rather than keep it in the config.
+            (_, "sslpassword") => {
+                return Err(NcError::new(codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED)
+                    .with_param("param", &k));
+            }
             (DataSourceKind::Postgres, "sslmode") => tls.mode = pg_tls_mode(&v)?,
             (DataSourceKind::MySql, "ssl-mode" | "sslmode") => tls.mode = mysql_tls_mode(&v)?,
             (DataSourceKind::Postgres, "sslrootcert") => tls.ca_cert_path = Some(v.clone().into()),

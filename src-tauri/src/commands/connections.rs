@@ -567,6 +567,88 @@ mod tests {
     }
 
     #[test]
+    fn password_query_parameter_of_a_uri_endpoint_is_never_kept_in_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = open_state(dir.path());
+        let mut cfg = config("uri");
+        cfg.endpoint = Endpoint::Uri {
+            uri: format!("postgres://app@h1,h2/shop?password={DB_PW}&target_session_attrs=any"),
+        };
+        let v = save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v.config.endpoint,
+            Endpoint::Uri {
+                uri: "postgres://app@h1,h2/shop?target_session_attrs=any".into()
+            }
+        );
+        assert!(v.secrets.db_password);
+        assert_no_secret_in(&serde_json::to_string(&v).unwrap());
+        assert_no_secret_in(&serde_json::to_string(&list(&st).unwrap()).unwrap());
+        let stored_cfg = ConnectionRepo::get(&current(&st).unwrap().db, cfg.id)
+            .unwrap()
+            .unwrap();
+        assert_no_secret_in(&serde_json::to_string(&stored_cfg).unwrap());
+        assert_eq!(
+            stored(&st, cfg.id, SecretKind::DbPassword).as_deref(),
+            Some(DB_PW)
+        );
+
+        // An explicit update wins over the URI's password.
+        cfg.endpoint = Endpoint::Uri {
+            uri: "postgres://app@h1,h2/shop?password=from-uri".into(),
+        };
+        save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate {
+                    db_password: set("from-field"),
+                    ..SecretsUpdate::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stored(&st, cfg.id, SecretKind::DbPassword).as_deref(),
+            Some("from-field")
+        );
+    }
+
+    #[test]
+    fn sslpassword_in_a_uri_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = open_state(dir.path());
+        let mut cfg = config("uri");
+        cfg.endpoint = Endpoint::Uri {
+            uri: "postgres://app@h1,h2/shop?sslpassword=k3y".into(),
+        };
+        let e = save(
+            &st,
+            ConnectionInput {
+                config: cfg,
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+        assert!(list(&st).unwrap().is_empty());
+        let e = parse_uri(
+            &st,
+            DataSourceKind::Postgres,
+            "postgres://u@h/db?sslpassword=k3y",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+    }
+
+    #[test]
     fn connection_commands_need_an_open_profile() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path());

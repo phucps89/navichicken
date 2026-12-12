@@ -18,6 +18,11 @@ impl Engine {
     /// sessions belong to the open profile, so this runs whenever that profile
     /// is switched or deleted.
     ///
+    /// Called while the `AppState::open_profile` write lock is held (so no
+    /// command sees the new profile with old sessions): it must not touch
+    /// `open_profile` (that would deadlock) and must not block for long, for
+    /// example by awaiting a slow server-side close; hand that off instead.
+    ///
     /// Placeholder: there are no sessions before Task 20, so nothing to close yet.
     pub fn close_all(&self) {
         #[cfg(test)]

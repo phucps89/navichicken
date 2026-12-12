@@ -73,7 +73,8 @@
       "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP.",
       "name_required": "Enter a name.",
       "group_not_found": "The group no longer exists.",
-      "group_cycle": "A group cannot be moved into itself or one of its subgroups."
+      "group_cycle": "A group cannot be moved into itself or one of its subgroups.",
+      "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead."
     },
     "driver": {
       "not_registered": "No driver is available for {{kind}}."
