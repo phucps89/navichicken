@@ -31,6 +31,14 @@ pub mod codes {
     pub const PROFILE_IMPORT_BAD_PASSPHRASE_OR_CORRUPT: &str =
         "profile.import.bad_passphrase_or_corrupt";
     pub const PROFILE_IMPORT_UNSUPPORTED_VERSION: &str = "profile.import.unsupported_version";
+    pub const SSH_CONNECT_FAILED: &str = "ssh.connect_failed";
+    pub const SSH_AUTH_FAILED: &str = "ssh.auth_failed";
+    pub const SSH_KEY_PARSE_FAILED: &str = "ssh.key_parse_failed";
+    pub const SSH_KEY_PASSPHRASE_REQUIRED: &str = "ssh.key_passphrase_required";
+    pub const SSH_AGENT_UNAVAILABLE: &str = "ssh.agent_unavailable";
+    pub const SSH_TIMEOUT: &str = "ssh.timeout";
+    pub const SSH_HOST_KEY_MISMATCH: &str = "ssh.host_key_mismatch";
+    pub const SSH_HOST_KEY_REJECTED: &str = "ssh.host_key_rejected";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

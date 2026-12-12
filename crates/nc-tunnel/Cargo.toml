@@ -7,3 +7,22 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Needs a Docker daemon and the nc-test-sshd image. Off by default.
+integration = ["nc-testkit/integration"]
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+async-trait.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "rt", "macros", "io-util", "fs"] }
+tokio-util = "0.7"
+russh = "0.66"
+
+[dev-dependencies]
+nc-testkit = { path = "../nc-testkit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "process", "sync", "test-util"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
