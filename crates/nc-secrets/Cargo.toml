@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes `PassphraseKeyVault::with_work_factor` for fast tests. Dev-dependencies only.
+test-util = []
+
 [dependencies]
 nc-core = { path = "../nc-core" }
 secrecy.workspace = true

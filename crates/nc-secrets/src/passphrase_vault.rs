@@ -27,9 +27,11 @@ impl PassphraseKeyVault {
         }
     }
 
-    /// Test-only: a low scrypt work factor keeps unit tests fast.
-    #[cfg(test)]
-    pub(crate) fn with_work_factor(dir: impl Into<PathBuf>, work_factor: u8) -> Self {
+    /// Test-only: a low scrypt work factor keeps tests fast. Never use in production;
+    /// downstream crates enable the `test-util` feature in `[dev-dependencies]` only.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_work_factor(dir: impl Into<PathBuf>, work_factor: u8) -> Self {
         Self {
             dir: dir.into(),
             work_factor: Some(work_factor),
