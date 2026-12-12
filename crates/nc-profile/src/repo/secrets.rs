@@ -72,7 +72,7 @@ pub(crate) fn set_secret_on(conn: &Connection, k: &SecretKey, v: &SecretString) 
     Ok(())
 }
 
-pub(crate) fn delete_secrets_for_on(conn: &Connection, c: ConnectionId) -> NcResult<()> {
+fn delete_secrets_for_on(conn: &Connection, c: ConnectionId) -> NcResult<()> {
     conn.execute(
         "DELETE FROM secrets WHERE connection_id = ?1",
         params![c.to_string()],

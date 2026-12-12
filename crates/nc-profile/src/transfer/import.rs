@@ -1,5 +1,5 @@
 use super::bundle::{FORMAT_VERSION, ProfileBundle};
-use crate::repo::{copy_name, db_err, delete_secrets_for_on, set_secret_on};
+use crate::repo::{copy_name, db_err, set_secret_on};
 use crate::{
     ConnectionRepo, GroupRepo, HistoryRepo, KnownHostRepo, OpenProfile, ProfileSettingsRepo,
     SavedQueryRepo,
@@ -43,12 +43,18 @@ pub enum ConflictResolution {
     Copy,
 }
 
+/// Per-connection outcome counts of [`apply_import`]; each connection in the bundle
+/// is counted exactly once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ImportReport {
+    /// New connections (no id conflict with the target).
     pub imported: u32,
+    /// Conflicting connections left untouched (`Skip`, also the default).
     pub skipped: u32,
+    /// Conflicting connections replaced by the bundle's version (`Overwrite`).
     pub overwritten: u32,
+    /// Conflicting connections added under a new id and ` (n)` name (`Copy`).
     pub copied: u32,
 }
 
@@ -132,8 +138,10 @@ fn missing_key_path(c: &ConnectionConfig) -> Option<PathBuf> {
 
 /// Writes the bundle into `target` in one transaction; any error rolls everything
 /// back. New connections are always imported; a conflicting one follows its
-/// resolution (default `Skip`). Groups, known hosts, saved queries and settings are
-/// merged by id/key, keeping the target's version on conflict; history is appended.
+/// resolution (default `Skip`); `Overwrite` replaces the config and sets every
+/// secret kind the bundle carries, keeping the target's other secrets. Groups, known hosts, saved queries and settings are
+/// merged by id/key, keeping the target's version on conflict; history entries are
+/// appended unless one with the same connection, SQL and time already exists.
 pub fn apply_import(
     b: ProfileBundle,
     target: &OpenProfile,
@@ -162,7 +170,7 @@ pub fn apply_import(
         {
             ConflictResolution::Skip => report.skipped += 1,
             ConflictResolution::Overwrite => {
-                delete_secrets_for_on(&tx, config.id)?;
+                // Kinds absent from the bundle keep the target's values.
                 write_connection(&tx, &config, &bc.secrets)?;
                 report.overwritten += 1;
             }
@@ -197,9 +205,9 @@ pub fn apply_import(
         SavedQueryRepo::upsert_on(&tx, q)?;
     }
 
-    // Exported newest first; insert oldest first.
+    // Exported newest first; insert oldest first. Re-importing adds no duplicates.
     for h in b.query_history.iter().rev() {
-        HistoryRepo::insert_on(&tx, h)?;
+        HistoryRepo::insert_if_absent_on(&tx, h)?;
     }
 
     for (k, v) in &b.profile.settings {

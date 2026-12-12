@@ -604,12 +604,15 @@ fn apply_import_conflict_policies() {
             Some("target-pw")
         );
     }
-    // Overwrite: config and secrets replaced by the bundle's.
+    // Overwrite: config replaced; the bundle's secret kinds set, others kept.
     assert_eq!(
         ConnectionRepo::get(&target.db, over.id).unwrap(),
         Some(theirs(&over))
     );
-    assert_eq!(secret(&target, over.id, SecretKind::DbPassword), None);
+    assert_eq!(
+        secret(&target, over.id, SecretKind::DbPassword).as_deref(),
+        Some("target-pw")
+    );
     assert_eq!(
         secret(&target, over.id, SecretKind::SshPassword).as_deref(),
         Some("their-ssh")
@@ -852,4 +855,107 @@ fn bundle_json_uses_spec_shape() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn overwrite_without_bundle_secrets_keeps_existing_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = profile(dir.path(), "t");
+    let c = conn("shared");
+    add(
+        &target,
+        &c,
+        &[
+            (SecretKind::DbPassword, "target-pw"),
+            (SecretKind::SshPassword, "target-ssh"),
+        ],
+    );
+    let mut theirs = c.clone();
+    theirs.name = "shared (renamed)".into();
+    let resolutions = HashMap::from([(c.id, ConflictResolution::Overwrite)]);
+
+    // Exported without secrets: config replaced, every secret kept.
+    let report = apply_import(
+        empty_bundle(vec![bundled(&theirs, &[])]),
+        &target,
+        &resolutions,
+    )
+    .unwrap();
+    assert_eq!(report.overwritten, 1);
+    assert_eq!(
+        ConnectionRepo::get(&target.db, c.id).unwrap(),
+        Some(theirs.clone())
+    );
+    assert_eq!(
+        secret(&target, c.id, SecretKind::DbPassword).as_deref(),
+        Some("target-pw")
+    );
+    assert_eq!(
+        secret(&target, c.id, SecretKind::SshPassword).as_deref(),
+        Some("target-ssh")
+    );
+
+    // A kind present in the bundle replaces the target's value; the rest stay.
+    let b = empty_bundle(vec![bundled(
+        &theirs,
+        &[(SecretKind::DbPassword, "their-pw")],
+    )]);
+    apply_import(b, &target, &resolutions).unwrap();
+    assert_eq!(
+        secret(&target, c.id, SecretKind::DbPassword).as_deref(),
+        Some("their-pw")
+    );
+    assert_eq!(
+        secret(&target, c.id, SecretKind::SshPassword).as_deref(),
+        Some("target-ssh")
+    );
+}
+
+#[test]
+fn embed_ssh_keys_ignored_without_include_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    // The key file does not exist: reading it would fail the export.
+    let key_path = dir.path().join("not_read");
+    let a = profile(dir.path(), "a");
+    let c = ssh_conn("tunnel", &key_path);
+    add(&a, &c, &[(SecretKind::SshKeyPassphrase, "kp")]);
+    let opts = ExportOptions {
+        include_secrets: false,
+        embed_ssh_keys: true,
+        ..Default::default()
+    };
+    let bundle = roundtrip(&a, &opts);
+    let bc = &bundle.connections[0];
+    assert_eq!(
+        bc.config.ssh.as_ref().unwrap().auth,
+        SshAuth::PrivateKeyFile { path: key_path }
+    );
+    assert!(bc.secrets.is_empty());
+}
+
+#[test]
+fn reimport_does_not_duplicate_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = profile(dir.path(), "a");
+    let c = conn("one");
+    add(&a, &c, &[]);
+    HistoryRepo::record(&a.db, hist("SELECT 1", Some(c.id))).unwrap();
+    HistoryRepo::record(&a.db, hist("SELECT 2", None)).unwrap();
+    let opts = ExportOptions {
+        include_history: true,
+        ..Default::default()
+    };
+    let bytes = export(&a, &opts);
+
+    let b = profile(dir.path(), "b");
+    // Same SQL at another time is a different entry and stays.
+    HistoryRepo::record(&b.db, hist("SELECT 2", None)).unwrap();
+    for _ in 0..2 {
+        let bundle = read_bundle(&bytes, &pass(PASS)).unwrap();
+        apply_import(bundle, &b, &HashMap::new()).unwrap();
+    }
+    let got = HistoryRepo::search(&b.db, "", 100).unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got.iter().filter(|h| h.sql == "SELECT 1").count(), 1);
+    assert_eq!(got.iter().filter(|h| h.sql == "SELECT 2").count(), 2);
 }

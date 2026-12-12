@@ -63,6 +63,30 @@ impl HistoryRepo {
     }
 
     /// Case-insensitive substring match on the SQL, newest first.
+    /// Like [`Self::insert_on`], unless an entry with the same connection, (redacted)
+    /// SQL and execution time already exists. Returns whether a row was inserted.
+    pub(crate) fn insert_if_absent_on(conn: &Connection, e: &HistoryEntry) -> NcResult<bool> {
+        let n = conn
+            .execute(
+                "INSERT INTO query_history
+                   (connection_id, database, sql, executed_at, duration_ms, ok, rows)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE NOT EXISTS (SELECT 1 FROM query_history
+                   WHERE connection_id IS ?1 AND sql = ?3 AND executed_at = ?4)",
+                params![
+                    e.connection_id.map(|c| c.to_string()),
+                    e.database,
+                    redact_sql(&e.sql).as_ref(),
+                    fmt_ts(e.executed_at),
+                    i64::try_from(e.duration_ms).unwrap_or(i64::MAX),
+                    e.ok,
+                    e.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)),
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
     pub fn search(db: &ProfileDb, text: &str, limit: u32) -> NcResult<Vec<HistoryEntry>> {
         Self::search_on(&db.conn(), text, limit)
     }

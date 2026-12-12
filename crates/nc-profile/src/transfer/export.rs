@@ -27,6 +27,7 @@ pub struct ExportOptions {
     pub include_secrets: bool,
     pub include_saved_queries: bool,
     pub include_history: bool,
+    /// Embed key files of `PrivateKeyFile` SSH auth; only with `include_secrets`.
     pub embed_ssh_keys: bool,
 }
 
@@ -68,7 +69,8 @@ pub(crate) fn export_with_work_factor(
 ) -> NcResult<Vec<u8>> {
     validate_export_passphrase(pass)?;
     let mut bundle = collect(p, opts)?;
-    if opts.embed_ssh_keys {
+    // A private key is a secret: embedding only happens when secrets are included.
+    if opts.embed_ssh_keys && opts.include_secrets {
         for c in &mut bundle.connections {
             embed_ssh_key(c)?;
         }
