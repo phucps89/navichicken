@@ -57,10 +57,18 @@ pub struct PgSession {
     read_only: bool,
     /// The database the session is connected to.
     database: String,
-    /// Tables seen in results, by OID (see [`resolve_relations`]). OIDs
-    /// belong to one database, and DDL can rename a table: the cache is
-    /// dropped when the database changes and after any statement that is not
-    /// a plain query or DML (DDL, COMMIT, ROLLBACK, ..).
+    /// Tables seen in results, by OID (see [`resolve_relations`]). An entry
+    /// is only trusted while nothing can rename its table, so the cache lives
+    /// at most for one explicit transaction:
+    /// * outside a transaction it is dropped before every statement: another
+    ///   session (or a function this one calls) may have renamed or swapped
+    ///   the table since, and a stale name would send grid edits to the wrong
+    ///   table;
+    /// * inside one, the locks taken while preparing each statement (held
+    ///   until COMMIT / ROLLBACK) block other sessions' renames, so entries
+    ///   are kept, except after this session's own DDL or a savepoint
+    ///   rollback (see [`keeps_relation_cache`]);
+    /// * BEGIN, COMMIT, ROLLBACK and `use_database` drop it.
     relations: HashMap<Oid, Relation>,
     target: Target,
     canceller: Arc<PgCanceller>,
@@ -175,8 +183,10 @@ fn result_column(
     meta
 }
 
-/// Whether the table cache may outlive `sql`: plain queries, DML and
-/// statements that cannot change a table's name or a session's view of it.
+/// Inside a transaction: whether the table cache may outlive `sql` (plain
+/// queries, DML, savepoints). DDL, transaction ends, BEGIN and anything
+/// unrecognised drop it. Outside a transaction the cache never outlives a
+/// statement (see [`PgSession::relations`]).
 fn keeps_relation_cache(sql: &str) -> bool {
     leading_words(sql, 1).first().is_some_and(|w| {
         matches!(
@@ -190,8 +200,6 @@ fn keeps_relation_cache(sql: &str) -> bool {
                 | "delete"
                 | "explain"
                 | "show"
-                | "begin"
-                | "start"
                 | "savepoint"
                 | "release"
         )
@@ -516,6 +524,10 @@ impl SqlSession for PgSession {
         if is_copy_stdio(sql) {
             return Err(NcError::new(codes::RUN_COPY_STDIO_UNSUPPORTED));
         }
+        if !self.in_tx {
+            // Nothing held the tables still since the last statement.
+            self.relations.clear();
+        }
         let run = self.canceller.runs.begin().await;
         let ctx = RunContext {
             client: self.client.as_ref().ok_or_else(lost)?,
@@ -555,6 +567,7 @@ impl SqlSession for PgSession {
     }
 
     async fn begin(&mut self) -> NcResult<()> {
+        self.relations.clear();
         self.simple("BEGIN").await?;
         self.in_tx = true;
         Ok(())
@@ -914,7 +927,6 @@ mod tests {
             "TABLE t",
             "VALUES (1)",
             "EXPLAIN SELECT 1",
-            "BEGIN",
             "SAVEPOINT a",
         ] {
             assert!(keeps_relation_cache(sql), "{sql}");
@@ -924,6 +936,8 @@ mod tests {
             "DROP TABLE t",
             "CREATE TABLE t (a int)",
             "ROLLBACK",
+            "BEGIN",
+            "START TRANSACTION",
             "ROLLBACK TO SAVEPOINT a",
             "COMMIT",
             "CALL p()",

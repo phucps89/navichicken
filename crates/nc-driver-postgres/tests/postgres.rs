@@ -1825,6 +1825,100 @@ fn source_columns(cols: &[ColumnMeta]) -> Vec<Option<&str>> {
     cols.iter().map(|c| c.source_column.as_deref()).collect()
 }
 
+/// Another session's DDL (a table swap: rename the table, create a new one
+/// with the old name) is seen by a session that already read the table, so
+/// a grid edit built from `source_table` reaches the right table.
+async fn pg_source_table_follows_other_sessions_ddl(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut a = default_session(conn.as_ref()).await;
+    let mut b = default_session(conn.as_ref()).await;
+    run(
+        a.as_mut(),
+        "CREATE TABLE swap_t (id int PRIMARY KEY, v text)",
+    )
+    .await;
+    run(a.as_mut(), "INSERT INTO swap_t VALUES (1, 'old')").await;
+    let c = run(a.as_mut(), "SELECT * FROM swap_t").await;
+    assert_eq!(
+        sources(c.result_starts()[0]),
+        vec![
+            Some((
+                "postgres".to_owned(),
+                Some("public".to_owned()),
+                "swap_t".to_owned()
+            ));
+            2
+        ]
+    );
+
+    // Session B swaps the table and renames a column.
+    run(b.as_mut(), "ALTER TABLE swap_t RENAME TO swap_t_old").await;
+    run(b.as_mut(), "ALTER TABLE swap_t_old RENAME COLUMN v TO w").await;
+    run(
+        b.as_mut(),
+        "CREATE TABLE swap_t (id int PRIMARY KEY, v text)",
+    )
+    .await;
+    run(
+        b.as_mut(),
+        "INSERT INTO swap_t SELECT id, w FROM swap_t_old",
+    )
+    .await;
+
+    let c = run(a.as_mut(), "SELECT * FROM swap_t_old").await;
+    let cols = c.result_starts()[0].clone();
+    let old = Some((
+        "postgres".to_owned(),
+        Some("public".to_owned()),
+        "swap_t_old".to_owned(),
+    ));
+    assert_eq!(sources(&cols), vec![old.clone(), old]);
+    assert_eq!(source_columns(&cols), [Some("id"), Some("w")]);
+
+    // A grid edit built from the result metadata changes swap_t_old only.
+    let d = conn.as_sql().unwrap().dialect();
+    let table = cols[0].source_table.clone().unwrap();
+    let plan = plan_edits(
+        d.as_ref(),
+        &table,
+        &[RowEdit::Update {
+            key: vec![(cols[0].source_column.clone().unwrap(), Value::Int(1))],
+            changes: vec![(cols[1].source_column.clone().unwrap(), text("edited"))],
+        }],
+    )
+    .unwrap();
+    assert_eq!(run(a.as_mut(), &plan[0].sql).await.affected(), [Some(1)]);
+    assert_eq!(
+        scalar(a.as_mut(), "SELECT w FROM swap_t_old").await,
+        text("edited")
+    );
+    assert_eq!(
+        scalar(a.as_mut(), "SELECT v FROM swap_t").await,
+        text("old")
+    );
+
+    // Inside a transaction the lookups stay right as well.
+    a.begin().await.expect("begin");
+    let c = run(a.as_mut(), "SELECT id FROM swap_t").await;
+    assert_eq!(source_columns(c.result_starts()[0]), [Some("id")]);
+    assert_eq!(
+        sources(c.result_starts()[0])[0]
+            .as_ref()
+            .map(|t| t.2.as_str()),
+        Some("swap_t")
+    );
+    let c = run(a.as_mut(), "SELECT w FROM swap_t_old").await;
+    assert_eq!(
+        sources(c.result_starts()[0])[0]
+            .as_ref()
+            .map(|t| t.2.as_str()),
+        Some("swap_t_old")
+    );
+    a.commit().await.expect("commit");
+    conn.close().await;
+}
+
 async fn pg_result_columns_report_source_table(version: &str) {
     let db = containers::postgres(version).await;
     let conn = connect(&db).await;
@@ -1981,4 +2075,5 @@ versions!(
     pg_metadata_pools_per_database,
     pg_dialect_statements_roundtrip_weird_identifiers,
     pg_result_columns_report_source_table,
+    pg_source_table_follows_other_sessions_ddl,
 );
