@@ -5,7 +5,24 @@
 //! permission. Every command registered in `src/bindings.rs` must be listed here
 //! and in the capability (the `capability_*` tests in `src/bindings.rs` check it).
 
-const COMMANDS: &[&str] = &["get_app_info", "get_app_settings", "set_app_settings"];
+const COMMANDS: &[&str] = &[
+    "get_app_info",
+    "get_app_settings",
+    "set_app_settings",
+    "list_profiles",
+    "create_profile",
+    "rename_profile",
+    "delete_profile",
+    "open_profile",
+    "list_connections",
+    "save_connection",
+    "duplicate_connection",
+    "delete_connection",
+    "list_groups",
+    "save_group",
+    "delete_group",
+    "parse_connection_uri",
+];
 
 fn main() {
     tauri_build::try_build(

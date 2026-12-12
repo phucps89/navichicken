@@ -5,6 +5,7 @@
 //! Adding a command: register it in [`builder`], list it in `build.rs`
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
+use crate::commands::{connections, profile};
 use crate::ipc;
 use tauri_specta::{Builder, ErrorHandlingMode, collect_commands};
 
@@ -17,6 +18,19 @@ pub fn builder() -> Builder<tauri::Wry> {
             ipc::get_app_info,
             ipc::get_app_settings,
             ipc::set_app_settings,
+            profile::list_profiles,
+            profile::create_profile,
+            profile::rename_profile,
+            profile::delete_profile,
+            profile::open_profile,
+            connections::list_connections,
+            connections::save_connection,
+            connections::duplicate_connection,
+            connections::delete_connection,
+            connections::list_groups,
+            connections::save_group,
+            connections::delete_group,
+            connections::parse_connection_uri,
         ])
         // Commands resolve to `{ status: "ok", data } | { status: "error", error }`;
         // `ui/src/ipc/client.ts` turns the error branch into an exception.

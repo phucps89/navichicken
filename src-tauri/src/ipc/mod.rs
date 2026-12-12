@@ -27,7 +27,8 @@ pub fn app_info(state: &AppState) -> AppInfo {
     }
 }
 
-fn cache(state: &AppState, settings: &AppSettings) {
+/// Replaces the cached copy of `app.json` with what was just read or written.
+pub(crate) fn cache(state: &AppState, settings: &AppSettings) {
     *state.settings.write().unwrap_or_else(|e| e.into_inner()) = settings.clone();
 }
 

@@ -1,8 +1,11 @@
-import { ChevronDown, GitCompareArrows, Copy, Plus, Search, Settings, SquareTerminal } from "lucide-react";
+import { GitCompareArrows, Copy, Plus, Settings, SquareTerminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ConnectionTree } from "@/features/connections/ConnectionTree";
+import { useConnectionsUi } from "@/features/connections/connectionsStore";
+import { ProfileSwitcher } from "@/features/profile/ProfileSwitcher";
+import { useActiveProfileId } from "@/features/profile/queries";
 import { useUiStore } from "@/stores/ui";
 import { StatusBar } from "./StatusBar";
 
@@ -13,7 +16,7 @@ export function AppShell() {
       <Toolbar />
       <Group orientation="horizontal" className="min-h-0 flex-1">
         <Panel id="tree" defaultSize="22" minSize="12" maxSize="50">
-          <ConnectionTreePanel />
+          <ConnectionTree />
         </Panel>
         <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" />
         <Panel id="tabs" minSize="30">
@@ -28,14 +31,13 @@ export function AppShell() {
 function Toolbar() {
   const { t } = useTranslation();
   const openSettings = useUiStore((s) => s.setSettingsOpen);
-  // Profile, connection, query, compare and clone actions arrive with later tasks.
+  const openForm = useConnectionsUi((s) => s.openForm);
+  const profileOpen = useActiveProfileId() !== null;
+  // Query, compare and clone actions arrive with later tasks.
   return (
     <header role="toolbar" aria-label={t("toolbar.label")} className="flex items-center gap-1 border-b px-2 py-1.5">
-      <Button variant="outline" size="sm" disabled>
-        {t("toolbar.profile", { name: t("toolbar.no_profile") })}
-        <ChevronDown />
-      </Button>
-      <Button variant="ghost" size="sm" disabled>
+      <ProfileSwitcher />
+      <Button variant="ghost" size="sm" disabled={!profileOpen} onClick={() => openForm({ mode: "new", groupId: null })}>
         <Plus />
         {t("toolbar.new_connection")}
       </Button>
@@ -62,19 +64,6 @@ function Toolbar() {
         <Settings />
       </Button>
     </header>
-  );
-}
-
-function ConnectionTreePanel() {
-  const { t } = useTranslation();
-  return (
-    <nav aria-label={t("tree.title")} className="flex h-full flex-col gap-2 bg-sidebar p-2">
-      <div className="relative">
-        <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input className="h-8 pl-8" placeholder={t("tree.filter_placeholder")} aria-label={t("tree.filter_placeholder")} />
-      </div>
-      <p className="px-1 text-muted-foreground">{t("tree.empty")}</p>
-    </nav>
   );
 }
 

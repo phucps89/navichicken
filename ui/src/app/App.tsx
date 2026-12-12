@@ -1,6 +1,8 @@
 import { type QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { I18nextProvider } from "react-i18next";
+import { ConnectionDialogs } from "@/features/connections/ConnectionDialogs";
+import { ProfileDialogs } from "@/features/profile/ProfileDialogs";
 import { applyLanguageSetting, i18n } from "@/i18n";
 import { AppShell } from "./AppShell";
 import { useAppSettings } from "./queries";
@@ -26,6 +28,8 @@ export function App({ queryClient }: { queryClient: QueryClient }) {
         <SettingsSync />
         <AppShell />
         <SettingsDialog />
+        <ProfileDialogs />
+        <ConnectionDialogs />
       </I18nextProvider>
     </QueryClientProvider>
   );

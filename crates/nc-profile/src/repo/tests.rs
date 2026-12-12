@@ -301,3 +301,43 @@ fn tabs_save_all_replaces_previous() {
     TabRepo::save_all(&db, &[]).unwrap();
     assert!(TabRepo::load_all(&db).unwrap().is_empty());
 }
+
+#[test]
+fn save_with_secrets_sets_clears_and_keeps_in_one_go() {
+    let (_d, db) = db();
+    let store = ProfileDbSecretStore::new(db.clone());
+    let mut c = conn("a");
+    let pw = |s: &str| Some(SecretString::from(s.to_owned()));
+    ConnectionRepo::save_with_secrets(
+        &db,
+        &c,
+        &[
+            (SecretKind::DbPassword, pw("db-pass")),
+            (SecretKind::SshPassword, pw("ssh-pass")),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ConnectionRepo::get(&db, c.id).unwrap(), Some(c.clone()));
+
+    // Not listed = kept; `None` = deleted; `Some` = replaced.
+    c.name = "b".into();
+    ConnectionRepo::save_with_secrets(
+        &db,
+        &c,
+        &[
+            (SecretKind::SshPassword, None),
+            (SecretKind::TlsClientKey, pw("pem")),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ConnectionRepo::get(&db, c.id).unwrap().unwrap().name, "b");
+    let get = |k| {
+        store
+            .get(&key(c.id, k))
+            .unwrap()
+            .map(|s| s.expose_secret().to_owned())
+    };
+    assert_eq!(get(SecretKind::DbPassword).as_deref(), Some("db-pass"));
+    assert_eq!(get(SecretKind::SshPassword), None);
+    assert_eq!(get(SecretKind::TlsClientKey).as_deref(), Some("pem"));
+}

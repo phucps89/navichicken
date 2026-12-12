@@ -72,6 +72,15 @@ pub(crate) fn set_secret_on(conn: &Connection, k: &SecretKey, v: &SecretString) 
     Ok(())
 }
 
+pub(crate) fn delete_secret_on(conn: &Connection, k: &SecretKey) -> NcResult<()> {
+    conn.execute(
+        "DELETE FROM secrets WHERE connection_id = ?1 AND kind = ?2",
+        params![k.connection_id.to_string(), kind_str(k)?],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 fn delete_secrets_for_on(conn: &Connection, c: ConnectionId) -> NcResult<()> {
     conn.execute(
         "DELETE FROM secrets WHERE connection_id = ?1",
@@ -101,14 +110,7 @@ impl SecretStore for ProfileDbSecretStore {
     }
 
     fn delete(&self, k: &SecretKey) -> NcResult<()> {
-        self.db
-            .conn()
-            .execute(
-                "DELETE FROM secrets WHERE connection_id = ?1 AND kind = ?2",
-                params![k.connection_id.to_string(), kind_str(k)?],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        delete_secret_on(&self.db.conn(), k)
     }
 
     fn delete_all_for(&self, c: ConnectionId) -> NcResult<()> {

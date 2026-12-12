@@ -1,0 +1,294 @@
+import { ChevronDown, ChevronRight, Database, Folder, Lock, Search } from "lucide-react";
+import { type DragEvent, type KeyboardEvent, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import { Input } from "@/components/ui/input";
+import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
+import { useErrorText } from "@/ipc/client";
+import { cn } from "@/lib/utils";
+import { useProfileUi } from "@/features/profile/profileStore";
+import { useProfiles } from "@/features/profile/queries";
+import { envStyles } from "@/features/safety/envStyles";
+import { useConnectionsUi } from "./connectionsStore";
+import { useConnections, useDuplicateConnection, useGroups, useSaveConnection } from "./queries";
+import { buildTree, type TreeNode } from "./tree";
+
+/** Drag payload type: the id of the dragged connection. */
+const DRAG_TYPE = "application/x-navichicken-connection";
+
+/** Left panel: connections of the open profile, in nested groups, with a quick filter. */
+export function ConnectionTree() {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const { data: profiles } = useProfiles();
+  const openError = useProfileUi((s) => s.openError);
+  const showProfile = useProfileUi((s) => s.show);
+  const filter = useConnectionsUi((s) => s.filter);
+  const setFilter = useConnectionsUi((s) => s.setFilter);
+  const openForm = useConnectionsUi((s) => s.openForm);
+  const show = useConnectionsUi((s) => s.show);
+  const connections = useConnections();
+  const groups = useGroups();
+  const save = useSaveConnection();
+  const duplicate = useDuplicateConnection();
+  const active = profiles?.active ?? null;
+
+  const nodes = useMemo(
+    () => buildTree(groups.data ?? [], connections.data ?? [], filter),
+    [groups.data, connections.data, filter],
+  );
+
+  /** Moves a connection to `groupId` (`null` = root); secrets are kept as they are. */
+  const move = (connectionId: string, groupId: string | null) => {
+    const view = connections.data?.find((c) => c.config.id === connectionId);
+    if (!view || view.config.group_id === groupId) return;
+    save.mutate({ config: { ...view.config, group_id: groupId }, secrets: {} });
+  };
+
+  const actions: RowActions = { move, duplicate: (id) => duplicate.mutate(id) };
+  const loadError = connections.error ?? groups.error ?? save.error ?? duplicate.error;
+
+  return (
+    <nav aria-label={t("tree.title")} className="flex h-full flex-col gap-2 bg-sidebar p-2">
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          className="h-8 pl-8"
+          placeholder={t("tree.filter_placeholder")}
+          aria-label={t("tree.filter_placeholder")}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          disabled={!active}
+        />
+      </div>
+      {openError || loadError ? (
+        <p role="alert" className="px-1 text-sm text-destructive">
+          {errorText(openError ?? loadError)}
+        </p>
+      ) : null}
+      {!active ? (
+        <div className="grid gap-2 px-1 text-muted-foreground">
+          <p>{profiles?.profiles.length ? t("tree.no_profile_open") : t("tree.no_profile")}</p>
+          <Button size="sm" variant="outline" className="justify-self-start" onClick={() => showProfile({ kind: "create" })}>
+            {t("profile.menu.create")}
+          </Button>
+        </div>
+      ) : (
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <div
+              role="tree"
+              aria-label={t("tree.title")}
+              className="min-h-0 flex-1 overflow-auto"
+              onDragOver={(e) => acceptDrag(e)}
+              onDrop={(e) => {
+                const id = droppedId(e);
+                if (id) move(id, null);
+              }}
+            >
+              {nodes.map((n) => (
+                <TreeRow key={n.id} node={n} depth={0} filtering={filter.trim() !== ""} actions={actions} />
+              ))}
+              {nodes.length === 0 && connections.data ? (
+                <p className="px-1 text-muted-foreground">{filter.trim() ? t("tree.no_match") : t("tree.empty")}</p>
+              ) : null}
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuItem onSelect={() => openForm({ mode: "new", groupId: null })}>
+              {t("tree.menu.new_connection")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => show({ kind: "new-group", parentId: null })}>
+              {t("tree.menu.new_group")}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
+      )}
+    </nav>
+  );
+}
+
+function acceptDrag(e: DragEvent): boolean {
+  if (!e.dataTransfer.types.includes(DRAG_TYPE)) return false;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  return true;
+}
+
+function droppedId(e: DragEvent): string | null {
+  const id = e.dataTransfer.getData(DRAG_TYPE);
+  if (!id) return null;
+  e.preventDefault();
+  e.stopPropagation();
+  return id;
+}
+
+interface RowActions {
+  /** Moves a connection into a group (`null` = root). */
+  move: (connectionId: string, groupId: string | null) => void;
+  duplicate: (connectionId: string) => void;
+}
+
+function TreeRow(props: { node: TreeNode; depth: number; filtering: boolean; actions: RowActions }) {
+  return props.node.kind === "group" ? (
+    <GroupRow {...props} group={props.node.group} nodes={props.node.children} />
+  ) : (
+    <ConnectionRow connection={props.node.connection} depth={props.depth} actions={props.actions} />
+  );
+}
+
+const rowClass =
+  "flex w-full cursor-default items-center gap-1.5 rounded-sm py-1 pr-1 text-sm outline-none select-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring";
+
+function GroupRow(props: {
+  group: Group_Serialize;
+  nodes: TreeNode[];
+  depth: number;
+  filtering: boolean;
+  actions: RowActions;
+}) {
+  const { t } = useTranslation();
+  const { group, nodes, depth } = props;
+  const collapsed = useConnectionsUi((s) => s.collapsed[group.id] === true);
+  const toggle = useConnectionsUi((s) => s.toggle);
+  const openForm = useConnectionsUi((s) => s.openForm);
+  const show = useConnectionsUi((s) => s.show);
+  const [dropping, setDropping] = useState(false);
+  const expanded = props.filtering || !collapsed;
+  const Chevron = expanded ? ChevronDown : ChevronRight;
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggle(group.id);
+    }
+  };
+
+  return (
+    <div role="treeitem" aria-expanded={expanded} aria-level={depth + 1} aria-selected={false}>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div
+            tabIndex={0}
+            className={cn(rowClass, "font-medium", dropping && "bg-accent ring-1 ring-ring")}
+            style={{ paddingLeft: `${depth * 12 + 4}px` }}
+            onClick={() => toggle(group.id)}
+            onKeyDown={onKeyDown}
+            onDragOver={(e) => {
+              if (acceptDrag(e)) setDropping(true);
+            }}
+            onDragLeave={() => setDropping(false)}
+            onDrop={(e) => {
+              setDropping(false);
+              const id = droppedId(e);
+              if (id) props.actions.move(id, group.id);
+            }}
+          >
+            <Chevron className="size-4 shrink-0 text-muted-foreground" />
+            <Folder className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">{group.name}</span>
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => openForm({ mode: "new", groupId: group.id })}>
+            {t("tree.menu.new_connection")}
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={() => show({ kind: "new-group", parentId: group.id })}>
+            {t("tree.menu.new_subgroup")}
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={() => show({ kind: "rename-group", group })}>{t("tree.menu.rename")}</ContextMenuItem>
+          <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete-group", group })}>
+            {t("tree.menu.delete")}
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+      {expanded && nodes.length > 0 ? (
+        <div role="group">
+          {nodes.map((n) => (
+            <TreeRow key={n.id} node={n} depth={depth + 1} filtering={props.filtering} actions={props.actions} />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ConnectionRow({
+  connection,
+  depth,
+  actions,
+}: {
+  connection: ConnectionView_Serialize;
+  depth: number;
+  actions: RowActions;
+}) {
+  const { t } = useTranslation();
+  const openForm = useConnectionsUi((s) => s.openForm);
+  const show = useConnectionsUi((s) => s.show);
+  const { config } = connection;
+  const env = envStyles(config.environment);
+  const edit = () => openForm({ mode: "edit", connection });
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          role="treeitem"
+          aria-level={depth + 1}
+          aria-selected={false}
+          tabIndex={0}
+          draggable
+          className={rowClass}
+          style={{ paddingLeft: `${depth * 12 + 22}px` }}
+          onDoubleClick={edit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              edit();
+            }
+          }}
+          onDragStart={(e) => {
+            e.dataTransfer.setData(DRAG_TYPE, config.id);
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          // Dropping onto a connection means "into the same group as this one".
+          onDragOver={(e) => acceptDrag(e)}
+          onDrop={(e) => {
+            const id = droppedId(e);
+            if (id) actions.move(id, config.group_id);
+          }}
+        >
+          <Database className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{config.name}</span>
+          {config.read_only ? (
+            <Lock className="size-3 shrink-0 text-muted-foreground" aria-label={t("tree.read_only")} />
+          ) : null}
+          <span className={cn("ml-auto shrink-0 rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>
+            {t(env.label)}
+          </span>
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        {/* Sessions arrive with the query engine; until then a connection cannot be opened. */}
+        <ContextMenuItem disabled>{t("tree.menu.open")}</ContextMenuItem>
+        <ContextMenuItem onSelect={edit}>{t("tree.menu.edit")}</ContextMenuItem>
+        <ContextMenuItem onSelect={() => actions.duplicate(config.id)}>{t("tree.menu.duplicate")}</ContextMenuItem>
+        <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete-connection", connection })}>
+          {t("tree.menu.delete")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={() => show({ kind: "new-group", parentId: config.group_id })}>
+          {t("tree.menu.new_group")}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}

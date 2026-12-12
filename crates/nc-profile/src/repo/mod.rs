@@ -16,7 +16,7 @@ pub use history::{HistoryEntry, HistoryRepo};
 pub use known_hosts::{KnownHost, KnownHostRepo};
 pub use saved_queries::{SavedQuery, SavedQueryRepo};
 pub use secrets::ProfileDbSecretStore;
-pub(crate) use secrets::{secrets_for_on, set_secret_on};
+pub(crate) use secrets::{delete_secret_on, secrets_for_on, set_secret_on};
 pub use settings::ProfileSettingsRepo;
 pub use tabs::{EditorTab, TabRepo};
 

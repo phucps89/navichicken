@@ -72,6 +72,20 @@ pub mod codes {
     pub const RUN_COPY_STDIO_UNSUPPORTED: &str = "run.copy_stdio_unsupported";
     /// `set_app_settings` was given a language the UI does not ship; `params.language`.
     pub const SETTINGS_INVALID_LANGUAGE: &str = "settings.invalid_language";
+    /// An operation that needs an open profile (connections, groups, ...) was
+    /// called while no profile is open.
+    pub const PROFILE_NOT_OPEN: &str = "profile.not_open";
+    /// A profile name is empty (after trimming).
+    pub const PROFILE_NAME_REQUIRED: &str = "profile.name_required";
+    /// A connection or group name is empty (after trimming).
+    pub const CONFIG_NAME_REQUIRED: &str = "config.name_required";
+    /// A connection or group refers to a group that does not exist.
+    pub const CONFIG_GROUP_NOT_FOUND: &str = "config.group_not_found";
+    /// A group would become its own ancestor.
+    pub const CONFIG_GROUP_CYCLE: &str = "config.group_cycle";
+    /// Unexpected internal failure of the app (for example a background task
+    /// that panicked); `detail` carries the technical message.
+    pub const APP_INTERNAL: &str = "app.internal";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

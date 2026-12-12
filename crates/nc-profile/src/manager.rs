@@ -82,6 +82,11 @@ impl ProfileManager {
         self
     }
 
+    /// Whether profiles protected by the OS keychain can be created and opened.
+    pub fn os_keychain_available(&self) -> bool {
+        self.os_vault.is_some()
+    }
+
     pub fn list(&self) -> Vec<ProfileMeta> {
         AppSettings::load(&self.paths)
             .map(|s| s.profiles)
@@ -267,6 +272,13 @@ mod tests {
             .query_row("SELECT count(*) FROM connections", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn reports_whether_the_os_keychain_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(mgr(dir.path(), true).0.os_keychain_available());
+        assert!(!mgr(dir.path(), false).0.os_keychain_available());
     }
 
     #[test]

@@ -3,7 +3,11 @@
     "name": "Navichicken"
   },
   "common": {
-    "close": "Close"
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "delete": "Delete",
+    "undo": "Undo"
   },
   "toolbar": {
     "label": "Main toolbar",
@@ -18,7 +22,21 @@
   "tree": {
     "title": "Connections",
     "filter_placeholder": "Filter…",
-    "empty": "No connections yet."
+    "empty": "No connections yet.",
+    "no_profile": "Create a profile to start adding connections.",
+    "no_profile_open": "No profile is open. Choose one from the Profile menu.",
+    "no_match": "No connection matches the filter.",
+    "read_only": "Read-only",
+    "menu": {
+      "open": "Open",
+      "edit": "Edit…",
+      "duplicate": "Duplicate",
+      "delete": "Delete…",
+      "new_connection": "New connection…",
+      "new_group": "New group…",
+      "new_subgroup": "New subgroup…",
+      "rename": "Rename…"
+    }
   },
   "tabs": {
     "title": "Workspace",
@@ -52,7 +70,10 @@
       "invalid_uri": "The connection URI is not valid.",
       "missing_host": "Enter the server host.",
       "unix_socket_unsupported": "Unix sockets are not supported on this system.",
-      "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP."
+      "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP.",
+      "name_required": "Enter a name.",
+      "group_not_found": "The group no longer exists.",
+      "group_cycle": "A group cannot be moved into itself or one of its subgroups."
     },
     "driver": {
       "not_registered": "No driver is available for {{kind}}."
@@ -105,7 +126,9 @@
       "import": {
         "bad_passphrase_or_corrupt": "Wrong passphrase, or the file is damaged.",
         "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported."
-      }
+      },
+      "not_open": "Open a profile first.",
+      "name_required": "Enter a profile name."
     },
     "ssh": {
       "connect_failed": "Cannot connect to the SSH server.",
@@ -123,6 +146,132 @@
     },
     "settings": {
       "invalid_language": "Unsupported language: {{language}}."
+    },
+    "app": {
+      "internal": "An internal error occurred."
+    }
+  },
+  "env": {
+    "prod": "PROD",
+    "staging": "STAGING",
+    "dev": "DEV",
+    "other": "OTHER"
+  },
+  "profile": {
+    "menu": {
+      "switch": "Switch profile",
+      "create": "New profile…",
+      "rename": "Rename profile…",
+      "delete": "Delete profile…"
+    },
+    "create": {
+      "title": "New profile",
+      "description": "A profile keeps its own connections, groups and history, encrypted on this computer.",
+      "name": "Profile name",
+      "protection": "Protect the profile key with",
+      "protection_os": "The system keychain (recommended)",
+      "protection_passphrase": "A master password",
+      "keychain_unavailable": "The system keychain is not available on this computer, so the profile must be locked with a master password.",
+      "passphrase": "Master password",
+      "passphrase_hint": "You will enter it every time you open the profile. If you forget it, the profile cannot be recovered.",
+      "passphrase_confirm": "Confirm master password",
+      "passphrase_mismatch": "The two passwords do not match.",
+      "submit": "Create and open"
+    },
+    "unlock": {
+      "title": "Unlock profile",
+      "description": "Enter the master password of “{{name}}”.",
+      "passphrase": "Master password",
+      "submit": "Unlock"
+    },
+    "rename": {
+      "title": "Rename profile"
+    },
+    "delete": {
+      "title": "Delete profile",
+      "description": "Delete “{{name}}” with all of its connections, saved passwords and history? This cannot be undone."
+    }
+  },
+  "groups": {
+    "new_title": "New group",
+    "rename_title": "Rename group",
+    "name": "Group name",
+    "delete_title": "Delete group",
+    "delete_description": "Delete the group “{{name}}”? Its connections and subgroups move to the parent group."
+  },
+  "connections": {
+    "delete_title": "Delete connection",
+    "delete_description": "Delete the connection “{{name}}” and its saved passwords?",
+    "tls_mode": {
+      "Disable": "Disable (no TLS)",
+      "Prefer": "Prefer (TLS when available)",
+      "Require": "Require (no certificate check)",
+      "VerifyCa": "Verify CA",
+      "VerifyFull": "Verify CA and host name"
+    },
+    "form": {
+      "title_new": "New connection",
+      "title_edit": "Edit connection",
+      "description": "Passwords and keys are stored encrypted in the profile and are never shown again.",
+      "rds_hint": "This is an Amazon RDS host. Verifying the server with the bundled RDS certificates (Verify CA and host name) is recommended.",
+      "rds_apply": "Use RDS settings",
+      "prod_tls_warning": "This is a production connection, but TLS is off or may fall back to an unencrypted connection.",
+      "tab_general": "General",
+      "tab_ssh": "SSH",
+      "tab_tls": "TLS",
+      "tab_advanced": "Advanced",
+      "uri": "Connection URI",
+      "uri_hint": "Paste a URI to fill in the form. The password goes to the password field and is not kept in the URI.",
+      "uri_placeholder": "mysql://user:password@host:3306/database",
+      "uri_apply": "Fill in",
+      "name": "Name",
+      "kind": "Database type",
+      "environment": "Environment",
+      "group": "Group",
+      "no_group": "(No group)",
+      "endpoint": "Connect via",
+      "endpoint_tcp": "Host and port",
+      "endpoint_socket": "Unix socket",
+      "endpoint_uri": "Connection URI",
+      "endpoint_uri_hint": "Used for settings the form cannot show (several hosts, socket parameters). Never include the password here.",
+      "host": "Host",
+      "port": "Port",
+      "socket_path": "Socket path",
+      "username": "User name",
+      "auth_method": "Authentication",
+      "auth_password": "Password",
+      "auth_none": "None",
+      "password": "Password",
+      "clear_saved_password": "Delete saved password",
+      "secret_saved": "Saved — leave empty to keep it",
+      "secret_will_clear": "The saved value will be deleted when you save.",
+      "clear_saved_value": "Delete saved value",
+      "database": "Default database",
+      "read_only": "Read-only connection",
+      "ssh_enabled": "Connect through an SSH tunnel",
+      "ssh_host": "SSH host",
+      "ssh_auth": "SSH authentication",
+      "ssh_auth_password": "Password",
+      "ssh_auth_key_file": "Private key file",
+      "ssh_auth_key_stored": "Private key stored in the profile",
+      "ssh_auth_agent": "SSH agent",
+      "ssh_password": "SSH password",
+      "ssh_key_file": "Private key file",
+      "ssh_private_key": "Private key (PEM)",
+      "ssh_key_passphrase": "Key passphrase",
+      "keepalive_secs": "Keepalive (seconds)",
+      "tls_mode": "TLS mode",
+      "use_rds_bundle": "Use the bundled Amazon RDS certificates",
+      "ca_cert": "CA certificate file",
+      "client_cert": "Client certificate file",
+      "client_key": "Client private key (PEM)",
+      "browse": "Browse…",
+      "connect_timeout": "Connect timeout (seconds)",
+      "query_timeout": "Query timeout (seconds)",
+      "query_timeout_hint": "Leave empty for no limit.",
+      "options": "Driver options",
+      "options_hint": "One key=value per line.",
+      "save": "Save"
     }
   }
 }

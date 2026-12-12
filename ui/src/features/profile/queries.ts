@@ -1,0 +1,70 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { commands, type NewProtectionInput, type ProfileMeta } from "@/ipc/bindings";
+import { call } from "@/ipc/client";
+
+export const profileKeys = {
+  list: ["profiles"] as const,
+};
+
+export function useProfiles() {
+  return useQuery({ queryKey: profileKeys.list, queryFn: () => call(commands.listProfiles()) });
+}
+
+/** The id of the open profile, or `null`. */
+export function useActiveProfileId(): string | null {
+  return useProfiles().data?.active ?? null;
+}
+
+/**
+ * Everything cached belongs to the previous profile (or names it), so after a
+ * profile change every query is refetched.
+ */
+function useRefreshAll() {
+  const client = useQueryClient();
+  return () => client.invalidateQueries();
+}
+
+/** Passphrases are dropped from the mutation cache as soon as the dialog unmounts. */
+const SECRET_MUTATION = { gcTime: 0 } as const;
+
+export function useOpenProfile() {
+  const refreshAll = useRefreshAll();
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: ({ id, passphrase }: { id: string; passphrase: string | null }) =>
+      call(commands.openProfile(id, passphrase)),
+    onSuccess: refreshAll,
+  });
+}
+
+/** Creates a profile and opens it (with the passphrase just chosen, if any). */
+export function useCreateProfile() {
+  const refreshAll = useRefreshAll();
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: async ({ name, protection }: { name: string; protection: NewProtectionInput }): Promise<ProfileMeta> => {
+      const meta = await call(commands.createProfile(name, protection));
+      const passphrase = protection.kind === "passphrase" ? protection.passphrase : null;
+      await call(commands.openProfile(meta.id, passphrase));
+      return meta;
+    },
+    // Also after a failed open: the profile itself was created.
+    onSettled: refreshAll,
+  });
+}
+
+export function useRenameProfile() {
+  const refreshAll = useRefreshAll();
+  return useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => call(commands.renameProfile(id, name)),
+    onSuccess: refreshAll,
+  });
+}
+
+export function useDeleteProfile() {
+  const refreshAll = useRefreshAll();
+  return useMutation({
+    mutationFn: (id: string) => call(commands.deleteProfile(id)),
+    onSuccess: refreshAll,
+  });
+}

@@ -10,6 +10,19 @@ export const commands = {
 	getAppInfo: (options?: InvokeOptions) => typedError<AppInfo, IpcError_Serialize>(__TAURI_INVOKE("get_app_info", undefined, options)),
 	getAppSettings: (options?: InvokeOptions) => typedError<AppSettings_Serialize, IpcError_Serialize>(__TAURI_INVOKE("get_app_settings", undefined, options)),
 	setAppSettings: (language: string | null, theme: Theme, options?: InvokeOptions) => typedError<AppSettings_Serialize, IpcError_Serialize>(__TAURI_INVOKE("set_app_settings", { language, theme }, options)),
+	listProfiles: (options?: InvokeOptions) => typedError<ProfilesView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("list_profiles", undefined, options)),
+	createProfile: (name: string, protection: NewProtectionInput, options?: InvokeOptions) => typedError<ProfileMeta, IpcError_Serialize>(__TAURI_INVOKE("create_profile", { name, protection }, options)),
+	renameProfile: (id: ProfileId, name: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rename_profile", { id, name }, options)),
+	deleteProfile: (id: ProfileId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_profile", { id }, options)),
+	openProfile: (id: ProfileId, passphrase: SecretInput | null, options?: InvokeOptions) => typedError<ProfileMeta, IpcError_Serialize>(__TAURI_INVOKE("open_profile", { id, passphrase }, options)),
+	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
+	saveConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_connection", { input }, options)),
+	duplicateConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("duplicate_connection", { id }, options)),
+	deleteConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_connection", { id }, options)),
+	listGroups: (options?: InvokeOptions) => typedError<Group_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_groups", undefined, options)),
+	saveGroup: (group: Group_Deserialize, options?: InvokeOptions) => typedError<Group_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_group", { group }, options)),
+	deleteGroup: (id: GroupId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_group", { id }, options)),
+	parseConnectionUri: (kind: DataSourceKind, uri: string, options?: InvokeOptions) => typedError<ParsedUri_Serialize, IpcError_Serialize>(__TAURI_INVOKE("parse_connection_uri", { kind, uri }, options)),
 };
 
 /** Built-in Tauri events */
@@ -76,6 +89,95 @@ export type AppSettings_Serialize = {
 	profiles: ProfileMeta[],
 };
 
+export type AuthConfig = AuthConfig_Serialize | AuthConfig_Deserialize;
+
+export type AuthConfig_Deserialize = {
+	username?: string | null,
+	method: AuthMethod,
+};
+
+export type AuthConfig_Serialize = {
+	username: string | null,
+	method: AuthMethod,
+};
+
+export type AuthMethod = "Password" | "None";
+
+export type ConnectionConfig = ConnectionConfig_Serialize | ConnectionConfig_Deserialize;
+
+export type ConnectionConfig_Deserialize = {
+	id: ConnectionId,
+	name: string,
+	kind: DataSourceKind,
+	group_id?: GroupId | null,
+	environment: Environment,
+	read_only: boolean,
+	endpoint: Endpoint,
+	auth: AuthConfig_Deserialize,
+	default_database?: string | null,
+	tls: TlsConfig_Deserialize,
+	ssh?: SshConfig | null,
+	timeouts: Timeouts_Deserialize,
+	options: { [key in string]: string },
+};
+
+export type ConnectionConfig_Serialize = {
+	id: ConnectionId,
+	name: string,
+	kind: DataSourceKind,
+	group_id: GroupId | null,
+	environment: Environment,
+	read_only: boolean,
+	endpoint: Endpoint,
+	auth: AuthConfig_Serialize,
+	default_database: string | null,
+	tls: TlsConfig_Serialize,
+	ssh: SshConfig | null,
+	timeouts: Timeouts_Serialize,
+	options: { [key in string]: string },
+};
+
+export type ConnectionId = string;
+
+/**
+ *  Input of `save_connection`: the settings and what to do with each secret.
+ *  `Debug` masks a password typed into a URI endpoint.
+ */
+export type ConnectionInput = ConnectionInput_Serialize | ConnectionInput_Deserialize;
+
+/**
+ *  Input of `save_connection`: the settings and what to do with each secret.
+ *  `Debug` masks a password typed into a URI endpoint.
+ */
+export type ConnectionInput_Deserialize = {
+	config: ConnectionConfig_Deserialize,
+	secrets: SecretsUpdate_Deserialize,
+};
+
+/**
+ *  Input of `save_connection`: the settings and what to do with each secret.
+ *  `Debug` masks a password typed into a URI endpoint.
+ */
+export type ConnectionInput_Serialize = {
+	config: ConnectionConfig_Serialize,
+	secrets: SecretsUpdate_Serialize,
+};
+
+/**  A saved connection as the UI sees it. */
+export type ConnectionView = ConnectionView_Serialize | ConnectionView_Deserialize;
+
+/**  A saved connection as the UI sees it. */
+export type ConnectionView_Deserialize = {
+	config: ConnectionConfig_Deserialize,
+	secrets: SecretFlags,
+};
+
+/**  A saved connection as the UI sees it. */
+export type ConnectionView_Serialize = {
+	config: ConnectionConfig_Serialize,
+	secrets: SecretFlags,
+};
+
 export type DataSourceKind = "MySql" | "Postgres";
 
 /**
@@ -88,6 +190,37 @@ export type DriverInfoView = {
 	display_name: string,
 	default_port: number,
 	capabilities: string[],
+};
+
+export type Endpoint = ({ Tcp: {
+	host: string,
+	port: number,
+} }) & { UnixSocket?: never; Uri?: never } | ({ UnixSocket: {
+	path: string,
+} }) & { Tcp?: never; Uri?: never } | 
+/**  URI with the password removed (see [`split_uri_password`]). */
+({ Uri: {
+	uri: string,
+} }) & { Tcp?: never; UnixSocket?: never };
+
+export type Environment = "Dev" | "Staging" | "Prod" | "Other";
+
+export type Group = Group_Serialize | Group_Deserialize;
+
+export type GroupId = string;
+
+export type Group_Deserialize = {
+	id: GroupId,
+	name: string,
+	parent_id?: GroupId | null,
+	sort: number,
+};
+
+export type Group_Serialize = {
+	id: GroupId,
+	name: string,
+	parent_id: GroupId | null,
+	sort: number,
 };
 
 /**
@@ -119,6 +252,40 @@ export type IpcError_Serialize = {
 	detail: string | null,
 };
 
+/**  How a new profile's key is protected. `Debug` never shows the passphrase. */
+export type NewProtectionInput = 
+/**  Key stored in the OS keychain. */
+{ kind: "os" } | 
+/**  Key wrapped with a master passphrase, asked for on every open. */
+{ kind: "passphrase"; passphrase: string };
+
+/**
+ *  Result of `parse_connection_uri`. `password` is returned only so the form
+ *  can fill its password field right after the paste; nothing is stored until
+ *  `save_connection`. `Debug` never shows it.
+ */
+export type ParsedUri = ParsedUri_Serialize | ParsedUri_Deserialize;
+
+/**
+ *  Result of `parse_connection_uri`. `password` is returned only so the form
+ *  can fill its password field right after the paste; nothing is stored until
+ *  `save_connection`. `Debug` never shows it.
+ */
+export type ParsedUri_Deserialize = {
+	config: ConnectionConfig_Deserialize,
+	password?: string | null,
+};
+
+/**
+ *  Result of `parse_connection_uri`. `password` is returned only so the form
+ *  can fill its password field right after the paste; nothing is stored until
+ *  `save_connection`. `Debug` never shows it.
+ */
+export type ParsedUri_Serialize = {
+	config: ConnectionConfig_Serialize,
+	password: string | null,
+};
+
 export type ProfileId = string;
 
 export type ProfileMeta = {
@@ -128,9 +295,125 @@ export type ProfileMeta = {
 	created_at: string,
 };
 
+/**  What the profile switcher shows. */
+export type ProfilesView = ProfilesView_Serialize | ProfilesView_Deserialize;
+
+/**  What the profile switcher shows. */
+export type ProfilesView_Deserialize = {
+	profiles: ProfileMeta[],
+	/**  The profile open right now, if any. */
+	active?: ProfileId | null,
+	/**
+	 *  `false` when this machine has no usable OS keychain: new profiles must
+	 *  then be protected by a passphrase.
+	 */
+	os_keychain_available: boolean,
+};
+
+/**  What the profile switcher shows. */
+export type ProfilesView_Serialize = {
+	profiles: ProfileMeta[],
+	/**  The profile open right now, if any. */
+	active: ProfileId | null,
+	/**
+	 *  `false` when this machine has no usable OS keychain: new profiles must
+	 *  then be protected by a passphrase.
+	 */
+	os_keychain_available: boolean,
+};
+
 export type ProtectionKind = "os_keychain" | "passphrase";
 
+/**  Which secrets are stored for a connection. Never the values. */
+export type SecretFlags = {
+	db_password: boolean,
+	ssh_password: boolean,
+	ssh_key_passphrase: boolean,
+	ssh_private_key: boolean,
+	tls_client_key: boolean,
+};
+
+/**
+ *  A secret typed into the UI (a password or passphrase), turned into a
+ *  [`SecretString`] as it is deserialized. `Debug` never shows it.
+ */
+export type SecretInput = string;
+
+/**  What to do with one stored secret when saving. `Debug` never shows a value. */
+export type SecretUpdate = 
+/**  Leave the stored value (or its absence) as it is. */
+"Keep" | 
+/**  Store this value; an empty value deletes the stored one. */
+{ Set: string } | 
+/**  Delete the stored value. */
+"Clear";
+
+/**  One [`SecretUpdate`] per secret kind; a missing field means `Keep`. */
+export type SecretsUpdate = SecretsUpdate_Serialize | SecretsUpdate_Deserialize;
+
+/**  One [`SecretUpdate`] per secret kind; a missing field means `Keep`. */
+export type SecretsUpdate_Deserialize = {
+	db_password?: SecretUpdate,
+	ssh_password?: SecretUpdate,
+	ssh_key_passphrase?: SecretUpdate,
+	ssh_private_key?: SecretUpdate,
+	tls_client_key?: SecretUpdate,
+};
+
+/**  One [`SecretUpdate`] per secret kind; a missing field means `Keep`. */
+export type SecretsUpdate_Serialize = {
+	db_password: SecretUpdate,
+	ssh_password: SecretUpdate,
+	ssh_key_passphrase: SecretUpdate,
+	ssh_private_key: SecretUpdate,
+	tls_client_key: SecretUpdate,
+};
+
+export type SshAuth = "Password" | { PrivateKeyFile: {
+	path: string,
+} } | "PrivateKeyStored" | "Agent";
+
+export type SshConfig = {
+	host: string,
+	port: number,
+	username: string,
+	auth: SshAuth,
+	keepalive_secs: number,
+};
+
 export type Theme = "system" | "light" | "dark";
+
+export type Timeouts = Timeouts_Serialize | Timeouts_Deserialize;
+
+export type Timeouts_Deserialize = {
+	connect_secs: number,
+	query_secs?: number | null,
+	keepalive_secs: number,
+};
+
+export type Timeouts_Serialize = {
+	connect_secs: number,
+	query_secs: number | null,
+	keepalive_secs: number,
+};
+
+export type TlsConfig = TlsConfig_Serialize | TlsConfig_Deserialize;
+
+export type TlsConfig_Deserialize = {
+	mode: TlsMode,
+	ca_cert_path?: string | null,
+	use_rds_bundle: boolean,
+	client_cert_path?: string | null,
+};
+
+export type TlsConfig_Serialize = {
+	mode: TlsMode,
+	ca_cert_path: string | null,
+	use_rds_bundle: boolean,
+	client_cert_path: string | null,
+};
+
+export type TlsMode = "Disable" | "Prefer" | "Require" | "VerifyCa" | "VerifyFull";
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

@@ -1,6 +1,7 @@
 //! Navichicken desktop app: the only crate that touches Tauri.
 
 pub mod bindings;
+pub mod commands;
 pub mod ipc;
 pub mod logging;
 pub mod state;

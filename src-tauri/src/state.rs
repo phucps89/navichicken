@@ -7,7 +7,24 @@ use std::sync::{Arc, RwLock};
 
 /// Sessions, result buffers and jobs. Filled in by Task 20.
 #[derive(Debug, Default)]
-pub struct Engine {}
+pub struct Engine {
+    /// How many times [`Engine::close_all`] ran (tests check profile switches call it).
+    #[cfg(test)]
+    pub(crate) close_all_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Engine {
+    /// Closes every open session and drops their result buffers and jobs. All
+    /// sessions belong to the open profile, so this runs whenever that profile
+    /// is switched or deleted.
+    ///
+    /// Placeholder: there are no sessions before Task 20, so nothing to close yet.
+    pub fn close_all(&self) {
+        #[cfg(test)]
+        self.close_all_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 pub struct AppState {
     pub paths: AppPaths,

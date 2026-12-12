@@ -1,0 +1,109 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import { i18n } from "@/i18n";
+import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
+import { renderWithProviders } from "@/test/render";
+import { ConnectionTree } from "./ConnectionTree";
+import { useConnectionsUi } from "./connectionsStore";
+
+const t = i18n.getFixedT("en");
+
+const prod: Group_Serialize = { id: "g1", name: "Production", parent_id: null, sort: 0 };
+const conn: ConnectionView_Serialize = {
+  config: {
+    id: "c1",
+    name: "orders",
+    kind: "Postgres",
+    group_id: null,
+    environment: "Staging",
+    read_only: false,
+    endpoint: { Tcp: { host: "db", port: 5432 } },
+    auth: { username: null, method: "Password" },
+    default_database: null,
+    tls: { mode: "Prefer", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+    ssh: null,
+    timeouts: { connect_secs: 10, query_secs: null, keepalive_secs: 30 },
+    options: {},
+  },
+  secrets: { db_password: true, ssh_password: false, ssh_key_passphrase: false, ssh_private_key: false, tls_client_key: false },
+};
+
+let calls: { cmd: string; args: Record<string, unknown> }[];
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  calls = [];
+  useConnectionsUi.setState({ filter: "", collapsed: {}, form: null, dialog: null });
+  mockIPC((cmd, args) => {
+    calls.push({ cmd, args: args as Record<string, unknown> });
+    switch (cmd) {
+      case "list_profiles":
+        return { profiles: [], active: "p1", os_keychain_available: true };
+      case "list_connections":
+        return [conn];
+      case "list_groups":
+        return [prod];
+      case "save_connection":
+        return conn;
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+/** A minimal DataTransfer: jsdom has none. */
+function dataTransfer() {
+  const data = new Map<string, string>();
+  return {
+    get types() {
+      return [...data.keys()];
+    },
+    setData: (k: string, v: string) => void data.set(k, v),
+    getData: (k: string) => data.get(k) ?? "",
+    dropEffect: "none",
+    effectAllowed: "all",
+  };
+}
+
+describe("ConnectionTree", () => {
+  it("dragging a connection onto a group moves it there and keeps its secrets", async () => {
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    expect(within(row).getByText(t("env.staging"))).toHaveClass("bg-orange-500");
+    const group = screen.getByText("Production");
+
+    const dt = dataTransfer();
+    fireEvent.dragStart(row, { dataTransfer: dt });
+    fireEvent.dragOver(group, { dataTransfer: dt });
+    fireEvent.drop(group, { dataTransfer: dt });
+
+    await waitFor(() => expect(calls.some((c) => c.cmd === "save_connection")).toBe(true));
+    const input = calls.find((c) => c.cmd === "save_connection")!.args.input as {
+      config: { group_id: string | null };
+      secrets: Record<string, unknown>;
+    };
+    expect(input.config.group_id).toBe("g1");
+    expect(input.secrets).toEqual({});
+  });
+
+  it("the quick filter hides connections that do not match", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    await user.type(screen.getByLabelText(t("tree.filter_placeholder")), "nothing-like-this");
+    expect(screen.queryByRole("treeitem", { name: /orders/ })).not.toBeInTheDocument();
+    expect(screen.getByText(t("tree.no_match"))).toBeInTheDocument();
+  });
+
+  it("the context menu edits a connection", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    fireEvent.contextMenu(row);
+    await user.click(await screen.findByRole("menuitem", { name: t("tree.menu.edit") }));
+    expect(useConnectionsUi.getState().form).toEqual({ mode: "edit", connection: conn });
+    expect(screen.queryByRole("menuitem", { name: t("tree.menu.edit") })).not.toBeInTheDocument();
+  });
+});

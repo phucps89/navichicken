@@ -32,6 +32,10 @@ nc-driver-postgres = { path = "../crates/nc-driver-postgres" }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# `serde`: IPC inputs deserialize passwords straight into `SecretString`.
+secrecy = { workspace = true, features = ["serde"] }
+url.workspace = true
+percent-encoding.workspace = true
 specta = { workspace = true, features = ["derive"] }
 # `devtools` is deliberately NOT enabled: Tauri then only opens devtools in debug builds.
 tauri = { version = "2.13", features = [] }
@@ -43,4 +47,6 @@ tracing-appender = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
+# Fast passphrase vault (low scrypt work factor) for profile tests.
+nc-secrets = { path = "../crates/nc-secrets", features = ["test-util"] }
 regex.workspace = true

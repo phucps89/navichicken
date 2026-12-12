@@ -3,7 +3,11 @@
     "name": "Navichicken"
   },
   "common": {
-    "close": "Đóng"
+    "close": "Đóng",
+    "cancel": "Huỷ",
+    "save": "Lưu",
+    "delete": "Xoá",
+    "undo": "Hoàn tác"
   },
   "toolbar": {
     "label": "Thanh công cụ chính",
@@ -18,7 +22,21 @@
   "tree": {
     "title": "Kết nối",
     "filter_placeholder": "Lọc…",
-    "empty": "Chưa có kết nối nào."
+    "empty": "Chưa có kết nối nào.",
+    "no_profile": "Hãy tạo một profile để bắt đầu thêm kết nối.",
+    "no_profile_open": "Chưa mở profile nào. Hãy chọn một profile trong menu Profile.",
+    "no_match": "Không có kết nối nào khớp với bộ lọc.",
+    "read_only": "Chỉ đọc",
+    "menu": {
+      "open": "Mở",
+      "edit": "Sửa…",
+      "duplicate": "Nhân bản",
+      "delete": "Xoá…",
+      "new_connection": "Tạo kết nối…",
+      "new_group": "Tạo nhóm…",
+      "new_subgroup": "Tạo nhóm con…",
+      "rename": "Đổi tên…"
+    }
   },
   "tabs": {
     "title": "Vùng làm việc",
@@ -52,7 +70,10 @@
       "invalid_uri": "URI kết nối không hợp lệ.",
       "missing_host": "Hãy nhập địa chỉ máy chủ.",
       "unix_socket_unsupported": "Hệ thống này không hỗ trợ Unix socket.",
-      "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP."
+      "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP.",
+      "name_required": "Hãy nhập tên.",
+      "group_not_found": "Nhóm này không còn tồn tại.",
+      "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó."
     },
     "driver": {
       "not_registered": "Không có driver cho {{kind}}."
@@ -105,7 +126,9 @@
       "import": {
         "bad_passphrase_or_corrupt": "Passphrase không đúng hoặc file đã bị hỏng.",
         "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được."
-      }
+      },
+      "not_open": "Hãy mở một profile trước.",
+      "name_required": "Hãy nhập tên profile."
     },
     "ssh": {
       "connect_failed": "Không kết nối được tới máy chủ SSH.",
@@ -123,6 +146,132 @@
     },
     "settings": {
       "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."
+    },
+    "app": {
+      "internal": "Đã xảy ra lỗi nội bộ."
+    }
+  },
+  "env": {
+    "prod": "PROD",
+    "staging": "STAGING",
+    "dev": "DEV",
+    "other": "KHÁC"
+  },
+  "profile": {
+    "menu": {
+      "switch": "Chuyển profile",
+      "create": "Tạo profile…",
+      "rename": "Đổi tên profile…",
+      "delete": "Xoá profile…"
+    },
+    "create": {
+      "title": "Tạo profile",
+      "description": "Mỗi profile có danh sách kết nối, nhóm và lịch sử riêng, được mã hoá trên máy này.",
+      "name": "Tên profile",
+      "protection": "Bảo vệ khoá của profile bằng",
+      "protection_os": "Keychain của hệ điều hành (khuyên dùng)",
+      "protection_passphrase": "Mật khẩu chính",
+      "keychain_unavailable": "Máy này không dùng được keychain của hệ điều hành, nên profile phải được khoá bằng mật khẩu chính.",
+      "passphrase": "Mật khẩu chính",
+      "passphrase_hint": "Bạn sẽ phải nhập mật khẩu này mỗi lần mở profile. Nếu quên, không thể khôi phục profile.",
+      "passphrase_confirm": "Nhập lại mật khẩu chính",
+      "passphrase_mismatch": "Hai mật khẩu không khớp nhau.",
+      "submit": "Tạo và mở"
+    },
+    "unlock": {
+      "title": "Mở khoá profile",
+      "description": "Nhập mật khẩu chính của “{{name}}”.",
+      "passphrase": "Mật khẩu chính",
+      "submit": "Mở khoá"
+    },
+    "rename": {
+      "title": "Đổi tên profile"
+    },
+    "delete": {
+      "title": "Xoá profile",
+      "description": "Xoá “{{name}}” cùng toàn bộ kết nối, mật khẩu đã lưu và lịch sử? Không thể hoàn tác."
+    }
+  },
+  "groups": {
+    "new_title": "Tạo nhóm",
+    "rename_title": "Đổi tên nhóm",
+    "name": "Tên nhóm",
+    "delete_title": "Xoá nhóm",
+    "delete_description": "Xoá nhóm “{{name}}”? Các kết nối và nhóm con bên trong sẽ được chuyển lên nhóm cha."
+  },
+  "connections": {
+    "delete_title": "Xoá kết nối",
+    "delete_description": "Xoá kết nối “{{name}}” cùng các mật khẩu đã lưu?",
+    "tls_mode": {
+      "Disable": "Tắt (không dùng TLS)",
+      "Prefer": "Ưu tiên (dùng TLS nếu có)",
+      "Require": "Bắt buộc (không kiểm tra chứng chỉ)",
+      "VerifyCa": "Kiểm tra CA",
+      "VerifyFull": "Kiểm tra CA và tên máy chủ"
+    },
+    "form": {
+      "title_new": "Kết nối mới",
+      "title_edit": "Sửa kết nối",
+      "description": "Mật khẩu và khoá được lưu mã hoá trong profile và không bao giờ hiển thị lại.",
+      "rds_hint": "Đây là máy chủ Amazon RDS. Nên kiểm tra máy chủ bằng bộ chứng chỉ RDS có sẵn trong app (Kiểm tra CA và tên máy chủ).",
+      "rds_apply": "Dùng thiết lập cho RDS",
+      "prod_tls_warning": "Đây là kết nối production nhưng TLS đang tắt hoặc có thể quay về kết nối không mã hoá.",
+      "tab_general": "Chung",
+      "tab_ssh": "SSH",
+      "tab_tls": "TLS",
+      "tab_advanced": "Nâng cao",
+      "uri": "URI kết nối",
+      "uri_hint": "Dán URI vào đây để tự điền form. Mật khẩu được chuyển sang ô mật khẩu và không giữ lại trong URI.",
+      "uri_placeholder": "mysql://user:password@host:3306/database",
+      "uri_apply": "Điền",
+      "name": "Tên",
+      "kind": "Loại cơ sở dữ liệu",
+      "environment": "Môi trường",
+      "group": "Nhóm",
+      "no_group": "(Không thuộc nhóm nào)",
+      "endpoint": "Kết nối qua",
+      "endpoint_tcp": "Host và cổng",
+      "endpoint_socket": "Unix socket",
+      "endpoint_uri": "URI kết nối",
+      "endpoint_uri_hint": "Dùng cho những thiết lập form không hiển thị được (nhiều host, tham số socket). Đừng đưa mật khẩu vào đây.",
+      "host": "Host",
+      "port": "Cổng",
+      "socket_path": "Đường dẫn socket",
+      "username": "Tên đăng nhập",
+      "auth_method": "Xác thực",
+      "auth_password": "Mật khẩu",
+      "auth_none": "Không",
+      "password": "Mật khẩu",
+      "clear_saved_password": "Xoá mật khẩu đã lưu",
+      "secret_saved": "Đã lưu — để trống để giữ nguyên",
+      "secret_will_clear": "Giá trị đã lưu sẽ bị xoá khi bạn bấm Lưu.",
+      "clear_saved_value": "Xoá giá trị đã lưu",
+      "database": "Database mặc định",
+      "read_only": "Kết nối chỉ đọc",
+      "ssh_enabled": "Kết nối qua SSH tunnel",
+      "ssh_host": "Host SSH",
+      "ssh_auth": "Xác thực SSH",
+      "ssh_auth_password": "Mật khẩu",
+      "ssh_auth_key_file": "File private key",
+      "ssh_auth_key_stored": "Private key lưu trong profile",
+      "ssh_auth_agent": "SSH agent",
+      "ssh_password": "Mật khẩu SSH",
+      "ssh_key_file": "File private key",
+      "ssh_private_key": "Private key (PEM)",
+      "ssh_key_passphrase": "Passphrase của key",
+      "keepalive_secs": "Keepalive (giây)",
+      "tls_mode": "Chế độ TLS",
+      "use_rds_bundle": "Dùng bộ chứng chỉ Amazon RDS có sẵn",
+      "ca_cert": "File chứng chỉ CA",
+      "client_cert": "File chứng chỉ client",
+      "client_key": "Private key của client (PEM)",
+      "browse": "Chọn file…",
+      "connect_timeout": "Thời gian chờ kết nối (giây)",
+      "query_timeout": "Thời gian chờ câu lệnh (giây)",
+      "query_timeout_hint": "Để trống nếu không giới hạn.",
+      "options": "Tuỳ chọn driver",
+      "options_hint": "Mỗi dòng một cặp key=value.",
+      "save": "Lưu"
     }
   }
 }
