@@ -5,3 +5,4 @@ ui/dist/
 .env*
 .superpowers/
 .worktrees/
+test-connection.txt
