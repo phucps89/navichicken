@@ -757,6 +757,26 @@ mod tests {
                 Postgres,
                 drop_table("t"),
             ),
+            (
+                "SELECT 1_000$a$; DROP TABLE t; SELECT 1_000$a$",
+                Postgres,
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1_$a$; DROP TABLE t; SELECT 1_$a$",
+                Postgres,
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1.5_0$a$; DROP TABLE t; SELECT 1.5_0$a$",
+                Postgres,
+                drop_table("t"),
+            ),
+            (
+                "SELECT 1e5_$a$; DROP TABLE t; SELECT 1e5_$a$",
+                Postgres,
+                drop_table("t"),
+            ),
         ]);
     }
 

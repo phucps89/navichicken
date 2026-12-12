@@ -312,17 +312,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Postgres number: `digits[.digits][e[+-]digits]` (plus `_` separators,
-    /// PG 16). It ends at the first identifier character, which then starts
-    /// a word (PG 12–14 read `1a$b$` as `1` and the identifier `a$b$`; newer
-    /// servers reject it). Hex/octal/binary prefixes (PG 16) are not read:
-    /// `0x1a$b$` lexes as `0` + `x1a$b$`, the reading that exposes every `;`.
+    /// Postgres number: `digits[.digits][e[+-]digits]`. It ends at the first
+    /// identifier character, which then starts a word (PG 12–14 read `1a$b$`
+    /// as `1` and the identifier `a$b$`; newer servers reject it). PG 16 `_`
+    /// separators and hex/octal/binary prefixes are deliberately not read:
+    /// `1_000$a$` lexes as `1` + `_000$a$` and `0x1a$b$` as `0` + `x1a$b$`,
+    /// as older servers do; that reading exposes every `;` under either
+    /// server version.
     fn pg_number(&mut self) {
         let digits = |l: &mut Self| {
-            while l
-                .byte_at(0)
-                .is_some_and(|b| b.is_ascii_digit() || b == b'_')
-            {
+            while l.byte_at(0).is_some_and(|b| b.is_ascii_digit()) {
                 l.pos += 1;
             }
         };
@@ -680,14 +679,14 @@ mod tests {
         assert_eq!(toks("1e$a$", pg), vec![(Number, "1"), (Word, "e$a$")]);
         assert_eq!(toks("0x1a$b$", pg), vec![(Number, "0"), (Word, "x1a$b$")]);
         assert_eq!(
-            toks("1.5e-3 2E+4 1_000 3.", pg),
-            vec![
-                (Number, "1.5e-3"),
-                (Number, "2E+4"),
-                (Number, "1_000"),
-                (Number, "3.")
-            ]
+            toks("1.5e-3 2E+4 3.", pg),
+            vec![(Number, "1.5e-3"), (Number, "2E+4"), (Number, "3.")]
         );
+        // `_` separators (PG 16) are not read: PG 12–15 see `1` + `_000$a$`.
+        assert_eq!(toks("1_000$a$", pg), vec![(Number, "1"), (Word, "_000$a$")]);
+        assert_eq!(toks("1_$a$", pg), vec![(Number, "1"), (Word, "_$a$")]);
+        assert_eq!(toks("1.5_0$a$", pg), vec![(Number, "1.5"), (Word, "_0$a$")]);
+        assert_eq!(toks("1e5_$a$", pg), vec![(Number, "1e5"), (Word, "_$a$")]);
         // MySQL keeps digit-led identifiers in one token.
         assert_eq!(toks("1a", SqlFlavor::MySql), vec![(Number, "1a")]);
     }

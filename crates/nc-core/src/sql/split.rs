@@ -154,6 +154,10 @@ mod tests {
             "SELECT 1a$b$; DROP TABLE t; SELECT 1a$b$",
             "SELECT 1€$a$; DROP TABLE t; SELECT 1€$a$",
             "SELECT 1.x$a$; DROP TABLE t; SELECT 1.x$a$",
+            "SELECT 1_000$a$; DROP TABLE t; SELECT 1_000$a$",
+            "SELECT 1_$a$; DROP TABLE t; SELECT 1_$a$",
+            "SELECT 1.5_0$a$; DROP TABLE t; SELECT 1.5_0$a$",
+            "SELECT 1e5_$a$; DROP TABLE t; SELECT 1e5_$a$",
         ] {
             let t = texts(script, SqlFlavor::Postgres);
             assert!(t.len() >= 3, "{script:?}: {t:?}");
