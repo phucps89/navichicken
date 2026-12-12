@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { commands, type NewProtectionInput, type ProfileMeta } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
+import { flushTabs } from "@/features/sql-editor/autosave";
 
 export const profileKeys = {
   list: ["profiles"] as const,
@@ -31,8 +32,11 @@ export function useOpenProfile() {
   const refreshAll = useRefreshAll();
   return useMutation({
     ...SECRET_MUTATION,
-    mutationFn: ({ id, passphrase }: { id: string; passphrase: string | null }) =>
-      call(commands.openProfile(id, passphrase)),
+    mutationFn: async ({ id, passphrase }: { id: string; passphrase: string | null }) => {
+      // Pending tab edits belong to the profile being left.
+      await flushTabs();
+      return call(commands.openProfile(id, passphrase));
+    },
     onSuccess: refreshAll,
   });
 }
@@ -44,6 +48,7 @@ export function useCreateProfile() {
     ...SECRET_MUTATION,
     mutationFn: async ({ name, protection }: { name: string; protection: NewProtectionInput }): Promise<ProfileMeta> => {
       const meta = await call(commands.createProfile(name, protection));
+      await flushTabs();
       const passphrase = protection.kind === "passphrase" ? protection.passphrase : null;
       await call(commands.openProfile(meta.id, passphrase));
       return meta;

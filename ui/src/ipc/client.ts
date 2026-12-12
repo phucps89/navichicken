@@ -46,6 +46,15 @@ function asIpcError(err: unknown): IpcError | null {
 }
 
 /**
+ * The translation key of an error. A query timeout whose statement could not
+ * be stopped (`outcome_unknown`) gets its own message: it may have completed.
+ */
+function messageKey(e: IpcError): string {
+  if (e.code === "run.timeout" && e.params.outcome_unknown === "true") return "errors.run.timeout_outcome_unknown";
+  return `errors.${e.code}`;
+}
+
+/**
  * Display text for any error: `errors.<code>` translated with its params, then
  * the original `detail` (DB/SSH message) verbatim. Params go through `replace`
  * so a param can never be read as an i18next option (`lng`, `count`, ...).
@@ -55,7 +64,7 @@ export function errorText(t: TFunction, err: unknown): string {
   let message: string;
   let detail: string | null;
   if (ipc) {
-    message = t(`errors.${ipc.code}`, {
+    message = t(messageKey(ipc), {
       replace: ipc.params,
       defaultValue: t("errors.unknown", { replace: { code: ipc.code } }),
     });

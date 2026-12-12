@@ -40,6 +40,14 @@ const COMMANDS: &[&str] = &[
     "commit",
     "rollback",
     "session_state",
+    "list_databases",
+    "list_schemas",
+    "list_objects",
+    "list_columns",
+    "object_ddl",
+    "completion_schema",
+    "save_tabs",
+    "load_tabs",
 ];
 
 fn main() {

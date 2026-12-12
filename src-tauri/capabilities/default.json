@@ -39,6 +39,14 @@
     "allow-commit",
     "allow-rollback",
     "allow-session-state",
+    "allow-list-databases",
+    "allow-list-schemas",
+    "allow-list-objects",
+    "allow-list-columns",
+    "allow-object-ddl",
+    "allow-completion-schema",
+    "allow-save-tabs",
+    "allow-load-tabs",
     "dialog:allow-open",
     "dialog:allow-save"
   ]

@@ -20,6 +20,7 @@
 //!   [`FakeDriver::set_client_charset`] (none otherwise); a statement
 //!   registered with [`FakeDriver::change_client_charset_on`] changes it.
 //! - With [`FakeDriver::ignore_cancel`], slow executes cannot be cancelled.
+//! - [`FakeDriver::fail_next_metadata`] makes the next introspector call fail.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
@@ -85,6 +86,7 @@ struct State {
     views: Vec<(String, TableRef)>,
     charset_changes: Vec<(String, String)>,
     ignore_cancel: bool,
+    fail_next_metadata: Option<NcError>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -260,6 +262,12 @@ impl FakeDriver {
     /// The next execute on any session fails with `err` (the SQL is still recorded).
     pub fn fail_next_execute(&self, err: NcError) -> &Self {
         lock(&self.state).fail_next = Some(err);
+        self
+    }
+
+    /// The next introspector call (any method) fails with `err`.
+    pub fn fail_next_metadata(&self, err: NcError) -> &Self {
+        lock(&self.state).fail_next_metadata = Some(err);
         self
     }
 
@@ -867,6 +875,14 @@ impl FakeIntrospector {
         lock(&self.state).tables.clone()
     }
 
+    /// The failure injected with [`FakeDriver::fail_next_metadata`], once.
+    fn injected_failure(&self) -> NcResult<()> {
+        lock(&self.state)
+            .fail_next_metadata
+            .take()
+            .map_or(Ok(()), Err)
+    }
+
     fn table(&self, t: &TableRef) -> NcResult<FakeTable> {
         self.tables()
             .into_iter()
@@ -878,6 +894,7 @@ impl FakeIntrospector {
 #[async_trait]
 impl SchemaIntrospector for FakeIntrospector {
     async fn list_databases(&self) -> NcResult<Vec<String>> {
+        self.injected_failure()?;
         let dbs: BTreeSet<String> = self
             .tables()
             .into_iter()
@@ -887,6 +904,7 @@ impl SchemaIntrospector for FakeIntrospector {
     }
 
     async fn list_schemas(&self, db: &str) -> NcResult<Vec<String>> {
+        self.injected_failure()?;
         let schemas: BTreeSet<String> = self
             .tables()
             .into_iter()
@@ -897,6 +915,7 @@ impl SchemaIntrospector for FakeIntrospector {
     }
 
     async fn list_objects(&self, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>> {
+        self.injected_failure()?;
         let object = |kind, schema: Option<String>, name: String| ObjectRef {
             kind,
             database: scope.database.clone(),
@@ -931,10 +950,12 @@ impl SchemaIntrospector for FakeIntrospector {
     }
 
     async fn list_columns(&self, table: &TableRef) -> NcResult<Vec<ColumnInfo>> {
+        self.injected_failure()?;
         Ok(self.table(table)?.columns)
     }
 
     async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys> {
+        self.injected_failure()?;
         let table = self.table(table)?;
         let mut pk: Vec<ColumnInfo> = table
             .columns
@@ -949,6 +970,7 @@ impl SchemaIntrospector for FakeIntrospector {
     }
 
     async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
+        self.injected_failure()?;
         let t = TableRef {
             database: obj.database.clone(),
             schema: obj.schema.clone(),
@@ -982,6 +1004,7 @@ impl SchemaIntrospector for FakeIntrospector {
         db: &str,
         schema: Option<&str>,
     ) -> NcResult<Vec<CompletionTable>> {
+        self.injected_failure()?;
         Ok(self
             .tables()
             .into_iter()

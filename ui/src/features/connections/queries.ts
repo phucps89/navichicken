@@ -7,6 +7,7 @@ import {
   type Group_Serialize,
 } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
+import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { useActiveProfileId } from "@/features/profile/queries";
 import { useSessions } from "./sessionStore";
 
@@ -91,7 +92,11 @@ export function useOpenConnection() {
   return useMutation({
     mutationFn: (c: ConnectionView_Serialize) => call(commands.openConnection(c.config.id)),
     onMutate: (c) => setOpening(c.config.id, true),
-    onSuccess: (view) => opened(view),
+    onSuccess: (view) => {
+      opened(view);
+      // Show the connection's databases right away.
+      useExplorerUi.getState().setExpanded(view.conn_id, true);
+    },
     onError: (error, c) => setFailure({ name: c.config.name, error }),
     onSettled: (_data, _error, c) => setOpening(c.config.id, false),
   });

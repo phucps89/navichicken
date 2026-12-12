@@ -17,7 +17,8 @@
     "new_query": "New query",
     "compare": "Compare",
     "clone": "Clone",
-    "settings": "Settings"
+    "settings": "Settings",
+    "new_query_hint": "New query on the selected connection (⌘/Ctrl+T)"
   },
   "tree": {
     "title": "Connections",
@@ -44,7 +45,12 @@
   },
   "tabs": {
     "title": "Workspace",
-    "empty": "Open a connection or start a new query."
+    "empty": "Open a connection or start a new query.",
+    "query_title": "Query {{n}}",
+    "label": "{{title}} · {{connection}}",
+    "close": "Close {{title}}",
+    "save_failed": "Could not save the editor tabs: {{message}}",
+    "table_coming": "The data of {{name}} will be shown here in the data grid, which is not available yet."
   },
   "status": {
     "not_connected": "Not connected",
@@ -176,6 +182,9 @@
     },
     "app": {
       "internal": "An internal error occurred."
+    },
+    "editor": {
+      "format_failed": "The SQL could not be formatted."
     }
   },
   "env": {
@@ -348,5 +357,103 @@
     "key_type": "Key type",
     "fingerprint": "Fingerprint",
     "delete": "Delete host key of {{host}}"
+  },
+  "explorer": {
+    "objects_of": "Objects of {{name}}",
+    "loading": "Loading…",
+    "empty": "Nothing here.",
+    "expand": "Show objects",
+    "collapse": "Hide objects",
+    "kind_count": "{{kind}} ({{count}})",
+    "kind": {
+      "Database": "Databases",
+      "Schema": "Schemas",
+      "Table": "Tables",
+      "View": "Views",
+      "Procedure": "Procedures",
+      "Function": "Functions",
+      "Trigger": "Triggers",
+      "Sequence": "Sequences",
+      "Index": "Indexes"
+    },
+    "kind_one": {
+      "Database": "Database",
+      "Schema": "Schema",
+      "Table": "Table",
+      "View": "View",
+      "Procedure": "Procedure",
+      "Function": "Function",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Index"
+    },
+    "menu": {
+      "open_data": "Open data",
+      "view_ddl": "View DDL",
+      "new_query": "New query here",
+      "copy_name": "Copy name",
+      "refresh": "Refresh"
+    }
+  },
+  "ddl": {
+    "toolbar": "DDL",
+    "title": "{{kind}} {{name}}",
+    "copy": "Copy",
+    "refresh": "Refresh",
+    "not_open": "Open the connection to read the DDL."
+  },
+  "quick_open": {
+    "title": "Find an object",
+    "description": "Searches the objects already loaded in the tree and the tables known to autocompletion.",
+    "placeholder": "Object name…",
+    "where": "{{kind}} · {{path}} · {{connection}}",
+    "nothing_loaded": "Nothing loaded yet. Expand a connection in the tree or open a query tab first.",
+    "no_match": "No object matches."
+  },
+  "editor": {
+    "toolbar": "Editor",
+    "database": "Database",
+    "database_locked": "Commit or roll back the transaction before switching databases.",
+    "no_database": "(No database)",
+    "open_connection": "Open connection",
+    "run": "Run",
+    "run_hint": "Run the statement at the cursor, or the selection (⌘/Ctrl+Enter)",
+    "run_all": "Run all",
+    "run_all_hint": "Run the whole script (⌘/Ctrl+Shift+Enter)",
+    "stop": "Stop",
+    "stop_hint": "Cancel the running statement (Esc)",
+    "manual_tx": "Manual transaction",
+    "commit": "Commit",
+    "rollback": "Rollback",
+    "tx": {
+      "in_transaction": "in a transaction",
+      "autocommit": "auto-commit"
+    },
+    "format": "Format SQL",
+    "format_hint": "Format SQL (⌘/Ctrl+Shift+F)",
+    "refresh_completion": "Reload table and column names for autocompletion",
+    "connection_missing": "The connection of this tab no longer exists. Copy the text into a tab on another connection."
+  },
+  "results": {
+    "result_n": "Result {{n}}",
+    "messages": "Messages",
+    "running": "Running…",
+    "footer": "Statement {{statement}} · {{rows}} rows · {{ms}} ms",
+    "first_rows": "showing the first {{shown}} rows",
+    "truncated": "the result was cut off at the buffer limit",
+    "no_messages": "Run a query to see its messages here.",
+    "rows": "Statement {{n}}: {{rows}} rows · {{ms}} ms",
+    "affected": "Statement {{n}}: {{rows}} rows affected · {{ms}} ms",
+    "affected_insert_id": "Statement {{n}}: {{rows}} rows affected, last insert id {{id}} · {{ms}} ms",
+    "statement_error": "Statement {{n}} failed ({{ms}} ms): {{message}}",
+    "blocked": "Statement {{n}} was blocked, nothing was executed: {{message}}",
+    "done": "Done: {{count}} statements in {{ms}} ms · {{tx}}",
+    "confirm_needed": "These statements need your confirmation. Nothing was executed.",
+    "confirm_item": "Statement {{n}} · {{reason}}",
+    "confirm_reason": {
+      "prod_write": "changes data on a production connection",
+      "dangerous": "dangerous statement"
+    },
+    "confirm_unavailable": "Confirming statements is not available in this version yet."
   }
 }

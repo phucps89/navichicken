@@ -18,6 +18,13 @@
     "tauri": "cd .. && tauri"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
     "@tanstack/react-query": "^5.108.7",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
@@ -30,6 +37,7 @@
     "react-dom": "18.3.1",
     "react-i18next": "^18.0.3",
     "react-resizable-panels": "^4.27.3",
+    "sql-formatter": "^15.10.0",
     "tailwind-merge": "^3.7.3",
     "zustand": "^5.1.0"
   },

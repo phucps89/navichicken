@@ -1,0 +1,322 @@
+import { Compartment, EditorSelection, EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { Check, ListChecks, Play, PlayCircle, RefreshCw, Square, Undo2, WandSparkles } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Group, Panel, Separator } from "react-resizable-panels";
+import { type Tab, useTabs } from "@/app/tabsStore";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { useConnections, useOpenConnection } from "@/features/connections/queries";
+import { useSessions } from "@/features/connections/sessionStore";
+import { useDatabases } from "@/features/explorer/queries";
+import { envStyles } from "@/features/safety/envStyles";
+import type { ConnectionView_Serialize, RunMode } from "@/ipc/bindings";
+import { useErrorText } from "@/ipc/client";
+import { cn } from "@/lib/utils";
+import { buildSchemaMap, useCompletionSchema } from "./completion";
+import {
+  baseExtensions,
+  type EditorActions,
+  editorKeymap,
+  formatEditor,
+  runModeFor,
+  sqlLanguage,
+} from "./editorSetup";
+import { ResultPanel } from "./ResultPanel";
+import { useEditorSession } from "./useEditorSession";
+import { useRunner } from "./useRunner";
+
+/**
+ * A SQL editor tab: the bar (environment, connection, database, run/stop,
+ * manual transaction), the CodeMirror editor and the result panel. Its
+ * editor session lives as long as the tab (tabs stay mounted when hidden).
+ */
+export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
+  const { t } = useTranslation();
+  const connections = useConnections();
+  const connection = connections.data?.find((c) => c.config.id === tab.connId);
+  const link = useSessions((s) => (tab.connId ? s.open[tab.connId]?.link : undefined));
+  const connectionOpen = link !== undefined;
+  const database = tab.database ?? connection?.config.default_database ?? null;
+
+  const session = useEditorSession(tab.connId, database, connectionOpen);
+  const refreshSession = session.refresh;
+  const afterRun = useCallback(() => void refreshSession(), [refreshSession]);
+  const runner = useRunner(session.sessionId, afterRun);
+  const completion = useCompletionSchema(tab.connId, database, connectionOpen);
+  const [formatError, setFormatError] = useState<unknown>(null);
+
+  const viewRef = useRef<EditorView | null>(null);
+  const kind = connection?.config.kind;
+  const actions: EditorActions = {
+    run: (mode: RunMode) => {
+      const view = viewRef.current;
+      if (view) void runner.run(view.state.doc.toString(), mode);
+    },
+    format: () => {
+      const view = viewRef.current;
+      if (!view || !kind) return;
+      formatEditor(view, kind).then(
+        () => setFormatError(null),
+        // sql-formatter cannot parse the text: say so, with its message.
+        (e: unknown) =>
+          setFormatError({ code: "editor.format_failed", params: {}, detail: e instanceof Error ? e.message : String(e) }),
+      );
+    },
+    cancel: runner.cancel,
+  };
+  const latestActions = useRef(actions);
+  useEffect(() => {
+    latestActions.current = actions;
+  });
+
+  const schema = useMemo(() => buildSchemaMap(completion.data ?? []), [completion.data]);
+  const host = useCodeMirror(tab, viewRef, () => latestActions.current, kind, schema, () => {
+    // An expired completion schema is read again when the editor is used.
+    if (completion.isStale && completion.isEnabled && !completion.isFetching) void completion.refetch();
+  });
+
+  if (connections.data && !connection) {
+    return <p className="p-6 text-center text-muted-foreground">{t("editor.connection_missing")}</p>;
+  }
+
+  const ready = session.sessionId !== null && !runner.state.running;
+  return (
+    <div className="flex h-full flex-col">
+      <EditorBar
+        tab={tab}
+        connection={connection}
+        connectionOpen={connectionOpen}
+        database={database}
+        session={session}
+        running={runner.state.running}
+        ready={ready}
+        active={active}
+        onRun={(scope) => {
+          const view = viewRef.current;
+          if (view) actions.run(runModeFor(view.state, scope));
+        }}
+        onCancel={() => void runner.cancel()}
+        onFormat={actions.format}
+        onRefreshCompletion={() => void completion.refetch()}
+        completionLoading={completion.isFetching}
+      />
+      {formatError ? <ErrorLine error={formatError} /> : null}
+      <Group orientation="vertical" className="min-h-0 flex-1">
+        <Panel id="editor" defaultSize="55" minSize="15">
+          <div ref={host} className="h-full overflow-hidden" />
+        </Panel>
+        <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" />
+        <Panel id="results" minSize="10">
+          <ResultPanel key={runner.runId} state={runner.state} onDismissConfirm={runner.dismissConfirm} />
+        </Panel>
+      </Group>
+    </div>
+  );
+}
+
+/**
+ * Creates the editor once for the tab (text and cursor restored from the
+ * tab), keeps the tab's text and cursor up to date, and swaps the SQL
+ * dialect and completion schema when they change.
+ */
+function useCodeMirror(
+  tab: Tab,
+  viewRef: { current: EditorView | null },
+  actions: () => EditorActions,
+  kind: ConnectionView_Serialize["config"]["kind"] | undefined,
+  schema: ReturnType<typeof buildSchemaMap>,
+  onFocus: () => void,
+) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const language = useRef(new Compartment());
+  const tabId = tab.id;
+  const initial = useRef({ doc: tab.content ?? "", cursor: tab.cursor ?? 0, actions, onFocus, kind, schema });
+  const latestFocus = useRef(onFocus);
+  useEffect(() => {
+    latestFocus.current = onFocus;
+  });
+
+  useEffect(() => {
+    const parent = hostRef.current;
+    if (!parent) return;
+    const { doc, cursor } = initial.current;
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc,
+        selection: EditorSelection.cursor(Math.min(cursor, doc.length)),
+        extensions: [
+          editorKeymap(initial.current.actions),
+          ...baseExtensions(false),
+          language.current.of(sqlLanguage(initial.current.kind, initial.current.schema)),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged || u.selectionSet) {
+              useTabs.getState().update(tabId, {
+                content: u.state.doc.toString(),
+                cursor: u.state.selection.main.head,
+              });
+            }
+          }),
+          EditorView.domEventHandlers({
+            focus: () => {
+              latestFocus.current();
+            },
+          }),
+        ],
+      }),
+    });
+    viewRef.current = view;
+    return () => {
+      viewRef.current = null;
+      view.destroy();
+    };
+  }, [tabId, viewRef]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: language.current.reconfigure(sqlLanguage(kind, schema)) });
+  }, [kind, schema, viewRef]);
+
+  return hostRef;
+}
+
+function ErrorLine({ error }: { error: unknown }) {
+  const errorText = useErrorText();
+  return (
+    <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+      {errorText(error)}
+    </p>
+  );
+}
+
+/** The bar above the editor: environment, connection, database, run/stop, transaction. */
+function EditorBar(props: {
+  tab: Tab;
+  connection: ConnectionView_Serialize | undefined;
+  connectionOpen: boolean;
+  database: string | null;
+  session: ReturnType<typeof useEditorSession>;
+  running: boolean;
+  ready: boolean;
+  active: boolean;
+  onRun: (scope: "statement" | "all") => void;
+  onCancel: () => void;
+  onFormat: () => void;
+  onRefreshCompletion: () => void;
+  completionLoading: boolean;
+}) {
+  const { t } = useTranslation();
+  const { tab, connection, session } = props;
+  const openConnection = useOpenConnection();
+  const databases = useDatabases(tab.connId, props.connectionOpen && props.active);
+  const env = connection ? envStyles(connection.config.environment) : null;
+  const tx = session.state;
+  const dbOptions = useMemo(() => {
+    const list = databases.data ?? [];
+    return props.database && !list.includes(props.database) ? [props.database, ...list] : list;
+  }, [databases.data, props.database]);
+
+  return (
+    <div className={cn("border-b-2", env?.border ?? "border-border")}>
+      <div role="toolbar" aria-label={t("editor.toolbar")} className="flex flex-wrap items-center gap-1 px-2 py-1">
+        {env ? (
+          <span className={cn("rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>{t(env.label)}</span>
+        ) : null}
+        <span className="max-w-48 truncate text-sm font-medium">{connection?.config.name}</span>
+        {props.connectionOpen ? (
+          <NativeSelect
+            aria-label={t("editor.database")}
+            className="h-7 w-44 text-xs"
+            value={props.database ?? ""}
+            disabled={props.running || tx.in_transaction}
+            title={tx.in_transaction ? t("editor.database_locked") : undefined}
+            onChange={(e) => useTabs.getState().update(tab.id, { database: e.target.value || null })}
+          >
+            {props.database ? null : <option value="">{t("editor.no_database")}</option>}
+            {dbOptions.map((db) => (
+              <option key={db} value={db}>
+                {db}
+              </option>
+            ))}
+          </NativeSelect>
+        ) : (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!connection || openConnection.isPending}
+            onClick={() => connection && openConnection.mutate(connection)}
+          >
+            {t("editor.open_connection")}
+          </Button>
+        )}
+        <span className="mx-1 h-5 w-px bg-border" aria-hidden />
+        <Button size="xs" disabled={!props.ready} onClick={() => props.onRun("statement")} title={t("editor.run_hint")}>
+          <Play />
+          {t("editor.run")}
+        </Button>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!props.ready}
+          onClick={() => props.onRun("all")}
+          title={t("editor.run_all_hint")}
+        >
+          <PlayCircle />
+          {t("editor.run_all")}
+        </Button>
+        <Button size="xs" variant="outline" disabled={!props.running} onClick={props.onCancel} title={t("editor.stop_hint")}>
+          <Square />
+          {t("editor.stop")}
+        </Button>
+        <span className="mx-1 h-5 w-px bg-border" aria-hidden />
+        <label className="flex items-center gap-1 text-xs">
+          <input
+            type="checkbox"
+            checked={tx.manual_tx}
+            disabled={!session.sessionId || props.running || tx.in_transaction}
+            onChange={(e) => void session.setManual(e.target.checked)}
+          />
+          {t("editor.manual_tx")}
+        </label>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!session.sessionId || props.running || !tx.in_transaction}
+          onClick={() => void session.commit()}
+        >
+          <Check />
+          {t("editor.commit")}
+        </Button>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!session.sessionId || props.running || !tx.in_transaction}
+          onClick={() => void session.rollback()}
+        >
+          <Undo2 />
+          {t("editor.rollback")}
+        </Button>
+        <span className={cn("text-xs", tx.in_transaction ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
+          {tx.in_transaction ? t("editor.tx.in_transaction") : t("editor.tx.autocommit")}
+        </span>
+        <span className="ml-auto flex items-center gap-1">
+          <Button size="icon-xs" variant="ghost" onClick={props.onFormat} aria-label={t("editor.format")} title={t("editor.format_hint")}>
+            <WandSparkles />
+          </Button>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            disabled={!props.connectionOpen || !props.database || props.completionLoading}
+            onClick={props.onRefreshCompletion}
+            aria-label={t("editor.refresh_completion")}
+            title={t("editor.refresh_completion")}
+          >
+            {props.completionLoading ? <RefreshCw className="animate-spin" /> : <ListChecks />}
+          </Button>
+        </span>
+      </div>
+      {session.error ? <ErrorLine error={session.error} /> : null}
+    </div>
+  );
+}

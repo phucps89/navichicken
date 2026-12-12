@@ -1,0 +1,102 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import { useTabs } from "@/app/tabsStore";
+import { i18n } from "@/i18n";
+import type { ConnectionView_Serialize, ObjectScope_Deserialize } from "@/ipc/bindings";
+import { renderWithProviders } from "@/test/render";
+import { useExplorerUi } from "./explorerStore";
+import { ObjectTree } from "./ObjectTree";
+
+const t = i18n.getFixedT("en");
+
+function connection(kind: "MySql" | "Postgres"): ConnectionView_Serialize {
+  return {
+    config: {
+      id: "c1",
+      name: "shop-dev",
+      kind,
+      group_id: null,
+      environment: "Dev",
+      read_only: false,
+      endpoint: { Tcp: { host: "db", port: 3306 } },
+      auth: { username: "app", method: "Password" },
+      default_database: null,
+      tls: { mode: "Prefer", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+      ssh: null,
+      timeouts: { connect_secs: 10, query_secs: null, keepalive_secs: 30 },
+      options: {},
+    },
+    secrets: { db_password: true, ssh_password: false, ssh_key_passphrase: false, ssh_private_key: false, tls_client_key: false },
+  };
+}
+
+let calls: { cmd: string; args: Record<string, unknown> }[];
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  calls = [];
+  useExplorerUi.setState({ expanded: {} });
+  useTabs.getState().restore("p1", []);
+  mockIPC((cmd, args) => {
+    calls.push({ cmd, args: args as Record<string, unknown> });
+    const scope = (args as { scope?: ObjectScope_Deserialize }).scope;
+    switch (cmd) {
+      case "list_databases":
+        return ["shop"];
+      case "list_schemas":
+        return ["public"];
+      case "list_objects":
+        if (scope?.kind !== "Table") return [];
+        return [{ kind: "Table", database: scope.database, schema: scope.schema ?? null, name: "users", parent: null }];
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+describe("ObjectTree", () => {
+  it("loads each level when it is expanded and opens objects", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    // MySQL: object kinds straight under the database; nothing listed before a kind is expanded.
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Table") }));
+    expect(calls.filter((c) => c.cmd === "list_objects")).toHaveLength(1);
+    expect(await screen.findByRole("treeitem", { name: t("explorer.kind_count", { kind: t("explorer.kind.Table"), count: 1 }) })).toBeInTheDocument();
+    expect(calls.find((c) => c.cmd === "list_objects")!.args.scope).toEqual({ database: "shop", schema: null, kind: "Table" });
+
+    // Double-click opens the table's data tab.
+    const users = screen.getByRole("treeitem", { name: "users" });
+    await user.dblClick(users);
+    expect(useTabs.getState().tabs).toEqual([
+      expect.objectContaining({ kind: "table", connId: "c1", table: { database: "shop", schema: null, name: "users" } }),
+    ]);
+
+    // Context menu: view DDL, new query in this database.
+    fireEvent.contextMenu(users);
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.view_ddl") }));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ kind: "ddl", object: { kind: "Table", name: "users" } });
+    fireEvent.contextMenu(users);
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.new_query") }));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ kind: "sql", connId: "c1", database: "shop" });
+  });
+
+  it("lists Postgres schemas between databases and object kinds", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    await user.click(await screen.findByRole("treeitem", { name: "public" }));
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Table") }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.cmd === "list_objects")?.args.scope).toEqual({
+        database: "shop",
+        schema: "public",
+        kind: "Table",
+      }),
+    );
+    expect(await screen.findByRole("treeitem", { name: "users" })).toBeInTheDocument();
+    expect(screen.getByRole("treeitem", { name: t("explorer.kind.Sequence") })).toBeInTheDocument();
+  });
+});

@@ -13,6 +13,9 @@ import { Input } from "@/components/ui/input";
 import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { openQueryTab } from "@/app/tabActions";
+import { useExplorerUi } from "@/features/explorer/explorerStore";
+import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
 import { envStyles } from "@/features/safety/envStyles";
@@ -248,72 +251,105 @@ function ConnectionRow({
   const opening = useSessions((s) => s.opening[config.id] === true);
   const openConnection = useOpenConnection();
   const closeConnection = useCloseConnection();
+  // An open connection expands into its objects.
+  const expanded = useExplorerUi((s) => s.expanded[config.id] === true) && link !== undefined;
+  const toggleObjects = useExplorerUi((s) => s.toggle);
+  const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div
-          role="treeitem"
-          aria-level={depth + 1}
-          aria-selected={false}
-          tabIndex={0}
-          draggable
-          className={rowClass}
-          style={{ paddingLeft: `${depth * 12 + 22}px` }}
-          onDoubleClick={edit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              edit();
-            }
-          }}
-          onDragStart={(e) => {
-            e.dataTransfer.setData(DRAG_TYPE, config.id);
-            e.dataTransfer.effectAllowed = "move";
-          }}
-          // Dropping onto a connection means "into the same group as this one".
-          onDragOver={(e) => acceptDrag(e)}
-          onDrop={(e) => {
-            const id = droppedId(e);
-            if (id) actions.move(id, config.group_id);
-          }}
-        >
-          <Database className="size-4 shrink-0 text-muted-foreground" />
-          <span className="truncate">{config.name}</span>
-          <LinkDot link={link} opening={opening} />
-          {config.read_only ? (
-            <Lock className="size-3 shrink-0 text-muted-foreground" aria-label={t("tree.read_only")} />
+    <>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div
+            role="treeitem"
+            aria-level={depth + 1}
+            aria-selected={false}
+            tabIndex={0}
+            draggable
+            className={rowClass}
+            aria-expanded={link ? expanded : undefined}
+            style={{ paddingLeft: `${depth * 12 + 4}px` }}
+            onDoubleClick={edit}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                edit();
+              } else if (link && (e.key === "ArrowRight" || e.key === "ArrowLeft") && expanded !== (e.key === "ArrowRight")) {
+                e.preventDefault();
+                toggleObjects(config.id);
+              }
+            }}
+            onDragStart={(e) => {
+              e.dataTransfer.setData(DRAG_TYPE, config.id);
+              e.dataTransfer.effectAllowed = "move";
+            }}
+            // Dropping onto a connection means "into the same group as this one".
+            onDragOver={(e) => acceptDrag(e)}
+            onDrop={(e) => {
+              const id = droppedId(e);
+              if (id) actions.move(id, config.group_id);
+            }}
+          >
+            {link ? (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={expanded ? t("explorer.collapse") : t("explorer.expand")}
+                className="flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleObjects(config.id);
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <Chevron className="size-4" />
+              </button>
+            ) : (
+              <span className="size-4 shrink-0" aria-hidden />
+            )}
+            <Database className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">{config.name}</span>
+            <LinkDot link={link} opening={opening} />
+            {config.read_only ? (
+              <Lock className="size-3 shrink-0 text-muted-foreground" aria-label={t("tree.read_only")} />
+            ) : null}
+            <span className={cn("ml-auto shrink-0 rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>
+              {t(env.label)}
+            </span>
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          {link === "down" ? (
+            // The tunnel gave up: opening again replaces the dead connection.
+            <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
+              {t("tree.menu.reopen")}
+            </ContextMenuItem>
           ) : null}
-          <span className={cn("ml-auto shrink-0 rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>
-            {t(env.label)}
-          </span>
-        </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent>
-        {link === "down" ? (
-          // The tunnel gave up: opening again replaces the dead connection.
-          <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
-            {t("tree.menu.reopen")}
+          {link ? (
+            <ContextMenuItem onSelect={() => closeConnection.mutate(config.id)}>{t("tree.menu.close")}</ContextMenuItem>
+          ) : (
+            <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
+              {t("tree.menu.open")}
+            </ContextMenuItem>
+          )}
+          {link ? (
+            <ContextMenuItem onSelect={() => openQueryTab(t, config.id, config.default_database)}>
+              {t("explorer.menu.new_query")}
+            </ContextMenuItem>
+          ) : null}
+          <ContextMenuItem onSelect={edit}>{t("tree.menu.edit")}</ContextMenuItem>
+          <ContextMenuItem onSelect={() => actions.duplicate(config.id)}>{t("tree.menu.duplicate")}</ContextMenuItem>
+          <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete-connection", connection })}>
+            {t("tree.menu.delete")}
           </ContextMenuItem>
-        ) : null}
-        {link ? (
-          <ContextMenuItem onSelect={() => closeConnection.mutate(config.id)}>{t("tree.menu.close")}</ContextMenuItem>
-        ) : (
-          <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
-            {t("tree.menu.open")}
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={() => show({ kind: "new-group", parentId: config.group_id })}>
+            {t("tree.menu.new_group")}
           </ContextMenuItem>
-        )}
-        <ContextMenuItem onSelect={edit}>{t("tree.menu.edit")}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => actions.duplicate(config.id)}>{t("tree.menu.duplicate")}</ContextMenuItem>
-        <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete-connection", connection })}>
-          {t("tree.menu.delete")}
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={() => show({ kind: "new-group", parentId: config.group_id })}>
-          {t("tree.menu.new_group")}
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
+        </ContextMenuContent>
+      </ContextMenu>
+      {expanded ? <ObjectTree connection={connection} depth={depth + 1} /> : null}
+    </>
   );
 }
 

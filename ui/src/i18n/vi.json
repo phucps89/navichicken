@@ -17,7 +17,8 @@
     "new_query": "Query mới",
     "compare": "So sánh",
     "clone": "Nhân bản",
-    "settings": "Cài đặt"
+    "settings": "Cài đặt",
+    "new_query_hint": "Query mới trên kết nối đang chọn (⌘/Ctrl+T)"
   },
   "tree": {
     "title": "Kết nối",
@@ -44,7 +45,12 @@
   },
   "tabs": {
     "title": "Vùng làm việc",
-    "empty": "Mở một kết nối hoặc tạo query mới để bắt đầu."
+    "empty": "Mở một kết nối hoặc tạo query mới để bắt đầu.",
+    "query_title": "Query {{n}}",
+    "label": "{{title}} · {{connection}}",
+    "close": "Đóng {{title}}",
+    "save_failed": "Không lưu được các tab editor: {{message}}",
+    "table_coming": "Dữ liệu của {{name}} sẽ hiện ở đây trong lưới dữ liệu, tính năng này chưa có."
   },
   "status": {
     "not_connected": "Chưa kết nối",
@@ -176,6 +182,9 @@
     },
     "app": {
       "internal": "Đã xảy ra lỗi nội bộ."
+    },
+    "editor": {
+      "format_failed": "Không định dạng được câu SQL này."
     }
   },
   "env": {
@@ -348,5 +357,103 @@
     "key_type": "Loại key",
     "fingerprint": "Fingerprint",
     "delete": "Xoá host key của {{host}}"
+  },
+  "explorer": {
+    "objects_of": "Đối tượng của {{name}}",
+    "loading": "Đang tải…",
+    "empty": "Không có gì.",
+    "expand": "Hiện đối tượng",
+    "collapse": "Ẩn đối tượng",
+    "kind_count": "{{kind}} ({{count}})",
+    "kind": {
+      "Database": "Cơ sở dữ liệu",
+      "Schema": "Schema",
+      "Table": "Bảng",
+      "View": "View",
+      "Procedure": "Thủ tục",
+      "Function": "Hàm",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Chỉ mục"
+    },
+    "kind_one": {
+      "Database": "Cơ sở dữ liệu",
+      "Schema": "Schema",
+      "Table": "Bảng",
+      "View": "View",
+      "Procedure": "Thủ tục",
+      "Function": "Hàm",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Chỉ mục"
+    },
+    "menu": {
+      "open_data": "Mở dữ liệu",
+      "view_ddl": "Xem DDL",
+      "new_query": "Query mới tại đây",
+      "copy_name": "Copy tên",
+      "refresh": "Làm mới"
+    }
+  },
+  "ddl": {
+    "toolbar": "DDL",
+    "title": "{{kind}} {{name}}",
+    "copy": "Copy",
+    "refresh": "Làm mới",
+    "not_open": "Mở kết nối để đọc DDL."
+  },
+  "quick_open": {
+    "title": "Tìm đối tượng",
+    "description": "Tìm trong các đối tượng đã tải trên cây và các bảng mà phần gợi ý code đã biết.",
+    "placeholder": "Tên đối tượng…",
+    "where": "{{kind}} · {{path}} · {{connection}}",
+    "nothing_loaded": "Chưa tải đối tượng nào. Hãy mở một kết nối trên cây hoặc mở một tab query trước.",
+    "no_match": "Không có đối tượng nào khớp."
+  },
+  "editor": {
+    "toolbar": "Editor",
+    "database": "Database",
+    "database_locked": "Commit hoặc rollback transaction trước khi đổi database.",
+    "no_database": "(Chưa chọn database)",
+    "open_connection": "Mở kết nối",
+    "run": "Chạy",
+    "run_hint": "Chạy câu tại con trỏ, hoặc phần đang chọn (⌘/Ctrl+Enter)",
+    "run_all": "Chạy tất cả",
+    "run_all_hint": "Chạy toàn bộ script (⌘/Ctrl+Shift+Enter)",
+    "stop": "Dừng",
+    "stop_hint": "Huỷ câu lệnh đang chạy (Esc)",
+    "manual_tx": "Transaction thủ công",
+    "commit": "Commit",
+    "rollback": "Rollback",
+    "tx": {
+      "in_transaction": "đang trong transaction",
+      "autocommit": "auto-commit"
+    },
+    "format": "Định dạng SQL",
+    "format_hint": "Định dạng SQL (⌘/Ctrl+Shift+F)",
+    "refresh_completion": "Tải lại tên bảng và cột cho phần gợi ý",
+    "connection_missing": "Kết nối của tab này không còn nữa. Hãy copy nội dung sang một tab của kết nối khác."
+  },
+  "results": {
+    "result_n": "Kết quả {{n}}",
+    "messages": "Thông báo",
+    "running": "Đang chạy…",
+    "footer": "Câu {{statement}} · {{rows}} dòng · {{ms}} ms",
+    "first_rows": "đang hiện {{shown}} dòng đầu",
+    "truncated": "kết quả bị cắt vì vượt giới hạn bộ đệm",
+    "no_messages": "Chạy một query để xem thông báo ở đây.",
+    "rows": "Câu {{n}}: {{rows}} dòng · {{ms}} ms",
+    "affected": "Câu {{n}}: {{rows}} dòng bị ảnh hưởng · {{ms}} ms",
+    "affected_insert_id": "Câu {{n}}: {{rows}} dòng bị ảnh hưởng, id vừa chèn {{id}} · {{ms}} ms",
+    "statement_error": "Câu {{n}} bị lỗi ({{ms}} ms): {{message}}",
+    "blocked": "Câu {{n}} bị chặn, chưa câu nào được chạy: {{message}}",
+    "done": "Xong: {{count}} câu trong {{ms}} ms · {{tx}}",
+    "confirm_needed": "Các câu lệnh này cần bạn xác nhận. Chưa câu nào được chạy.",
+    "confirm_item": "Câu {{n}} · {{reason}}",
+    "confirm_reason": {
+      "prod_write": "thay đổi dữ liệu trên kết nối production",
+      "dangerous": "câu lệnh nguy hiểm"
+    },
+    "confirm_unavailable": "Phiên bản này chưa hỗ trợ xác nhận câu lệnh."
   }
 }

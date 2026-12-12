@@ -1,0 +1,240 @@
+import { EditorSelection } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Tab } from "@/app/tabsStore";
+import { useTabs } from "@/app/tabsStore";
+import { useSessions } from "@/features/connections/sessionStore";
+import { i18n } from "@/i18n";
+import type { ConnectionView_Serialize, RunMode, RunOutcome_Serialize } from "@/ipc/bindings";
+import { renderWithProviders } from "@/test/render";
+import { SqlEditorTab } from "./SqlEditorTab";
+
+const t = i18n.getFixedT("en");
+
+const conn: ConnectionView_Serialize = {
+  config: {
+    id: "c1",
+    name: "shop-dev",
+    kind: "MySql",
+    group_id: null,
+    environment: "Dev",
+    read_only: false,
+    endpoint: { Tcp: { host: "db", port: 3306 } },
+    auth: { username: "app", method: "Password" },
+    default_database: "shop",
+    tls: { mode: "Prefer", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+    ssh: null,
+    timeouts: { connect_secs: 10, query_secs: null, keepalive_secs: 30 },
+    options: {},
+  },
+  secrets: { db_password: true, ssh_password: false, ssh_key_passphrase: false, ssh_private_key: false, tls_client_key: false },
+};
+
+// Vietnamese and an emoji before the cursor: UTF-16 offsets differ from bytes and code points.
+const SCRIPT = "-- Tiếng Việt 🐔 ghi chú\nSELECT 1;\nSELECT 'phở 🍜' AS món;\n";
+
+let runs: { script: string; mode: RunMode; confirmToken: string | null }[];
+let outcome: RunOutcome_Serialize;
+let runError: unknown;
+
+const completed: RunOutcome_Serialize = {
+  kind: "completed",
+  statements: [
+    {
+      index: 0,
+      results: [
+        {
+          kind: "rows",
+          result_id: "r1",
+          columns: [
+            {
+              name: "món",
+              db_type: "VARCHAR",
+              nullable: true,
+              is_primary_key: false,
+              source_table: null,
+              source_column: null,
+            },
+          ],
+          source_columns: [null],
+          first_page: [[{ t: "text", v: "phở 🍜" }]],
+          total_buffered: 1,
+          has_more: false,
+          truncated: false,
+          elapsed_ms: 12,
+          editable_table: null,
+        },
+      ],
+    },
+  ],
+  in_transaction: false,
+  warnings: [],
+};
+
+function tab(): Tab {
+  return { id: "t1", kind: "sql", title: "Query 1", connId: "c1", database: "shop", content: SCRIPT, cursor: 0 };
+}
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  runs = [];
+  outcome = completed;
+  runError = null;
+  useTabs.getState().restore("p1", [tab()]);
+  useSessions.getState().reset();
+  useSessions.getState().opened({
+    conn_id: "c1",
+    server: { product: "MySQL", version: "8.0.36" },
+    via_tunnel: false,
+    warnings: [],
+  });
+  mockIPC((cmd, args) => {
+    const a = args as Record<string, unknown>;
+    switch (cmd) {
+      case "list_profiles":
+        return { profiles: [], active: "p1", os_keychain_available: true };
+      case "list_connections":
+        return [conn];
+      case "list_groups":
+        return [];
+      case "open_editor_session":
+        return "s1";
+      case "close_editor_session":
+      case "release_result":
+        return null;
+      case "session_state":
+        return { in_transaction: false, manual_tx: false, database: "shop" };
+      case "list_databases":
+        return ["shop", "crm"];
+      case "completion_schema":
+        return [{ schema: null, name: "users", columns: ["id", "name"] }];
+      case "run_script":
+        if (runError) throw runError;
+        runs.push({ script: a.script as string, mode: a.mode as RunMode, confirmToken: a.confirmToken as string | null });
+        return outcome;
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+/** The editor's view, once the session is open (the run shortcut needs it). */
+async function editor(): Promise<EditorView> {
+  renderWithProviders(<SqlEditorTab tab={tab()} active />);
+  await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole("toolbar", { name: t("editor.toolbar") })).toHaveTextContent("shop-dev"));
+  const content = document.querySelector(".cm-content") as HTMLElement;
+  const view = EditorView.findFromDOM(content);
+  expect(view).not.toBeNull();
+  return view!;
+}
+
+function press(view: EditorView, init: KeyboardEventInit) {
+  act(() => {
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+  });
+}
+
+describe("SqlEditorTab", () => {
+  it("run_shortcut_sends_cursor_offset_in_utf16", async () => {
+    const view = await editor();
+    expect(view.state.doc.toString()).toBe(SCRIPT);
+
+    // Cursor inside the second SELECT, after the emoji line.
+    const offset = SCRIPT.indexOf("'phở") + 3;
+    act(() => view.dispatch({ selection: EditorSelection.cursor(offset) }));
+    press(view, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(runs).toHaveLength(1));
+    expect(runs[0]).toEqual({ script: SCRIPT, mode: { kind: "at_cursor", offset_utf16: offset }, confirmToken: null });
+    // Not the byte offset, not the code point offset.
+    expect(new TextEncoder().encode(SCRIPT.slice(0, offset)).length).not.toBe(offset);
+    expect([...SCRIPT.slice(0, offset)].length).not.toBe(offset);
+    await screen.findByRole("tab", { name: t("results.result_n", { n: 1 }) });
+
+    // A selection runs the selected text, by UTF-16 offsets.
+    const start = SCRIPT.indexOf("SELECT 'phở");
+    const end = SCRIPT.lastIndexOf(";");
+    act(() => view.dispatch({ selection: EditorSelection.range(start, end) }));
+    press(view, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1]!.mode).toEqual({ kind: "selection", start_utf16: start, end_utf16: end });
+
+    // Ctrl+Shift+Enter runs everything.
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(runs).toHaveLength(3));
+    expect(runs[2]!.mode).toEqual({ kind: "all" });
+  });
+
+  it("shows result sets and messages, and maps an unknown-outcome timeout", async () => {
+    outcome = {
+      ...completed,
+      statements: [
+        ...completed.statements,
+        { index: 1, results: [{ kind: "affected", rows: 3, last_insert_id: null, elapsed_ms: 5 }] },
+        {
+          index: 2,
+          results: [
+            {
+              kind: "error",
+              error: { code: "run.timeout", params: { secs: "30", outcome_unknown: "true" }, detail: null },
+              elapsed_ms: 30000,
+            },
+          ],
+        },
+      ],
+    };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    // A statement failed: the messages are shown first.
+    const messages = await screen.findByRole("tabpanel", { name: t("results.messages") });
+    expect(within(messages).getByText(t("results.affected", { n: 2, rows: 3, ms: 5 }))).toBeInTheDocument();
+    expect(within(messages).getByText(new RegExp(t("errors.run.timeout_outcome_unknown", { secs: "30" }).slice(0, 40)))).toBeInTheDocument();
+    expect(within(messages).getByText(t("results.done", { count: 3, ms: 30017, tx: t("editor.tx.autocommit") }))).toBeInTheDocument();
+
+    // Radix tabs switch on mouse down.
+    fireEvent.mouseDown(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) }), { button: 0 });
+    expect(screen.getByRole("cell", { name: "phở 🍜" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "món" })).toBeInTheDocument();
+  });
+
+  it("formats the script with Ctrl+Shift+F and keeps the tab's text in step", async () => {
+    const view = await editor();
+    act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "select id,name from users where id=1" } }));
+    press(view, { key: "F", code: "KeyF", keyCode: 70, ctrlKey: true, shiftKey: true });
+    const formatted = "select\n  id,\n  name\nfrom\n  users\nwhere\n  id = 1";
+    // The formatter is loaded on first use.
+    await waitFor(() => expect(view.state.doc.toString()).toBe(formatted), { timeout: 4000 });
+    expect(useTabs.getState().tabs[0]!.content).toBe(formatted);
+    expect(runs).toHaveLength(0);
+  });
+
+  it("shows the statement a run-alone error names", async () => {
+    runError = {
+      code: "run.lexer_mode_change_must_run_alone",
+      params: { statement_index: "0", statement_preview: "SET sql_mode = 'ANSI'", hint: "run_statement_alone" },
+      detail: null,
+    };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    const messages = await screen.findByRole("tabpanel");
+    await waitFor(() => expect(messages).toHaveTextContent("SET sql_mode = 'ANSI'"));
+  });
+
+  it("asks for confirmation without a way to confirm here", async () => {
+    outcome = {
+      kind: "needs_confirmation",
+      token: "tok",
+      items: [{ statement_index: 0, sql_preview: "DROP TABLE users", reason: { kind: "prod_write" }, type_name: "users" }],
+    };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("DROP TABLE users");
+    expect(within(notice).queryByRole("button", { name: /run|confirm/i })).toBeNull();
+    fireEvent.click(within(notice).getByRole("button", { name: t("common.cancel") }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(runs).toHaveLength(1);
+  });
+});

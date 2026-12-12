@@ -48,6 +48,18 @@ export const commands = {
 	commit: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("commit", { sessionId }, options)),
 	rollback: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rollback", { sessionId }, options)),
 	sessionState: (sessionId: SessionId, options?: InvokeOptions) => typedError<SessionStateView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("session_state", { sessionId }, options)),
+	listDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_databases", { connId }, options)),
+	listSchemas: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_schemas", { connId, db }, options)),
+	listObjects: (connId: ConnectionId, scope: ObjectScope_Deserialize, options?: InvokeOptions) => typedError<ObjectRef_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_objects", { connId, scope }, options)),
+	listColumns: (connId: ConnectionId, table: TableRef_Deserialize, options?: InvokeOptions) => typedError<ColumnInfo_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_columns", { connId, table }, options)),
+	objectDdl: (connId: ConnectionId, obj: ObjectRef_Deserialize, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("object_ddl", { connId, obj }, options)),
+	/**
+	 * Tables of `db` (in `schema`, or every schema on the search path when
+	 * `None`) with their column names, for autocompletion.
+	 */
+	completionSchema: (connId: ConnectionId, db: string, schema: string | null, options?: InvokeOptions) => typedError<CompletionTable_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("completion_schema", { connId, db, schema }, options)),
+	saveTabs: (tabs: EditorTab_Deserialize[], options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_tabs", { tabs }, options)),
+	loadTabs: (options?: InvokeOptions) => typedError<EditorTab_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("load_tabs", undefined, options)),
 };
 
 /** Built-in Tauri events */
@@ -128,6 +140,28 @@ export type AuthConfig_Serialize = {
 
 export type AuthMethod = "Password" | "None";
 
+export type ColumnInfo = ColumnInfo_Serialize | ColumnInfo_Deserialize;
+
+export type ColumnInfo_Deserialize = {
+	name: string,
+	db_type: string,
+	nullable: boolean,
+	default?: string | null,
+	is_primary_key: boolean,
+	/**  1-based position in the table. */
+	ordinal: number,
+};
+
+export type ColumnInfo_Serialize = {
+	name: string,
+	db_type: string,
+	nullable: boolean,
+	default: string | null,
+	is_primary_key: boolean,
+	/**  1-based position in the table. */
+	ordinal: number,
+};
+
 export type ColumnMeta = ColumnMeta_Serialize | ColumnMeta_Deserialize;
 
 export type ColumnMeta_Deserialize = {
@@ -158,6 +192,23 @@ export type ColumnMeta_Serialize = {
 	 *  whenever `source_table` is `None`.
 	 */
 	source_column: string | null,
+};
+
+/**  A table and its column names, for editor autocompletion. */
+export type CompletionTable = CompletionTable_Serialize | CompletionTable_Deserialize;
+
+/**  A table and its column names, for editor autocompletion. */
+export type CompletionTable_Deserialize = {
+	schema?: string | null,
+	name: string,
+	columns: string[],
+};
+
+/**  A table and its column names, for editor autocompletion. */
+export type CompletionTable_Serialize = {
+	schema: string | null,
+	name: string,
+	columns: string[],
 };
 
 /**  One statement the user must confirm. */
@@ -382,6 +433,28 @@ export type DriverInfoView = {
 	capabilities: string[],
 };
 
+export type EditorTab = EditorTab_Serialize | EditorTab_Deserialize;
+
+export type EditorTab_Deserialize = {
+	id: string,
+	position: number,
+	title: string,
+	connection_id?: ConnectionId | null,
+	database?: string | null,
+	content: string,
+	cursor: number,
+};
+
+export type EditorTab_Serialize = {
+	id: string,
+	position: number,
+	title: string,
+	connection_id: ConnectionId | null,
+	database: string | null,
+	content: string,
+	cursor: number,
+};
+
 export type Endpoint = ({ Tcp: {
 	host: string,
 	port: number,
@@ -507,6 +580,46 @@ export type NewProtectionInput =
 { kind: "os" } | 
 /**  Key wrapped with a master passphrase, asked for on every open. */
 { kind: "passphrase"; passphrase: string };
+
+export type ObjectKind = "Database" | "Schema" | "Table" | "View" | "Procedure" | "Function" | "Trigger" | "Sequence" | "Index";
+
+/**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
+export type ObjectRef = ObjectRef_Serialize | ObjectRef_Deserialize;
+
+/**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
+export type ObjectRef_Deserialize = {
+	kind: ObjectKind,
+	database: string,
+	schema?: string | null,
+	name: string,
+	parent?: string | null,
+};
+
+/**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
+export type ObjectRef_Serialize = {
+	kind: ObjectKind,
+	database: string,
+	schema: string | null,
+	name: string,
+	parent: string | null,
+};
+
+/**  Which objects to list: every object of `kind` inside `database` (and `schema`). */
+export type ObjectScope = ObjectScope_Serialize | ObjectScope_Deserialize;
+
+/**  Which objects to list: every object of `kind` inside `database` (and `schema`). */
+export type ObjectScope_Deserialize = {
+	database: string,
+	schema?: string | null,
+	kind: ObjectKind,
+};
+
+/**  Which objects to list: every object of `kind` inside `database` (and `schema`). */
+export type ObjectScope_Serialize = {
+	database: string,
+	schema: string | null,
+	kind: ObjectKind,
+};
 
 /**
  *  Result of `parse_connection_uri`. `password` is returned only so the form

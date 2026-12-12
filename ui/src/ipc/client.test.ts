@@ -73,6 +73,16 @@ describe("ipc client", () => {
     expect(result.current(bogus)).toContain(i18n.t("errors.unexpected"));
   });
 
+  it("a timeout whose outcome is unknown warns that the statement may have completed", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const unknown = err({ code: "run.timeout", params: { secs: "30", outcome_unknown: "true" } });
+    expect(result.current(unknown)).toBe(i18n.t("errors.run.timeout_outcome_unknown", { replace: { secs: "30" } }));
+    expect(result.current(err({ code: "run.timeout", params: { secs: "30" } }))).toBe(
+      i18n.t("errors.run.timeout", { replace: { secs: "30" } }),
+    );
+  });
+
   it("params never act as i18next options", async () => {
     await i18n.changeLanguage("en");
     const { result } = renderHook(() => useErrorText());

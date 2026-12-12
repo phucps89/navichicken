@@ -1,11 +1,12 @@
 import { QueryClient } from "@tanstack/react-query";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { i18n } from "@/i18n";
 import { useUiStore } from "@/stores/ui";
 import { useConnectionsUi } from "@/features/connections/connectionsStore";
+import { useSessions } from "@/features/connections/sessionStore";
 import { useProfileUi } from "@/features/profile/profileStore";
 import type {
   AppInfo,
@@ -77,6 +78,19 @@ function installIpc() {
         return connections;
       case "list_groups":
         return [];
+      case "load_tabs":
+        return [];
+      case "save_tabs":
+      case "close_editor_session":
+        return null;
+      case "open_editor_session":
+        return "s1";
+      case "session_state":
+        return { in_transaction: false, manual_tx: false, database: null };
+      case "list_databases":
+        return ["orders"];
+      case "completion_schema":
+        return [];
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
@@ -96,7 +110,8 @@ beforeEach(async () => {
   profiles = { profiles: [], active: null, os_keychain_available: true };
   connections = [];
   calls = [];
-  useUiStore.setState({ settingsOpen: false });
+  useUiStore.setState({ settingsOpen: false, quickOpen: false });
+  useSessions.getState().reset();
   useProfileUi.setState({ dialog: null, openError: null });
   useConnectionsUi.setState({ filter: "", collapsed: {}, form: null, dialog: null });
   await i18n.changeLanguage("en");
@@ -170,6 +185,35 @@ describe("Profiles in the shell", () => {
     const dialog = await screen.findByRole("dialog", { name: vi("profile.unlock.title") });
     expect(within(dialog).getByText(vi("profile.unlock.description", { name: "Secret" }))).toBeInTheDocument();
     expect(calls.some((c) => c.cmd === "open_profile")).toBe(false);
+  });
+
+  it("global shortcuts open and close query tabs and open the object finder", async () => {
+    profiles = { profiles: [work], active: "p1", os_keychain_available: true };
+    connections = [prodConnection];
+    useSessions.getState().reset();
+    renderApp();
+    await screen.findByRole("treeitem", { name: /orders-prod/ });
+    useSessions.getState().opened({
+      conn_id: "c1",
+      server: { product: "MySQL", version: "8.0.36" },
+      via_tunnel: false,
+      warnings: [],
+    });
+
+    const tablist = screen.getByRole("tablist", { name: vi("tabs.title") });
+    fireEvent.keyDown(window, { key: "t", ctrlKey: true });
+    const tab = await within(tablist).findByRole("tab", {
+      name: vi("tabs.label", { title: vi("tabs.query_title", { n: 1 }), connection: "orders-prod" }),
+    });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    // The editor bar shows the connection's environment.
+    expect(await screen.findByRole("toolbar", { name: vi("editor.toolbar") })).toHaveTextContent(vi("env.prod"));
+
+    fireEvent.keyDown(window, { key: "w", ctrlKey: true });
+    await waitFor(() => expect(within(tablist).queryByRole("tab")).toBeNull());
+
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(await screen.findByRole("dialog", { name: vi("quick_open.title") })).toBeInTheDocument();
   });
 
   it("without a profile the tree offers to create one", async () => {
