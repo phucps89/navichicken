@@ -1433,6 +1433,61 @@ async fn timeout_that_cannot_stop_reports_outcome_unknown() {
     }
 }
 
+/// Fix round 2: the result's source table must be the table `FROM` names.
+/// A view over a self-join reports its base table for every column (as
+/// MySQL's `org_table` does), so a view is never editable.
+#[tokio::test]
+async fn editable_requires_the_from_table() {
+    let fake = FakeDriver::new()
+        .with_table(users(), user_cols(), user_rows())
+        .with_view("v", &users());
+    let h = harness_with(fake, None);
+    let sid = h.session(Environment::Dev, false).await;
+    let first = |script: &'static str| {
+        let h = &h;
+        async move { completed(h.run(sid, script).await).remove(0) }
+    };
+    let (table, _) = editable(&first("SELECT * FROM v").await);
+    assert_eq!(table, None, "columns report `users`, FROM names `v`");
+    assert_eq!(
+        editable(&first("SELECT * FROM users").await).0,
+        Some(users())
+    );
+    assert_eq!(
+        editable(&first("SELECT * FROM shop.users u").await).0,
+        Some(users())
+    );
+    // MySQL names are compared as written (table names can be
+    // case-sensitive on the server): not editable rather than guessed.
+    assert_eq!(editable(&first("SELECT * FROM USERS").await).0, None);
+
+    // Postgres folds unquoted names; a quoted name must match exactly.
+    let public_users = TableRef {
+        database: "shop".into(),
+        schema: Some("public".into()),
+        name: "users".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_kind(DataSourceKind::Postgres)
+        .with_table(public_users.clone(), user_cols(), user_rows());
+    let h = harness_with(fake, None);
+    let sid = h
+        .session_for(&config(DataSourceKind::Postgres, Environment::Dev, false))
+        .await;
+    for (script, expected) in [
+        ("SELECT * FROM USERS", Some(public_users.clone())),
+        ("SELECT * FROM public.users", Some(public_users.clone())),
+        (
+            "SELECT * FROM shop.public.users",
+            Some(public_users.clone()),
+        ),
+        ("SELECT * FROM \"USERS\"", None),
+    ] {
+        let view = completed(h.run(sid, script).await).remove(0);
+        assert_eq!(editable(&view).0, expected, "{script}");
+    }
+}
+
 #[test]
 fn ipc_shapes() {
     assert_eq!(

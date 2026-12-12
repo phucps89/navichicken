@@ -747,7 +747,8 @@ truncated: boolean; elapsed_ms: number;
 /**
  *  Set when the statement is a plain query over this one table (no
  *  join, self-join, union or subquery in `FROM`; see
- *  [`single_table_select`]), every column comes from it, and its
+ *  [`single_table_select`]), every column comes from that very table
+ *  (not a view over it), and its
  *  primary key (or a unique NOT NULL key) is among them by source
  *  column: the grid may edit rows. Never set for a `CALL`'s results.
  */
@@ -773,7 +774,8 @@ truncated: boolean; elapsed_ms: number;
 /**
  *  Set when the statement is a plain query over this one table (no
  *  join, self-join, union or subquery in `FROM`; see
- *  [`single_table_select`]), every column comes from it, and its
+ *  [`single_table_select`]), every column comes from that very table
+ *  (not a view over it), and its
  *  primary key (or a unique NOT NULL key) is among them by source
  *  column: the grid may edit rows. Never set for a `CALL`'s results.
  */

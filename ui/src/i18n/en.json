@@ -163,7 +163,7 @@
       "copy_stdio_unsupported": "COPY FROM STDIN and COPY TO STDOUT are not supported in the editor. Nothing was executed.",
       "no_statement": "There is no statement to run here.",
       "timeout": "The statement ran longer than {{secs}} s and was cancelled.",
-      "lexer_mode_change_must_run_alone": "A statement that changes sql_mode or standard_conforming_strings must be the last one run. Run it on its own: {{statement_preview}} — nothing was executed.",
+      "lexer_mode_change_must_run_alone": "This statement changes how the server reads text or its character set, or runs SQL that cannot be checked in advance (sql_mode, standard_conforming_strings, SET NAMES or another client charset change, EXECUTE, DO, set_config), so it must be the last one in the run. Run it on its own: {{statement_preview}} — nothing was executed.",
       "lexer_mode_changed": "The server's string or character set settings changed during the run; the remaining statements were not executed. Run them again.",
       "result_not_found": "This result is no longer available. Run the query again.",
       "cell_not_found": "That cell is outside the result.",

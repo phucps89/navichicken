@@ -22,7 +22,7 @@ mod offset;
 mod split;
 
 pub use classify::{
-    DangerReason, StatementKind, changes_client_charset, changes_lexer_mode,
+    DangerReason, FromTable, StatementKind, changes_client_charset, changes_lexer_mode,
     changes_lexer_mode_midway, classify, classify_with, single_table_select,
 };
 pub use lexer::{LexerMode, client_charset_is_ascii_safe};
@@ -347,13 +347,33 @@ mod lexer_mode_tests {
             "SELECT * FROM t FOR UPDATE",
             "SELECT * FROM t;",
         ] {
-            assert!(single_table_select(sql, MySql, m), "{sql}");
+            assert!(single_table_select(sql, MySql, m).is_some(), "{sql}");
         }
-        assert!(single_table_select(
-            "SELECT * FROM \"Shop\".\"Users\" x WHERE x.id = 1",
-            Postgres,
-            p
-        ));
+        let parts =
+            |sql: &str, flavor, mode| single_table_select(sql, flavor, mode).map(|t| t.parts);
+        assert_eq!(
+            parts(
+                "SELECT * FROM \"Shop\".\"Users\" x WHERE x.id = 1",
+                Postgres,
+                p
+            ),
+            Some(vec!["Shop".to_owned(), "Users".to_owned()])
+        );
+        // Postgres folds unquoted names; MySQL keeps them as written.
+        assert_eq!(
+            parts("SELECT * FROM Shop.Users", Postgres, p),
+            Some(vec!["shop".to_owned(), "users".to_owned()])
+        );
+        assert_eq!(
+            parts("SELECT * FROM db.sch.t", Postgres, p),
+            Some(vec!["db".to_owned(), "sch".to_owned(), "t".to_owned()])
+        );
+        assert_eq!(
+            parts("SELECT * FROM `Shop`.Users u", MySql, m),
+            Some(vec!["Shop".to_owned(), "Users".to_owned()])
+        );
+        assert_eq!(parts("SELECT * FROM a.b.c.d", Postgres, p), None);
+        assert_eq!(parts("SELECT * FROM U&\"t\"", Postgres, p), None);
         for sql in [
             "SELECT a.id, b.email FROM users a JOIN users b ON b.id = a.id + 1",
             "SELECT * FROM users a, users b",
@@ -371,7 +391,7 @@ mod lexer_mode_tests {
             "TABLE users",
             "",
         ] {
-            assert!(!single_table_select(sql, MySql, m), "{sql}");
+            assert!(single_table_select(sql, MySql, m).is_none(), "{sql}");
         }
     }
 }

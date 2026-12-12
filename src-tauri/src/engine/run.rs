@@ -43,7 +43,7 @@ use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
 use base64::Engine as _;
 use nc_core::sql::{
-    DangerReason, StatementSpan, changes_client_charset, changes_lexer_mode,
+    DangerReason, FromTable, StatementSpan, changes_client_charset, changes_lexer_mode,
     changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, single_table_select,
     split_with, statement_at, utf16_to_byte,
 };
@@ -155,7 +155,8 @@ pub enum StatementResultView {
         elapsed_ms: u64,
         /// Set when the statement is a plain query over this one table (no
         /// join, self-join, union or subquery in `FROM`; see
-        /// [`single_table_select`]), every column comes from it, and its
+        /// [`single_table_select`]), every column comes from that very table
+        /// (not a view over it), and its
         /// primary key (or a unique NOT NULL key) is among them by source
         /// column: the grid may edit rows. Never set for a `CALL`'s results.
         editable_table: Option<TableRef>,
@@ -400,7 +401,14 @@ impl Engine {
                     session_id,
                     introspector
                         .clone()
-                        .filter(|_| single_table_select(&span.text, flavor, lexer)),
+                        .zip(single_table_select(&span.text, flavor, lexer))
+                        .map(|(introspector, from)| EditCheck {
+                            introspector,
+                            from,
+                            flavor,
+                            current_db: session.database().map(str::to_owned),
+                        })
+                        .as_ref(),
                     buffer,
                     elapsed_ms,
                     failure.is_some(),
@@ -480,7 +488,7 @@ impl Engine {
     async fn result_views(
         &self,
         session_id: SessionId,
-        introspector: Option<Arc<dyn SchemaIntrospector>>,
+        check: Option<&EditCheck>,
         buffer: ResultBuffer,
         elapsed_ms: u64,
         partial: bool,
@@ -489,10 +497,7 @@ impl Engine {
         if results.iter().any(|r| !r.columns.is_empty()) {
             let mut views = Vec::new();
             for result in results.into_iter().filter(|r| !r.columns.is_empty()) {
-                views.push(
-                    self.rows_view(session_id, introspector.as_deref(), result, elapsed_ms)
-                        .await,
-                );
+                views.push(self.rows_view(session_id, check, result, elapsed_ms).await);
             }
             return views;
         }
@@ -513,12 +518,12 @@ impl Engine {
     async fn rows_view(
         &self,
         session_id: SessionId,
-        introspector: Option<&dyn SchemaIntrospector>,
+        check: Option<&EditCheck>,
         result: BufferedResult,
         elapsed_ms: u64,
     ) -> StatementResultView {
-        let editable_table = match introspector {
-            Some(i) => editable_table(i, &result.columns).await,
+        let editable_table = match check {
+            Some(check) => editable_table(check, &result.columns).await,
             None => None,
         };
         let first_page = result
@@ -839,15 +844,61 @@ async fn execute_bounded(
     }
 }
 
-/// The table the grid may edit: every column read from the same table, and
-/// that table's primary key (or a unique NOT NULL key) among the columns'
-/// source names (aliases do not matter, look-alike display names do not
-/// count). `None` when the keys cannot be read.
-async fn editable_table(
-    introspector: &dyn SchemaIntrospector,
-    columns: &[ColumnMeta],
-) -> Option<TableRef> {
+/// What deciding `editable_table` needs besides the result's columns: set
+/// only for a statement that is a [`single_table_select`].
+struct EditCheck {
+    introspector: Arc<dyn SchemaIntrospector>,
+    /// The table the statement's `FROM` names.
+    from: FromTable,
+    flavor: SqlFlavor,
+    /// The session's database as last set (`None`: server default).
+    current_db: Option<String>,
+}
+
+/// Whether `table` (a result's source table) is the table `from` names.
+/// Names compare exactly (`from` is already folded the way the server
+/// folds it). An unqualified MySQL name must also be in the session's
+/// database when that is known; an unqualified Postgres name matches the
+/// table in whatever schema it is (the search path is not known here).
+fn from_matches(
+    from: &FromTable,
+    table: &TableRef,
+    flavor: SqlFlavor,
+    current_db: Option<&str>,
+) -> bool {
+    let Some((name, qualifiers)) = from.parts.split_last() else {
+        return false;
+    };
+    if *name != table.name {
+        return false;
+    }
+    let schema = table.schema.as_deref();
+    match (flavor, qualifiers) {
+        (SqlFlavor::MySql, []) => current_db.is_none_or(|db| db == table.database),
+        (SqlFlavor::Postgres, []) => true,
+        (SqlFlavor::MySql, [db]) => *db == table.database,
+        (SqlFlavor::Postgres, [s]) => schema == Some(s.as_str()),
+        (SqlFlavor::Postgres, [db, s]) => *db == table.database && schema == Some(s.as_str()),
+        _ => false,
+    }
+}
+
+/// The table the grid may edit: every column read from the same table,
+/// which is the table the statement's `FROM` names (a view reports its base
+/// table, see [`from_matches`]), and that table's primary key (or a unique
+/// NOT NULL key) among the columns' source names (aliases do not matter,
+/// look-alike display names do not count). `None` when the keys cannot be
+/// read.
+async fn editable_table(check: &EditCheck, columns: &[ColumnMeta]) -> Option<TableRef> {
     let table = columns.first()?.source_table.clone()?;
+    if !from_matches(
+        &check.from,
+        &table,
+        check.flavor,
+        check.current_db.as_deref(),
+    ) {
+        return None;
+    }
     let mut sources = Vec::with_capacity(columns.len());
     for c in columns {
         if c.source_table.as_ref() != Some(&table) {
@@ -855,7 +906,8 @@ async fn editable_table(
         }
         sources.push(c.source_column.as_deref()?);
     }
-    let keys = match tokio::time::timeout(TABLE_KEYS_TIMEOUT, introspector.table_keys(&table)).await
+    let keys = match tokio::time::timeout(TABLE_KEYS_TIMEOUT, check.introspector.table_keys(&table))
+        .await
     {
         Ok(Ok(keys)) => keys,
         Ok(Err(e)) => {

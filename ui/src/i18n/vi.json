@@ -163,7 +163,7 @@
       "copy_stdio_unsupported": "Trình soạn thảo không hỗ trợ COPY FROM STDIN và COPY TO STDOUT. Chưa có gì được thực thi.",
       "no_statement": "Không có câu lệnh nào để chạy ở đây.",
       "timeout": "Câu lệnh chạy quá {{secs}} giây nên đã bị huỷ.",
-      "lexer_mode_change_must_run_alone": "Câu lệnh đổi sql_mode hoặc standard_conforming_strings phải là câu chạy sau cùng. Hãy chạy riêng câu này: {{statement_preview}} — chưa có gì được thực thi.",
+      "lexer_mode_change_must_run_alone": "Câu lệnh này đổi cách máy chủ đọc văn bản hoặc bảng mã ký tự, hoặc chạy SQL không kiểm tra trước được (sql_mode, standard_conforming_strings, SET NAMES hay đổi bảng mã client khác, EXECUTE, DO, set_config), nên phải là câu chạy sau cùng. Hãy chạy riêng câu này: {{statement_preview}} — chưa có gì được thực thi.",
       "lexer_mode_changed": "Thiết lập chuỗi hoặc bảng mã của máy chủ đã đổi trong lúc chạy; các câu còn lại chưa được thực thi. Hãy chạy lại chúng.",
       "result_not_found": "Kết quả này không còn nữa. Hãy chạy lại query.",
       "cell_not_found": "Ô này nằm ngoài kết quả.",

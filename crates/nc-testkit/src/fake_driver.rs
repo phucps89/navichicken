@@ -82,6 +82,7 @@ struct State {
     lexer_mode_refreshes: usize,
     multi_results: Vec<(String, Vec<TableRef>, Option<NcError>)>,
     client_charset: Option<String>,
+    views: Vec<(String, TableRef)>,
     charset_changes: Vec<(String, String)>,
     ignore_cancel: bool,
 }
@@ -211,6 +212,17 @@ impl FakeDriver {
     /// (all columns, all rows), then a row count, as a MySQL `CALL` of a
     /// procedure with several `SELECT`s does. With `fail_after`, the
     /// statement fails with that error once the result sets were sent.
+    /// A view named `name` over `base` (a table added with
+    /// [`Self::with_table`]): `SELECT .. FROM name` returns the base table's
+    /// rows, its columns reporting `base` as their source table.
+    #[must_use]
+    pub fn with_view(self, name: &str, base: &TableRef) -> Self {
+        lock(&self.state)
+            .views
+            .push((name.to_owned(), base.clone()));
+        self
+    }
+
     /// Sessions report `charset` as their client character set.
     pub fn set_client_charset(&self, charset: &str) -> &Self {
         lock(&self.state).client_charset = Some(charset.to_owned());
@@ -466,6 +478,25 @@ fn classify(sql: &str) -> Stmt {
 
 /// The table named right after `FROM`, matched case-insensitively; a qualifier
 /// must equal the table's schema or database.
+/// The base table of the view named right after `FROM` (unqualified,
+/// case-insensitive): reading the view reads that table, and its columns
+/// report the base table, as MySQL's `org_table` does.
+fn find_view<'a>(
+    tables: &'a [FakeTable],
+    views: &[(String, TableRef)],
+    sql: &str,
+) -> Option<&'a FakeTable> {
+    let mut tokens = sql
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
+        .filter(|t| !t.is_empty());
+    tokens.find(|t| t.eq_ignore_ascii_case("from"))?;
+    let target = tokens.next()?.replace(['`', '"'], "");
+    let (_, base) = views
+        .iter()
+        .find(|(v, _)| v.eq_ignore_ascii_case(&target))?;
+    tables.iter().find(|t| &t.table == base)
+}
+
 fn find_table<'a>(
     tables: &'a [FakeTable],
     current_db: Option<&str>,
@@ -654,8 +685,11 @@ impl FakeSession {
             }
             Stmt::Write => {}
             Stmt::Read => {
-                let table =
-                    find_table(&lock(&self.state).tables, self.database.as_deref(), sql).cloned();
+                let st = lock(&self.state);
+                let table = find_table(&st.tables, self.database.as_deref(), sql)
+                    .or_else(|| find_view(&st.tables, &st.views, sql))
+                    .cloned();
+                drop(st);
                 return stream_rows(table.as_ref(), sql, opts, sink);
             }
         }

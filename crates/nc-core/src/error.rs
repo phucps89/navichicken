@@ -116,12 +116,23 @@ pub mod codes {
     /// could not be stopped in time and may have completed (the UI shows
     /// `errors.run.timeout_outcome_unknown`: check before running it again).
     pub const RUN_TIMEOUT: &str = "run.timeout";
-    /// A statement that changes how SQL is lexed (MySQL `sql_mode`, Postgres
-    /// `standard_conforming_strings`) must be the last statement run;
-    /// `params.statement_index`. Nothing was executed.
+    /// A statement that changes how the server reads statement text, or may
+    /// do so, must be the last statement run: it sets `sql_mode` /
+    /// `standard_conforming_strings`, changes the client character set
+    /// (`SET NAMES`, `SET CHARACTER SET`, `character_set_*`,
+    /// `client_encoding`), or runs SQL the check cannot see (`EXECUTE`, `DO`,
+    /// `set_config`, a `U&"..."` identifier); see
+    /// `nc_core::sql::changes_lexer_mode`. `params`: `statement_index`
+    /// (0-based among the statements run), `statement_preview` (its start,
+    /// redacted) and `hint = "run_statement_alone"`. Nothing was executed.
     pub const RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE: &str = "run.lexer_mode_change_must_run_alone";
-    /// The server's lexing settings changed during the run (a transaction end
-    /// reverted a `SET LOCAL`); the remaining statements were not executed.
+    /// The server's lexing settings (`sql_mode` /
+    /// `standard_conforming_strings`) or client character set changed while
+    /// the run went on, through something no static rule sees (a function
+    /// calling `set_config`, a transaction end reverting `SET LOCAL`, a
+    /// procedure). Settings are re-read after every statement but the last;
+    /// the run stopped before the statement `params.statement_index`, which
+    /// and all later ones were not executed.
     pub const RUN_LEXER_MODE_CHANGED: &str = "run.lexer_mode_changed";
     /// The result was released (or its session closed).
     pub const RUN_RESULT_NOT_FOUND: &str = "run.result_not_found";

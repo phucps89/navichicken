@@ -310,7 +310,18 @@ fn changes_lexer_mode_one(toks: &[Tok<'_>], flavor: SqlFlavor) -> bool {
     !first.is_any(&["SELECT", "SHOW"]) && toks.iter().any(|t| t.names_any(LEXER_SETTINGS))
 }
 
-/// Whether `stmt` is one plain query over exactly one table: a single
+/// The table a [`single_table_select`] reads, as its `FROM` names it: one to
+/// three parts (`table`, `db.table` / `schema.table`, Postgres
+/// `db.schema.table`), the last being the table name. Quotes are removed;
+/// Postgres folds unquoted parts to lower case as the server does, MySQL
+/// parts are kept as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromTable {
+    pub parts: Vec<String>,
+}
+
+/// The table `stmt` reads when it is one plain query over exactly one
+/// table, else `None`: a single
 /// `SELECT` whose top-level `FROM` names one table (optionally aliased),
 /// followed only by `WHERE` / `GROUP BY` / `HAVING` / `ORDER BY` / `LIMIT`
 /// / `OFFSET` / `FETCH` / `FOR` / `WINDOW` / `LOCK` clauses: no join (`JOIN`
@@ -320,20 +331,22 @@ fn changes_lexer_mode_one(toks: &[Tok<'_>], flavor: SqlFlavor) -> bool {
 ///
 /// The grid only edits such results: with two references to one table (a
 /// self-join) every column still reports that table, but the key columns may
-/// come from the other reference, and an edit would hit the wrong row.
-pub fn single_table_select(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+/// come from the other reference, and an edit would hit the wrong row. The
+/// app also checks that the result's source table is the one returned here
+/// (a view over a self-join reports its base table).
+pub fn single_table_select(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> Option<FromTable> {
     let mut toks = Vec::new();
     if collect(stmt, 0, flavor, mode, false, &mut toks) {
-        return false;
+        return None;
     }
     let mut parts = toks
         .split(|t| t.kind == TokenKind::Terminator)
         .filter(|p| !p.is_empty());
     let (Some(toks), None) = (parts.next(), parts.next()) else {
-        return false;
+        return None;
     };
     if !toks.first().is_some_and(|t| t.is("SELECT")) {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     let mut from = None;
@@ -344,39 +357,64 @@ pub fn single_table_select(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bo
             depth = depth.saturating_sub(1);
         } else if depth == 0 {
             if t.is_any(&["UNION", "INTERSECT", "EXCEPT", "MINUS", "INTO"]) {
-                return false;
+                return None;
             }
             if t.is("FROM") {
                 if from.is_some() {
-                    return false;
+                    return None;
                 }
                 from = Some(i);
             }
         }
     }
-    let Some(from) = from else {
-        return false;
-    };
+    let from = from?;
     const CLAUSES: &[&str] = &[
         "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "LOCK",
     ];
-    let Some((_, mut i)) = qualified_name(toks, from + 1, flavor) else {
-        return false;
-    };
+    let (table, mut i) = from_table(toks, from + 1, flavor)?;
     let alias = |t: &Tok<'_>| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent);
     match toks.get(i) {
         Some(t) if t.is_any(CLAUSES) => {}
         Some(t) if t.is("AS") => {
             if !toks.get(i + 1).is_some_and(alias) {
-                return false;
+                return None;
             }
             i += 2;
         }
         Some(t) if alias(t) => i += 1,
-        Some(_) => return false,
+        Some(_) => return None,
         None => {}
     }
-    toks.get(i).is_none_or(|t| t.is_any(CLAUSES))
+    toks.get(i)
+        .is_none_or(|t| t.is_any(CLAUSES))
+        .then_some(table)
+}
+
+/// The possibly qualified table name at `toks[i]`, as [`FromTable`] parts,
+/// and the index after it. `None` for anything else (a Unicode-escape
+/// identifier the classifier does not decode, more than three parts).
+fn from_table(toks: &[Tok<'_>], mut i: usize, flavor: SqlFlavor) -> Option<(FromTable, usize)> {
+    let mut parts = Vec::new();
+    loop {
+        if is_unicode_ident(toks, i, flavor) {
+            return None;
+        }
+        let t = toks.get(i)?;
+        parts.push(match t.kind {
+            TokenKind::QuotedIdent => unquote(t.text),
+            TokenKind::Word | TokenKind::Number if flavor == SqlFlavor::Postgres => {
+                t.text.to_lowercase()
+            }
+            TokenKind::Word | TokenKind::Number => t.text.to_owned(),
+            _ => return None,
+        });
+        i += 1;
+        if !toks.get(i).is_some_and(|t| t.is_punct(".")) {
+            break;
+        }
+        i += 1;
+    }
+    (parts.len() <= 3).then_some((FromTable { parts }, i))
 }
 
 /// A token that carries meaning: not whitespace, a comment or a directive.
