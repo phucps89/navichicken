@@ -5,11 +5,13 @@ mod db;
 mod manager;
 mod migrations;
 mod paths;
+mod repo;
 mod settings;
 
 pub use db::ProfileDb;
 pub use manager::{NewProtection, OpenProfile, ProfileManager};
 pub use paths::AppPaths;
+pub use repo::*;
 pub use settings::{AppSettings, ProfileMeta, ProtectionKind, Theme};
 
 use nc_core::{NcError, codes};

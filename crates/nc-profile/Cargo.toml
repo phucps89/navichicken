@@ -20,6 +20,9 @@ chrono.workspace = true
 secrecy.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+uuid.workspace = true
+sha2 = "0.10"
+base64 = "0.21"
 tempfile.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }

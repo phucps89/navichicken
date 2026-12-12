@@ -1435,6 +1435,7 @@ version = "0.1.0"
 name = "nc-profile"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "nc-core",
  "nc-secrets",
@@ -1443,9 +1444,11 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "specta",
  "tempfile",
  "tracing",
+ "uuid",
  "zeroize",
 ]
 
