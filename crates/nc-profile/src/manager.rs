@@ -3,7 +3,7 @@ use chrono::Utc;
 use nc_core::{NcError, NcResult, ProfileId, codes};
 use nc_secrets::{KeyVault, PassphraseKeyVault, ProfileKey};
 use secrecy::SecretString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub enum NewProtection {
     OsKeychain,
@@ -19,6 +19,8 @@ pub struct ProfileManager {
     paths: AppPaths,
     os_vault: Option<Arc<dyn KeyVault>>,
     passphrase_vault: PassphraseKeyVault,
+    /// Serialises every load-modify-save of app.json.
+    registry: Mutex<()>,
 }
 
 fn not_found() -> NcError {
@@ -28,10 +30,38 @@ fn not_found() -> NcError {
 impl ProfileManager {
     pub fn new(paths: AppPaths, os_vault: Option<Arc<dyn KeyVault>>) -> Self {
         let passphrase_vault = PassphraseKeyVault::new(paths.profiles_dir());
-        Self {
+        let this = Self {
             paths,
             os_vault,
             passphrase_vault,
+            registry: Mutex::new(()),
+        };
+        this.sweep_tombstones();
+        this
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tombstone(&self, id: ProfileId) -> std::path::PathBuf {
+        self.paths.profiles_dir().join(format!(".{id}.deleting"))
+    }
+
+    /// Best-effort removal of directories left behind by an interrupted delete.
+    fn sweep_tombstones(&self) {
+        let Ok(entries) = std::fs::read_dir(self.paths.profiles_dir()) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                && name.ends_with(".deleting")
+                && let Err(err) = std::fs::remove_dir_all(e.path())
+            {
+                tracing::warn!(error = %err, "cannot remove stale deleted-profile dir");
+            }
         }
     }
 
@@ -61,24 +91,27 @@ impl ProfileManager {
             }
             NewProtection::Passphrase(_) => ProtectionKind::Passphrase,
         };
+        let _guard = self.lock();
+        // Load first: a broken registry must fail before anything is provisioned.
+        let mut settings = AppSettings::load(&self.paths)?;
         let meta = ProfileMeta {
             id: ProfileId::new(),
             name: name.trim().to_owned(),
             protection: kind,
             created_at: Utc::now(),
         };
-        let result = self.provision(&meta, &protection);
-        if result.is_err() {
+        let result = self.provision(&meta, &protection).and_then(|()| {
+            settings.profiles.push(meta.clone());
+            settings.save(&self.paths)
+        });
+        if let Err(e) = result {
             // Roll back partial state; failures here cannot improve the error we return.
             if let Some(v) = &self.os_vault {
                 let _ = v.delete(meta.id);
             }
             let _ = std::fs::remove_dir_all(self.paths.profile_dir(meta.id));
+            return Err(e);
         }
-        result?;
-        let mut settings = AppSettings::load(&self.paths)?;
-        settings.profiles.push(meta.clone());
-        settings.save(&self.paths)?;
         Ok(meta)
     }
 
@@ -101,6 +134,7 @@ impl ProfileManager {
     }
 
     pub fn rename(&self, id: ProfileId, name: &str) -> NcResult<()> {
+        let _guard = self.lock();
         let mut settings = AppSettings::load(&self.paths)?;
         let meta = settings
             .profiles
@@ -111,21 +145,19 @@ impl ProfileManager {
         settings.save(&self.paths)
     }
 
-    /// Removes the profile directory (database and passphrase key file), its OS
-    /// keychain entry and its registry entry. Idempotent.
+    /// Removes a profile. Order: rename the dir to a tombstone (atomic; failure changes
+    /// nothing), drop the registry entry, delete the keychain key, then best-effort
+    /// remove the tombstone (stale ones are swept on the next start). Idempotent.
     pub fn delete(&self, id: ProfileId) -> NcResult<()> {
+        let _guard = self.lock();
         let mut settings = AppSettings::load(&self.paths)?;
         let protection = settings
             .profiles
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.protection);
-        if protection == Some(ProtectionKind::OsKeychain)
-            && let Some(vault) = &self.os_vault
-        {
-            vault.delete(id)?;
-        }
-        match std::fs::remove_dir_all(self.paths.profile_dir(id)) {
+        let tomb = self.tombstone(id);
+        match std::fs::rename(self.paths.profile_dir(id), &tomb) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(e)),
@@ -134,7 +166,13 @@ impl ProfileManager {
         if settings.last_profile == Some(id) {
             settings.last_profile = None;
         }
-        settings.save(&self.paths)
+        settings.save(&self.paths)?;
+        let key_result = match (&self.os_vault, protection) {
+            (Some(vault), Some(ProtectionKind::OsKeychain)) => vault.delete(id),
+            _ => Ok(()),
+        };
+        self.sweep_tombstones();
+        Ok(key_result?)
     }
 
     pub fn open(&self, id: ProfileId, passphrase: Option<SecretString>) -> NcResult<OpenProfile> {
@@ -331,6 +369,9 @@ mod tests {
         assert!(!pdir.exists());
         assert!(vault.load(meta.id).unwrap().is_none());
         assert!(m.list().is_empty());
+        let profiles = AppPaths::new(dir.path()).profiles_dir();
+        let leftovers = std::fs::read_dir(&profiles).unwrap().count();
+        assert_eq!(leftovers, 0, "no profile dir or tombstone remains");
         // idempotent
         m.delete(meta.id).unwrap();
         m.delete(ProfileId::new()).unwrap();
@@ -345,5 +386,74 @@ mod tests {
             .unwrap();
         m.delete(meta.id).unwrap();
         assert!(!AppPaths::new(dir.path()).profile_dir(meta.id).exists());
+    }
+
+    /// Counts keys currently held, to prove rollbacks leave no keychain orphans.
+    #[derive(Default)]
+    struct CountingVault(std::sync::Mutex<std::collections::HashSet<ProfileId>>);
+
+    impl KeyVault for CountingVault {
+        fn load(&self, _: ProfileId) -> Result<Option<ProfileKey>, nc_secrets::SecretError> {
+            Ok(None)
+        }
+        fn store(&self, p: ProfileId, _: &ProfileKey) -> Result<(), nc_secrets::SecretError> {
+            self.0.lock().unwrap().insert(p);
+            Ok(())
+        }
+        fn delete(&self, p: ProfileId) -> Result<(), nc_secrets::SecretError> {
+            self.0.lock().unwrap().remove(&p);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn create_with_broken_registry_leaves_no_dir_or_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path());
+        let vault = Arc::new(CountingVault::default());
+        let m = ProfileManager::new(paths.clone(), Some(vault.clone() as Arc<dyn KeyVault>));
+        std::fs::write(paths.app_json(), b"{ broken").unwrap();
+        let e = m.create("A", NewProtection::OsKeychain).err().unwrap();
+        assert_eq!(e.code, "profile.io");
+        assert!(
+            !paths.profiles_dir().exists()
+                || std::fs::read_dir(paths.profiles_dir()).unwrap().count() == 0
+        );
+        assert!(vault.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_tombstones_are_swept_on_construction() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path());
+        let stale = paths
+            .profiles_dir()
+            .join(format!(".{}.deleting", ProfileId::new()));
+        std::fs::create_dir_all(stale.join("sub")).unwrap();
+        let _ = mgr(dir.path(), true);
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn concurrent_creates_keep_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = mgr(dir.path(), true);
+        let m = Arc::new(m);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    m.create(&format!("p{i}"), NewProtection::OsKeychain)
+                        .unwrap()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().id).collect();
+        let listed = m.list();
+        assert_eq!(listed.len(), 8);
+        for id in ids {
+            assert!(listed.iter().any(|p| p.id == id));
+        }
+        AppSettings::load(&AppPaths::new(dir.path())).unwrap();
     }
 }

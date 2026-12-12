@@ -58,18 +58,12 @@ impl AppSettings {
     pub fn save(&self, paths: &AppPaths) -> NcResult<()> {
         let target = paths.app_json();
         std::fs::create_dir_all(&paths.root).map_err(io_err)?;
-        let tmp = paths.root.join("app.json.tmp");
         let json = serde_json::to_vec_pretty(self).map_err(io_err)?;
-        let res = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &target)
-        })();
-        if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io_err(e));
-        }
+        // Unique temp name in the same directory, so concurrent writers never share a file.
+        let mut tmp = tempfile::NamedTempFile::new_in(&paths.root).map_err(io_err)?;
+        tmp.write_all(&json).map_err(io_err)?;
+        tmp.as_file().sync_all().map_err(io_err)?;
+        tmp.persist(&target).map_err(|e| io_err(e.error))?;
         Ok(())
     }
 }
@@ -98,7 +92,8 @@ mod tests {
         };
         s.save(&paths).unwrap();
         assert_eq!(AppSettings::load(&paths).unwrap(), s);
-        assert!(!paths.root.join("app.json.tmp").exists());
+        let leftovers = std::fs::read_dir(&paths.root).unwrap().count();
+        assert_eq!(leftovers, 1, "only app.json remains");
 
         let mut s2 = s.clone();
         s2.theme = Theme::Light;
