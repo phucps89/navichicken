@@ -19,6 +19,7 @@ url.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 percent-encoding.workspace = true
+regex.workspace = true
 async-trait.workspace = true
 bitflags.workspace = true
 specta = { workspace = true, optional = true, features = ["derive"] }

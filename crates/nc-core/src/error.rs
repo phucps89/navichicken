@@ -13,6 +13,8 @@ pub mod codes {
     pub const READ_ONLY_TRANSACTION: &str = "db.read_only_transaction";
     pub const SESSION_CONNECTION_LOST: &str = "session.connection_lost";
     pub const SAFETY_READ_ONLY_BLOCKED: &str = "safety.read_only_blocked";
+    pub const EDIT_MISSING_KEY: &str = "edit.missing_key";
+    pub const EDIT_NO_CHANGES: &str = "edit.no_changes";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

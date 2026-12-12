@@ -1,24 +1,32 @@
 //! UI-agnostic core types shared by every Navichicken crate.
 
 pub mod config;
+pub mod data_edit;
 pub mod driver;
 pub mod error;
 pub mod exec;
 pub mod ids;
+pub mod paging;
+pub mod redact;
 pub mod registry;
 pub mod result_buffer;
 pub mod safety;
 pub mod schema;
 pub mod secret;
 pub mod sql;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod tls;
 pub mod value;
 
 pub use config::*;
+pub use data_edit::{PlannedStatement, RowEdit, plan_edits};
 pub use driver::*;
 pub use error::{NcError, NcResult, codes};
 pub use exec::*;
 pub use ids::*;
+pub use paging::{ColumnFilter, FilterOp, PageRequest, SortSpec, build_paged_select};
+pub use redact::{RedactingWriter, redact_sql, redact_uri};
 pub use registry::DriverRegistry;
 pub use result_buffer::{BufferedResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ResultBuffer};
 pub use safety::{ConfirmReason, SafetyDecision, evaluate};
