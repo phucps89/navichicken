@@ -407,12 +407,15 @@ async fn fake_driver_fail_next_connect_fails_once_and_records_params() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fake_driver_slow_connect_waits() {
+async fn fake_driver_slow_connect_and_ping_wait() {
     let driver = FakeDriver::new();
     driver.slow_connect(Duration::from_secs(30));
+    driver.slow_ping(Duration::from_secs(5));
     let started = tokio::time::Instant::now();
-    driver.connect(params()).await.unwrap();
+    let conn = driver.connect(params()).await.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(30));
+    assert_eq!(conn.ping().await.unwrap(), Duration::from_secs(5));
+    assert!(started.elapsed() >= Duration::from_secs(35));
 }
 
 #[tokio::test]

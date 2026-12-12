@@ -290,6 +290,12 @@ function ConnectionRow({
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
+        {link === "down" ? (
+          // The tunnel gave up: opening again replaces the dead connection.
+          <ContextMenuItem disabled={opening} onSelect={() => openConnection.mutate(connection)}>
+            {t("tree.menu.reopen")}
+          </ContextMenuItem>
+        ) : null}
         {link ? (
           <ContextMenuItem onSelect={() => closeConnection.mutate(config.id)}>{t("tree.menu.close")}</ContextMenuItem>
         ) : (

@@ -17,17 +17,25 @@ export interface OpenFailure {
   error: unknown;
 }
 
+/** An open connection whose SSH tunnel gave up: shown in a dialog. */
+export interface LostConnection {
+  connId: string;
+  error: IpcError_Serialize;
+}
+
 interface SessionsState {
   open: Record<string, OpenConnectionInfo>;
   opening: Record<string, true>;
   /** The connection the status bar shows (the one opened last). */
   active: string | null;
   failure: OpenFailure | null;
+  lost: LostConnection | null;
   setOpening: (id: string, opening: boolean) => void;
   opened: (view: ConnectionStatusView_Serialize) => void;
   closed: (id: string) => void;
   applyStatus: (event: ConnectionStatus_Serialize) => void;
   setFailure: (failure: OpenFailure | null) => void;
+  setLost: (lost: LostConnection | null) => void;
   /** Forgets everything (the profile changed: its connections were closed). */
   reset: () => void;
 }
@@ -43,6 +51,7 @@ export const useSessions = create<SessionsState>((set) => ({
   opening: {},
   active: null,
   failure: null,
+  lost: null,
   setOpening: (id, opening) =>
     set((s) => ({ opening: opening ? { ...s.opening, [id]: true } : without(s.opening, id) })),
   opened: (view) =>
@@ -64,12 +73,15 @@ export const useSessions = create<SessionsState>((set) => ({
       }
       const current = s.open[conn_id];
       if (!current) return {};
-      const info: OpenConnectionInfo =
-        status.state === "down"
-          ? { ...current, link: "down", downError: status.error }
-          : { ...current, link: status.state, downError: null };
-      return { open: { ...s.open, [conn_id]: info } };
+      if (status.state === "down") {
+        return {
+          open: { ...s.open, [conn_id]: { ...current, link: "down", downError: status.error } },
+          lost: { connId: conn_id, error: status.error },
+        };
+      }
+      return { open: { ...s.open, [conn_id]: { ...current, link: status.state, downError: null } } };
     }),
   setFailure: (failure) => set({ failure }),
-  reset: () => set({ open: {}, opening: {}, active: null, failure: null }),
+  setLost: (lost) => set({ lost }),
+  reset: () => set({ open: {}, opening: {}, active: null, failure: null, lost: null }),
 }));

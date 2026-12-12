@@ -36,7 +36,8 @@
       "new_group": "Tạo nhóm…",
       "new_subgroup": "Tạo nhóm con…",
       "rename": "Đổi tên…",
-      "close": "Đóng kết nối"
+      "close": "Đóng kết nối",
+      "reopen": "Mở lại"
     },
     "connected": "Đã kết nối",
     "connecting": "Đang kết nối…"
@@ -309,7 +310,8 @@
         "DbAuth": "Đăng nhập database",
         "Ping": "Ping"
       }
-    }
+    },
+    "lost_title": "Mất kết nối tới “{{name}}”"
   },
   "host_key": {
     "title": "Tin cậy máy chủ SSH này?",
@@ -321,7 +323,10 @@
     "mismatch_description": "Máy chủ SSH {{host}}:{{port}} gửi một host key khác với key đã lưu. Có thể có người đang can thiệp vào đường truyền, nên kết nối đã bị chặn.",
     "expected": "Fingerprint đã lưu",
     "presented": "Fingerprint nhận được",
-    "mismatch_hint": "Nếu key của máy chủ được thay có chủ đích, hãy xoá key cũ trong Cài đặt → Known hosts rồi kết nối lại."
+    "mismatch_hint": "Nếu key của máy chủ được thay có chủ đích, hãy xoá key cũ trong Cài đặt → Known hosts rồi kết nối lại.",
+    "other_type_title": "Loại key của máy chủ SSH đã thay đổi",
+    "other_type_description": "{{host}}:{{port}} đã được tin cậy với key loại {{types}}, nhưng giờ lại gửi key loại khác. Có thể có người đang can thiệp vào đường truyền. Chỉ tin cậy khi bạn biết chắc key của máy chủ đã được thay.",
+    "known_types": "Loại key đã tin cậy"
   },
   "known_hosts": {
     "title": "Known hosts",

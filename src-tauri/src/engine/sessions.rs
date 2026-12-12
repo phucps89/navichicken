@@ -601,15 +601,15 @@ impl Engine {
             Err(_) => return Ok(log.into_report(None)),
         };
         let started = tokio::time::Instant::now();
-        let limit = Duration::from_secs(u64::from(config.timeouts.connect_secs.max(1)));
-        let ping = match tokio::time::timeout(limit, est.conn.ping()).await {
+        // Ping and the server version share what is left of the connect timeout.
+        let ping = match tokio::time::timeout(est.budget.remaining(), est.conn.ping()).await {
             Ok(res) => res,
             Err(_) => Err(db_timeout(&config)),
         };
         let server = match ping {
             Ok(_) => {
                 log.ok(TestStepKind::Ping, started.elapsed(), Vec::new());
-                tokio::time::timeout(limit, est.conn.server_info())
+                tokio::time::timeout(est.budget.remaining(), est.conn.server_info())
                     .await
                     .ok()
                     .and_then(Result::ok)

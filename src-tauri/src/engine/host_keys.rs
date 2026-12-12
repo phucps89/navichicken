@@ -38,6 +38,10 @@ pub struct HostKeyPrompt {
     pub key_type: String,
     /// `SHA256:<base64>`, as printed by `ssh-keygen -lf`.
     pub fingerprint: String,
+    /// Key types already trusted for this host and port. Not empty means this
+    /// is *not* a first connection: the server now offers a key of another
+    /// type, which can also be a sign of interception (OpenSSH warns too).
+    pub known_key_types: Vec<String>,
 }
 
 /// Delivers host key prompts to the UI (the Tauri layer emits an event).
@@ -123,7 +127,13 @@ impl AppHostKeyVerifier {
     }
 
     /// Asks the user; `true` when they trust the key in time.
-    async fn ask(&self, host: &str, port: u16, key: &HostKeyInfo) -> bool {
+    async fn ask(
+        &self,
+        host: &str,
+        port: u16,
+        key: &HostKeyInfo,
+        known_key_types: Vec<String>,
+    ) -> bool {
         let (prompt_id, answer) = self.prompts.register();
         let _pending = PendingGuard {
             prompts: &self.prompts,
@@ -135,6 +145,7 @@ impl AppHostKeyVerifier {
             port,
             key_type: key.key_type.clone(),
             fingerprint: key.fingerprint_sha256.clone(),
+            known_key_types,
         });
         // A dropped sender (profile switch) or the timeout both mean "no".
         matches!(
@@ -180,7 +191,12 @@ impl HostKeyVerifier for AppHostKeyVerifier {
                     .with_param("presented", &key.fingerprint_sha256))
             }
             KnownHostStatus::Unknown => {
-                if !self.ask(host, port, key).await {
+                // Keys of other types stored for this host (none on a real first visit).
+                let mut known_key_types: Vec<String> =
+                    entries.iter().map(|e| e.key_type.clone()).collect();
+                known_key_types.sort();
+                known_key_types.dedup();
+                if !self.ask(host, port, key, known_key_types).await {
                     return Err(NcError::new(codes::SSH_HOST_KEY_REJECTED)
                         .with_param("host", host)
                         .with_param("port", port));
@@ -296,6 +312,10 @@ pub(crate) mod tests {
             assert_eq!(seen[0].port, 2222);
             assert_eq!(seen[0].key_type, "ssh-ed25519");
             assert_eq!(seen[0].fingerprint, key.fingerprint_sha256);
+            assert!(
+                seen[0].known_key_types.is_empty(),
+                "a real first connection"
+            );
             // Not stored before the user answers.
             assert!(KnownHostRepo::get(&db, "bastion", 2222).unwrap().is_empty());
             prompts.answer(&seen[0].prompt_id, true).unwrap();
@@ -379,6 +399,41 @@ pub(crate) mod tests {
         assert_eq!(stored[0].fingerprint_sha256, a.fingerprint_sha256);
         // The original key still matches.
         v.verify("bastion", 22, &a).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn key_of_another_type_prompts_with_the_known_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_st, db) = open_db(dir.path());
+        let a = key_a();
+        KnownHostRepo::upsert(
+            &db,
+            &KnownHost {
+                host: "bastion".into(),
+                port: 22,
+                key_type: a.key_type.clone(),
+                fingerprint_sha256: a.fingerprint_sha256.clone(),
+                public_key_b64: a.public_key_b64.clone(),
+            },
+        )
+        .unwrap();
+        let prompts = Arc::new(HostKeyPrompts::default());
+        let sink = Arc::new(FakeVerifierSink::answering(prompts.clone(), false));
+        let v = verifier(&db, &prompts, &sink, HOST_KEY_PROMPT_TIMEOUT);
+        // Same host, a key of a type that is not stored (e.g. a MITM offering only RSA).
+        let rsa = HostKeyInfo {
+            key_type: "ssh-rsa".into(),
+            fingerprint_sha256: "SHA256:rsa-key".into(),
+            public_key_b64: "AAAAB3NzaC1yc2E".into(),
+        };
+        let e = v.verify("bastion", 22, &rsa).await.unwrap_err();
+        assert_eq!(e.code, codes::SSH_HOST_KEY_REJECTED);
+        let seen = sink.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].key_type, "ssh-rsa");
+        assert_eq!(seen[0].known_key_types, ["ssh-ed25519"]);
+        // Declined: nothing added next to the trusted key.
+        assert_eq!(KnownHostRepo::get(&db, "bastion", 22).unwrap().len(), 1);
     }
 
     #[tokio::test]

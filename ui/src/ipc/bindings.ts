@@ -323,6 +323,12 @@ export type HostKeyPrompt = {
 	key_type: string,
 	/**  `SHA256:<base64>`, as printed by `ssh-keygen -lf`. */
 	fingerprint: string,
+	/**
+	 *  Key types already trusted for this host and port. Not empty means this
+	 *  is *not* a first connection: the server now offers a key of another
+	 *  type, which can also be a sign of interception (OpenSSH warns too).
+	 */
+	known_key_types: string[],
 };
 
 /**

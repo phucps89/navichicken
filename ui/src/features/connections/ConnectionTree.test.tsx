@@ -129,4 +129,23 @@ describe("ConnectionTree", () => {
     await waitFor(() => expect(within(row).queryByRole("img", { name: t("tree.connected") })).not.toBeInTheDocument());
     expect(useSessions.getState().active).toBe(null);
   });
+
+  it("a connection whose tunnel went down offers Open again", async () => {
+    const user = userEvent.setup();
+    useSessions
+      .getState()
+      .opened({ conn_id: "c1", server: { product: "PostgreSQL", version: "16" }, via_tunnel: true, warnings: [] });
+    useSessions.getState().applyStatus({
+      conn_id: "c1",
+      status: { state: "down", error: { code: "ssh.connect_failed", params: {}, detail: null } },
+    });
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    expect(within(row).getByRole("img", { name: t("status.down") })).toHaveClass("bg-destructive");
+    fireEvent.contextMenu(row);
+    expect(await screen.findByRole("menuitem", { name: t("tree.menu.close") })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: t("tree.menu.reopen") }));
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "open_connection", args: { id: "c1" } }));
+    expect(await within(row).findByRole("img", { name: t("tree.connected") })).toBeInTheDocument();
+  });
 });

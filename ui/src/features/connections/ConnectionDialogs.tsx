@@ -4,7 +4,7 @@ import { NameDialog } from "@/components/NameDialog";
 import { ConnectionFormDialog } from "./ConnectionForm";
 import { useConnectionsUi } from "./connectionsStore";
 import { HostKeyDialog } from "./HostKeyDialog";
-import { OpenFailureDialog } from "./OpenFailureDialog";
+import { ConnectionLostDialog, OpenFailureDialog } from "./OpenFailureDialog";
 import { useDeleteConnection, useDeleteGroup, useSaveGroup } from "./queries";
 import { useConnectionEvents } from "./useConnectionEvents";
 
@@ -33,6 +33,7 @@ export function ConnectionDialogs() {
       <ConnectionFormDialog />
       <HostKeyDialog />
       <OpenFailureDialog />
+      <ConnectionLostDialog />
       <NameDialog
         open={naming}
         title={dialog?.kind === "rename-group" ? t("groups.rename_title") : t("groups.new_title")}

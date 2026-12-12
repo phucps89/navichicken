@@ -145,6 +145,10 @@ async fn open_mysql_through_ssh_with_unknown_host_key_prompts_then_connects() {
     let seen = ui.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "one prompt for the unknown host key");
     assert_eq!(seen[0].fingerprint, HOST_KEY_A_FINGERPRINT);
+    assert!(
+        seen[0].known_key_types.is_empty(),
+        "a real first connection"
+    );
     assert_eq!(
         (seen[0].host.as_str(), seen[0].port),
         (sshd.host.as_str(), sshd.port)

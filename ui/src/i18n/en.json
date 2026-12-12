@@ -36,7 +36,8 @@
       "new_group": "New group…",
       "new_subgroup": "New subgroup…",
       "rename": "Rename…",
-      "close": "Close connection"
+      "close": "Close connection",
+      "reopen": "Open again"
     },
     "connected": "Connected",
     "connecting": "Connecting…"
@@ -309,7 +310,8 @@
         "DbAuth": "Database login",
         "Ping": "Ping"
       }
-    }
+    },
+    "lost_title": "Connection to “{{name}}” lost"
   },
   "host_key": {
     "title": "Trust this SSH server?",
@@ -321,7 +323,10 @@
     "mismatch_description": "The SSH server {{host}}:{{port}} presented a different host key than the one saved. Someone may be intercepting the connection, so it was blocked.",
     "expected": "Saved fingerprint",
     "presented": "Presented fingerprint",
-    "mismatch_hint": "If the server's key was changed on purpose, delete the old key in Settings → Known hosts, then connect again."
+    "mismatch_hint": "If the server's key was changed on purpose, delete the old key in Settings → Known hosts, then connect again.",
+    "other_type_title": "The SSH server's key type changed",
+    "other_type_description": "{{host}}:{{port}} is already trusted with a key of type {{types}}, but now presents a key of another type. Someone may be intercepting the connection. Trust it only if you know the server's keys were changed.",
+    "known_types": "Already trusted key types"
   },
   "known_hosts": {
     "title": "Known hosts",

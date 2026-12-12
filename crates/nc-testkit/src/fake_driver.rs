@@ -61,6 +61,7 @@ struct State {
     slow_connect: Option<Duration>,
     connect_warnings: Vec<NcError>,
     closed_connections: usize,
+    slow_ping: Option<Duration>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -174,6 +175,12 @@ impl FakeDriver {
         self
     }
 
+    /// Every `Connection::ping` waits `delay` (on the tokio clock) before answering.
+    pub fn slow_ping(&self, delay: Duration) -> &Self {
+        lock(&self.state).slow_ping = Some(delay);
+        self
+    }
+
     /// Connections opened from now on report `warnings` from `Connection::warnings`.
     pub fn connect_warnings(&self, warnings: Vec<NcError>) -> &Self {
         lock(&self.state).connect_warnings = warnings;
@@ -246,7 +253,11 @@ struct FakeConnection {
 #[async_trait]
 impl Connection for FakeConnection {
     async fn ping(&self) -> NcResult<Duration> {
-        Ok(Duration::ZERO)
+        let delay = lock(&self.state).slow_ping;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(delay.unwrap_or(Duration::ZERO))
     }
 
     async fn server_info(&self) -> NcResult<ServerInfo> {

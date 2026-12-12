@@ -299,6 +299,40 @@ async fn test_connection_runs_every_step_and_reports_warnings() {
     assert!(h.engine.connection(nc_core::ConnectionId::new()).is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_connection_ping_shares_the_connect_budget() {
+    let h = harness();
+    let mut cfg = config();
+    cfg.timeouts.connect_secs = 3;
+    // 2 s to connect leaves 1 s: a 2 s ping no longer fits.
+    h.fake.slow_connect(Duration::from_secs(2));
+    h.fake.slow_ping(Duration::from_secs(2));
+    let started = tokio::time::Instant::now();
+    let report = h
+        .engine
+        .test(&h.ctx, cfg, SecretsUpdate::default())
+        .await
+        .unwrap();
+    let steps: Vec<_> = report.steps.iter().map(|s| (s.step, s.ok)).collect();
+    assert_eq!(
+        steps,
+        [
+            (TestStepKind::Tls, true),
+            (TestStepKind::DbAuth, true),
+            (TestStepKind::Ping, false)
+        ]
+    );
+    assert_eq!(
+        report.steps[2].error.as_ref().unwrap().code,
+        codes::DB_TIMEOUT
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(3500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn test_connection_uses_typed_secrets_and_keeps_saved_ones() {
     let h = harness();
