@@ -31,6 +31,15 @@ const COMMANDS: &[&str] = &[
     "list_known_hosts",
     "delete_known_host",
     "import_known_hosts",
+    "run_script",
+    "fetch_page",
+    "fetch_cell",
+    "release_result",
+    "cancel_query",
+    "set_manual_transaction",
+    "commit",
+    "rollback",
+    "session_state",
 ];
 
 fn main() {

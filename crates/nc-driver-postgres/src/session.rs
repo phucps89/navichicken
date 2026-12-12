@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use nc_core::sql::lexer::{TokenKind, tokenize};
 use nc_core::{
-    ColumnMeta, ExecEvent, ExecOptions, ExecSink, NcError, NcResult, QueryCanceller,
+    ColumnMeta, ExecEvent, ExecOptions, ExecSink, LexerMode, NcError, NcResult, QueryCanceller,
     SessionOptions, SqlFlavor, SqlSession, TableRef, Value, codes,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -40,6 +40,7 @@ const QUERY_CANCELED: &str = "57014";
 const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 const INVALID_CATALOG_NAME: &str = "3D000";
 const SYNTAX_ERROR: &str = "42601";
+const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
 
 /// A PostgreSQL editor session. Obtain one with
 /// [`PgConnection::open_pg_session`](crate::PgConnection::open_pg_session)
@@ -70,6 +71,9 @@ pub struct PgSession {
     ///   rollback (see [`keeps_relation_cache`]);
     /// * BEGIN, COMMIT, ROLLBACK and `use_database` drop it.
     relations: HashMap<Oid, Relation>,
+    /// `standard_conforming_strings` as last read by `refresh_lexer_mode`
+    /// (`on`, the server default, until then).
+    standard_conforming_strings: bool,
     target: Target,
     canceller: Arc<PgCanceller>,
 }
@@ -245,6 +249,7 @@ impl PgSession {
             read_only: opts.read_only,
             database: opts.database.unwrap_or(default_db),
             relations: HashMap::new(),
+            standard_conforming_strings: true,
             target,
             canceller,
         })
@@ -373,6 +378,7 @@ enum RunError {
 /// the database.
 struct RunContext<'a> {
     client: &'a Client,
+    mode: LexerMode,
     in_tx: bool,
     database: &'a str,
     relations: &'a mut HashMap<Oid, Relation>,
@@ -388,6 +394,7 @@ async fn run_statement(
 ) -> Result<(), RunError> {
     let RunContext {
         client,
+        mode,
         in_tx,
         database,
         relations,
@@ -404,7 +411,7 @@ async fn run_statement(
         }
         Err(e) => {
             // The simple protocol would run every statement in the text.
-            if nc_core::sql::split(sql, SqlFlavor::Postgres).len() > 1 {
+            if nc_core::sql::split_with(sql, SqlFlavor::Postgres, mode).len() > 1 {
                 return Err(RunError::Nc(NcError::new(codes::RUN_MULTIPLE_STATEMENTS)));
             }
             // Never run the text again when:
@@ -531,6 +538,7 @@ impl SqlSession for PgSession {
         let run = self.canceller.runs.begin().await;
         let ctx = RunContext {
             client: self.client.as_ref().ok_or_else(lost)?,
+            mode: self.lexer_mode(),
             in_tx: self.in_tx,
             database: &self.database,
             relations: &mut self.relations,
@@ -614,6 +622,46 @@ impl SqlSession for PgSession {
         self.database = db.to_owned();
         self.relations.clear();
         Ok(())
+    }
+
+    fn flavor(&self) -> SqlFlavor {
+        SqlFlavor::Postgres
+    }
+
+    fn lexer_mode(&self) -> LexerMode {
+        LexerMode {
+            backslash_escapes: !self.standard_conforming_strings,
+            ansi_quotes: false,
+        }
+    }
+
+    async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        self.client()?;
+        self.canceller.runs.wait_for_pending_cancel().await;
+        let res = self
+            .client()?
+            .simple_query("SHOW standard_conforming_strings")
+            .await;
+        let messages = match res {
+            Ok(m) => m,
+            // An aborted transaction refuses everything but its end (the
+            // editor must still be able to run ROLLBACK). No setting can
+            // change in that state, so the last value read still holds.
+            Err(e)
+                if e.code()
+                    .is_some_and(|c| c.code() == IN_FAILED_SQL_TRANSACTION) =>
+            {
+                return Ok(self.lexer_mode());
+            }
+            Err(e) => return Err(self.fail(&e)),
+        };
+        let value = messages.iter().find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+            _ => None,
+        });
+        // Anything but a clear `off` keeps the server default (`on`).
+        self.standard_conforming_strings = !value.is_some_and(|v| v.eq_ignore_ascii_case("off"));
+        Ok(self.lexer_mode())
     }
 
     async fn is_alive(&mut self) -> bool {

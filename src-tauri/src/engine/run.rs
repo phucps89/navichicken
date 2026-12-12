@@ -1,0 +1,749 @@
+//! Running scripts from the editor (spec §9, §10): split, safety gate,
+//! buffered results, cancel / timeout, manual transactions, history.
+//!
+//! Every script goes through [`Engine::run_script`], which decides what may
+//! reach the server before anything is sent:
+//!
+//! 1. The session's [`LexerMode`] is re-read from the server, and the script
+//!    is split and classified with it, so a statement hidden behind a
+//!    backslash or a double quote is seen exactly when the server sees it. A
+//!    statement that changes that mode must be the last one run
+//!    (`run.lexer_mode_change_must_run_alone`); a transaction end that
+//!    changes it mid-run stops the run (`run.lexer_mode_changed`).
+//! 2. Each statement is classified and judged by [`evaluate`] with the
+//!    connection's environment and read-only flag. One blocked statement
+//!    blocks the whole script; statements needing confirmation make the run
+//!    return a single-use token bound to the session, script, run mode,
+//!    lexer mode and statement spans. Nothing runs until both pass.
+//! 3. Statements run one by one, each into its own [`ResultBuffer`], bounded
+//!    by the connection's query timeout; the results stay in the
+//!    [`ResultStore`] until released, and each statement is recorded in the
+//!    (redacted) query history.
+
+use super::sessions::{CANCEL_GRACE, EditorSession, blocking};
+use super::{Engine, EngineCtx};
+use crate::ipc::error::IpcError;
+use base64::Engine as _;
+use nc_core::sql::{
+    DangerReason, StatementSpan, changes_lexer_mode, changes_lexer_mode_midway, classify_with,
+    ends_transaction, split_with, statement_at, utf16_to_byte,
+};
+use nc_core::{
+    BufferedResult, ColumnMeta, ConfirmReason, ConnectionId, ExecOptions, IpcValue, LexerMode,
+    NcError, NcResult, QueryCanceller, ResultBuffer, ResultId, SafetyDecision, SchemaIntrospector,
+    SessionId, SqlFlavor, TableRef, Value, codes, evaluate,
+};
+use nc_profile::{HistoryEntry, HistoryRepo, ProfileSettingsRepo};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use specta::Type;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Rows of a result sent with its first view.
+pub const FIRST_PAGE_ROWS: usize = 500;
+/// Most rows one `fetch_page` returns.
+pub const MAX_PAGE_ROWS: u32 = 10_000;
+/// Characters of a statement shown in a confirmation item.
+pub const SQL_PREVIEW_CHARS: usize = 500;
+/// Largest value `fetch_cell` returns (bytes of text or binary).
+pub const MAX_FULL_CELL_BYTES: usize = 64 * 1024 * 1024;
+/// Bound on looking up a result table's keys (for `editable_table`).
+const TABLE_KEYS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Which statements of the editor's text to run. Offsets are UTF-16 code
+/// units (CodeMirror's), converted to bytes here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunMode {
+    /// Every statement of the script.
+    All,
+    /// Only the selected text, split into statements.
+    Selection { start_utf16: u32, end_utf16: u32 },
+    /// The one statement under the cursor.
+    AtCursor { offset_utf16: u32 },
+}
+
+/// Progress of a run, streamed to the editor.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunEvent {
+    StatementStarted {
+        index: u32,
+    },
+    StatementFinished {
+        index: u32,
+        result: StatementResultView,
+    },
+}
+
+/// Why a statement needs confirming (IPC form of [`nc_core::ConfirmReason`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfirmReasonView {
+    /// Any write or DDL on a Prod connection.
+    ProdWrite,
+    /// A dangerous statement (drop, truncate, delete/update without WHERE).
+    Dangerous { reason: DangerReason },
+}
+
+/// One statement the user must confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ConfirmItem {
+    /// Index among the statements being run.
+    pub statement_index: u32,
+    /// The statement, at most [`SQL_PREVIEW_CHARS`] characters.
+    pub sql_preview: String,
+    pub reason: ConfirmReasonView,
+    /// The name the user must type back (Prod: dropping a database, a table
+    /// or a Postgres schema), from [`DangerReason::confirm_name`].
+    pub type_name: Option<String>,
+}
+
+/// What one statement produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatementResultView {
+    Rows {
+        /// Pass to `fetch_page` / `fetch_cell` / `release_result`.
+        result_id: ResultId,
+        columns: Vec<ColumnMeta>,
+        /// Each column's name in `editable_table` (same order as
+        /// `columns`; aliases resolved), for editing the right columns.
+        source_columns: Vec<Option<String>>,
+        /// Up to [`FIRST_PAGE_ROWS`] rows.
+        first_page: Vec<Vec<IpcValue>>,
+        /// Rows held in the buffer.
+        total_buffered: u64,
+        /// More buffered rows than `first_page` holds.
+        has_more: bool,
+        /// The buffer's cap was hit: the server had more rows.
+        truncated: bool,
+        elapsed_ms: u64,
+        /// Set when every column comes from this table and its primary key
+        /// (or a unique NOT NULL key) is among them: the grid may edit rows.
+        editable_table: Option<TableRef>,
+    },
+    Affected {
+        rows: u64,
+        last_insert_id: Option<u64>,
+        elapsed_ms: u64,
+    },
+    Error {
+        error: IpcError,
+        elapsed_ms: u64,
+    },
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// A statement may not run on this connection; nothing was executed.
+    Blocked { statement_index: u32, code: String },
+    /// Confirm `items`, then run the same script again with `token`.
+    /// Nothing was executed.
+    NeedsConfirmation {
+        token: String,
+        items: Vec<ConfirmItem>,
+    },
+    Completed {
+        results: Vec<StatementResultView>,
+        in_transaction: bool,
+        /// E.g. `session.reopened_transaction_lost` when the session had to
+        /// be reopened first.
+        warnings: Vec<IpcError>,
+    },
+}
+
+/// A whole cell value, for viewing beyond the grid's preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum IpcFullValue {
+    /// Text (and JSON, as text), in full.
+    Text(String),
+    /// Binary data, base64-encoded; `len` is the length in bytes.
+    Bytes { base64: String, len: usize },
+    /// Any other value, as the grid sends it.
+    Value(IpcValue),
+}
+
+/// What the editor shows about its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct SessionStateView {
+    pub in_transaction: bool,
+    pub manual_tx: bool,
+    pub database: Option<String>,
+}
+
+struct StoredResult {
+    session_id: SessionId,
+    result: Arc<BufferedResult>,
+}
+
+/// Buffered results by id, until released or their session closes.
+#[derive(Default)]
+pub struct ResultStore {
+    results: Mutex<HashMap<ResultId, StoredResult>>,
+}
+
+impl ResultStore {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<ResultId, StoredResult>> {
+        self.results.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert(&self, session_id: SessionId, result: BufferedResult) -> ResultId {
+        let id = ResultId::new();
+        self.map().insert(
+            id,
+            StoredResult {
+                session_id,
+                result: Arc::new(result),
+            },
+        );
+        id
+    }
+
+    fn get(&self, id: ResultId) -> NcResult<Arc<BufferedResult>> {
+        self.map()
+            .get(&id)
+            .map(|r| r.result.clone())
+            .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
+    }
+
+    /// Drops one result; releasing an unknown id does nothing.
+    pub fn release(&self, id: ResultId) {
+        self.map().remove(&id);
+    }
+
+    /// Drops every result of these sessions.
+    pub fn release_sessions(&self, ids: &[SessionId]) {
+        self.map().retain(|_, r| !ids.contains(&r.session_id));
+    }
+
+    pub fn clear(&self) {
+        self.map().clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map().is_empty()
+    }
+}
+
+impl Engine {
+    /// Runs `script` (or the part `mode` picks) on an editor session; see
+    /// the module docs. `confirm_token` is the token of the
+    /// [`RunOutcome::NeedsConfirmation`] the user just confirmed.
+    ///
+    /// Errors (nothing executed): `run.no_statement`,
+    /// `run.lexer_mode_change_must_run_alone`, a session that cannot be
+    /// reopened, or a failed manual-transaction `BEGIN`. Errors of single
+    /// statements come back as [`StatementResultView::Error`].
+    pub async fn run_script(
+        &self,
+        ctx: &EngineCtx,
+        session_id: SessionId,
+        script: String,
+        mode: RunMode,
+        confirm_token: Option<String>,
+        on_event: &mut (dyn FnMut(RunEvent) + Send),
+    ) -> NcResult<RunOutcome> {
+        let entry = self.entry(session_id)?;
+        let mut session = entry.session.lock().await;
+        // Whatever happens, a token is good for one run only.
+        let issued = session.pending_confirm.take();
+        let reopened = session.prepare_run().await?;
+        session.pending_warnings.extend(reopened);
+        let flavor = session.flavor();
+        let lexer = session.refresh_lexer_mode().await?;
+        let spans = pick_statements(&script, flavor, lexer, &mode)?;
+
+        // A mode change must be the last statement the server runs: the last
+        // span, and the last statement inside its span (MySQL `DELIMITER`
+        // blocks reach the server as several statements).
+        let last = spans.len() - 1;
+        if let Some(i) = spans.iter().enumerate().position(|(i, s)| {
+            (i < last && changes_lexer_mode(&s.text, flavor, lexer))
+                || changes_lexer_mode_midway(&s.text, flavor, lexer)
+        }) {
+            return Err(NcError::new(codes::RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE)
+                .with_param("statement_index", i));
+        }
+
+        let config = session.config();
+        let (env, read_only) = (config.environment, config.read_only);
+        let decisions: Vec<SafetyDecision> = spans
+            .iter()
+            .map(|s| evaluate(&classify_with(&s.text, flavor, lexer), env, read_only))
+            .collect();
+        for (i, d) in decisions.iter().enumerate() {
+            if let SafetyDecision::Block { code } = d {
+                return Ok(RunOutcome::Blocked {
+                    statement_index: index_u32(i),
+                    code: (*code).to_owned(),
+                });
+            }
+        }
+        let items: Vec<ConfirmItem> = decisions
+            .iter()
+            .zip(&spans)
+            .enumerate()
+            .filter_map(|(i, (d, span))| confirm_item(i, d, span))
+            .collect();
+        if !items.is_empty() {
+            let token = confirmation_token(session_id, &script, &mode, lexer, &spans);
+            let confirmed = confirm_token.as_deref() == Some(token.as_str())
+                && issued.as_deref() == Some(token.as_str());
+            if !confirmed {
+                session.pending_confirm = Some(token.clone());
+                return Ok(RunOutcome::NeedsConfirmation { token, items });
+            }
+        }
+
+        let continue_on_error = {
+            let db = ctx.profile.db.clone();
+            blocking(move || ProfileSettingsRepo::continue_on_error(&db)).await?
+        };
+        if session.manual_tx && !session.in_transaction() {
+            session.begin().await?;
+        }
+        let query_timeout = session
+            .config()
+            .timeouts
+            .query_secs
+            .filter(|s| *s > 0)
+            .map(|s| Duration::from_secs(u64::from(s)));
+        let canceller: Arc<dyn QueryCanceller> = entry.canceller.clone();
+        let introspector = session.sql_connection().ok().map(|c| c.introspector());
+        let mut results = Vec::with_capacity(spans.len());
+        for (i, span) in spans.iter().enumerate() {
+            let index = index_u32(i);
+            on_event(RunEvent::StatementStarted { index });
+            let executed_at = chrono::Utc::now();
+            let started = Instant::now();
+            let mut buffer = ResultBuffer::new(self.result_limits.0, self.result_limits.1);
+            let res = execute_bounded(
+                &mut session,
+                &span.text,
+                &mut buffer,
+                query_timeout,
+                canceller.as_ref(),
+            )
+            .await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (view, failure) = match res {
+                Ok(()) => (
+                    self.result_view(session_id, introspector.clone(), buffer, elapsed_ms)
+                        .await,
+                    None,
+                ),
+                Err(e) => (
+                    StatementResultView::Error {
+                        error: IpcError::from(e.clone()),
+                        elapsed_ms,
+                    },
+                    Some(e),
+                ),
+            };
+            let place = (session.conn_id, session.database().map(str::to_owned));
+            self.record_history(ctx, place, span, executed_at, &view)
+                .await;
+            on_event(RunEvent::StatementFinished {
+                index,
+                result: view.clone(),
+            });
+            results.push(view);
+            if let Some(e) = failure
+                && (!continue_on_error || e.code == codes::SESSION_CONNECTION_LOST)
+            {
+                break;
+            }
+            let last = i + 1 == spans.len();
+            if !last && ends_transaction(&span.text, flavor, lexer) {
+                // A transaction end can revert a `SET LOCAL` of the lexing
+                // settings: the rest was split for the old ones.
+                let now = session.refresh_lexer_mode().await;
+                if now.as_ref().ok() != Some(&lexer) {
+                    let error = now.err().unwrap_or_else(|| {
+                        NcError::new(codes::RUN_LEXER_MODE_CHANGED)
+                            .with_param("statement_index", i + 1)
+                    });
+                    let view = StatementResultView::Error {
+                        error: IpcError::from(error),
+                        elapsed_ms: 0,
+                    };
+                    on_event(RunEvent::StatementFinished {
+                        index: index_u32(i + 1),
+                        result: view.clone(),
+                    });
+                    results.push(view);
+                    break;
+                }
+            }
+        }
+        let warnings = std::mem::take(&mut session.pending_warnings)
+            .into_iter()
+            .map(IpcError::from)
+            .collect();
+        Ok(RunOutcome::Completed {
+            results,
+            in_transaction: session.in_transaction(),
+            warnings,
+        })
+    }
+
+    /// The view of one statement's buffer: its first result set, or (for a
+    /// statement without one) what its last result reported. The rows go to
+    /// the [`ResultStore`].
+    async fn result_view(
+        &self,
+        session_id: SessionId,
+        introspector: Option<Arc<dyn SchemaIntrospector>>,
+        buffer: ResultBuffer,
+        elapsed_ms: u64,
+    ) -> StatementResultView {
+        let mut results = buffer.into_results();
+        let Some(pos) = results.iter().position(|r| !r.columns.is_empty()) else {
+            let last = results.pop().unwrap_or_default();
+            return StatementResultView::Affected {
+                rows: last.affected.unwrap_or(0),
+                last_insert_id: last.last_insert_id,
+                elapsed_ms,
+            };
+        };
+        let result = results.swap_remove(pos);
+        let editable_table = match introspector {
+            Some(i) => editable_table(i.as_ref(), &result.columns).await,
+            None => None,
+        };
+        let first_page = result
+            .rows
+            .iter()
+            .take(FIRST_PAGE_ROWS)
+            .map(|row| row.iter().map(Value::to_ipc).collect())
+            .collect();
+        let total = result.rows.len();
+        let columns = result.columns.clone();
+        let truncated = result.truncated;
+        StatementResultView::Rows {
+            source_columns: columns.iter().map(|c| c.source_column.clone()).collect(),
+            columns,
+            first_page,
+            total_buffered: total as u64,
+            has_more: total > FIRST_PAGE_ROWS,
+            truncated,
+            elapsed_ms,
+            editable_table,
+            result_id: self.results.insert(session_id, result),
+        }
+    }
+
+    /// One history entry per statement (redacted by [`HistoryRepo::record`],
+    /// skipped when history is off). A failure to record is logged only.
+    async fn record_history(
+        &self,
+        ctx: &EngineCtx,
+        (connection_id, database): (ConnectionId, Option<String>),
+        span: &StatementSpan,
+        executed_at: chrono::DateTime<chrono::Utc>,
+        view: &StatementResultView,
+    ) {
+        let (ok, rows, duration_ms) = match view {
+            StatementResultView::Rows {
+                total_buffered,
+                elapsed_ms,
+                ..
+            } => (true, Some(*total_buffered), *elapsed_ms),
+            StatementResultView::Affected {
+                rows, elapsed_ms, ..
+            } => (true, Some(*rows), *elapsed_ms),
+            StatementResultView::Error { elapsed_ms, .. } => (false, None, *elapsed_ms),
+        };
+        let entry = HistoryEntry {
+            id: None,
+            connection_id: Some(connection_id),
+            database,
+            sql: span.text.clone(),
+            executed_at,
+            duration_ms,
+            ok,
+            rows,
+        };
+        let db = ctx.profile.db.clone();
+        if let Err(e) = blocking(move || HistoryRepo::record(&db, entry)).await {
+            tracing::warn!(code = %e.code, "cannot record query history");
+        }
+    }
+
+    /// Up to `limit` (at most [`MAX_PAGE_ROWS`]) buffered rows from `offset`.
+    pub fn fetch_page(
+        &self,
+        result_id: ResultId,
+        offset: u64,
+        limit: u32,
+    ) -> NcResult<Vec<Vec<IpcValue>>> {
+        let result = self.results.get(result_id)?;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(result.rows.len());
+        let limit = limit.min(MAX_PAGE_ROWS) as usize;
+        Ok(result.rows[start..]
+            .iter()
+            .take(limit)
+            .map(|row| row.iter().map(Value::to_ipc).collect())
+            .collect())
+    }
+
+    /// One cell in full (up to [`MAX_FULL_CELL_BYTES`], else
+    /// `run.cell_too_large`).
+    pub fn fetch_cell(&self, result_id: ResultId, row: u64, col: u32) -> NcResult<IpcFullValue> {
+        let result = self.results.get(result_id)?;
+        let value = usize::try_from(row)
+            .ok()
+            .and_then(|r| result.rows.get(r))
+            .and_then(|r| r.get(col as usize))
+            .ok_or_else(|| {
+                NcError::new(codes::RUN_CELL_NOT_FOUND)
+                    .with_param("row", row)
+                    .with_param("col", col)
+            })?;
+        let too_large = |len: usize| NcError::new(codes::RUN_CELL_TOO_LARGE).with_param("len", len);
+        Ok(match value {
+            Value::Text(t) if t.len() > MAX_FULL_CELL_BYTES => return Err(too_large(t.len())),
+            Value::Text(t) => IpcFullValue::Text(t.clone()),
+            Value::Json(j) => {
+                let text = j.to_string();
+                if text.len() > MAX_FULL_CELL_BYTES {
+                    return Err(too_large(text.len()));
+                }
+                IpcFullValue::Text(text)
+            }
+            Value::Bytes(b) if b.len() > MAX_FULL_CELL_BYTES => return Err(too_large(b.len())),
+            Value::Bytes(b) => IpcFullValue::Bytes {
+                base64: base64::engine::general_purpose::STANDARD.encode(b),
+                len: b.len(),
+            },
+            other => IpcFullValue::Value(other.to_ipc()),
+        })
+    }
+
+    pub fn release_result(&self, result_id: ResultId) {
+        self.results.release(result_id);
+    }
+
+    /// Cancels the statement running on the session. Uses the canceller
+    /// kept beside the session, never the session itself: the run holds it.
+    pub async fn cancel_query(&self, session_id: SessionId) -> NcResult<()> {
+        self.canceller(session_id)?.cancel().await
+    }
+
+    /// Turns manual transaction mode on or off. Turning it off while a
+    /// transaction is open fails with `session.in_transaction`.
+    pub async fn set_manual_transaction(&self, session_id: SessionId, on: bool) -> NcResult<()> {
+        let session = self.editor_session(session_id)?;
+        let mut session = session.lock().await;
+        if !on && session.in_transaction() {
+            return Err(NcError::new(codes::SESSION_IN_TRANSACTION));
+        }
+        session.manual_tx = on;
+        Ok(())
+    }
+
+    pub async fn commit(&self, session_id: SessionId) -> NcResult<()> {
+        let session = self.editor_session(session_id)?;
+        let mut session = session.lock().await;
+        session.commit().await
+    }
+
+    pub async fn rollback(&self, session_id: SessionId) -> NcResult<()> {
+        let session = self.editor_session(session_id)?;
+        let mut session = session.lock().await;
+        session.rollback().await
+    }
+
+    pub async fn session_state(&self, session_id: SessionId) -> NcResult<SessionStateView> {
+        let session = self.editor_session(session_id)?;
+        let session = session.lock().await;
+        Ok(SessionStateView {
+            in_transaction: session.in_transaction(),
+            manual_tx: session.manual_tx,
+            database: session.database().map(str::to_owned),
+        })
+    }
+}
+
+fn index_u32(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+/// The statements `mode` picks, with byte spans into the whole `script`.
+/// Never empty: no statement is `run.no_statement`.
+fn pick_statements(
+    script: &str,
+    flavor: SqlFlavor,
+    lexer: LexerMode,
+    mode: &RunMode,
+) -> NcResult<Vec<StatementSpan>> {
+    let spans = match *mode {
+        RunMode::All => split_with(script, flavor, lexer),
+        RunMode::Selection {
+            start_utf16,
+            end_utf16,
+        } => {
+            let a = utf16_to_byte(script, start_utf16.min(end_utf16));
+            let b = utf16_to_byte(script, start_utf16.max(end_utf16));
+            split_with(&script[a..b], flavor, lexer)
+                .into_iter()
+                .map(|s| StatementSpan {
+                    start: s.start + a,
+                    end: s.end + a,
+                    line_end: s.line_end + a,
+                    text: s.text,
+                })
+                .collect()
+        }
+        RunMode::AtCursor { offset_utf16 } => {
+            let spans = split_with(script, flavor, lexer);
+            statement_at(&spans, utf16_to_byte(script, offset_utf16))
+                .cloned()
+                .into_iter()
+                .collect()
+        }
+    };
+    if spans.is_empty() {
+        return Err(NcError::new(codes::RUN_NO_STATEMENT));
+    }
+    Ok(spans)
+}
+
+fn confirm_item(i: usize, decision: &SafetyDecision, span: &StatementSpan) -> Option<ConfirmItem> {
+    let (reason, type_name) = match decision {
+        SafetyDecision::Confirm { reason } => (reason, None),
+        SafetyDecision::ConfirmTypeName { reason, name } => (reason, Some(name.clone())),
+        SafetyDecision::Allow | SafetyDecision::Block { .. } => return None,
+    };
+    Some(ConfirmItem {
+        statement_index: index_u32(i),
+        sql_preview: span.text.chars().take(SQL_PREVIEW_CHARS).collect(),
+        reason: match reason {
+            ConfirmReason::ProdWrite => ConfirmReasonView::ProdWrite,
+            ConfirmReason::Dangerous(r) => ConfirmReasonView::Dangerous { reason: r.clone() },
+        },
+        type_name,
+    })
+}
+
+/// SHA-256 (hex) over the session, the script, the run mode, the lexer mode
+/// and the exact statement spans: any change asks for confirmation again.
+/// Each field is length-prefixed so no two inputs share an encoding.
+fn confirmation_token(
+    session_id: SessionId,
+    script: &str,
+    mode: &RunMode,
+    lexer: LexerMode,
+    spans: &[StatementSpan],
+) -> String {
+    let mut h = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(session_id.to_string().as_bytes());
+    field(script.as_bytes());
+    let mode = match *mode {
+        RunMode::All => "all".to_owned(),
+        RunMode::Selection {
+            start_utf16,
+            end_utf16,
+        } => format!("selection:{start_utf16}:{end_utf16}"),
+        RunMode::AtCursor { offset_utf16 } => format!("at_cursor:{offset_utf16}"),
+    };
+    field(mode.as_bytes());
+    field(&[
+        u8::from(lexer.backslash_escapes),
+        u8::from(lexer.ansi_quotes),
+    ]);
+    for s in spans {
+        field(format!("{}:{}", s.start, s.end).as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Runs one statement, bounded by `timeout`: when it fires the statement is
+/// cancelled and reported as `run.timeout` (or as what it really ended with,
+/// if it finished meanwhile). A statement that does not stop within
+/// [`CANCEL_GRACE`] is abandoned along with its server session.
+async fn execute_bounded(
+    session: &mut EditorSession,
+    sql: &str,
+    buffer: &mut ResultBuffer,
+    timeout: Option<Duration>,
+    canceller: &dyn QueryCanceller,
+) -> NcResult<()> {
+    let opts = ExecOptions::default();
+    let Some(limit) = timeout else {
+        return session.execute(sql, &opts, buffer).await;
+    };
+    let timed_out = || NcError::new(codes::RUN_TIMEOUT).with_param("secs", limit.as_secs());
+    let stopped = {
+        let exec = session.execute(sql, &opts, buffer);
+        tokio::pin!(exec);
+        if let Ok(res) = tokio::time::timeout(limit, &mut exec).await {
+            return res;
+        }
+        if let Err(e) = canceller.cancel().await {
+            tracing::warn!(code = %e.code, "cannot cancel a statement that timed out");
+        }
+        tokio::time::timeout(CANCEL_GRACE, &mut exec).await
+    };
+    match stopped {
+        Ok(Err(e)) if e.code == codes::QUERY_CANCELED => Err(timed_out()),
+        Ok(res) => res,
+        Err(_) => {
+            session.abandon();
+            Err(timed_out())
+        }
+    }
+}
+
+/// The table the grid may edit: every column read from the same table, and
+/// that table's primary key (or a unique NOT NULL key) among the columns'
+/// source names (aliases do not matter, look-alike display names do not
+/// count). `None` when the keys cannot be read.
+async fn editable_table(
+    introspector: &dyn SchemaIntrospector,
+    columns: &[ColumnMeta],
+) -> Option<TableRef> {
+    let table = columns.first()?.source_table.clone()?;
+    let mut sources = Vec::with_capacity(columns.len());
+    for c in columns {
+        if c.source_table.as_ref() != Some(&table) {
+            return None;
+        }
+        sources.push(c.source_column.as_deref()?);
+    }
+    let keys = match tokio::time::timeout(TABLE_KEYS_TIMEOUT, introspector.table_keys(&table)).await
+    {
+        Ok(Ok(keys)) => keys,
+        Ok(Err(e)) => {
+            tracing::warn!(code = %e.code, "cannot read table keys; result is read-only");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("reading table keys timed out; result is read-only");
+            return None;
+        }
+    };
+    let covered =
+        |key: &[String]| !key.is_empty() && key.iter().all(|k| sources.contains(&k.as_str()));
+    (covered(&keys.primary) || keys.unique_not_null.iter().any(|k| covered(k))).then_some(table)
+}
+
+#[cfg(test)]
+mod tests;

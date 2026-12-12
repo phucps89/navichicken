@@ -30,6 +30,15 @@
     "allow-list-known-hosts",
     "allow-delete-known-host",
     "allow-import-known-hosts",
+    "allow-run-script",
+    "allow-fetch-page",
+    "allow-fetch-cell",
+    "allow-release-result",
+    "allow-cancel-query",
+    "allow-set-manual-transaction",
+    "allow-commit",
+    "allow-rollback",
+    "allow-session-state",
     "dialog:allow-open",
     "dialog:allow-save"
   ]

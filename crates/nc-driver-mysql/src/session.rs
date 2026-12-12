@@ -9,8 +9,8 @@ use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Pool, TextProtocol};
 use nc_core::{
-    ExecEvent, ExecOptions, ExecSink, NcError, NcResult, QueryCanceller, SessionOptions,
-    SqlSession, Value, codes,
+    ExecEvent, ExecOptions, ExecSink, LexerMode, NcError, NcResult, QueryCanceller, SessionOptions,
+    SqlFlavor, SqlSession, Value, codes,
 };
 
 use crate::connect::{connect_error, pool_conn, server_error, timeout_error};
@@ -36,6 +36,9 @@ pub struct MySqlSession {
     conn: Option<Conn>,
     in_tx: bool,
     no_backslash_escapes: bool,
+    /// `sql_mode` has `ANSI_QUOTES` (`".."` is an identifier). No status
+    /// flag reports it, so it is re-read by `refresh_lexer_mode`.
+    ansi_quotes: bool,
     canceller: Arc<MySqlCanceller>,
 }
 
@@ -45,6 +48,7 @@ impl std::fmt::Debug for MySqlSession {
             .field("alive", &self.conn.is_some())
             .field("in_tx", &self.in_tx)
             .field("no_backslash_escapes", &self.no_backslash_escapes)
+            .field("ansi_quotes", &self.ansi_quotes)
             .finish_non_exhaustive()
     }
 }
@@ -86,11 +90,12 @@ impl MySqlSession {
             gate: tokio::sync::Mutex::new(()),
             run: Mutex::new(RunState::default()),
         });
+        let mode = lexer_mode_of(sql_mode.as_deref().unwrap_or(""));
         Ok(Self {
             conn: Some(conn),
             in_tx: false,
-            no_backslash_escapes: sql_mode
-                .is_some_and(|m| m.split(',').any(|f| f == "NO_BACKSLASH_ESCAPES")),
+            no_backslash_escapes: !mode.backslash_escapes,
+            ansi_quotes: mode.ansi_quotes,
             canceller,
         })
     }
@@ -151,6 +156,29 @@ impl MySqlSession {
 
 fn lost() -> NcError {
     NcError::new(codes::SESSION_CONNECTION_LOST)
+}
+
+/// The lexer mode a `sql_mode` value implies. The server lists combination
+/// modes expanded (`ANSI` shows `..,ANSI_QUOTES,..,ANSI`), but the
+/// combinations that include `ANSI_QUOTES` count on their own too.
+fn lexer_mode_of(sql_mode: &str) -> LexerMode {
+    const QUOTING: &[&str] = &[
+        "ANSI_QUOTES",
+        "ANSI",
+        "DB2",
+        "MAXDB",
+        "MSSQL",
+        "ORACLE",
+        "POSTGRESQL",
+    ];
+    let flags: Vec<String> = sql_mode
+        .split(',')
+        .map(|f| f.trim().to_ascii_uppercase())
+        .collect();
+    LexerMode {
+        backslash_escapes: !flags.iter().any(|f| f == "NO_BACKSLASH_ESCAPES"),
+        ansi_quotes: flags.iter().any(|f| QUOTING.contains(&f.as_str())),
+    }
 }
 
 fn use_statement(db: &str) -> String {
@@ -308,6 +336,33 @@ impl SqlSession for MySqlSession {
         self.simple(&use_statement(db)).await
     }
 
+    fn flavor(&self) -> SqlFlavor {
+        SqlFlavor::MySql
+    }
+
+    fn lexer_mode(&self) -> LexerMode {
+        LexerMode {
+            backslash_escapes: !self.no_backslash_escapes,
+            ansi_quotes: self.ansi_quotes,
+        }
+    }
+
+    async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        self.conn()?;
+        self.canceller.wait_for_pending_kill().await;
+        let res: Result<Option<String>, _> =
+            self.conn()?.query_first("SELECT @@SESSION.sql_mode").await;
+        match res {
+            Ok(sql_mode) => {
+                let mode = lexer_mode_of(sql_mode.as_deref().unwrap_or(""));
+                self.no_backslash_escapes = !mode.backslash_escapes;
+                self.ansi_quotes = mode.ansi_quotes;
+                Ok(mode)
+            }
+            Err(e) => Err(self.fail(&e)),
+        }
+    }
+
     async fn is_alive(&mut self) -> bool {
         let Some(conn) = self.conn.as_mut() else {
             return false;
@@ -460,6 +515,19 @@ mod tests {
             assert!(is_disconnect_error(&server(code)), "{code}");
         }
         assert!(!is_disconnect_error(&server(1146)));
+    }
+
+    #[test]
+    fn lexer_mode_follows_sql_mode() {
+        let m = lexer_mode_of("");
+        assert!(m.backslash_escapes && !m.ansi_quotes);
+        let m = lexer_mode_of("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES");
+        assert!(!m.backslash_escapes && !m.ansi_quotes);
+        let m = lexer_mode_of("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI");
+        assert!(m.backslash_escapes && m.ansi_quotes);
+        assert!(lexer_mode_of("ansi_quotes").ansi_quotes);
+        assert!(lexer_mode_of("ORACLE").ansi_quotes);
+        assert!(!lexer_mode_of("NO_ANSI_QUOTES_LIKE").ansi_quotes);
     }
 
     #[test]

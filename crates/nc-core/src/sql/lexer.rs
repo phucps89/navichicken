@@ -40,6 +40,19 @@
 //! identifier character. MySQL line comments (`#`, `-- `) end at `\n` only.
 //! A byte order mark (U+FEFF) is whitespace only at the very start of the
 //! input; anywhere else it is an identifier character too.
+//!
+//! The rules above are each flavor's defaults. Two server settings change
+//! where strings end, and [`tokenize_with`] takes them as a [`LexerMode`]:
+//!
+//! - MySQL `NO_BACKSLASH_ESCAPES` (`backslash_escapes: false`): `\` is an
+//!   ordinary character in `'..'` and `".."` strings.
+//! - MySQL `ANSI_QUOTES` (`ansi_quotes: true`): `".."` is a quoted identifier
+//!   (doubled `"` only), not a string.
+//! - Postgres `standard_conforming_strings = off` (`backslash_escapes: true`):
+//!   `\` escapes the next character in plain `'..'` strings too (as in
+//!   `E'..'`); bit-string `B'..'`, hex `X'..'` and Unicode `U&'..'` literals
+//!   still take no backslash escapes. `ansi_quotes` is ignored: `".."` is
+//!   always an identifier.
 
 use super::SqlFlavor;
 
@@ -80,6 +93,37 @@ pub enum TokenKind {
     Other,
 }
 
+/// The server settings that change how a script is tokenized (see the
+/// module docs). [`LexerMode::for_flavor`] gives each flavor's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LexerMode {
+    /// `\` escapes the next character in plain string literals. MySQL:
+    /// `sql_mode` lacks `NO_BACKSLASH_ESCAPES` (default true). Postgres:
+    /// `standard_conforming_strings = off` (default false).
+    pub backslash_escapes: bool,
+    /// MySQL `sql_mode` has `ANSI_QUOTES`: `".."` is an identifier (default
+    /// false). Ignored for Postgres.
+    pub ansi_quotes: bool,
+}
+
+impl LexerMode {
+    /// The mode of a server with default settings: MySQL reads `\` as an
+    /// escape and `".."` as a string; Postgres has
+    /// `standard_conforming_strings = on`.
+    pub fn for_flavor(flavor: SqlFlavor) -> Self {
+        match flavor {
+            SqlFlavor::MySql => Self {
+                backslash_escapes: true,
+                ansi_quotes: false,
+            },
+            SqlFlavor::Postgres => Self {
+                backslash_escapes: false,
+                ansi_quotes: false,
+            },
+        }
+    }
+}
+
 /// One token: its kind and its byte span `start..end` in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
@@ -101,6 +145,7 @@ pub struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     flavor: SqlFlavor,
+    mode: LexerMode,
     /// Active MySQL terminator; never empty.
     delimiter: &'a str,
     /// Only blanks seen since the start of the current line.
@@ -110,13 +155,19 @@ pub struct Lexer<'a> {
     statement_open: bool,
 }
 
-/// Tokenizes `src` as `flavor` in a single pass. See the module docs for the
-/// rules and guarantees.
+/// Tokenizes `src` as `flavor` with the flavor's default [`LexerMode`], in a
+/// single pass. See the module docs for the rules and guarantees.
 pub fn tokenize(src: &str, flavor: SqlFlavor) -> Lexer<'_> {
+    tokenize_with(src, flavor, LexerMode::for_flavor(flavor))
+}
+
+/// Like [`tokenize`], with the server settings in `mode`.
+pub fn tokenize_with(src: &str, flavor: SqlFlavor, mode: LexerMode) -> Lexer<'_> {
     Lexer {
         src,
         pos: 0,
         flavor,
+        mode,
         delimiter: ";",
         at_line_start: true,
         statement_open: false,
@@ -255,11 +306,11 @@ impl<'a> Lexer<'a> {
                 TokenKind::Whitespace
             }
             '\'' => {
-                self.quoted(b'\'', mysql);
+                self.quoted(b'\'', self.mode.backslash_escapes);
                 TokenKind::StringLit
             }
-            '"' if mysql => {
-                self.quoted(b'"', true);
+            '"' if mysql && !self.mode.ansi_quotes => {
+                self.quoted(b'"', self.mode.backslash_escapes);
                 TokenKind::StringLit
             }
             '"' => {
@@ -273,6 +324,25 @@ impl<'a> Lexer<'a> {
             'E' | 'e' if !mysql && next == Some(b'\'') => {
                 self.pos += 1;
                 self.quoted(b'\'', true);
+                TokenKind::StringLit
+            }
+            // With `standard_conforming_strings = off` a plain '..' takes
+            // backslash escapes, but these literals never do.
+            'B' | 'b' | 'X' | 'x'
+                if !mysql && self.mode.backslash_escapes && next == Some(b'\'') =>
+            {
+                self.pos += 1;
+                self.quoted(b'\'', false);
+                TokenKind::StringLit
+            }
+            'U' | 'u'
+                if !mysql
+                    && self.mode.backslash_escapes
+                    && next == Some(b'&')
+                    && self.byte_at(2) == Some(b'\'') =>
+            {
+                self.pos += 2;
+                self.quoted(b'\'', false);
                 TokenKind::StringLit
             }
             '-' if next == Some(b'-') && (!mysql || self.mysql_dash_comment()) => {

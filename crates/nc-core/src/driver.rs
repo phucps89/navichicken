@@ -6,7 +6,7 @@ use crate::error::{NcError, NcResult};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
 use crate::schema::{ColumnInfo, CompletionTable, ObjectRef, ObjectScope, TableKeys, TableRef};
 use crate::secret::ResolvedSecrets;
-use crate::sql::SqlFlavor;
+use crate::sql::{LexerMode, SqlFlavor};
 use crate::tls::TlsMaterial;
 use crate::value::Value;
 use async_trait::async_trait;
@@ -146,6 +146,23 @@ pub trait SqlSession: Send {
     async fn use_database(&mut self, db: &str) -> NcResult<()>;
     /// Whether the underlying connection still works. Never reconnects.
     async fn is_alive(&mut self) -> bool;
+    /// The SQL flavor this session speaks.
+    fn flavor(&self) -> SqlFlavor;
+    /// The server settings that decide where strings end ([`LexerMode`]),
+    /// as last read by [`SqlSession::refresh_lexer_mode`]. Defaults to the
+    /// flavor's defaults for drivers that cannot change them.
+    fn lexer_mode(&self) -> LexerMode {
+        LexerMode::for_flavor(self.flavor())
+    }
+    /// Re-reads those settings from the server (one cheap query: MySQL
+    /// `@@SESSION.sql_mode`, Postgres `standard_conforming_strings`) and
+    /// returns the new [`SqlSession::lexer_mode`]. The app calls it before
+    /// splitting every script, so a script is cut exactly where the server
+    /// will cut it. Fails like `execute` (a lost connection gives
+    /// `session.connection_lost`).
+    async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        Ok(self.lexer_mode())
+    }
 }
 
 /// Dialect-specific SQL rendering. Splitting and classification use the shared

@@ -90,7 +90,7 @@
 //! on`, spec §10) is the backstop on read-only connections.
 
 use super::SqlFlavor;
-use super::lexer::{TokenKind, tokenize};
+use super::lexer::{LexerMode, TokenKind, tokenize_with};
 use serde::Serialize;
 
 /// What running a statement does.
@@ -158,8 +158,13 @@ impl DangerReason {
 /// `default_transaction_read_only = on` on read-only connections) is the
 /// backstop for those.
 pub fn classify(stmt: &str, flavor: SqlFlavor) -> StatementKind {
+    classify_with(stmt, flavor, LexerMode::for_flavor(flavor))
+}
+
+/// Like [`classify`], lexing strings as the server does under `mode`.
+pub fn classify_with(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> StatementKind {
     let mut toks = Vec::new();
-    let executable_comment = collect(stmt, 0, flavor, false, &mut toks);
+    let executable_comment = collect(stmt, 0, flavor, mode, false, &mut toks);
     let cx = Cx { src: stmt, flavor };
     let kinds: Vec<_> = toks
         .split(|t| t.kind == TokenKind::Terminator)
@@ -184,6 +189,83 @@ pub fn classify(stmt: &str, flavor: SqlFlavor) -> StatementKind {
     } else {
         kind
     }
+}
+
+/// Whether running `stmt` may change the server settings that decide how a
+/// script is lexed ([`LexerMode`]): MySQL `sql_mode`, Postgres
+/// `standard_conforming_strings`. Statements after such a statement would be
+/// read by the server under settings the splitter did not use, so a script
+/// holding one must end with it.
+///
+/// Deliberately broad (a false positive only makes the user run the
+/// statement on its own): any statement naming `sql_mode` or
+/// `standard_conforming_strings` (as a word or quoted identifier, `@@` and
+/// `SESSION.` forms included) other than a plain `SELECT` / `SHOW` of it;
+/// Postgres `RESET ALL` and `DISCARD`; and any call of `set_config`. MySQL
+/// executable comments count (mysqldump's `/*!40101 SET SQL_MODE=.. */`).
+/// `SET NAMES` does not.
+pub fn changes_lexer_mode(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+    let mut toks = Vec::new();
+    collect(stmt, 0, flavor, mode, false, &mut toks);
+    toks.split(|t| t.kind == TokenKind::Terminator)
+        .any(changes_lexer_mode_one)
+}
+
+/// Whether `stmt` itself holds a statement that changes the [`LexerMode`]
+/// (see [`changes_lexer_mode`]) followed by another statement. One span can
+/// carry several server statements (a MySQL `DELIMITER` block, an executable
+/// comment holding `;`), and the server lexes the ones after the change
+/// with the new settings, so such a span must be refused even when it is the
+/// last one run.
+pub fn changes_lexer_mode_midway(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+    let mut toks = Vec::new();
+    collect(stmt, 0, flavor, mode, false, &mut toks);
+    let parts: Vec<_> = toks
+        .split(|t| t.kind == TokenKind::Terminator)
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts
+        .iter()
+        .take(parts.len().saturating_sub(1))
+        .any(|p| changes_lexer_mode_one(p))
+}
+
+fn changes_lexer_mode_one(toks: &[Tok<'_>]) -> bool {
+    let rest = &toks[toks
+        .iter()
+        .position(|t| !t.is_punct("("))
+        .unwrap_or(toks.len())..];
+    let Some(first) = rest.first() else {
+        return false;
+    };
+    if toks.iter().any(|t| t.names("SET_CONFIG")) {
+        return true;
+    }
+    let second = rest.get(1);
+    if first.is("DISCARD") || (first.is("RESET") && second.is_some_and(|t| t.is("ALL"))) {
+        return true;
+    }
+    !first.is_any(&["SELECT", "SHOW"])
+        && toks
+            .iter()
+            .any(|t| t.names_any(&["SQL_MODE", "STANDARD_CONFORMING_STRINGS"]))
+}
+
+/// Whether `stmt` ends a transaction or rolls part of one back (`COMMIT`,
+/// `END`, `ROLLBACK [TO]`, `ABORT`, `PREPARE TRANSACTION`, `COMMIT /
+/// ROLLBACK PREPARED`). In Postgres that reverts settings made with `SET
+/// LOCAL` (or inside the rolled-back part), so the [`LexerMode`] may differ
+/// afterwards.
+pub fn ends_transaction(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+    let mut toks = Vec::new();
+    collect(stmt, 0, flavor, mode, false, &mut toks);
+    toks.split(|t| t.kind == TokenKind::Terminator).any(|toks| {
+        let Some(first) = toks.first() else {
+            return false;
+        };
+        first.is_any(&["COMMIT", "END", "ROLLBACK", "ABORT"])
+            || (first.is("PREPARE") && toks.get(1).is_some_and(|t| t.is("TRANSACTION")))
+    })
 }
 
 /// A token that carries meaning: not whitespace, a comment or a directive.
@@ -237,17 +319,18 @@ fn collect<'a>(
     src: &'a str,
     base: usize,
     flavor: SqlFlavor,
+    mode: LexerMode,
     hidden: bool,
     out: &mut Vec<Tok<'a>>,
 ) -> bool {
     let mut executable_comment = false;
-    for t in tokenize(src, flavor) {
+    for t in tokenize_with(src, flavor, mode) {
         match t.kind {
             TokenKind::Whitespace | TokenKind::Comment | TokenKind::DelimiterDirective => {}
             TokenKind::ExecutableComment => {
                 executable_comment = true;
                 let (offset, body) = executable_body(t.text(src));
-                collect(body, base + t.start + offset, flavor, true, out);
+                collect(body, base + t.start + offset, flavor, mode, true, out);
             }
             kind => out.push(Tok {
                 kind,

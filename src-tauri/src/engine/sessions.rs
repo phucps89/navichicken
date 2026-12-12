@@ -11,13 +11,15 @@ use super::connect::{
     self, CLOSE_GRACE, ConnectInput, Established, StepLog, TestReport, TestStepKind, db_timeout,
 };
 use super::host_keys::{AppHostKeyVerifier, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompts, PromptSink};
+use super::run::ResultStore;
 use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
 use crate::commands::connections::SecretsUpdate;
 use crate::ipc::error::IpcError;
 use async_trait::async_trait;
 use nc_core::{
-    Connection, ConnectionConfig, ConnectionId, DriverRegistry, ExecOptions, ExecSink, NcError,
-    NcResult, QueryCanceller, ServerInfo, SessionId, SessionOptions, SqlSession, codes,
+    Connection, ConnectionConfig, ConnectionId, DriverRegistry, ExecOptions, ExecSink, LexerMode,
+    NcError, NcResult, QueryCanceller, ServerInfo, SessionId, SessionOptions, SqlConnection,
+    SqlFlavor, SqlSession, codes,
 };
 use nc_profile::{ConnectionRepo, OpenProfile};
 use nc_tunnel::{Tunnel, TunnelStatus};
@@ -30,8 +32,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// How long closing waits for a running statement to be cancelled.
-const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// How long closing (or a query timeout) waits for a running statement to
+/// be cancelled.
+pub(super) const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// What the UI shows for an open connection (the status bar shows
 /// `server.product` and `server.version`).
@@ -150,10 +153,16 @@ pub struct EditorSession {
     /// locking the session.
     pub canceller: Arc<dyn QueryCanceller>,
     swap: Arc<SessionCanceller>,
-    /// Manual transaction mode (Task 21).
+    /// Manual transaction mode: a run opens a transaction first if none is open.
     pub manual_tx: bool,
     database: Option<String>,
     health: Health,
+    /// The confirmation token handed out by the last run that needed one.
+    /// Every run takes it, so it is good for the very next run only.
+    pub(super) pending_confirm: Option<String>,
+    /// Warnings (`session.reopened_transaction_lost`) not yet delivered with
+    /// a completed run.
+    pub(super) pending_warnings: Vec<NcError>,
 }
 
 fn connection_lost(transaction_lost: bool) -> NcError {
@@ -179,6 +188,42 @@ impl EditorSession {
 
     pub fn read_only(&self) -> bool {
         self.conn.config.read_only
+    }
+
+    /// The saved settings of the session's connection (environment,
+    /// read-only flag, timeouts).
+    pub fn config(&self) -> &ConnectionConfig {
+        &self.conn.config
+    }
+
+    pub(super) fn sql_connection(&self) -> NcResult<&dyn SqlConnection> {
+        self.conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))
+    }
+
+    pub fn flavor(&self) -> SqlFlavor {
+        self.session.flavor()
+    }
+
+    /// Re-reads the server settings that decide how SQL is lexed.
+    pub async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.refresh_lexer_mode().await;
+        self.note(had_tx, res)
+    }
+
+    /// Gives up on the server-side session after a statement could not be
+    /// stopped: its state is unknown, so the next run opens a new one.
+    pub(super) fn abandon(&mut self) {
+        if self.health == Health::Alive {
+            self.health = Health::Dead {
+                transaction_lost: self.session.in_transaction(),
+            };
+            tracing::warn!(session_id = %self.id, conn_id = %self.conn_id, "editor session abandoned");
+        }
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -279,10 +324,11 @@ impl EditorSession {
 }
 
 #[derive(Clone)]
-struct SessionEntry {
+pub(super) struct SessionEntry {
+    id: SessionId,
     conn_id: ConnectionId,
-    session: Arc<tokio::sync::Mutex<EditorSession>>,
-    canceller: Arc<SessionCanceller>,
+    pub(super) session: Arc<tokio::sync::Mutex<EditorSession>>,
+    pub(super) canceller: Arc<SessionCanceller>,
 }
 
 /// Open connections and editor sessions of the open profile.
@@ -300,7 +346,10 @@ pub struct Engine {
     prompt_sink: Arc<dyn PromptSink>,
     status_sink: Arc<dyn StatusSink>,
     host_key_timeout: Duration,
-    // Result buffers arrive with Task 21.
+    /// Buffered results of the runs, paged out to the grid.
+    pub(super) results: ResultStore,
+    /// Row and byte caps of each statement's result buffer.
+    pub(super) result_limits: (usize, usize),
     /// How many times [`Engine::close_all`] ran (tests check profile switches call it).
     #[cfg(test)]
     pub(crate) close_all_calls: std::sync::atomic::AtomicUsize,
@@ -319,7 +368,7 @@ fn spawn_detached(f: impl Future<Output = ()> + Send + 'static) {
 }
 
 /// Runs blocking profile-database work off the async threads.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> NcResult<T> + Send + 'static,
 ) -> NcResult<T> {
     tokio::task::spawn_blocking(f)
@@ -358,6 +407,8 @@ impl Engine {
             prompt_sink,
             status_sink,
             host_key_timeout: HOST_KEY_PROMPT_TIMEOUT,
+            results: ResultStore::default(),
+            result_limits: (nc_core::DEFAULT_MAX_ROWS, nc_core::DEFAULT_MAX_BYTES),
             #[cfg(test)]
             close_all_calls: Default::default(),
         }
@@ -384,6 +435,14 @@ impl Engine {
     #[must_use]
     pub fn with_host_key_timeout(mut self, timeout: Duration) -> Self {
         self.host_key_timeout = timeout;
+        self
+    }
+
+    /// Overrides the caps of each statement's result buffer (default
+    /// 100,000 rows / 256 MB).
+    #[must_use]
+    pub fn with_result_limits(mut self, max_rows: usize, max_bytes: usize) -> Self {
+        self.result_limits = (max_rows, max_bytes);
         self
     }
 
@@ -533,6 +592,8 @@ impl Engine {
     /// and its tunnel. Closing a connection that is not open does nothing.
     pub async fn close(&self, id: ConnectionId) {
         let (conn, sessions) = self.take(id);
+        let ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+        self.results.release_sessions(&ids);
         shutdown(
             conn.into_iter().collect(),
             sessions,
@@ -566,6 +627,7 @@ impl Engine {
                 .collect();
             (connections, sessions)
         };
+        self.results.clear();
         if connections.is_empty() && sessions.is_empty() {
             return;
         }
@@ -655,6 +717,8 @@ impl Engine {
             manual_tx: false,
             database,
             health: Health::Alive,
+            pending_confirm: None,
+            pending_warnings: Vec::new(),
         };
         let conns = lock(&self.connections);
         // Closed while the session was opening.
@@ -664,6 +728,7 @@ impl Engine {
         lock(&self.editor_sessions).insert(
             id,
             SessionEntry {
+                id,
                 conn_id,
                 session: Arc::new(tokio::sync::Mutex::new(editor)),
                 canceller: swap,
@@ -676,12 +741,13 @@ impl Engine {
     /// session that is not open does nothing.
     pub async fn close_editor_session(&self, id: SessionId) {
         let entry = lock(&self.editor_sessions).remove(&id);
+        self.results.release_sessions(&[id]);
         if let Some(entry) = entry {
             let _ = tokio::time::timeout(CANCEL_GRACE, entry.canceller.cancel()).await;
         }
     }
 
-    fn entry(&self, id: SessionId) -> NcResult<SessionEntry> {
+    pub(super) fn entry(&self, id: SessionId) -> NcResult<SessionEntry> {
         lock(&self.editor_sessions)
             .get(&id)
             .cloned()

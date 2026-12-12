@@ -3798,6 +3798,8 @@ name = "nc-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "chrono",
  "nc-core",
  "nc-driver-mysql",
  "nc-driver-postgres",
@@ -3810,6 +3812,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "specta",
  "specta-typescript",
  "tauri",

@@ -109,6 +109,24 @@ pub mod codes {
     pub const SESSION_CONNECTION_NOT_OPEN: &str = "session.connection_not_open";
     /// The connection was closed (or the profile switched) while it was opening.
     pub const SESSION_CLOSED: &str = "session.closed";
+    /// Nothing to run: the script (or selection) holds no statement.
+    pub const RUN_NO_STATEMENT: &str = "run.no_statement";
+    /// A statement ran longer than the connection's query timeout and was
+    /// cancelled; `params.secs`.
+    pub const RUN_TIMEOUT: &str = "run.timeout";
+    /// A statement that changes how SQL is lexed (MySQL `sql_mode`, Postgres
+    /// `standard_conforming_strings`) must be the last statement run;
+    /// `params.statement_index`. Nothing was executed.
+    pub const RUN_LEXER_MODE_CHANGE_MUST_RUN_ALONE: &str = "run.lexer_mode_change_must_run_alone";
+    /// The server's lexing settings changed during the run (a transaction end
+    /// reverted a `SET LOCAL`); the remaining statements were not executed.
+    pub const RUN_LEXER_MODE_CHANGED: &str = "run.lexer_mode_changed";
+    /// The result was released (or its session closed).
+    pub const RUN_RESULT_NOT_FOUND: &str = "run.result_not_found";
+    /// The row or column is outside the result; `params.row`, `params.col`.
+    pub const RUN_CELL_NOT_FOUND: &str = "run.cell_not_found";
+    /// The cell is larger than `fetch_cell` returns (64 MB); `params.len`.
+    pub const RUN_CELL_TOO_LARGE: &str = "run.cell_too_large";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

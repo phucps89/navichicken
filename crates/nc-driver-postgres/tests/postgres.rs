@@ -14,10 +14,10 @@ use chrono::NaiveDateTime;
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
-    ExecSink, FilterOp, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, PageRequest,
-    ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlSession, SshAuth,
-    SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode, Value,
-    build_paged_select, codes, plan_edits,
+    ExecSink, FilterOp, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
+    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlFlavor,
+    SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode,
+    Value, build_paged_select, codes, plan_edits,
 };
 use nc_testkit::containers::{self, TestDb};
 use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
@@ -919,6 +919,42 @@ async fn pg_use_database_reopens_session(version: &str) {
         scalar(other.as_mut(), "SELECT current_database()::text").await,
         text("nc_other")
     );
+    conn.close().await;
+}
+
+/// `refresh_lexer_mode` reads `standard_conforming_strings`; the server
+/// lexes strings the way the mode says; and in an aborted transaction (where
+/// even SHOW fails) the last value read is kept, so ROLLBACK can still run.
+async fn pg_session_refreshes_lexer_mode(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let scs_on = LexerMode::for_flavor(SqlFlavor::Postgres);
+    let scs_off = LexerMode {
+        backslash_escapes: true,
+        ansi_quotes: false,
+    };
+    assert_eq!(s.flavor(), SqlFlavor::Postgres);
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), scs_on);
+    run(s.as_mut(), "SET standard_conforming_strings = off").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), scs_off);
+    // `\'` escapes the quote: one string holding `a'b`.
+    assert_eq!(scalar(s.as_mut(), "SELECT 'a\\'b'").await, text("a'b"));
+    // With the setting off, the driver's own one-statement check uses it.
+    let err = try_run(s.as_mut(), "SELECT '\\''; SELECT 2")
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.code == codes::RUN_MULTIPLE_STATEMENTS || err.params["sqlstate"] == "42601",
+        "{err:?}"
+    );
+    s.begin().await.expect("begin");
+    let _ = try_run(s.as_mut(), "SELECT * FROM nc_missing_for_mode").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), scs_off, "aborted tx");
+    run(s.as_mut(), "ROLLBACK").await;
+    run(s.as_mut(), "RESET standard_conforming_strings").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), scs_on);
     conn.close().await;
 }
 
@@ -2066,6 +2102,7 @@ versions!(
     pg_tls_modes,
     pg_use_database_reopens_session,
     pg_transaction_state,
+    pg_session_refreshes_lexer_mode,
     pg_lost_session_reports_connection_lost,
     pg_list_objects_all_kinds,
     pg_list_columns_and_table_keys,

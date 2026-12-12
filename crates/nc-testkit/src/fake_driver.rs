@@ -5,9 +5,15 @@
 //!   configured table stream that table's rows in `fetch_batch` batches; other reads
 //!   return one empty result. Unqualified names resolve in the session's current
 //!   database (set by `SessionOptions::database` or `use_database`) when it has one.
+//!   A `SELECT a, b AS x FROM t` select list picks (and renames) table columns;
+//!   any other item is an expression column (no source table, `NULL` values).
 //! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state.
-//! - Every other statement is a write that reports `affected = Some(0)`; on a
-//!   read-only session it fails with `db.read_only_transaction`.
+//! - Every other statement is a write that reports `affected = Some(0)` (see
+//!   [`FakeDriver::write_result`]); on a read-only session it fails with
+//!   `db.read_only_transaction`.
+//! - Sessions report the lexer mode set with [`FakeDriver::set_lexer_mode`]
+//!   (the flavor's default otherwise); running a statement registered with
+//!   [`FakeDriver::change_lexer_mode_on`] changes it.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
@@ -21,7 +27,7 @@ use async_trait::async_trait;
 use nc_core::{
     Capabilities, ColumnInfo, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, DataSourceKind, Driver, DriverInfo, ExecEvent, ExecOptions, ExecSink,
-    NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, Paradigm, QueryCanceller,
+    LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, Paradigm, QueryCanceller,
     SchemaIntrospector, ServerInfo, SessionOptions, SqlConnection, SqlDialect, SqlFlavor,
     SqlSession, TableKeys, TableRef, Value, codes,
 };
@@ -44,6 +50,7 @@ struct FakeTable {
     table: TableRef,
     columns: Vec<ColumnInfo>,
     rows: Vec<Vec<Value>>,
+    unique_not_null: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +69,11 @@ struct State {
     connect_warnings: Vec<NcError>,
     closed_connections: usize,
     slow_ping: Option<Duration>,
+    /// `affected` and `last_insert_id` reported by writes.
+    write_result: (u64, Option<u64>),
+    lexer_mode: Option<LexerMode>,
+    lexer_mode_changes: Vec<(String, LexerMode)>,
+    lexer_mode_refreshes: usize,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -138,8 +150,51 @@ impl FakeDriver {
             table,
             columns,
             rows,
+            unique_not_null: Vec::new(),
         });
         self
+    }
+
+    /// Declares a unique key whose columns are all NOT NULL on a table added
+    /// with [`Self::with_table`] (reported by `table_keys`).
+    #[must_use]
+    pub fn with_unique_key(self, table: &TableRef, columns: &[&str]) -> Self {
+        if let Some(t) = lock(&self.state)
+            .tables
+            .iter_mut()
+            .find(|t| &t.table == table)
+        {
+            t.unique_not_null
+                .push(columns.iter().map(|c| (*c).to_owned()).collect());
+        }
+        self
+    }
+
+    /// Writes report `affected` rows and `last_insert_id` (default 0 / none).
+    pub fn write_result(&self, affected: u64, last_insert_id: Option<u64>) -> &Self {
+        lock(&self.state).write_result = (affected, last_insert_id);
+        self
+    }
+
+    /// Every session reports `mode` from now on (until a statement
+    /// registered with [`Self::change_lexer_mode_on`] runs).
+    pub fn set_lexer_mode(&self, mode: LexerMode) -> &Self {
+        lock(&self.state).lexer_mode = Some(mode);
+        self
+    }
+
+    /// Running exactly `sql` makes sessions report `mode`, as a server-side
+    /// `SET sql_mode` (or a `COMMIT` ending a `SET LOCAL`) would.
+    pub fn change_lexer_mode_on(&self, sql: &str, mode: LexerMode) -> &Self {
+        lock(&self.state)
+            .lexer_mode_changes
+            .push((sql.to_owned(), mode));
+        self
+    }
+
+    /// How many times `refresh_lexer_mode` was called, across all sessions.
+    pub fn lexer_mode_refreshes(&self) -> usize {
+        lock(&self.state).lexer_mode_refreshes
     }
 
     /// The next execute on any session fails with `err` (the SQL is still recorded).
@@ -301,6 +356,7 @@ impl SqlConnection for FakeConnection {
         lock(&self.state).sessions_opened.push(opts.clone());
         Ok(Box::new(FakeSession {
             state: Arc::clone(&self.state),
+            flavor: self.flavor,
             database: opts.database,
             read_only: opts.read_only,
             in_tx: false,
@@ -325,6 +381,7 @@ impl QueryCanceller for FakeCanceller {
 
 struct FakeSession {
     state: Shared,
+    flavor: SqlFlavor,
     database: Option<String>,
     read_only: bool,
     in_tx: bool,
@@ -390,19 +447,88 @@ fn find_table<'a>(
     })
 }
 
-fn column_meta(table: &FakeTable) -> Vec<ColumnMeta> {
-    table
-        .columns
-        .iter()
-        .map(|c| ColumnMeta {
-            name: c.name.clone(),
-            db_type: c.db_type.clone(),
-            nullable: Some(c.nullable),
-            is_primary_key: c.is_primary_key,
-            source_table: Some(table.table.clone()),
-            source_column: Some(c.name.clone()),
+/// One item of a `SELECT` list: a table column (by index) under a display
+/// name, or an expression.
+enum Item {
+    Column { index: usize, name: String },
+    Expr(String),
+}
+
+/// The select list of `sql` resolved against `table`; `None` for `*` (or
+/// when there is no select list to read).
+fn projection(table: &FakeTable, sql: &str) -> Option<Vec<Item>> {
+    let lower = sql.to_ascii_lowercase();
+    let start = lower.find("select")? + "select".len();
+    let end = lower.find(" from ")?;
+    let list = sql.get(start..end)?.trim();
+    if list == "*" {
+        return None;
+    }
+    let items = list
+        .split(',')
+        .map(|item| {
+            let words: Vec<&str> = item.split_whitespace().collect();
+            let (col, alias) = match words.as_slice() {
+                [c] => (*c, *c),
+                [c, a] if !a.eq_ignore_ascii_case("as") => (*c, *a),
+                [c, as_kw, a] if as_kw.eq_ignore_ascii_case("as") => (*c, *a),
+                _ => return Item::Expr(item.trim().to_owned()),
+            };
+            match table
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(col))
+            {
+                Some(index) => Item::Column {
+                    index,
+                    name: alias.to_owned(),
+                },
+                None => Item::Expr(item.trim().to_owned()),
+            }
         })
-        .collect()
+        .collect();
+    Some(items)
+}
+
+fn column_meta(table: &FakeTable, items: Option<&[Item]>) -> Vec<ColumnMeta> {
+    let meta = |c: &ColumnInfo, name: &str| ColumnMeta {
+        name: name.to_owned(),
+        db_type: c.db_type.clone(),
+        nullable: Some(c.nullable),
+        is_primary_key: c.is_primary_key,
+        source_table: Some(table.table.clone()),
+        source_column: Some(c.name.clone()),
+    };
+    match items {
+        None => table.columns.iter().map(|c| meta(c, &c.name)).collect(),
+        Some(items) => items
+            .iter()
+            .map(|item| match item {
+                Item::Column { index, name } => meta(&table.columns[*index], name),
+                Item::Expr(text) => ColumnMeta {
+                    name: text.clone(),
+                    db_type: "TEXT".into(),
+                    nullable: Some(true),
+                    is_primary_key: false,
+                    source_table: None,
+                    source_column: None,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn project_row(row: &[Value], items: Option<&[Item]>) -> Vec<Value> {
+    match items {
+        None => row.to_vec(),
+        Some(items) => items
+            .iter()
+            .map(|item| match item {
+                Item::Column { index, .. } => row.get(*index).cloned().unwrap_or(Value::Null),
+                Item::Expr(_) => Value::Null,
+            })
+            .collect(),
+    }
 }
 
 impl FakeSession {
@@ -419,6 +545,9 @@ impl FakeSession {
     fn admit(&mut self, sql: &str) -> NcResult<Option<Duration>> {
         self.ensure_alive()?;
         let mut st = lock(&self.state);
+        if let Some((_, mode)) = st.lexer_mode_changes.iter().find(|(s, _)| s == sql) {
+            st.lexer_mode = Some(*mode);
+        }
         if st.drop_after == Some(0) {
             st.drop_after = None;
             // The server-side session is gone, and any open transaction with it.
@@ -442,9 +571,10 @@ impl FakeSession {
     }
 
     fn run(&mut self, sql: &str, opts: &ExecOptions, sink: &mut dyn ExecSink) -> NcResult<()> {
+        let (affected, last_insert_id) = lock(&self.state).write_result;
         let done = ExecEvent::ResultEnd {
-            affected: Some(0),
-            last_insert_id: None,
+            affected: Some(affected),
+            last_insert_id,
         };
         match classify(sql) {
             Stmt::Begin => self.set_tx(TxEvent::Begin),
@@ -457,7 +587,7 @@ impl FakeSession {
             Stmt::Read => {
                 let table =
                     find_table(&lock(&self.state).tables, self.database.as_deref(), sql).cloned();
-                return stream_rows(table.as_ref(), opts, sink);
+                return stream_rows(table.as_ref(), sql, opts, sink);
             }
         }
         let _ = sink.on_event(done);
@@ -467,15 +597,21 @@ impl FakeSession {
 
 fn stream_rows(
     table: Option<&FakeTable>,
+    sql: &str,
     opts: &ExecOptions,
     sink: &mut dyn ExecSink,
 ) -> NcResult<()> {
-    let (columns, rows) = table.map_or((Vec::new(), &[][..]), |t| (column_meta(t), &t.rows[..]));
+    let items = table.and_then(|t| projection(t, sql));
+    let items = items.as_deref();
+    let (columns, rows) = table.map_or((Vec::new(), &[][..]), |t| {
+        (column_meta(t, items), &t.rows[..])
+    });
     if sink.on_event(ExecEvent::ResultStart { columns }).is_break() {
         return Ok(());
     }
     for batch in rows.chunks(opts.fetch_batch.max(1)) {
-        if let ControlFlow::Break(()) = sink.on_event(ExecEvent::Rows(batch.to_vec())) {
+        let batch = batch.iter().map(|r| project_row(r, items)).collect();
+        if let ControlFlow::Break(()) = sink.on_event(ExecEvent::Rows(batch)) {
             return Ok(());
         }
     }
@@ -542,6 +678,22 @@ impl SqlSession for FakeSession {
 
     async fn is_alive(&mut self) -> bool {
         self.alive
+    }
+
+    fn flavor(&self) -> SqlFlavor {
+        self.flavor
+    }
+
+    fn lexer_mode(&self) -> LexerMode {
+        lock(&self.state)
+            .lexer_mode
+            .unwrap_or_else(|| LexerMode::for_flavor(self.flavor))
+    }
+
+    async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        self.ensure_alive()?;
+        lock(&self.state).lexer_mode_refreshes += 1;
+        Ok(self.lexer_mode())
     }
 }
 
@@ -672,8 +824,8 @@ impl SchemaIntrospector for FakeIntrospector {
     }
 
     async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys> {
-        let mut pk: Vec<ColumnInfo> = self
-            .table(table)?
+        let table = self.table(table)?;
+        let mut pk: Vec<ColumnInfo> = table
             .columns
             .into_iter()
             .filter(|c| c.is_primary_key)
@@ -681,7 +833,7 @@ impl SchemaIntrospector for FakeIntrospector {
         pk.sort_by_key(|c| c.ordinal);
         Ok(TableKeys {
             primary: pk.into_iter().map(|c| c.name).collect(),
-            unique_not_null: Vec::new(),
+            unique_not_null: table.unique_not_null,
         })
     }
 

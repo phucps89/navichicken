@@ -7,6 +7,7 @@
 pub mod connections;
 pub mod known_hosts;
 pub mod profile;
+pub mod query;
 pub mod session;
 mod uri;
 

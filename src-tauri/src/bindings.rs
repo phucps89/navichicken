@@ -8,7 +8,7 @@
 //! Adding a command: register it in [`builder`], list it in `build.rs`
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
-use crate::commands::{connections, known_hosts, profile, session};
+use crate::commands::{connections, known_hosts, profile, query, session};
 use crate::engine::{ConnectionStatus, HostKeyPrompt};
 use crate::ipc;
 use tauri_specta::{Builder, ErrorHandlingMode, collect_commands};
@@ -44,6 +44,15 @@ pub fn builder() -> Builder<tauri::Wry> {
             known_hosts::list_known_hosts,
             known_hosts::delete_known_host,
             known_hosts::import_known_hosts,
+            query::run_script,
+            query::fetch_page,
+            query::fetch_cell,
+            query::release_result,
+            query::cancel_query,
+            query::set_manual_transaction,
+            query::commit,
+            query::rollback,
+            query::session_state,
         ])
         // Payloads of the `host-key-prompt` and `connection-status` events.
         .typ::<HostKeyPrompt>()

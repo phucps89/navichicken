@@ -16,10 +16,10 @@ use chrono::{NaiveDate, NaiveDateTime};
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
-    ExecSink, FilterOp, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, PageRequest,
-    ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlSession, SshAuth,
-    SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode, Value,
-    build_paged_select, codes, plan_edits,
+    ExecSink, FilterOp, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
+    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlFlavor,
+    SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode,
+    Value, build_paged_select, codes, plan_edits,
 };
 use nc_driver_mysql::MySqlConnection;
 use nc_testkit::containers::{self, TestDb};
@@ -711,6 +711,42 @@ async fn mysql_session_tracks_no_backslash_escapes(version: &str) {
     assert!(s.no_backslash_escapes());
     run(&mut s, "SET SESSION sql_mode = ''").await;
     assert!(!s.no_backslash_escapes());
+    Connection::close(&conn).await;
+    db.cleanup().await;
+}
+
+/// `refresh_lexer_mode` reads `sql_mode` (ANSI_QUOTES has no status flag),
+/// and the server really lexes strings the way the mode says.
+async fn mysql_session_refreshes_lexer_mode(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = MySqlConnection::connect(params(&db, TlsMode::Disable))
+        .await
+        .expect("connect");
+    let mut s = conn
+        .open_mysql_session(SessionOptions::default())
+        .await
+        .expect("session");
+    let mode = |backslash_escapes, ansi_quotes| LexerMode {
+        backslash_escapes,
+        ansi_quotes,
+    };
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, false));
+    run(&mut s, "SET SESSION sql_mode = 'ANSI_QUOTES'").await;
+    assert!(!s.lexer_mode().ansi_quotes, "not seen before the refresh");
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, true));
+    // `"a"` is an identifier now: the column, not a string.
+    let rows = run(&mut s, "SELECT \"a\" FROM (SELECT 7 AS a) AS t")
+        .await
+        .rows();
+    assert_eq!(rows, [[Value::Int(7)]]);
+    run(&mut s, "SET SESSION sql_mode = 'ANSI,NO_BACKSLASH_ESCAPES'").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(false, true));
+    // A backslash is an ordinary character: '\' is a complete string.
+    let rows = run(&mut s, "SELECT 'x\\'").await.rows();
+    assert_eq!(rows, [[Value::Text("x\\".into())]]);
+    run(&mut s, "SET SESSION sql_mode = ''").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, false));
+    assert_eq!(s.flavor(), SqlFlavor::MySql);
     Connection::close(&conn).await;
     db.cleanup().await;
 }
@@ -1693,6 +1729,7 @@ versions!(
         mysql_server_error_keeps_message,
         mysql_lost_session_reports_connection_lost,
         mysql_session_tracks_no_backslash_escapes,
+        mysql_session_refreshes_lexer_mode,
         mysql_tunnel_via_sshd,
         // On 5.7 this checks the no-TLS behaviour (see `assert_tls_unavailable`).
         mysql_tls_verify_ca_with_container_ca,

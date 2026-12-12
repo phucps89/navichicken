@@ -160,7 +160,14 @@
     },
     "run": {
       "multiple_statements": "Ở đây mỗi lần chỉ chạy được một câu lệnh. Chưa có gì được thực thi.",
-      "copy_stdio_unsupported": "Trình soạn thảo không hỗ trợ COPY FROM STDIN và COPY TO STDOUT. Chưa có gì được thực thi."
+      "copy_stdio_unsupported": "Trình soạn thảo không hỗ trợ COPY FROM STDIN và COPY TO STDOUT. Chưa có gì được thực thi.",
+      "no_statement": "Không có câu lệnh nào để chạy ở đây.",
+      "timeout": "Câu lệnh chạy quá {{secs}} giây nên đã bị huỷ.",
+      "lexer_mode_change_must_run_alone": "Câu lệnh đổi sql_mode hoặc standard_conforming_strings phải là câu cuối cùng của script; hãy chạy riêng câu đó. Chưa có gì được thực thi.",
+      "lexer_mode_changed": "Thiết lập chuỗi của máy chủ đã đổi trong lúc chạy (một transaction vừa kết thúc); các câu còn lại chưa được thực thi. Hãy chạy lại chúng.",
+      "result_not_found": "Kết quả này không còn nữa. Hãy chạy lại query.",
+      "cell_not_found": "Ô này nằm ngoài kết quả.",
+      "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB)."
     },
     "settings": {
       "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."

@@ -303,6 +303,21 @@ fn history_disabled_records_nothing() {
 }
 
 #[test]
+fn continue_on_error_defaults_off_and_persists() {
+    let (_d, db) = db();
+    assert!(!ProfileSettingsRepo::continue_on_error(&db).unwrap());
+    ProfileSettingsRepo::set_continue_on_error(&db, true).unwrap();
+    assert!(ProfileSettingsRepo::continue_on_error(&db).unwrap());
+    ProfileSettingsRepo::set_continue_on_error(&db, false).unwrap();
+    assert!(!ProfileSettingsRepo::continue_on_error(&db).unwrap());
+    // Stored under its documented key, next to the history switch.
+    ProfileSettingsRepo::set_history_enabled(&db, false).unwrap();
+    let all = ProfileSettingsRepo::all_on(&db.conn()).unwrap();
+    assert_eq!(all["run.continue_on_error"], "false");
+    assert_eq!(all["history_enabled"], "false");
+}
+
+#[test]
 fn tabs_save_all_replaces_previous() {
     let (_d, db) = db();
     let tab = |id: &str, pos: i32| EditorTab {

@@ -4,17 +4,23 @@
 //!
 //! * [`host_keys`]: known-hosts check and the trust-on-first-use prompt.
 //! * [`sessions`]: [`Engine`], open connections and editor sessions.
+//! * [`run`]: running scripts (safety gate, results, history).
 //! * `connect`: the connect pipeline shared by open and test, and the
 //!   [`TestReport`] it produces.
 
 mod connect;
 pub mod host_keys;
+pub mod run;
 pub mod sessions;
 
 pub use connect::{TestReport, TestStep, TestStepKind};
 pub use host_keys::{
     AppHostKeyVerifier, HOST_KEY_PROMPT_EVENT, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompt,
     HostKeyPrompts, PromptSink,
+};
+pub use run::{
+    ConfirmItem, ConfirmReasonView, IpcFullValue, ResultStore, RunEvent, RunMode, RunOutcome,
+    SessionStateView, StatementResultView,
 };
 pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection};
 

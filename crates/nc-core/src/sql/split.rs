@@ -1,7 +1,7 @@
 //! Splitting a script into statements and picking the one under the cursor.
 
 use super::SqlFlavor;
-use super::lexer::{TokenKind, tokenize};
+use super::lexer::{LexerMode, TokenKind, tokenize_with};
 
 /// One statement of a script.
 ///
@@ -32,7 +32,15 @@ pub struct StatementSpan {
 /// dropped. A MySQL `DELIMITER` line ends any statement still open before it
 /// and is never a statement itself. MySQL `/*! .. */` comments count as
 /// statement content, because the server executes them.
+///
+/// Uses the flavor's default [`LexerMode`]; when the server's settings are
+/// known, use [`split_with`].
 pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
+    split_with(script, flavor, LexerMode::for_flavor(flavor))
+}
+
+/// Like [`split`], lexing strings as the server does under `mode`.
+pub fn split_with(script: &str, flavor: SqlFlavor, mode: LexerMode) -> Vec<StatementSpan> {
     let mut spans = Vec::new();
     let mut open: Option<(usize, usize)> = None;
     // `terminator_end`: end of the terminator closing the statement, if any.
@@ -51,7 +59,7 @@ pub fn split(script: &str, flavor: SqlFlavor) -> Vec<StatementSpan> {
             });
         }
     };
-    for token in tokenize(script, flavor) {
+    for token in tokenize_with(script, flavor, mode) {
         match token.kind {
             TokenKind::Terminator => flush(&mut open, Some(token.end)),
             TokenKind::DelimiterDirective => flush(&mut open, None),

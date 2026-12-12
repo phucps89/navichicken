@@ -32,6 +32,6 @@ pub use result_buffer::{BufferedResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, Res
 pub use safety::{ConfirmReason, SafetyDecision, evaluate};
 pub use schema::*;
 pub use secret::*;
-pub use sql::SqlFlavor;
+pub use sql::{LexerMode, SqlFlavor};
 pub use tls::TlsMaterial;
 pub use value::{IpcValue, Value};
