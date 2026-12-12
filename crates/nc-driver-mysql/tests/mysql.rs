@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime};
 use nc_core::{
-    AuthConfig, AuthMethod, ColumnMeta, ConnectParams, Connection, ConnectionConfig, ConnectionId,
-    DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions, ExecSink, NcError, NcResult,
-    ResolvedSecrets, SessionOptions, SqlSession, SshAuth, SshConfig, Timeouts, TlsConfig,
-    TlsMaterial, TlsMode, Value, codes,
+    AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
+    ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
+    ExecSink, FilterOp, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope, PageRequest,
+    ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlSession, SshAuth,
+    SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode, Value,
+    build_paged_select, codes, plan_edits,
 };
 use nc_driver_mysql::MySqlConnection;
 use nc_testkit::containers::{self, TestDb};
@@ -923,6 +925,437 @@ async fn mysql_tls_verify_full_via_tunnel_checks_original_host(version: &str) {
     tunnel.close().await;
 }
 
+// ------------------------------------------- introspection and dialect
+
+/// One object of every kind, with awkward names (reserved word, dash,
+/// Vietnamese, backtick).
+const FIXTURE: &[&str] = &[
+    "CREATE TABLE `order` (
+        id INT NOT NULL,
+        tenant INT NOT NULL,
+        `my-col` VARCHAR(50) NOT NULL,
+        `tên khách` VARCHAR(100) NULL,
+        `a``b` INT NULL,
+        code VARCHAR(20) NOT NULL DEFAULT 'x',
+        email VARCHAR(100) NULL,
+        PRIMARY KEY (id, tenant),
+        UNIQUE KEY uq_code (code),
+        UNIQUE KEY uq_email (email),
+        UNIQUE KEY uq_code_email (code, email),
+        UNIQUE KEY uq_mycol_code (`my-col`, code),
+        KEY ix_name (`tên khách`)
+    ) DEFAULT CHARSET = utf8mb4",
+    "CREATE TABLE nokey (a INT NULL, b INT NOT NULL, UNIQUE KEY uq_a (a), UNIQUE KEY uq_b (b))",
+    "CREATE VIEW `v-order` AS SELECT id, code FROM `order`",
+    "CREATE PROCEDURE `p``proc`() BEGIN SELECT 1; END",
+    "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT DETERMINISTIC NO SQL RETURN a + b",
+    "CREATE TRIGGER `trg-order` BEFORE INSERT ON `order` FOR EACH ROW SET NEW.code = UPPER(NEW.code)",
+];
+
+async fn with_fixture(db: &TestDb) -> Box<dyn Connection> {
+    let conn = connect(db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in FIXTURE {
+        run(s.as_mut(), sql).await;
+    }
+    conn
+}
+
+fn introspector(conn: &dyn Connection) -> Arc<dyn SchemaIntrospector> {
+    conn.as_sql().expect("sql connection").introspector()
+}
+
+fn tref(db: &TestDb, name: &str) -> TableRef {
+    TableRef {
+        database: db.database.clone(),
+        schema: None,
+        name: name.to_owned(),
+    }
+}
+
+fn oref(db: &TestDb, kind: ObjectKind, name: &str, parent: Option<&str>) -> ObjectRef {
+    ObjectRef {
+        kind,
+        database: db.database.clone(),
+        schema: None,
+        name: name.to_owned(),
+        parent: parent.map(str::to_owned),
+    }
+}
+
+/// `(name, parent)` of every object of `kind`, sorted (the server's order
+/// depends on its collation).
+async fn objects(
+    i: &dyn SchemaIntrospector,
+    db: &TestDb,
+    kind: ObjectKind,
+) -> Vec<(String, Option<String>)> {
+    let scope = ObjectScope {
+        database: db.database.clone(),
+        schema: None,
+        kind,
+    };
+    let list = i.list_objects(&scope).await.expect("list_objects");
+    for o in &list {
+        assert_eq!(o.kind, kind, "{o:?}");
+        assert_eq!(o.database, db.database, "{o:?}");
+        assert_eq!(o.schema, None, "{o:?}");
+    }
+    let mut out: Vec<_> = list.into_iter().map(|o| (o.name, o.parent)).collect();
+    out.sort();
+    out
+}
+
+fn named(items: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    items
+        .iter()
+        .map(|(n, p)| ((*n).to_owned(), p.map(str::to_owned)))
+        .collect()
+}
+
+async fn mysql_list_objects_all_kinds(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let i = i.as_ref();
+
+    let dbs = i.list_databases().await.expect("list_databases");
+    assert!(dbs.contains(&db.database), "{dbs:?}");
+    // System schemas are listed too; hiding them is up to the UI.
+    assert!(dbs.iter().any(|d| d == "information_schema"), "{dbs:?}");
+    assert!(i.list_schemas(&db.database).await.unwrap().is_empty());
+
+    use ObjectKind::*;
+    assert_eq!(
+        objects(i, &db, Table).await,
+        named(&[("nokey", None), ("order", None)])
+    );
+    assert_eq!(objects(i, &db, View).await, named(&[("v-order", None)]));
+    assert_eq!(objects(i, &db, Procedure).await, named(&[("p`proc", None)]));
+    assert_eq!(objects(i, &db, Function).await, named(&[("f_add", None)]));
+    assert_eq!(
+        objects(i, &db, Trigger).await,
+        named(&[("trg-order", Some("order"))])
+    );
+    assert_eq!(
+        objects(i, &db, Index).await,
+        named(&[
+            ("PRIMARY", Some("order")),
+            ("ix_name", Some("order")),
+            ("uq_a", Some("nokey")),
+            ("uq_b", Some("nokey")),
+            ("uq_code", Some("order")),
+            ("uq_code_email", Some("order")),
+            ("uq_email", Some("order")),
+            ("uq_mycol_code", Some("order")),
+        ])
+    );
+    // MySQL has no schemas and no sequences.
+    assert!(objects(i, &db, Schema).await.is_empty());
+    assert!(objects(i, &db, Sequence).await.is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_list_columns_of_weird_table(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let cols = i.list_columns(&tref(&db, "order")).await.expect("columns");
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "id",
+            "tenant",
+            "my-col",
+            "tên khách",
+            "a`b",
+            "code",
+            "email"
+        ]
+    );
+    let ordinals: Vec<u32> = cols.iter().map(|c| c.ordinal).collect();
+    assert_eq!(ordinals, [1, 2, 3, 4, 5, 6, 7]);
+    // 5.7 shows a display width (`int(11)`), 8.0 does not.
+    assert!(cols[0].db_type.starts_with("int"), "{:?}", cols[0]);
+    assert_eq!(cols[2].db_type, "varchar(50)");
+    let pk: Vec<bool> = cols.iter().map(|c| c.is_primary_key).collect();
+    assert_eq!(pk, [true, true, false, false, false, false, false]);
+    let nullable: Vec<bool> = cols.iter().map(|c| c.nullable).collect();
+    assert_eq!(nullable, [false, false, false, true, true, false, true]);
+    assert_eq!(cols[5].default.as_deref(), Some("x"));
+    assert_eq!(cols[4].default, None);
+
+    // `nokey.b` is a NOT NULL unique column: information_schema shows it as
+    // `PRI`, but it is not a primary key.
+    let cols = i.list_columns(&tref(&db, "nokey")).await.expect("columns");
+    assert!(cols.iter().all(|c| !c.is_primary_key), "{cols:?}");
+
+    let err = i
+        .list_columns(&tref(&db, "no_such_table"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{err:?}");
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_table_keys_pk_and_unique_not_null(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        i.table_keys(&tref(&db, "order")).await.expect("keys"),
+        TableKeys {
+            primary: s(&["id", "tenant"]),
+            // uq_email and uq_code_email contain a nullable column.
+            unique_not_null: vec![s(&["code"]), s(&["my-col", "code"])],
+        }
+    );
+    assert_eq!(
+        i.table_keys(&tref(&db, "nokey")).await.expect("keys"),
+        TableKeys {
+            primary: vec![],
+            unique_not_null: vec![s(&["b"])],
+        }
+    );
+    assert_eq!(
+        i.table_keys(&tref(&db, "v-order")).await.expect("keys"),
+        TableKeys::default()
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_object_ddl_table_and_view(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let ddl = |kind, name: &'static str, parent: Option<&'static str>| {
+        let i = i.clone();
+        let obj = oref(&db, kind, name, parent);
+        async move { i.object_ddl(&obj).await }
+    };
+
+    let table = ddl(ObjectKind::Table, "order", None).await.expect("table");
+    assert!(table.starts_with("CREATE TABLE `order`"), "{table}");
+    assert!(table.contains("`tên khách`"), "{table}");
+    assert!(table.contains("`a``b`"), "{table}");
+    assert!(table.contains("PRIMARY KEY (`id`,`tenant`)"), "{table}");
+
+    let view = ddl(ObjectKind::View, "v-order", None).await.expect("view");
+    assert!(view.starts_with("CREATE "), "{view}");
+    assert!(view.contains("VIEW `v-order` AS"), "{view}");
+
+    let procedure = ddl(ObjectKind::Procedure, "p`proc", None)
+        .await
+        .expect("procedure");
+    assert!(procedure.contains("PROCEDURE `p``proc`()"), "{procedure}");
+    let function = ddl(ObjectKind::Function, "f_add", None)
+        .await
+        .expect("function");
+    assert!(function.contains("FUNCTION `f_add`("), "{function}");
+    assert!(function.contains("RETURN a + b"), "{function}");
+    let trigger = ddl(ObjectKind::Trigger, "trg-order", Some("order"))
+        .await
+        .expect("trigger");
+    assert!(trigger.contains("TRIGGER `trg-order`"), "{trigger}");
+    assert!(trigger.contains("UPPER(NEW.code)"), "{trigger}");
+    let database = ddl(ObjectKind::Database, "", None).await;
+    // `name` is ignored for a database; the scope's database is used.
+    let database = database.expect("database");
+    assert!(
+        database.starts_with(&format!("CREATE DATABASE `{}`", db.database)),
+        "{database}"
+    );
+
+    for (kind, name) in [
+        (ObjectKind::Table, "no_such"),
+        (ObjectKind::View, "no_such"),
+        (ObjectKind::Procedure, "no_such"),
+        (ObjectKind::Function, "no_such"),
+        (ObjectKind::Trigger, "no_such"),
+    ] {
+        let err = ddl(kind, name, None).await.unwrap_err();
+        assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{kind:?}: {err:?}");
+    }
+    let err = ddl(ObjectKind::Index, "PRIMARY", Some("order"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::DB_NOT_IMPLEMENTED, "{err:?}");
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_completion_schema_lists_columns(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let table = |name: &str, cols: &[&str]| CompletionTable {
+        schema: None,
+        name: name.to_owned(),
+        columns: cols.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    assert_eq!(
+        i.completion_schema(&db.database, None)
+            .await
+            .expect("completion"),
+        vec![
+            table("nokey", &["a", "b"]),
+            table(
+                "order",
+                &[
+                    "id",
+                    "tenant",
+                    "my-col",
+                    "tên khách",
+                    "a`b",
+                    "code",
+                    "email"
+                ]
+            ),
+            table("v-order", &["id", "code"]),
+        ]
+    );
+    assert!(
+        i.completion_schema("nc_no_such_db_4711", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// Statements built by nc-core with `MySqlDialect` run correctly on the
+/// server, in the default sql_mode and under `NO_BACKSLASH_ESCAPES`, and
+/// store exactly the values that were rendered.
+async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE `order` (
+            `my-col` VARCHAR(200) NOT NULL PRIMARY KEY,
+            `tên khách` TEXT NULL,
+            `a``b` VARBINARY(16) NULL,
+            js JSON NULL,
+            amount DECIMAL(30,10) NULL,
+            at DATETIME(6) NULL,
+            flag TINYINT NULL
+        ) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    let d = conn.as_sql().unwrap().dialect();
+    let t = tref(&db, "order");
+    let key = Value::Text("O'Reilly\\".into());
+    let at = NaiveDateTime::parse_from_str("2024-02-29 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+        .unwrap();
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+        sort: vec![SortSpec {
+            column: "tên khách".into(),
+            desc: false,
+        }],
+        filters: vec![ColumnFilter {
+            column: "my-col".into(),
+            op: FilterOp::Eq,
+            value: Some(key.clone()),
+        }],
+        raw_where: None,
+    };
+
+    for no_backslash_escapes in [false, true] {
+        if no_backslash_escapes {
+            run(
+                s.as_mut(),
+                "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+            )
+            .await;
+        }
+        let mode = run(
+            s.as_mut(),
+            "SELECT @@SESSION.sql_mode LIKE '%NO_BACKSLASH_ESCAPES%'",
+        )
+        .await;
+        assert_eq!(
+            mode.rows(),
+            vec![vec![Value::Int(i64::from(no_backslash_escapes))]]
+        );
+
+        let evil = Value::Text("nul\0 tab\t nl\n \\'; DROP TABLE `order`; -- ".into());
+        let json = serde_json::json!({ "k": "a\\b'c\u{0}" });
+        let row = vec![
+            kv("my-col", key.clone()),
+            kv("tên khách", evil.clone()),
+            kv("a`b", Value::Bytes(vec![0x00, 0x27, 0x5c, 0xff])),
+            kv("js", Value::Json(json.clone())),
+            kv(
+                "amount",
+                Value::Decimal("12345678901234567890.0123456789".into()),
+            ),
+            kv("at", Value::DateTime(at)),
+            kv("flag", Value::Bool(true)),
+        ];
+        let plan = plan_edits(d.as_ref(), &t, &[RowEdit::Insert { values: row }]).unwrap();
+        assert_eq!(run(s.as_mut(), &plan[0].sql).await.affected(), [Some(1)]);
+
+        let select = build_paged_select(d.as_ref(), &t, &page);
+        let expected = vec![
+            key.clone(),
+            evil.clone(),
+            Value::Bytes(vec![0x00, 0x27, 0x5c, 0xff]),
+            Value::Json(json.clone()),
+            Value::Decimal("12345678901234567890.0123456789".into()),
+            Value::DateTime(at),
+            Value::Int(1),
+        ];
+        assert_eq!(run(s.as_mut(), &select).await.rows(), vec![expected]);
+
+        // Plain-quoted text (no backslash) in SET, hex text in WHERE.
+        let bobby = Value::Text("Bobby'); DROP TABLE `order`; -- ".into());
+        let plan = plan_edits(
+            d.as_ref(),
+            &t,
+            &[RowEdit::Update {
+                key: vec![kv("my-col", key.clone())],
+                changes: vec![kv("tên khách", bobby.clone()), kv("a`b", Value::Null)],
+            }],
+        )
+        .unwrap();
+        assert!(plan[0].sql.contains("'Bobby''); DROP"), "{}", plan[0].sql);
+        assert_eq!(
+            run(s.as_mut(), &plan[0].sql).await.affected(),
+            [plan[0].expect_affected]
+        );
+        let rows = run(s.as_mut(), &select).await.rows();
+        assert_eq!(rows[0][1], bobby);
+        assert_eq!(rows[0][2], Value::Null);
+
+        let plan = plan_edits(
+            d.as_ref(),
+            &t,
+            &[RowEdit::Delete {
+                key: vec![kv("my-col", key.clone())],
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            run(s.as_mut(), &plan[0].sql).await.affected(),
+            [plan[0].expect_affected]
+        );
+        let count = run(s.as_mut(), "SELECT COUNT(*) FROM `order`").await;
+        assert_eq!(count.rows(), vec![vec![Value::Int(0)]]);
+    }
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -971,6 +1404,12 @@ versions!(
         mysql_tunnel_via_sshd,
         // On 5.7 this checks the no-TLS behaviour (see `assert_tls_unavailable`).
         mysql_tls_verify_ca_with_container_ca,
+        mysql_list_objects_all_kinds,
+        mysql_list_columns_of_weird_table,
+        mysql_table_keys_pk_and_unique_not_null,
+        mysql_object_ddl_table_and_view,
+        mysql_completion_schema_lists_columns,
+        mysql_dialect_statements_roundtrip_weird_identifiers,
     ],
     // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
     tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],

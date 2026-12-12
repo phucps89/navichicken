@@ -297,13 +297,13 @@ impl MySqlConnection {
         };
         drop(conn);
         Ok(Self {
+            introspector: Arc::new(MySqlIntrospector::new(pool.clone(), limit)),
             opts,
             pool,
             server: server_info(&version),
             connect_timeout: limit,
             warnings,
             dialect: Arc::new(MySqlDialect),
-            introspector: Arc::new(MySqlIntrospector),
         })
     }
 
