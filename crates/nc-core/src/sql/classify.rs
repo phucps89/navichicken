@@ -6,9 +6,12 @@
 //! write. Keywords are read from the [`lexer`](super::lexer) tokens, so text in
 //! strings and comments never counts, and keywords are never quoted. Where the
 //! server reads a *name* rather than a keyword, quoting does not hide it: `SET`
-//! variable names, `EXPLAIN` option names and the deny-listed function
-//! `set_config` also match as quoted identifiers (`"x"`, `` `x` ``, and MySQL
-//! `"x"`, which is an identifier under `ANSI_QUOTES`), case-insensitively.
+//! variable names, `EXPLAIN` option names and the deny-listed functions
+//! also match as quoted identifiers (`"x"`, `` `x` ``, and MySQL `"x"`, which
+//! is an identifier under `ANSI_QUOTES`), case-insensitively. Postgres
+//! Unicode-escape identifiers (`U&"\0061nalyze"`, optionally `UESCAPE '!'`)
+//! are not decoded; instead a statement holding one is never a read (see
+//! below), and as an object name one is reported as written.
 //!
 //! Rules, by leading keyword (leading `(` skipped, case-insensitive):
 //!
@@ -18,8 +21,11 @@
 //!   `UPDATE`, `DELETE`, `MERGE`, `INSERT`/`REPLACE` not followed by `(` (with
 //!   `(` they are MySQL string functions), and the locking clauses `FOR ..
 //!   UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`, and the
-//!   name `set_config` (Postgres; it can switch off
-//!   `default_transaction_read_only`, the server-side backstop).
+//!   names of Postgres functions that get around the server-side read-only
+//!   backstop: `set_config` (can switch off `default_transaction_read_only`)
+//!   and the functions that run SQL text given as a string (`query_to_xml`,
+//!   `query_to_xml_and_xmlschema`, `query_to_xmlschema`, `cursor_to_xml`,
+//!   `dblink`, `dblink_exec`).
 //! - `WITH`: the main statement is the first `SELECT`/`VALUES`/`TABLE`/
 //!   `INSERT`/`REPLACE`/`UPDATE`/`DELETE`/`MERGE` outside parentheses. A main
 //!   query is judged as above over the whole statement, so a data-modifying
@@ -71,7 +77,11 @@
 //! runs nothing). MySQL `/*! .. */` and `/*M! .. */` comments are executed by
 //! the server, so their content (version number stripped) is classified as
 //! part of the statement, and a statement holding one is never a read: it is
-//! at least unknown.
+//! at least unknown. The same floor applies to a Postgres statement holding a
+//! Unicode-escape identifier `U&"..."` (a `U`/`u` word, `&` and a quoted
+//! identifier with nothing between them), whose decoded name could be any
+//! option, variable or function. The cost: `SELECT U&"d\0061ta" FROM t` is
+//! unknown too.
 //!
 //! Known limit, by design: side effects of functions called from a query
 //! (`SELECT nextval('s')`, a stored function that writes) are not seen, so
@@ -167,7 +177,9 @@ pub fn classify(stmt: &str, flavor: SqlFlavor) -> StatementKind {
     {
         *slot = all_confirm_names(&kinds);
     }
-    if executable_comment && kind == StatementKind::Read {
+    // Content the classifier cannot read as the server will: never a read.
+    let opaque = executable_comment || (0..toks.len()).any(|i| is_unicode_ident(&toks, i, flavor));
+    if opaque && kind == StatementKind::Read {
         StatementKind::Unknown
     } else {
         kind
@@ -476,7 +488,7 @@ impl Cx<'_> {
     fn names_at(self, toks: &[Tok<'_>], i: usize, fallback: &str) -> String {
         let mut names = Vec::new();
         let mut at = i;
-        while let Some((name, next)) = qualified_name(toks, at) {
+        while let Some((name, next)) = qualified_name(toks, at, self.flavor) {
             names.push(name);
             if !toks.get(next).is_some_and(|t| t.is_punct(",")) {
                 break;
@@ -509,8 +521,38 @@ fn has_write_marker(toks: &[Tok<'_>]) -> bool {
             || (t.is_any(&["INSERT", "REPLACE"]) && !next.is_some_and(|n| n.is_punct("(")))
             || (t.is("FOR") && next.is_some_and(|n| n.is_any(&["SHARE", "KEY"])))
             || (t.is("LOCK") && next.is_some_and(|n| n.is("IN")))
-            || t.names("SET_CONFIG")
+            || t.names_any(BACKSTOP_FUNCTIONS)
     })
+}
+
+/// Postgres functions a query can call to get around the server-side
+/// read-only backstop: `set_config` can switch off
+/// `default_transaction_read_only`, the others run SQL text passed as a
+/// string (`dblink` over another connection, which the read-only session does
+/// not cover).
+const BACKSTOP_FUNCTIONS: &[&str] = &[
+    "SET_CONFIG",
+    "QUERY_TO_XML",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "QUERY_TO_XMLSCHEMA",
+    "CURSOR_TO_XML",
+    "DBLINK",
+    "DBLINK_EXEC",
+];
+
+/// Whether `toks[i..]` starts a Postgres Unicode-escape identifier
+/// `U&"..."`: a `U`/`u` word, then `&`, then a quoted identifier, with no gap
+/// between them. The server decodes its escapes; the classifier does not.
+fn is_unicode_ident(toks: &[Tok<'_>], i: usize, flavor: SqlFlavor) -> bool {
+    let (Some(u), Some(amp), Some(quoted)) = (toks.get(i), toks.get(i + 1), toks.get(i + 2)) else {
+        return false;
+    };
+    flavor == SqlFlavor::Postgres
+        && u.is("U")
+        && amp.is_punct("&")
+        && quoted.kind == TokenKind::QuotedIdent
+        && u.end == amp.start
+        && amp.end == quoted.start
 }
 
 /// `SET`: a session setting is a read. It is a write when it reaches beyond
@@ -596,16 +638,29 @@ const MULTI_WORD_KINDS: &[&[&str]] = &[
 
 /// The possibly qualified object name starting at `toks[i]`, parts unquoted
 /// and joined with `.`, and the index of the token after it.
-fn qualified_name(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize)> {
+fn qualified_name(toks: &[Tok<'_>], mut i: usize, flavor: SqlFlavor) -> Option<(String, usize)> {
     let mut parts = Vec::new();
     while let Some(t) = toks.get(i) {
-        match t.kind {
-            // MySQL identifiers may start with a digit (`1abc` lexes as a number).
-            TokenKind::Word | TokenKind::Number => parts.push(t.text.to_owned()),
-            TokenKind::QuotedIdent => parts.push(unquote(t.text)),
-            _ => break,
+        if is_unicode_ident(toks, i, flavor) {
+            // Kept as written (`U&"t\0061"`): the classifier does not decode.
+            parts.push(format!("{}&{}", t.text, toks[i + 2].text));
+            i += 3;
+            if toks.get(i).is_some_and(|t| t.is("UESCAPE"))
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokenKind::StringLit)
+            {
+                i += 2;
+            }
+        } else {
+            match t.kind {
+                // MySQL identifiers may start with a digit (`1abc` lexes as a number).
+                TokenKind::Word | TokenKind::Number => parts.push(t.text.to_owned()),
+                TokenKind::QuotedIdent => parts.push(unquote(t.text)),
+                _ => break,
+            }
+            i += 1;
         }
-        i += 1;
         if !toks.get(i).is_some_and(|t| t.is_punct(".")) {
             break;
         }
@@ -1169,6 +1224,94 @@ mod tests {
             ),
             ("SELECT \"set_config\"('x', 'y', true)", Postgres, Write),
             ("SELECT current_setting('search_path')", Postgres, Read),
+        ]);
+    }
+
+    #[test]
+    fn functions_running_sql_text_are_write() {
+        check(&[
+            (
+                "SELECT query_to_xml('SELECT 1', true, false, '')",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT query_to_xmlschema('SELECT 1', true, false, '')",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT cursor_to_xml('c', 1, true, false, '')",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT * FROM dblink('db', 'SELECT 1') AS t(a int)",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT dblink_exec('db', 'UPDATE t SET a = 1')",
+                Postgres,
+                Write,
+            ),
+            ("SELECT \"dblink_exec\"('db', 'x')", Postgres, Write),
+        ]);
+    }
+
+    /// Postgres decodes `U&"..."` identifiers server-side; the classifier does
+    /// not, so a statement holding one is never a read.
+    #[test]
+    fn pg_unicode_escape_identifiers_are_never_read() {
+        check(&[
+            (
+                "EXPLAIN (U&\"\\0061nalyze\") DELETE FROM t",
+                Postgres,
+                Unknown,
+            ),
+            (
+                "EXPLAIN (U&\"!0061nalyze\" UESCAPE '!') DELETE FROM t",
+                Postgres,
+                Unknown,
+            ),
+            (
+                "SET U&\"default\\005Ftransaction_read_only\" = off",
+                Postgres,
+                Unknown,
+            ),
+            (
+                "SELECT U&\"\\0073et_config\"('default_transaction_read_only','off',false)",
+                Postgres,
+                Unknown,
+            ),
+            ("select u&\"d\\0061ta\" from t", Postgres, Unknown),
+            // The conservative cost: a harmless read is unknown too.
+            ("SELECT U&\"d\\0061ta\" FROM t", Postgres, Unknown),
+            // Stronger kinds stay as they are; the name is kept as written.
+            (
+                "DELETE FROM U&\"t\\0061\"",
+                Postgres,
+                Dangerous(DeleteWithoutWhere {
+                    table: "U&\"t\\0061\"".into(),
+                }),
+            ),
+            (
+                "DROP TABLE s.U&\"t\" UESCAPE '!', b",
+                Postgres,
+                Dangerous(DropTable {
+                    name: "s.U&\"t\", b".into(),
+                }),
+            ),
+            ("INSERT INTO U&\"t\" VALUES (1)", Postgres, Write),
+            // Not a Unicode-escape identifier: spaces, or a plain `&` operator.
+            ("SELECT u & \"x\" FROM t", Postgres, Read),
+            ("SELECT a & b FROM t", Postgres, Read),
+            ("SELECT U&'d\\0061ta'", Postgres, Read),
         ]);
     }
 
