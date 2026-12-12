@@ -193,8 +193,72 @@ async fn fake_driver_drop_connection_after() {
 
     let mut fresh = open_session(&fake).await;
     assert!(fresh.is_alive().await);
+    fresh.begin().await.unwrap();
     fresh.execute("SELECT 3", &opts, &mut buf).await.unwrap();
     assert_eq!(fake.executed(), ["SELECT 1", "SELECT 3"]);
+}
+
+#[tokio::test]
+async fn fake_driver_dropped_session_loses_transaction() {
+    let fake = fake_with_users(1);
+    fake.drop_connection_after(1);
+    let mut s = open_session(&fake).await;
+    let mut buf = ResultBuffer::new(10, usize::MAX);
+    let opts = ExecOptions::default();
+    s.begin().await.unwrap();
+    s.execute("UPDATE users SET name = 'a'", &opts, &mut buf)
+        .await
+        .unwrap();
+    assert!(s.in_transaction());
+
+    let e = s.execute("SELECT 1", &opts, &mut buf).await.unwrap_err();
+    assert_eq!(e.code, codes::SESSION_CONNECTION_LOST);
+    assert!(!s.in_transaction());
+    for e in [
+        s.commit().await.unwrap_err(),
+        s.rollback().await.unwrap_err(),
+        s.begin().await.unwrap_err(),
+        s.use_database("shop").await.unwrap_err(),
+        s.execute("SELECT 1", &opts, &mut buf).await.unwrap_err(),
+    ] {
+        assert_eq!(e.code, codes::SESSION_CONNECTION_LOST);
+    }
+    assert!(!s.in_transaction());
+    // Only the successful begin reached the server; nothing was re-run.
+    assert_eq!(fake.transactions(), [TxEvent::Begin]);
+    assert_eq!(fake.executed(), ["UPDATE users SET name = 'a'"]);
+}
+
+#[tokio::test]
+async fn fake_driver_read_only_session_rejects_writes() {
+    let fake = fake_with_users(2);
+    let conn = fake.connect(params()).await.unwrap();
+    let mut s = conn
+        .as_sql()
+        .unwrap()
+        .open_session(SessionOptions {
+            database: None,
+            read_only: true,
+        })
+        .await
+        .unwrap();
+    let mut buf = ResultBuffer::new(10, usize::MAX);
+    let opts = ExecOptions::default();
+    let e = s
+        .execute("DELETE FROM users", &opts, &mut buf)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::READ_ONLY_TRANSACTION);
+    assert_eq!(e.code, "db.read_only_transaction");
+    // Reads still work, and the rejected statement did reach the server.
+    s.execute("SELECT * FROM users", &opts, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.results()[0].rows.len(), 2);
+    assert_eq!(
+        fake.executed(),
+        ["DELETE FROM users", "SELECT * FROM users"]
+    );
 }
 
 #[tokio::test]
@@ -203,20 +267,33 @@ async fn fake_driver_cancel_stops_slow_execute() {
     fake.slow_execute(Duration::from_secs(30));
     let mut s = open_session(&fake).await;
     let canceller = s.canceller();
+    // Nothing running: an Ok no-op.
+    canceller.cancel().await.unwrap();
     let started = Instant::now();
     let task = tokio::spawn(async move {
         let mut buf = ResultBuffer::new(10, usize::MAX);
-        s.execute("SELECT SLEEP(30)", &ExecOptions::default(), &mut buf)
-            .await
+        let res = s
+            .execute("SELECT SLEEP(30)", &ExecOptions::default(), &mut buf)
+            .await;
+        (s, res)
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     canceller.cancel().await.unwrap();
-    let res = tokio::time::timeout(Duration::from_secs(3), task)
+    let (mut s, res) = tokio::time::timeout(Duration::from_secs(3), task)
         .await
         .expect("execute did not stop after cancel")
         .unwrap();
     assert_eq!(res.unwrap_err().code, codes::QUERY_CANCELED);
     assert!(started.elapsed() < Duration::from_secs(3));
+
+    // The session stays usable after a cancel.
+    fake.slow_execute(Duration::ZERO);
+    let mut buf = ResultBuffer::new(10, usize::MAX);
+    s.execute("SELECT * FROM users", &ExecOptions::default(), &mut buf)
+        .await
+        .unwrap();
+    assert!(s.is_alive().await);
+    assert_eq!(buf.results()[0].rows.len(), 1);
 }
 
 #[tokio::test]
@@ -233,8 +310,34 @@ async fn fake_driver_records_session_options() {
         .open_session(opts.clone())
         .await
         .unwrap();
-    s.use_database("other").await.unwrap();
     assert_eq!(fake.sessions_opened(), [opts]);
+
+    // Unqualified names resolve in the current database.
+    let mut buf = ResultBuffer::new(10, usize::MAX);
+    let exec = ExecOptions::default();
+    s.execute("SELECT * FROM users", &exec, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.results()[0].columns.len(), 2);
+
+    s.use_database("other").await.unwrap();
+    s.execute("SELECT * FROM users", &exec, &mut buf)
+        .await
+        .unwrap();
+    assert!(
+        buf.results()[1].columns.is_empty(),
+        "users is not in `other`"
+    );
+    s.execute("SELECT * FROM shop.users", &exec, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.results()[2].columns.len(), 2);
+
+    s.use_database("shop").await.unwrap();
+    s.execute("SELECT * FROM users", &exec, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.results()[3].columns.len(), 2);
 }
 
 #[tokio::test]

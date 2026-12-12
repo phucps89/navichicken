@@ -109,7 +109,23 @@ pub trait SqlConnection: Send + Sync {
 #[async_trait]
 pub trait SqlSession: Send {
     /// Runs `sql` (one statement or a server-side multi-result call), streaming
-    /// results into `sink`. Stops reading and returns `Ok(())` when `sink` breaks.
+    /// results into `sink`.
+    ///
+    /// Contract every driver must keep:
+    /// - **Sink break**: when `sink` returns `Break`, stop delivering events, drain
+    ///   and discard whatever the server still sends for this call, and return
+    ///   `Ok(())`. The session must stay usable for the next `execute`.
+    /// - **Cancel**: when [`QueryCanceller::cancel`] stops the running statement,
+    ///   return `Err` with code [`codes::QUERY_CANCELED`] (`db.query_canceled`).
+    ///   The session must stay usable afterwards (pending rows drained/discarded).
+    /// - **Lost connection**: if the connection is gone (I/O error, server gone,
+    ///   closed client), return `Err` with code [`codes::SESSION_CONNECTION_LOST`]
+    ///   (`session.connection_lost`). Never reconnect or re-run the statement. Any
+    ///   open transaction is gone: [`SqlSession::in_transaction`] reports `false`,
+    ///   and every later call on this session fails with the same code.
+    ///
+    /// [`codes::QUERY_CANCELED`]: crate::codes::QUERY_CANCELED
+    /// [`codes::SESSION_CONNECTION_LOST`]: crate::codes::SESSION_CONNECTION_LOST
     async fn execute(
         &mut self,
         sql: &str,

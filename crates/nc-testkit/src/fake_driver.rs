@@ -3,10 +3,13 @@
 //! Behaviour:
 //! - `SELECT`-like statements (`select`, `with`, `show`, ...) whose `FROM` names a
 //!   configured table stream that table's rows in `fetch_batch` batches; other reads
-//!   return one empty result.
+//!   return one empty result. Unqualified names resolve in the session's current
+//!   database (set by `SessionOptions::database` or `use_database`) when it has one.
 //! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state.
 //! - Every other statement is a write that reports `affected = Some(0)`; on a
 //!   read-only session it fails with `db.read_only_transaction`.
+//! - A session whose connection was dropped fails every call with
+//!   `session.connection_lost` and is no longer in a transaction.
 //!
 //! All handles cloned from one `FakeDriver` share state, so a test can keep a
 //! handle to inject failures and inspect what ran after giving the driver away.
@@ -291,7 +294,11 @@ fn classify(sql: &str) -> Stmt {
 
 /// The table named right after `FROM`, matched case-insensitively; a qualifier
 /// must equal the table's schema or database.
-fn find_table<'a>(tables: &'a [FakeTable], sql: &str) -> Option<&'a FakeTable> {
+fn find_table<'a>(
+    tables: &'a [FakeTable],
+    current_db: Option<&str>,
+    sql: &str,
+) -> Option<&'a FakeTable> {
     let mut tokens = sql
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
         .filter(|t| !t.is_empty());
@@ -301,14 +308,18 @@ fn find_table<'a>(tables: &'a [FakeTable], sql: &str) -> Option<&'a FakeTable> {
     let name = parts.pop()?;
     let qualifier = parts.pop();
     tables.iter().find(|t| {
-        t.table.name.eq_ignore_ascii_case(name)
-            && qualifier.is_none_or(|q| {
+        let in_scope = match qualifier {
+            Some(q) => {
                 t.table.database.eq_ignore_ascii_case(q)
                     || t.table
                         .schema
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(q))
-            })
+            }
+            // Unqualified names resolve in the session's current database, if any.
+            None => current_db.is_none_or(|db| t.table.database.eq_ignore_ascii_case(db)),
+        };
+        in_scope && t.table.name.eq_ignore_ascii_case(name)
     })
 }
 
@@ -329,14 +340,22 @@ fn column_meta(table: &FakeTable) -> Vec<ColumnMeta> {
 impl FakeSession {
     /// Checks connection health and injected faults, recording the SQL when it
     /// reaches the server. Returns the configured delay.
-    fn admit(&mut self, sql: &str) -> NcResult<Option<Duration>> {
-        if !self.alive {
-            return Err(connection_lost());
+    fn ensure_alive(&self) -> NcResult<()> {
+        if self.alive {
+            Ok(())
+        } else {
+            Err(connection_lost())
         }
+    }
+
+    fn admit(&mut self, sql: &str) -> NcResult<Option<Duration>> {
+        self.ensure_alive()?;
         let mut st = lock(&self.state);
         if st.drop_after == Some(0) {
             st.drop_after = None;
+            // The server-side session is gone, and any open transaction with it.
             self.alive = false;
+            self.in_tx = false;
             return Err(connection_lost());
         }
         st.executed.push(sql.to_owned());
@@ -368,7 +387,8 @@ impl FakeSession {
             }
             Stmt::Write => {}
             Stmt::Read => {
-                let table = find_table(&lock(&self.state).tables, sql).cloned();
+                let table =
+                    find_table(&lock(&self.state).tables, self.database.as_deref(), sql).cloned();
                 return stream_rows(table.as_ref(), opts, sink);
             }
         }
@@ -425,16 +445,19 @@ impl SqlSession for FakeSession {
     }
 
     async fn begin(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
         self.set_tx(TxEvent::Begin);
         Ok(())
     }
 
     async fn commit(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
         self.set_tx(TxEvent::Commit);
         Ok(())
     }
 
     async fn rollback(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
         self.set_tx(TxEvent::Rollback);
         Ok(())
     }
@@ -444,9 +467,7 @@ impl SqlSession for FakeSession {
     }
 
     async fn use_database(&mut self, db: &str) -> NcResult<()> {
-        if !self.alive {
-            return Err(connection_lost());
-        }
+        self.ensure_alive()?;
         self.database = Some(db.to_owned());
         Ok(())
     }

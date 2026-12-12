@@ -60,6 +60,11 @@ impl Default for ExecOptions {
 /// session itself is borrowed by `execute`.
 #[async_trait]
 pub trait QueryCanceller: Send + Sync {
+    /// Stops the statement running on the session right now, if any. That
+    /// statement's `execute` then returns `Err` with code `db.query_canceled`
+    /// ([`crate::codes::QUERY_CANCELED`]) and the session stays usable. With
+    /// nothing running this is a no-op that returns `Ok(())`; it never affects a
+    /// statement started later.
     async fn cancel(&self) -> NcResult<()>;
 }
 
