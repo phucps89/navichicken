@@ -51,9 +51,19 @@ pub enum IpcValue {
     Float(f64),
     Decimal(String),
     Text(String),
-    TextPreview { preview: String, len: usize },
-    Bytes { hex: String },
-    BytesPreview { hex: String, len: usize },
+    /// `len` is the full length in bytes.
+    TextPreview {
+        preview: String,
+        len: usize,
+    },
+    Bytes {
+        hex: String,
+    },
+    /// `len` is the full length in bytes.
+    BytesPreview {
+        hex: String,
+        len: usize,
+    },
     Date(String),
     Time(String),
     DateTime(String),
@@ -61,7 +71,10 @@ pub enum IpcValue {
     Json(String),
     Uuid(String),
     Array(Vec<IpcValue>),
-    Other { type_name: String, text: String },
+    Other {
+        type_name: String,
+        text: String,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -123,7 +136,17 @@ impl Value {
             Value::Time(t) => IpcValue::Time(fmt_time(t)),
             Value::DateTime(dt) => IpcValue::DateTime(fmt_datetime(dt)),
             Value::Timestamp(ts) => IpcValue::Timestamp(fmt_timestamp(ts)),
-            Value::Json(j) => IpcValue::Json(j.to_string()),
+            Value::Json(j) => {
+                let text = j.to_string();
+                if text.len() > TEXT_PREVIEW_LIMIT {
+                    IpcValue::TextPreview {
+                        preview: truncate_at_boundary(&text, TEXT_PREVIEW_LIMIT).to_owned(),
+                        len: text.len(),
+                    }
+                } else {
+                    IpcValue::Json(text)
+                }
+            }
             Value::Uuid(u) => IpcValue::Uuid(u.to_string()),
             Value::Array(a) => IpcValue::Array(a.iter().map(Value::to_ipc).collect()),
             Value::Other { type_name, text } => IpcValue::Other {
@@ -271,6 +294,20 @@ mod tests {
             Value::Text("short".into()).to_ipc(),
             IpcValue::Text("short".into())
         );
+    }
+
+    #[test]
+    fn ipc_json_over_64k_is_preview() {
+        let big = Value::Json(serde_json::json!({ "k": "é".repeat(40_000) }));
+        let full = big.to_display_string();
+        match big.to_ipc() {
+            IpcValue::TextPreview { preview, len } => {
+                assert_eq!(len, full.len());
+                assert!(preview.len() <= TEXT_PREVIEW_LIMIT);
+                assert!(full.starts_with(&preview));
+            }
+            other => panic!("expected TextPreview, got {other:?}"),
+        }
     }
 
     #[test]
