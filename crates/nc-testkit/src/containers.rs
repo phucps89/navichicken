@@ -91,16 +91,32 @@ impl Drop for TestDb {
     }
 }
 
+/// `nc_test_` followed by 32 lowercase hex chars (a simple uuid).
+fn is_test_db_name(name: &str) -> bool {
+    name.strip_prefix("nc_test_").is_some_and(|rest| {
+        rest.len() == 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 async fn drop_database(opts: &mysql_async::Opts, database: &str) {
     // Safety net: only ever drop databases this module created.
-    if !database.starts_with("nc_test_") {
+    if !is_test_db_name(database) {
+        eprintln!("nc-testkit: refusing to drop non-test database `{database}`");
         return;
     }
-    let pool = mysql_async::Pool::new(opts.clone());
-    if let Ok(mut conn) = pool.get_conn().await {
-        let _ = conn
-            .query_drop(format!("DROP DATABASE IF EXISTS `{database}`"))
-            .await;
+    // The URL may name a database that does not exist; connect without one.
+    let admin = mysql_async::OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
+    let pool = mysql_async::Pool::new(admin);
+    match pool.get_conn().await {
+        Ok(mut conn) => {
+            if let Err(e) = conn
+                .query_drop(format!("DROP DATABASE IF EXISTS `{database}`"))
+                .await
+            {
+                eprintln!("nc-testkit: failed to drop test database `{database}`: {e}");
+            }
+        }
+        Err(e) => eprintln!("nc-testkit: cannot connect to drop test database `{database}`: {e}"),
     }
     let _ = pool.disconnect().await;
 }
@@ -281,6 +297,17 @@ async fn start_sshd(host_key: Option<PathBuf>) -> TestSshd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_db_name_guard_is_strict() {
+        let ok = format!("nc_test_{}", "0123456789abcdef".repeat(2));
+        assert!(is_test_db_name(&ok));
+        assert!(!is_test_db_name("nc_test_"));
+        assert!(!is_test_db_name("nc_test_prod"));
+        assert!(!is_test_db_name("mysql"));
+        assert!(!is_test_db_name(&ok.to_uppercase()));
+        assert!(!is_test_db_name(&format!("{ok}x")));
+    }
 
     #[test]
     fn host_key_a_fingerprint_matches_pub_file() {

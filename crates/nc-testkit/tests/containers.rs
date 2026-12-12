@@ -61,39 +61,36 @@ async fn postgres_starts() {
         .expect("pg tcp");
 }
 
-/// Only runs against an external server (NC_TEST_MYSQL_URL); creates and drops its own database.
+/// Only runs against an external server (NC_TEST_MYSQL_URL, which may name a
+/// non-existent database); creates and drops its own database.
 #[tokio::test]
 async fn external_mysql_creates_and_drops_only_its_database() {
     use mysql_async::prelude::Queryable;
     let Ok(url) = std::env::var(containers::EXTERNAL_MYSQL_ENV) else {
         return;
     };
+    let admin = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap())
+        .db_name(None::<String>);
+    let pool = mysql_async::Pool::new(admin);
+    let exists = |name: String| {
+        let pool = pool.clone();
+        async move {
+            let mut c = pool.get_conn().await.unwrap();
+            let rows: Vec<String> = c
+                .exec(
+                    "SELECT schema_name FROM information_schema.schemata WHERE schema_name = ?",
+                    (name,),
+                )
+                .await
+                .unwrap();
+            !rows.is_empty()
+        }
+    };
     let db = containers::mysql("8.0").await;
     assert!(db.database.starts_with("nc_test_"));
     assert_eq!(db.network_alias, "host.docker.internal");
-    let pool = mysql_async::Pool::new(url.as_str());
-    let mut conn = pool.get_conn().await.unwrap();
-    let exists = |name: String| async move {
-        let mut c = mysql_async::Pool::new(
-            std::env::var(containers::EXTERNAL_MYSQL_ENV)
-                .unwrap()
-                .as_str(),
-        )
-        .get_conn()
-        .await
-        .unwrap();
-        let rows: Vec<String> = c
-            .exec(
-                "SELECT schema_name FROM information_schema.schemata WHERE schema_name = ?",
-                (name,),
-            )
-            .await
-            .unwrap();
-        !rows.is_empty()
-    };
     let name = db.database.clone();
     assert!(exists(name.clone()).await);
     db.cleanup().await;
     assert!(!exists(name).await);
-    conn.query_drop("SELECT 1").await.unwrap();
 }
