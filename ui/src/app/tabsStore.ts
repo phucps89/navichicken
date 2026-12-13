@@ -15,7 +15,7 @@ export interface Tab {
   content?: string;
   /** Cursor, in UTF-16 code units (CodeMirror's offsets). */
   cursor?: number;
-  /** The saved query this tab's text was saved as; later saves update it. Kept for the session only. */
+  /** The saved query this tab's text was saved as; later saves update it. */
   savedQueryId?: string;
   /** The table a `table` tab shows. */
   table?: TableRef_Serialize;

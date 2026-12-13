@@ -14,6 +14,8 @@ pub struct EditorTab {
     pub database: Option<String>,
     pub content: String,
     pub cursor: u32,
+    /// The saved query this tab was saved as (its id), if any.
+    pub saved_query_id: Option<String>,
 }
 
 pub struct TabRepo;
@@ -27,8 +29,8 @@ impl TabRepo {
         for t in tabs {
             tx.execute(
                 "INSERT INTO editor_tabs
-                   (id, position, title, connection_id, database, content, cursor)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                   (id, position, title, connection_id, database, content, cursor, saved_query_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     t.id,
                     t.position,
@@ -36,7 +38,8 @@ impl TabRepo {
                     t.connection_id.map(|c| c.to_string()),
                     t.database,
                     t.content,
-                    t.cursor
+                    t.cursor,
+                    t.saved_query_id
                 ],
             )
             .map_err(db_err)?;
@@ -48,7 +51,7 @@ impl TabRepo {
         let conn = db.conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id, position, title, connection_id, database, content, cursor
+                "SELECT id, position, title, connection_id, database, content, cursor, saved_query_id
                  FROM editor_tabs ORDER BY position, id",
             )
             .map_err(db_err)?;
@@ -62,12 +65,14 @@ impl TabRepo {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, u32>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, position, title, cid, database, content, cursor) = r.map_err(db_err)?;
+            let (id, position, title, cid, database, content, cursor, saved_query_id) =
+                r.map_err(db_err)?;
             out.push(EditorTab {
                 id,
                 position,
@@ -76,6 +81,7 @@ impl TabRepo {
                 database,
                 content,
                 cursor,
+                saved_query_id,
             });
         }
         Ok(out)

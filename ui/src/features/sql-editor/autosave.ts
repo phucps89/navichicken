@@ -21,6 +21,7 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
       database: t.database ?? null,
       content: t.content ?? "",
       cursor: t.cursor ?? 0,
+      saved_query_id: t.savedQueryId ?? null,
     }));
 }
 
@@ -33,6 +34,7 @@ export function fromEditorTab(t: EditorTab_Serialize): Tab {
     database: t.database,
     content: t.content,
     cursor: t.cursor,
+    savedQueryId: t.saved_query_id ?? undefined,
   };
 }
 

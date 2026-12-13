@@ -83,10 +83,6 @@ export const commands = {
 	completionSchema: (connId: ConnectionId, db: string, schema: string | null, options?: InvokeOptions) => typedError<CompletionTable_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("completion_schema", { connId, db, schema }, options)),
 	listSavedQueries: (connId: ConnectionId | null, options?: InvokeOptions) => typedError<SavedQuery_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_saved_queries", { connId }, options)),
 	saveQuery: (query: SavedQuery_Deserialize, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_query", { query }, options)),
-	/**
-	 * `id` travels as a string; one that is not a UUID matches no saved query,
-	 * so deleting it is a no-op like any other missing id.
-	 */
 	deleteSavedQuery: (id: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_saved_query", { id }, options)),
 	/** History entries whose SQL contains `text` (empty: all), newest first. */
 	searchHistory: (text: string, limit: number, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit }, options)),
@@ -535,6 +531,8 @@ export type EditorTab_Deserialize = {
 	database?: string | null,
 	content: string,
 	cursor: number,
+	/**  The saved query this tab was saved as (its id), if any. */
+	saved_query_id?: string | null,
 };
 
 export type EditorTab_Serialize = {
@@ -545,6 +543,8 @@ export type EditorTab_Serialize = {
 	database: string | null,
 	content: string,
 	cursor: number,
+	/**  The saved query this tab was saved as (its id), if any. */
+	saved_query_id: string | null,
 };
 
 export type Endpoint = ({ Tcp: {

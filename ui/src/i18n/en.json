@@ -199,6 +199,9 @@
       "io": "Could not write the export file.",
       "invalid_path": "Choose where to save the file in the save dialog.",
       "result_truncated": "The result had been cut off at the buffer limit: only its first {{rows}} rows were exported."
+    },
+    "saved_query": {
+      "invalid_id": "The saved query id is not valid: {{id}}."
     }
   },
   "env": {

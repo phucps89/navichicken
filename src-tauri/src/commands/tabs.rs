@@ -45,6 +45,7 @@ mod tests {
             database: Some("shop".into()),
             content: content.into(),
             cursor: 3,
+            saved_query_id: Some("q-1".into()),
         }
     }
 

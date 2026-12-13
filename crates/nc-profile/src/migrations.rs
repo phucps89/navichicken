@@ -59,8 +59,11 @@ CREATE TABLE settings (
 );
 ";
 
+/// Editor tabs remember the saved query they were saved as.
+const V2: &str = "ALTER TABLE editor_tabs ADD COLUMN saved_query_id TEXT;";
+
 pub(crate) fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(V1)])
+    Migrations::new(vec![M::up(V1), M::up(V2)])
 }
 
 #[cfg(test)]
@@ -68,5 +71,25 @@ mod tests {
     #[test]
     fn migrations_are_valid() {
         super::migrations().validate().unwrap();
+    }
+
+    #[test]
+    fn v2_adds_saved_query_id_to_existing_tabs() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::migrations().to_version(&mut conn, 1).unwrap();
+        conn.execute(
+            "INSERT INTO editor_tabs (id, position, title) VALUES ('a', 0, 'Query 1')",
+            [],
+        )
+        .unwrap();
+        super::migrations().to_latest(&mut conn).unwrap();
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT saved_query_id FROM editor_tabs WHERE id = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, None);
     }
 }

@@ -414,4 +414,35 @@ describe("SqlEditorTab", () => {
     expect(savedQueries[0]).toMatchObject({ id, name: "Đơn hàng 🍜" });
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("a restored tab bound to a saved query saves it silently, and asks again when it was deleted", async () => {
+    const existing: SavedQuery_Serialize = {
+      id: "q-1",
+      name: "Đã lưu",
+      connection_id: "c1",
+      database: "shop",
+      sql: "SELECT old",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+    savedQueries = [existing];
+    useTabs.getState().restore("p1", [{ ...tab(), savedQueryId: "q-1" }]);
+    function Harness() {
+      const current = useTabs((s) => s.tabs.find((x) => x.id === "t1")!);
+      return <SqlEditorTab tab={current} active />;
+    }
+    renderWithProviders(<Harness />);
+    await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+    const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)!;
+
+    press(view, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(savedQueries[0]!.sql).toBe(SCRIPT));
+    expect(savedQueries).toHaveLength(1);
+    expect(savedQueries[0]).toMatchObject({ id: "q-1", name: "Đã lưu" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // The saved query was deleted since: the next save asks for a name.
+    savedQueries = [];
+    press(view, { key: "s", ctrlKey: true });
+    expect(await screen.findByRole("dialog", { name: t("saved.save_title") })).toBeInTheDocument();
+  });
 });

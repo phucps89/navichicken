@@ -168,6 +168,8 @@ pub mod codes {
     pub const EXPORT_IO: &str = "export.io";
     /// The export path must be an absolute file path (from the save dialog).
     pub const EXPORT_INVALID_PATH: &str = "export.invalid_path";
+    /// A saved query id that is not a UUID (`params.id`).
+    pub const SAVED_QUERY_INVALID_ID: &str = "saved_query.invalid_id";
     /// Warning: the exported result had been cut at the buffer cap, so the
     /// file holds only the buffered rows (`params.rows`).
     pub const EXPORT_RESULT_TRUNCATED: &str = "export.result_truncated";

@@ -199,6 +199,9 @@
       "io": "Không ghi được tệp xuất.",
       "invalid_path": "Hãy chọn nơi lưu tệp trong hộp thoại lưu.",
       "result_truncated": "Kết quả đã bị cắt vì vượt giới hạn bộ đệm: chỉ {{rows}} dòng đầu được xuất."
+    },
+    "saved_query": {
+      "invalid_id": "Mã query đã lưu không hợp lệ: {{id}}."
     }
   },
   "env": {

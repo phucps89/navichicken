@@ -3,7 +3,7 @@
 use super::{blocking, profile::current};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
-use nc_core::{ConnectionId, NcResult};
+use nc_core::{ConnectionId, NcError, NcResult, codes};
 use nc_profile::{SavedQuery, SavedQueryRepo};
 use tauri::AppHandle;
 use uuid::Uuid;
@@ -35,14 +35,15 @@ pub async fn save_query(app: AppHandle, query: SavedQuery) -> Result<(), IpcErro
     blocking(app, move |s| save(s, &query)).await
 }
 
-/// `id` travels as a string; one that is not a UUID matches no saved query,
-/// so deleting it is a no-op like any other missing id.
+/// Parses the id a command receives as a string (`Uuid` has no specta type).
+fn parse_id(id: &str) -> NcResult<Uuid> {
+    Uuid::parse_str(id)
+        .map_err(|_| NcError::new(codes::SAVED_QUERY_INVALID_ID).with_param("id", id))
+}
+
 #[tauri::command]
 pub async fn delete_saved_query(app: AppHandle, id: String) -> Result<(), IpcError> {
-    let Ok(id) = Uuid::parse_str(&id) else {
-        return Ok(());
-    };
-    blocking(app, move |s| remove(s, id)).await
+    blocking(app, move |s| remove(s, parse_id(&id)?)).await
 }
 
 #[cfg(test)]
@@ -82,7 +83,11 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].name, "a renamed");
 
-        remove(&st, unbound.id).unwrap();
+        assert_eq!(
+            parse_id("not-a-uuid").unwrap_err().code,
+            codes::SAVED_QUERY_INVALID_ID
+        );
+        remove(&st, parse_id(&unbound.id.to_string()).unwrap()).unwrap();
         assert!(list(&st, None).unwrap().is_empty());
     }
 }
