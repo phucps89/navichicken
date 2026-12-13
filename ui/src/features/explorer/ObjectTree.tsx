@@ -15,6 +15,7 @@ import { useErrorText } from "@/ipc/client";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectKindIcon } from "./objectKindIcon";
+import { DatabaseSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
 import { type ConnectionHits, type DatabaseHit, MAX_DATABASES } from "./search";
 
@@ -263,11 +264,16 @@ function DatabaseNode({
       forceExpanded={children !== undefined}
       menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={db} />}
     >
-      {children ?? (pg ? (
-        <SchemaList connId={connId} db={db} depth={depth + 1} />
-      ) : (
-        <KindGroups connId={connId} db={db} schema={null} kinds={MYSQL_KINDS} depth={depth + 1} parentKey={key} />
-      ))}
+      {children ?? (
+        <>
+          {pg ? (
+            <SchemaList connId={connId} db={db} depth={depth + 1} />
+          ) : (
+            <KindGroups connId={connId} db={db} schema={null} kinds={MYSQL_KINDS} depth={depth + 1} parentKey={key} />
+          )}
+          <DatabaseSavedQueries connId={connId} db={db} depth={depth + 1} />
+        </>
+      )}
     </Node>
   );
 }

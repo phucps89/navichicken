@@ -50,7 +50,10 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
   // tabs does not open a session for each one at once.
   const [shown, setShown] = useState(active);
   if (active && !shown) setShown(true);
-  const session = useEditorSession(tab.connId, database, connectionOpen && shown);
+  // A saved query's database is checked first (it may have been dropped).
+  const missingDatabase = useVerifiedDatabase(tab, connectionOpen && connection !== undefined);
+  const sessionAllowed = connectionOpen && shown && !tab.verifyDatabase;
+  const session = useEditorSession(tab.connId, database, sessionAllowed);
   const refreshSession = session.refresh;
   const queryClient = useQueryClient();
   const afterRun = useCallback(() => {
@@ -59,11 +62,17 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
     void queryClient.invalidateQueries({ queryKey: ["history"] });
   }, [refreshSession, queryClient]);
   const runner = useRunner(session.sessionId, afterRun);
-  const completion = useCompletionSchema(tab.connId, database, connectionOpen && shown);
+  const completion = useCompletionSchema(tab.connId, database, sessionAllowed);
   const [formatError, setFormatError] = useState<unknown>(null);
 
   const viewRef = useRef<EditorView | null>(null);
-  const saveQuery = useSaveQueryFromTab(tab, database, () => viewRef.current?.state.doc.toString() ?? "");
+  // Saved on the session's current database (it follows `USE`), else the tab's.
+  const saveQuery = useSaveQueryFromTab(
+    tab,
+    session.state.database ?? database,
+    connection?.config.default_database ?? null,
+    () => viewRef.current?.state.doc.toString() ?? "",
+  );
   const insertText = (text: string) => {
     const view = viewRef.current;
     if (!view) return;
@@ -148,6 +157,14 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
       />
       {formatError ? <ErrorLine error={formatError} /> : null}
       {saveQuery.error ? <ErrorLine error={saveQuery.error} /> : null}
+      {missingDatabase.db ? (
+        <p role="status" className="flex items-center gap-2 border-b px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
+          {t("editor.database_missing", { db: missingDatabase.db })}
+          <button type="button" className="ml-auto underline" onClick={missingDatabase.dismiss}>
+            {t("common.close")}
+          </button>
+        </p>
+      ) : null}
       {saveQuery.dialog}
       <Group orientation="vertical" className="min-h-0 flex-1">
         <Panel id="editor" defaultSize="55" minSize="15">
@@ -244,6 +261,28 @@ function useCodeMirror(
   }, [kind, schema, viewRef]);
 
   return hostRef;
+}
+
+/**
+ * Checks a saved query's database (`tab.verifyDatabase`) once the connection
+ * is open (and known): one that no longer exists is dropped from the tab, so
+ * the connection's default is used, and named in `db` (`tab.missingDatabase`)
+ * for a non-blocking warning. A failed check
+ * keeps the database (opening the session then reports the problem).
+ */
+function useVerifiedDatabase(tab: Tab, connectionReady: boolean) {
+  const checking = tab.verifyDatabase === true && connectionReady;
+  const databases = useDatabases(tab.connId, checking);
+  useEffect(() => {
+    if (!checking || (!databases.data && !databases.error)) return;
+    const wanted = tab.database ?? null;
+    if (databases.data && wanted !== null && !databases.data.includes(wanted)) {
+      useTabs.getState().update(tab.id, { database: null, verifyDatabase: undefined, missingDatabase: wanted });
+    } else {
+      useTabs.getState().update(tab.id, { verifyDatabase: undefined });
+    }
+  }, [checking, databases.data, databases.error, tab.id, tab.database]);
+  return { db: tab.missingDatabase ?? null, dismiss: () => useTabs.getState().update(tab.id, { missingDatabase: undefined }) };
 }
 
 function ErrorLine({ error }: { error: unknown }) {

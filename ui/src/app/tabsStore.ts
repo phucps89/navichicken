@@ -17,6 +17,14 @@ export interface Tab {
   cursor?: number;
   /** The saved query this tab's text was saved as; later saves update it. */
   savedQueryId?: string;
+  /**
+   * `database` comes from a saved query and may no longer exist: checked
+   * before the tab's session opens (then the connection's default is used).
+   * Not kept across restarts.
+   */
+  verifyDatabase?: boolean;
+  /** The saved query's database that no longer existed (warned about until dismissed). Not kept. */
+  missingDatabase?: string;
   /** The table a `table` tab shows. */
   table?: TableRef_Serialize;
   /** The object a `ddl` tab shows. */

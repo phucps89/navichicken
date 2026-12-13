@@ -21,7 +21,7 @@ import { openQueryTab } from "@/app/tabActions";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { FilteredObjectTree, ObjectTree } from "@/features/explorer/ObjectTree";
 import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
-import { explorerKeys } from "@/features/explorer/queries";
+import { explorerKeys, useDatabases } from "@/features/explorer/queries";
 import { type ConnectionHits, useExplorerSearch } from "@/features/explorer/search";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
@@ -288,6 +288,9 @@ function ConnectionRow({
   // An open connection expands into its objects; matches inside it are always shown.
   const expanded = (useExplorerUi((s) => s.expanded[config.id] === true) || hits !== undefined) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
+  // The database nodes listed under it (their saved queries are shown there).
+  const databases = useDatabases(config.id, expanded && hits === undefined);
+  const shownDatabases = expanded && hits === undefined ? (databases.data ?? null) : null;
   const Chevron = expanded ? ChevronDown : ChevronRight;
   /**
    * Double-click / Enter: what "Open" does. A connection that is up just
@@ -410,7 +413,7 @@ function ConnectionRow({
           <ObjectTree connection={connection} depth={depth + 1} />
         )
       ) : null}
-      <ConnectionSavedQueries connId={config.id} depth={depth + 1} />
+      <ConnectionSavedQueries connId={config.id} depth={depth + 1} shownDatabases={shownDatabases} />
     </>
   );
 }

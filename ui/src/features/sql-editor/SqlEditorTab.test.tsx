@@ -42,6 +42,8 @@ let runError: unknown;
 let released: string[];
 let sessionsOpened: { connId: string; database: string | null }[];
 let savedQueries: SavedQuery_Serialize[];
+/** The session's current database as `session_state` reports it (changes after a `USE`). */
+let sessionDb: string | null;
 
 const completed: RunOutcome_Serialize = {
   kind: "completed",
@@ -96,6 +98,7 @@ beforeEach(async () => {
   released = [];
   sessionsOpened = [];
   savedQueries = [];
+  sessionDb = "shop";
   useTabs.getState().restore("p1", [tab()]);
   useSessions.getState().reset();
   useSessions.getState().opened({
@@ -122,7 +125,7 @@ beforeEach(async () => {
       case "close_editor_session":
         return null;
       case "session_state":
-        return { in_transaction: false, manual_tx: false, database: "shop" };
+        return { in_transaction: false, manual_tx: false, database: sessionDb };
       case "list_databases":
         return ["shop", "crm"];
       case "completion_schema":
@@ -542,5 +545,75 @@ describe("SqlEditorTab", () => {
     savedQueries = [];
     press(view, { key: "s", ctrlKey: true });
     expect(await screen.findByRole("dialog", { name: t("saved.save_title") })).toBeInTheDocument();
+  });
+
+  describe("saved queries follow the database", () => {
+    function Harness() {
+      const current = useTabs((s) => s.tabs.find((x) => x.id === "t1")!);
+      return <SqlEditorTab tab={current} active />;
+    }
+    async function mounted() {
+      renderWithProviders(<Harness />);
+      await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+      return EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)!;
+    }
+    /** Runs the script after which the session reports `db` (as a `USE db` would). */
+    async function use(view: EditorView, db: string) {
+      sessionDb = db;
+      const before = runs.length;
+      press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(runs).toHaveLength(before + 1));
+      await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+    }
+
+    it("a new saved query records the session's current database after USE", async () => {
+      const user = userEvent.setup();
+      const view = await mounted();
+      await use(view, "crm");
+      press(view, { key: "s", ctrlKey: true });
+      const dialog = await screen.findByRole("dialog", { name: t("saved.save_title") });
+      await user.type(within(dialog).getByRole("textbox", { name: t("saved.name") }), "Khách");
+      await user.click(within(dialog).getByRole("button", { name: t("common.save") }));
+      await waitFor(() => expect(savedQueries).toHaveLength(1));
+      expect(savedQueries[0]).toMatchObject({ name: "Khách", connection_id: "c1", database: "crm" });
+    });
+
+    it("a re-save keeps the stored database until the tab moves to another one", async () => {
+      // Bound to the connection only: it opens on the default database (shop).
+      savedQueries = [
+        { id: "q-1", name: "Chung", connection_id: "c1", database: null, sql: "SELECT 1", updated_at: "2026-12-12T10:00:00Z" },
+      ];
+      useTabs.getState().restore("p1", [{ ...tab(), savedQueryId: "q-1" }]);
+      const view = await mounted();
+      press(view, { key: "s", ctrlKey: true });
+      await waitFor(() => expect(savedQueries[0]!.sql).toBe(SCRIPT));
+      expect(savedQueries[0]!.database).toBeNull();
+
+      // USE crm: the query moves to crm's folder.
+      await use(view, "crm");
+      press(view, { key: "s", ctrlKey: true });
+      await waitFor(() => expect(savedQueries[0]!.database).toBe("crm"));
+      expect(savedQueries).toHaveLength(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("a saved query whose database is gone opens on the connection's default, with a warning", async () => {
+      useTabs.getState().restore("p1", [{ ...tab(), database: "gone", verifyDatabase: true, savedQueryId: "q-1" }]);
+      await mounted();
+      const warning = await screen.findByRole("status");
+      expect(warning).toHaveTextContent(t("editor.database_missing", { db: "gone" }));
+      expect(sessionsOpened.map((o) => o.database)).toEqual(["shop"]);
+      expect(useTabs.getState().tabs[0]).toMatchObject({ database: null, verifyDatabase: undefined });
+      // Non-blocking: the editor works; the warning can be dismissed.
+      await userEvent.setup().click(within(warning).getByRole("button", { name: t("common.close") }));
+      expect(screen.queryByRole("status")).toBeNull();
+    });
+
+    it("a saved query whose database exists opens its session there", async () => {
+      useTabs.getState().restore("p1", [{ ...tab(), database: "crm", verifyDatabase: true, savedQueryId: "q-1" }]);
+      await mounted();
+      expect(sessionsOpened.map((o) => o.database)).toEqual(["crm"]);
+      expect(screen.queryByRole("status")).toBeNull();
+    });
   });
 });

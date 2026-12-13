@@ -7,7 +7,8 @@ import { useSessions } from "@/features/connections/sessionStore";
 import { i18n } from "@/i18n";
 import type { SavedQuery_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
-import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "./SavedQueriesPanel";
+import { ConnectionSavedQueries, DatabaseSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "./SavedQueriesPanel";
+import { resavedDatabase } from "./useSaveQueryFromTab";
 
 const t = i18n.getFixedT("en");
 
@@ -119,5 +120,84 @@ describe("saved queries in the tree", () => {
     await user.click(within(dialog).getByRole("button", { name: t("common.delete") }));
     await waitFor(() => expect(deleted).toEqual(["q-1"]));
     await waitFor(() => expect(screen.queryByText("Đơn hàng")).toBeNull());
+  });
+});
+
+describe("saved queries grouped by database", () => {
+  const connOnly: SavedQuery_Serialize = { ...bound, id: "q-3", name: "Toàn kết nối", database: null, sql: "SELECT 3" };
+  const orphan: SavedQuery_Serialize = { ...bound, id: "q-4", name: "Cũ", database: "old_db", sql: "SELECT 4" };
+
+  function Grouped({ shown }: { shown: string[] | null }) {
+    return (
+      <div>
+        <section aria-label="crm">
+          <DatabaseSavedQueries connId="c1" db="crm" depth={1} />
+        </section>
+        <section aria-label="shop">
+          <DatabaseSavedQueries connId="c1" db="shop" depth={1} />
+        </section>
+        <section aria-label="connection">
+          <ConnectionSavedQueries connId="c1" depth={0} shownDatabases={shown} />
+        </section>
+        <section aria-label="unbound">
+          <UnboundSavedQueries />
+        </section>
+      </div>
+    );
+  }
+  const folder = (name: string) => within(screen.getByRole("region", { name }));
+
+  it("database-bound queries sit under their database, the rest under the connection or unbound", async () => {
+    queries = [bound, connOnly, orphan, free];
+    const user = userEvent.setup();
+    renderWithProviders(<Grouped shown={["crm", "shop"]} />);
+    // crm: its query, with a count; shop has none (no folder).
+    const crm = await screen.findByRole("region", { name: "crm" });
+    await waitFor(() => expect(within(crm).getByText(t("saved.title"))).toBeInTheDocument());
+    expect(within(crm).getByText("1")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "shop" })).toBeEmptyDOMElement();
+    await user.click(within(crm).getByText(t("saved.title")));
+    expect(within(crm).getByText("Đơn hàng")).toBeInTheDocument();
+
+    // The connection's folder: no database, or a database not listed (named on the row).
+    await user.click(folder("connection").getByText(t("saved.title")));
+    expect(folder("connection").getByText("Toàn kết nối")).toBeInTheDocument();
+    expect(folder("connection").getByText("Cũ")).toBeInTheDocument();
+    expect(folder("connection").getByText("old_db")).toBeInTheDocument();
+    expect(folder("connection").queryByText("Đơn hàng")).toBeNull();
+
+    await user.click(folder("unbound").getByText(t("saved.unbound")));
+    expect(folder("unbound").getByText("Chung")).toBeInTheDocument();
+  });
+
+  it("while the databases are not shown (connection closed), every query of the connection stays reachable", async () => {
+    queries = [bound, connOnly];
+    const user = userEvent.setup();
+    renderWithProviders(<Grouped shown={null} />);
+    await user.click(await folder("connection").findByText(t("saved.title")));
+    expect(folder("connection").getByText("Đơn hàng")).toBeInTheDocument();
+    expect(folder("connection").getByText("Toàn kết nối")).toBeInTheDocument();
+  });
+
+  it("opening uses the query's connection and database, checked before use", async () => {
+    queries = [bound, connOnly];
+    const user = userEvent.setup();
+    renderWithProviders(<Grouped shown={["crm"]} />);
+    await user.click(await folder("crm").findByText(t("saved.title")));
+    await user.dblClick(folder("crm").getByText("Đơn hàng"));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ connId: "c1", database: "crm", verifyDatabase: true, savedQueryId: "q-1" });
+    // No database: the connection's default, nothing to check.
+    await user.click(folder("connection").getByText(t("saved.title")));
+    await user.dblClick(folder("connection").getByText("Toàn kết nối"));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ connId: "c1", database: "shop", savedQueryId: "q-3" });
+    expect(useTabs.getState().tabs.at(-1)!.verifyDatabase).toBeUndefined();
+  });
+
+  it("a re-save keeps the stored database unless the tab is now on another one", () => {
+    expect(resavedDatabase("crm", "crm", "shop")).toBe("crm");
+    expect(resavedDatabase(null, "shop", "shop")).toBeNull();
+    expect(resavedDatabase(null, "crm", "shop")).toBe("crm");
+    expect(resavedDatabase("crm", "shop", "shop")).toBe("shop");
+    expect(resavedDatabase("crm", null, "shop")).toBeNull();
   });
 });

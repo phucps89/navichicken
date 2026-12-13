@@ -45,6 +45,13 @@ beforeEach(async () => {
     switch (cmd) {
       case "list_databases":
         return ["shop"];
+      case "list_profiles":
+        return { profiles: [], active: "p1", os_keychain_available: true };
+      case "list_saved_queries":
+        return [
+          { id: "q1", name: "Top khách hàng", connection_id: "c1", database: "shop", sql: "SELECT 1", updated_at: "2026-12-12T10:00:00Z" },
+          { id: "q2", name: "Elsewhere", connection_id: "c1", database: "crm", sql: "SELECT 2", updated_at: "2026-12-12T10:00:00Z" },
+        ];
       case "list_schemas":
         return ["public"];
       case "list_objects":
@@ -141,5 +148,15 @@ describe("ObjectTree", () => {
     }
     await user.click(screen.getByRole("treeitem", { name: t("explorer.kind.Table") }));
     expect(iconOf(await screen.findByRole("treeitem", { name: "users" }))).toBe("Table");
+  });
+
+  it("a database node lists the connection's saved queries on that database", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    const savedFolder = await screen.findByText(t("saved.title"));
+    await user.click(savedFolder);
+    expect(await screen.findByText("Top khách hàng")).toBeInTheDocument();
+    expect(screen.queryByText("Elsewhere")).toBeNull();
   });
 });

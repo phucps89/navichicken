@@ -463,6 +463,7 @@
     "no_match": "Không có đối tượng nào khớp."
   },
   "editor": {
+    "database_missing": "Database {{db}} không còn tồn tại: query được mở trên database mặc định của kết nối.",
     "toolbar": "Editor",
     "database": "Database",
     "database_locked": "Commit hoặc rollback transaction trước khi đổi database.",

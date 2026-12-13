@@ -4,20 +4,22 @@ import { useTabs } from "./tabsStore";
 
 /**
  * Opens a new SQL tab on `connId` (and `database`), titled "Query N" unless
- * `saved` says it holds a saved query (then it takes that query's name).
+ * `saved` says it holds a saved query (then it takes that query's name; with
+ * `verifyDatabase`, its database is checked before use, see `Tab.verifyDatabase`).
  */
 export function openQueryTab(
   t: TFunction,
   connId: string,
   database: string | null,
   content = "",
-  saved?: { id: string; name: string },
+  saved?: { id: string; name: string; verifyDatabase?: boolean },
 ): string {
   const n = useTabs.getState().tabs.filter((tab) => tab.kind === "sql").length + 1;
   return useTabs.getState().open({
     kind: "sql",
     title: saved?.name ?? t("tabs.query_title", { n }),
     savedQueryId: saved?.id,
+    verifyDatabase: saved?.verifyDatabase && database !== null ? true : undefined,
     connId,
     database,
     content,

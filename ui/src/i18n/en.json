@@ -463,6 +463,7 @@
     "no_match": "No object matches."
   },
   "editor": {
+    "database_missing": "Database {{db}} no longer exists: the query was opened on the connection's default database.",
     "toolbar": "Editor",
     "database": "Database",
     "database_locked": "Commit or roll back the transaction before switching databases.",

@@ -15,10 +15,33 @@ import { useSavedQueriesUi } from "./savedQueriesStore";
 const rowClass =
   "flex w-full cursor-default items-center gap-1.5 rounded-sm py-1 pr-1 text-sm outline-none select-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring";
 
-/** The "Saved queries" folder under a connection: only shown when it has any. */
-export function ConnectionSavedQueries({ connId, depth }: { connId: string; depth: number }) {
+/**
+ * The "Saved queries" folder under a connection (only shown when it has
+ * any): its queries bound to no database, and those whose database is not
+ * shown in the tree right now (`shownDatabases`: the database nodes listed
+ * under the connection, `null` while it is closed or collapsed), so every
+ * query stays reachable. The others are under their database's node.
+ */
+export function ConnectionSavedQueries({
+  connId,
+  depth,
+  shownDatabases = null,
+}: {
+  connId: string;
+  depth: number;
+  shownDatabases?: readonly string[] | null;
+}) {
   const { t } = useTranslation();
-  const queries = (useSavedQueries().data ?? []).filter((q) => q.connection_id === connId);
+  const queries = (useSavedQueries().data ?? []).filter(
+    (q) => q.connection_id === connId && (q.database === null || !shownDatabases?.includes(q.database)),
+  );
+  return <QueryFolder label={t("saved.title")} icon="folder" queries={queries} depth={depth} showDatabase />;
+}
+
+/** The "Saved queries" folder under a database node: the connection's queries saved on that database. */
+export function DatabaseSavedQueries({ connId, db, depth }: { connId: string; db: string; depth: number }) {
+  const { t } = useTranslation();
+  const queries = (useSavedQueries().data ?? []).filter((q) => q.connection_id === connId && q.database === db);
   return <QueryFolder label={t("saved.title")} icon="folder" queries={queries} depth={depth} />;
 }
 
@@ -34,6 +57,8 @@ function QueryFolder(props: {
   icon: "folder" | "unbound";
   queries: SavedQuery_Serialize[];
   depth: number;
+  /** Rows also name their query's database (it is not their parent node). */
+  showDatabase?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   if (props.queries.length === 0) return null;
@@ -61,7 +86,7 @@ function QueryFolder(props: {
       {expanded ? (
         <div role="group">
           {props.queries.map((q) => (
-            <QueryRow key={q.id} query={q} depth={props.depth + 1} />
+            <QueryRow key={q.id} query={q} depth={props.depth + 1} showDatabase={props.showDatabase} />
           ))}
         </div>
       ) : null}
@@ -71,8 +96,10 @@ function QueryFolder(props: {
 
 /**
  * Opens a saved query in a new SQL tab (an already open tab of it is shown
- * instead). A query without a connection opens on the active tab's connection,
- * else the one opened last, else the first connection.
+ * instead) on its connection and database; a database that no longer exists
+ * falls back to the connection's default (the editor says so). A query
+ * without a connection opens on the active tab's connection, else the one
+ * opened last, else the first connection.
  */
 function useOpenSavedQuery() {
   const { t } = useTranslation();
@@ -88,11 +115,11 @@ function useOpenSavedQuery() {
     const connId = q.connection_id ?? activeConn ?? useSessions.getState().active ?? connections?.[0]?.config.id;
     if (!connId) return;
     const database = q.database ?? connections?.find((c) => c.config.id === connId)?.config.default_database ?? null;
-    openQueryTab(t, connId, database, q.sql, { id: q.id, name: q.name });
+    openQueryTab(t, connId, database, q.sql, { id: q.id, name: q.name, verifyDatabase: q.database !== null });
   };
 }
 
-function QueryRow({ query, depth }: { query: SavedQuery_Serialize; depth: number }) {
+function QueryRow({ query, depth, showDatabase }: { query: SavedQuery_Serialize; depth: number; showDatabase?: boolean }) {
   const { t } = useTranslation();
   const open = useOpenSavedQuery();
   const show = useSavedQueriesUi((s) => s.show);
@@ -116,6 +143,9 @@ function QueryRow({ query, depth }: { query: SavedQuery_Serialize; depth: number
           }}
         >
           <span className="truncate">{query.name}</span>
+          {showDatabase && query.database ? (
+            <span className="ml-auto truncate text-xs text-muted-foreground">{query.database}</span>
+          ) : null}
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>

@@ -12,17 +12,28 @@ import { savedQueryKeys, useSaveQuery } from "./queries";
  * Saving an editor tab as a saved query (⌘/Ctrl+S). The first save of a tab
  * asks for a name in `dialog` and remembers the query's id on the tab; later
  * saves update that query silently. `error` holds the last failure of a silent save.
+ *
+ * `database` is the tab's current database (the session's, which follows
+ * `USE`); a new query is saved on it. A re-save keeps the query's stored
+ * database unless the tab is now on another database than the one the
+ * query opens on (its own, else `defaultDatabase`): then the query moves
+ * to the current one (see `resavedDatabase`).
  */
-export function useSaveQueryFromTab(tab: Tab, database: string | null, getText: () => string) {
+export function useSaveQueryFromTab(
+  tab: Tab,
+  database: string | null,
+  defaultDatabase: string | null,
+  getText: () => string,
+) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const profile = useActiveProfileId();
   const save = useSaveQuery();
   const [naming, setNaming] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const latest = useRef({ tab, database, getText });
+  const latest = useRef({ tab, database, defaultDatabase, getText });
   useEffect(() => {
-    latest.current = { tab, database, getText };
+    latest.current = { tab, database, defaultDatabase, getText };
   });
 
   const fields = () => {
@@ -45,7 +56,8 @@ export function useSaveQueryFromTab(tab: Tab, database: string | null, getText: 
         // The name is read back so a rename from the tree is not undone.
         const existing = all.find((q) => q.id === id);
         if (existing) {
-          await save.mutateAsync({ ...existing, ...fields() });
+          const database = resavedDatabase(existing.database, latest.current.database, latest.current.defaultDatabase);
+          await save.mutateAsync({ ...existing, ...fields(), database });
           return;
         }
         // Deleted meanwhile: it is saved again as a new query.
@@ -88,4 +100,13 @@ export function useSaveQueryFromTab(tab: Tab, database: string | null, getText: 
     />
   );
   return { request, dialog, error };
+}
+
+/**
+ * The database a re-saved query keeps: its stored one (`null` = none) while
+ * the tab is still on the database the query opens on (the stored one, else
+ * the connection's default), else the tab's current one.
+ */
+export function resavedDatabase(stored: string | null, current: string | null, defaultDatabase: string | null): string | null {
+  return current === (stored ?? defaultDatabase) ? stored : current;
 }
