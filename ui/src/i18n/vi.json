@@ -207,7 +207,9 @@
       "invalid_id": "Mã query đã lưu không hợp lệ: {{id}}."
     },
     "paging": {
-      "filter_value_required": "Bộ lọc trên cột {{column}} cần một giá trị để so sánh."
+      "filter_value_required": "Bộ lọc trên cột {{column}} cần ít nhất một giá trị.",
+      "not_in_null": "Bộ lọc NOT IN trên cột {{column}} có NULL trong danh sách nên sẽ không khớp dòng nào. Hãy bỏ NULL khỏi danh sách.",
+      "filter_too_many_values": "Bộ lọc trên cột {{column}} có quá nhiều giá trị (tối đa {{max}})."
     }
   },
   "env": {
@@ -577,7 +579,9 @@
       "Ge": "≥",
       "Like": "LIKE",
       "IsNull": "IS NULL",
-      "IsNotNull": "IS NOT NULL"
+      "IsNotNull": "IS NOT NULL",
+      "In": "IN (danh sách)",
+      "NotIn": "NOT IN (danh sách)"
     },
     "filter_value": "Giá trị",
     "remove_filter": "Bỏ bộ lọc",
@@ -603,7 +607,9 @@
     "loaded_other": "Đã tải {{count}} dòng",
     "more": "cuộn xuống để tải thêm",
     "connection_closed": "Kết nối chưa được mở.",
-    "grid_label": "Dữ liệu của {{name}}"
+    "grid_label": "Dữ liệu của {{name}}",
+    "filter_values": "Danh sách giá trị",
+    "list_hint": "Các giá trị cách nhau bằng dấu phẩy; đặt trong \"…\" nếu giá trị có dấu phẩy."
   },
   "saved": {
     "title": "Query đã lưu",

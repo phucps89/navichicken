@@ -259,6 +259,18 @@ function ConnectionRow({
   const expanded = useExplorerUi((s) => s.expanded[config.id] === true) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
   const Chevron = expanded ? ChevronDown : ChevronRight;
+  /**
+   * Double-click / Enter: what "Open" does. A connection that is up just
+   * shows its objects; a closed one, or one whose tunnel is down, is
+   * (re)opened (opening expands it). Editing is in the context menu.
+   */
+  const activate = () => {
+    if (link === "connected" || link === "reconnecting") {
+      if (!expanded) toggleObjects(config.id);
+      return;
+    }
+    if (!opening) openConnection.mutate(connection);
+  };
 
   return (
     <>
@@ -273,11 +285,11 @@ function ConnectionRow({
             className={rowClass}
             aria-expanded={link ? expanded : undefined}
             style={{ paddingLeft: `${depth * 12 + 4}px` }}
-            onDoubleClick={edit}
+            onDoubleClick={activate}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                edit();
+                activate();
               } else if (link && (e.key === "ArrowRight" || e.key === "ArrowLeft") && expanded !== (e.key === "ArrowRight")) {
                 e.preventDefault();
                 toggleObjects(config.id);

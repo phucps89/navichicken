@@ -68,6 +68,9 @@ let readOnlyReason: string | null;
 let env: "Prod" | "Dev";
 let applied: { edits: RowEditInput[]; token: string | null }[];
 let released: string[];
+/** The filters of the last `open_table_page` / `count_rows` call. */
+let pageFilters: unknown;
+let countFilters: unknown;
 
 function tab(): Tab {
   return { id: "t1", kind: "table", title: "users", connId: "c1", table };
@@ -93,11 +96,13 @@ beforeEach(async () => {
         return [];
       case "open_table_page":
         pages += 1;
+        pageFilters = (a.req as { filters: unknown }).filters;
         return page(readOnlyReason);
       case "release_result":
         released.push(a.resultId as string);
         return null;
       case "count_rows":
+        countFilters = a.filters;
         return 1000000;
       case "fetch_cell":
         return { t: "text", v: "Bình đầy đủ" };
@@ -166,6 +171,37 @@ describe("TableDataTab", () => {
     // Reloaded from the server; the first page's result is released.
     await waitFor(() => expect(pages).toBe(2));
     await waitFor(() => expect(released).toContain("page-1"));
+  });
+
+  it("an IN filter sends the comma list to the page and the count alike", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<TableDataTab tab={tab()} active />);
+    await screen.findByRole("cell", { name: "An" });
+    await user.click(screen.getByRole("button", { name: t("table_data.add_filter") }));
+    await user.selectOptions(screen.getByRole("combobox", { name: t("table_data.filter_column") }), "tên");
+    const op = screen.getByRole("combobox", { name: t("table_data.filter_op") });
+    expect(within(op).getByRole("option", { name: "IN (list)" })).toBeInTheDocument();
+    expect(within(op).getByRole("option", { name: "NOT IN (list)" })).toBeInTheDocument();
+    await user.selectOptions(op, "In");
+    const values = screen.getByRole("textbox", { name: t("table_data.filter_values") });
+    expect(values).toHaveAccessibleDescription(t("table_data.list_hint"));
+    await user.type(values, ' An, "Bình, Minh" ,, O\'Reilly ');
+    await user.click(screen.getByRole("button", { name: t("table_data.apply_filters") }));
+    const sent = [
+      {
+        column: "tên",
+        op: "In",
+        value: null,
+        values: [
+          { t: "text", v: "An" },
+          { t: "text", v: "Bình, Minh" },
+          { t: "text", v: "O'Reilly" },
+        ],
+      },
+    ];
+    await waitFor(() => expect(pageFilters).toEqual(sent));
+    await user.click(screen.getByRole("button", { name: t("table_data.count") }));
+    await waitFor(() => expect(countFilters).toEqual(sent));
   });
 
   it("reads the table again after the connection is closed and reopened", async () => {

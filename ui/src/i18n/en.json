@@ -207,7 +207,9 @@
       "invalid_id": "The saved query id is not valid: {{id}}."
     },
     "paging": {
-      "filter_value_required": "The filter on column {{column}} needs a value to compare with."
+      "filter_value_required": "The filter on column {{column}} needs at least one value.",
+      "not_in_null": "The NOT IN filter on column {{column}} lists NULL, so it would match no row. Remove NULL from the list.",
+      "filter_too_many_values": "The filter on column {{column}} lists too many values (at most {{max}})."
     }
   },
   "env": {
@@ -577,7 +579,9 @@
       "Ge": "≥",
       "Like": "LIKE",
       "IsNull": "IS NULL",
-      "IsNotNull": "IS NOT NULL"
+      "IsNotNull": "IS NOT NULL",
+      "In": "IN (list)",
+      "NotIn": "NOT IN (list)"
     },
     "filter_value": "Value",
     "remove_filter": "Remove filter",
@@ -603,7 +607,9 @@
     "loaded_other": "{{count}} rows loaded",
     "more": "scroll for more",
     "connection_closed": "The connection is not open.",
-    "grid_label": "Data of {{name}}"
+    "grid_label": "Data of {{name}}",
+    "filter_values": "List of values",
+    "list_hint": "Separate values with commas; put a value in \"…\" if it contains a comma."
   },
   "saved": {
     "title": "Saved queries",

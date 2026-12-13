@@ -42,8 +42,12 @@ impl From<CellInput> for Value {
 pub struct ColumnFilterInput {
     pub column: String,
     pub op: FilterOp,
-    /// Ignored by `IsNull` / `IsNotNull`.
+    /// Ignored by `IsNull` / `IsNotNull`, `In` and `NotIn`.
     pub value: Option<CellInput>,
+    /// The list of `In` / `NotIn` (at most 1,000 values); ignored by the
+    /// other operators.
+    #[serde(default)]
+    pub values: Vec<CellInput>,
 }
 
 impl From<ColumnFilterInput> for ColumnFilter {
@@ -52,6 +56,7 @@ impl From<ColumnFilterInput> for ColumnFilter {
             column: f.column,
             op: f.op,
             value: f.value.map(Value::from),
+            values: f.values.into_iter().map(Value::from).collect(),
         }
     }
 }

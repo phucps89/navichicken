@@ -1,10 +1,11 @@
 import { Filter, Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { ColumnFilterInput_Deserialize, FilterOp, SortSpec } from "@/ipc/bindings";
+import { parseValueList } from "./valueList";
 
 /** What the table data tab asks the server for (besides paging). */
 export interface TableQuery {
@@ -15,8 +16,10 @@ export interface TableQuery {
 
 export const EMPTY_QUERY: TableQuery = { filters: [], sort: [], rawWhere: "" };
 
-const OPS: FilterOp[] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "Like", "IsNull", "IsNotNull"];
+const OPS: FilterOp[] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "Like", "In", "NotIn", "IsNull", "IsNotNull"];
 const NO_VALUE: FilterOp[] = ["IsNull", "IsNotNull"];
+/** Operators whose value is a comma-separated list (see `parseValueList`). */
+const LIST: FilterOp[] = ["In", "NotIn"];
 
 interface DraftFilter {
   column: string;
@@ -31,7 +34,8 @@ function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawW
       .map((f) => ({
         column: f.column,
         op: f.op,
-        value: NO_VALUE.includes(f.op) ? null : { t: "text", v: f.value },
+        value: NO_VALUE.includes(f.op) || LIST.includes(f.op) ? null : { t: "text", v: f.value },
+        values: LIST.includes(f.op) ? parseValueList(f.value).map((v) => ({ t: "text", v })) : [],
       })),
     sort: sortColumn ? [{ column: sortColumn, desc }] : [],
     rawWhere,
@@ -39,7 +43,8 @@ function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawW
 }
 
 /**
- * Filters per column (sent as quoted identifiers and literals), one sort
+ * Filters per column (sent as quoted identifiers and literals; `IN` /
+ * `NOT IN` take a comma-separated list, see `parseValueList`), one sort
  * column and a free `WHERE` body, applied together on the server. The
  * `WHERE` body must keep the query a plain read (the backend refuses
  * anything else).
@@ -56,6 +61,7 @@ export function FilterBar({
   onApply: (q: TableQuery) => void;
 }) {
   const { t } = useTranslation();
+  const id = useId();
   const [filters, setFilters] = useState<DraftFilter[]>([]);
   const [sortColumn, setSortColumn] = useState("");
   const [desc, setDesc] = useState(false);
@@ -89,7 +95,7 @@ export function FilterBar({
           </NativeSelect>
           <NativeSelect
             aria-label={t("table_data.filter_op")}
-            className="h-7 w-32 text-xs"
+            className="h-7 w-36 text-xs"
             value={f.op}
             onChange={(e) => update(i, { op: e.target.value as FilterOp })}
           >
@@ -99,7 +105,20 @@ export function FilterBar({
               </option>
             ))}
           </NativeSelect>
-          {NO_VALUE.includes(f.op) ? null : (
+          {NO_VALUE.includes(f.op) ? null : LIST.includes(f.op) ? (
+            <span className="grid gap-0.5">
+              <Input
+                aria-label={t("table_data.filter_values")}
+                aria-describedby={`${id}-list-hint-${i}`}
+                className="h-7 w-72 text-xs"
+                value={f.value}
+                onChange={(e) => update(i, { value: e.target.value })}
+              />
+              <span id={`${id}-list-hint-${i}`} className="text-[11px] text-muted-foreground">
+                {t("table_data.list_hint")}
+              </span>
+            </span>
+          ) : (
             <Input
               aria-label={t("table_data.filter_value")}
               className="h-7 w-56 text-xs"

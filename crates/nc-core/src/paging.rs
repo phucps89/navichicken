@@ -29,14 +29,24 @@ pub enum FilterOp {
     Like,
     IsNull,
     IsNotNull,
+    /// `col IN (..)` over [`ColumnFilter::values`].
+    In,
+    /// `col NOT IN (..)` over [`ColumnFilter::values`].
+    NotIn,
 }
+
+/// Most values an `IN` / `NOT IN` filter may list.
+pub const MAX_FILTER_VALUES: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnFilter {
     pub column: String,
     pub op: FilterOp,
-    /// Ignored by `IsNull` / `IsNotNull`.
+    /// Ignored by `IsNull` / `IsNotNull`, `In` and `NotIn`.
     pub value: Option<Value>,
+    /// The list of `In` / `NotIn` (at most [`MAX_FILTER_VALUES`]); ignored by
+    /// the other operators.
+    pub values: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +59,41 @@ pub struct PageRequest {
     pub raw_where: Option<String>,
 }
 
+/// `col IN (..)` / `col NOT IN (..)`, every value a dialect literal. An empty
+/// list never matches (`paging.filter_value_required`); NULL in a `NOT IN`
+/// list makes it match nothing (`paging.not_in_null`), while in an `IN` list
+/// it matches nothing itself and is dropped.
+fn list_sql(d: &dyn SqlDialect, f: &ColumnFilter, not: bool) -> NcResult<String> {
+    let err = |code: &str| NcError::new(code).with_param("column", &f.column);
+    if f.values.len() > MAX_FILTER_VALUES {
+        return Err(err(codes::PAGING_FILTER_TOO_MANY_VALUES).with_param("max", MAX_FILTER_VALUES));
+    }
+    if not && f.values.iter().any(|v| matches!(v, Value::Null)) {
+        return Err(err(codes::PAGING_NOT_IN_NULL));
+    }
+    let literals: Vec<String> = f
+        .values
+        .iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| d.render_literal(v))
+        .collect();
+    if literals.is_empty() {
+        return Err(err(codes::PAGING_FILTER_VALUE_REQUIRED));
+    }
+    let op = if not { "NOT IN" } else { "IN" };
+    Ok(format!(
+        "{} {op} ({})",
+        d.quote_ident(&f.column),
+        literals.join(", ")
+    ))
+}
+
 fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> NcResult<String> {
+    match f.op {
+        FilterOp::In => return list_sql(d, f, false),
+        FilterOp::NotIn => return list_sql(d, f, true),
+        _ => {}
+    }
     let col = d.quote_ident(&f.column);
     let null = Value::Null;
     let value = f.value.as_ref().unwrap_or(&null);
@@ -76,6 +120,7 @@ fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> NcResult<String> {
         FilterOp::Gt => cmp(">"),
         FilterOp::Ge => cmp(">="),
         FilterOp::Like => cmp("LIKE"),
+        FilterOp::In | FilterOp::NotIn => unreachable!("handled by list_sql"),
     }
 }
 
@@ -169,6 +214,16 @@ mod tests {
             column: column.into(),
             op,
             value,
+            values: Vec::new(),
+        }
+    }
+
+    fn list(column: &str, op: FilterOp, values: Vec<Value>) -> ColumnFilter {
+        ColumnFilter {
+            column: column.into(),
+            op,
+            value: None,
+            values,
         }
     }
 
@@ -310,5 +365,80 @@ mod tests {
                 assert_eq!(err.code, codes::PAGING_FILTER_VALUE_REQUIRED, "{op:?}");
             }
         }
+    }
+
+    #[test]
+    fn in_and_not_in_render_dialect_literals() {
+        let nasty = Value::Text("O'Reilly\\".into());
+        let filters = vec![
+            list(
+                "tên",
+                FilterOp::In,
+                vec![nasty.clone(), Value::Int(3), Value::Null],
+            ),
+            list("a`b\"c", FilterOp::NotIn, vec![Value::Text("x".into())]),
+        ];
+        let d = TestDialect(SqlFlavor::MySql);
+        assert_eq!(
+            build_count_select(&d, &table(), &filters, None).unwrap(),
+            format!(
+                "SELECT COUNT(*) FROM `shop`.`order` WHERE `tên` IN ({}, 3) AND `a``b\"c` NOT IN ('x')",
+                d.render_literal(&nasty)
+            )
+        );
+        let d = TestDialect(SqlFlavor::Postgres);
+        let req = PageRequest {
+            offset: 0,
+            limit: 5,
+            sort: vec![],
+            filters,
+            raw_where: None,
+        };
+        assert_eq!(
+            build_paged_select(&d, &table(), &req).unwrap(),
+            format!(
+                "SELECT * FROM \"public\".\"order\" WHERE \"tên\" IN ({}, 3) \
+                 AND \"a`b\"\"c\" NOT IN ('x') LIMIT 5 OFFSET 0",
+                d.render_literal(&nasty)
+            )
+        );
+    }
+
+    #[test]
+    fn in_list_errors() {
+        let d = TestDialect(SqlFlavor::MySql);
+        let code = |f: ColumnFilter| {
+            build_count_select(&d, &table(), &[f], None)
+                .unwrap_err()
+                .code
+        };
+        for op in [FilterOp::In, FilterOp::NotIn] {
+            assert_eq!(
+                code(list("c", op, vec![])),
+                codes::PAGING_FILTER_VALUE_REQUIRED
+            );
+            let too_many = vec![Value::Int(1); MAX_FILTER_VALUES + 1];
+            assert_eq!(
+                code(list("c", op, too_many)),
+                codes::PAGING_FILTER_TOO_MANY_VALUES
+            );
+            let max = vec![Value::Int(1); MAX_FILTER_VALUES];
+            assert!(build_count_select(&d, &table(), &[list("c", op, max)], None).is_ok());
+        }
+        // NULL never matches in an IN list: dropped; a list of only NULLs is empty.
+        assert_eq!(
+            code(list("c", FilterOp::In, vec![Value::Null])),
+            codes::PAGING_FILTER_VALUE_REQUIRED
+        );
+        // NOT IN with a NULL matches no row at all.
+        let e = build_count_select(
+            &d,
+            &table(),
+            &[list("c", FilterOp::NotIn, vec![Value::Int(1), Value::Null])],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::PAGING_NOT_IN_NULL);
+        assert_eq!(e.params["column"], "c");
     }
 }

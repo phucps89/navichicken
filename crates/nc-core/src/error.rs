@@ -179,9 +179,16 @@ pub mod codes {
     /// Warning: the exported result had been cut at the buffer cap, so the
     /// file holds only the buffered rows (`params.rows`).
     pub const EXPORT_RESULT_TRUNCATED: &str = "export.result_truncated";
-    /// A `<`, `<=`, `>`, `>=` or `LIKE` table filter has no value (or NULL), which
-    /// never matches a row; `params.column` names its column.
+    /// A `<`, `<=`, `>`, `>=` or `LIKE` table filter has no value (or NULL), or
+    /// an `IN` / `NOT IN` filter an empty list, which never matches a row;
+    /// `params.column` names its column.
     pub const PAGING_FILTER_VALUE_REQUIRED: &str = "paging.filter_value_required";
+    /// A `NOT IN` table filter lists NULL, which makes it match no row;
+    /// `params.column` names its column.
+    pub const PAGING_NOT_IN_NULL: &str = "paging.not_in_null";
+    /// An `IN` / `NOT IN` table filter lists more than `params.max` values;
+    /// `params.column` names its column.
+    pub const PAGING_FILTER_TOO_MANY_VALUES: &str = "paging.filter_too_many_values";
     /// The server asked for a client file (MySQL `LOAD DATA LOCAL INFILE`),
     /// which the app never sends. The session is closed like a lost one (the
     /// next run opens a new session).

@@ -1463,6 +1463,7 @@ async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
             column: "my-col".into(),
             op: FilterOp::Eq,
             value: Some(key.clone()),
+            values: Vec::new(),
         }],
         raw_where: None,
     };
@@ -1528,6 +1529,36 @@ async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
             Value::Int(1),
         ];
         assert_eq!(run(s.as_mut(), &select).await.rows(), vec![expected]);
+
+        // IN / NOT IN lists carry the same literals in every sql_mode.
+        let listed = |op: FilterOp, values: Vec<Value>| PageRequest {
+            filters: vec![ColumnFilter {
+                column: "my-col".into(),
+                op,
+                value: None,
+                values,
+            }],
+            ..page.clone()
+        };
+        let in_list = listed(
+            FilterOp::In,
+            vec![Value::Text("other".into()), key.clone(), Value::Null],
+        );
+        let in_select = build_paged_select(d.as_ref(), &t, &in_list).unwrap();
+        assert_eq!(
+            run(s.as_mut(), &in_select).await.rows().len(),
+            1,
+            "{in_select}"
+        );
+        let not_in = listed(FilterOp::NotIn, vec![key.clone(), evil.clone()]);
+        let not_in_select = build_paged_select(d.as_ref(), &t, &not_in).unwrap();
+        assert!(
+            run(s.as_mut(), &not_in_select).await.rows().is_empty(),
+            "{not_in_select}"
+        );
+        let others = listed(FilterOp::NotIn, vec![Value::Text("other".into())]);
+        let others_select = build_paged_select(d.as_ref(), &t, &others).unwrap();
+        assert_eq!(run(s.as_mut(), &others_select).await.rows().len(), 1);
 
         // Plain-quoted text (no backslash) in SET, hex text in WHERE.
         let bobby = Value::Text("Bobby'); DROP TABLE `order`; -- ".into());

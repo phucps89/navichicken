@@ -221,15 +221,25 @@ export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_
 export type ColumnFilterInput_Deserialize = {
 	column: string,
 	op: FilterOp,
-	/**  Ignored by `IsNull` / `IsNotNull`. */
+	/**  Ignored by `IsNull` / `IsNotNull`, `In` and `NotIn`. */
 	value?: CellInput | null,
+	/**
+	 *  The list of `In` / `NotIn` (at most 1,000 values); ignored by the
+	 *  other operators.
+	 */
+	values?: CellInput[],
 };
 
 export type ColumnFilterInput_Serialize = {
 	column: string,
 	op: FilterOp,
-	/**  Ignored by `IsNull` / `IsNotNull`. */
+	/**  Ignored by `IsNull` / `IsNotNull`, `In` and `NotIn`. */
 	value: CellInput | null,
+	/**
+	 *  The list of `In` / `NotIn` (at most 1,000 values); ignored by the
+	 *  other operators.
+	 */
+	values: CellInput[],
 };
 
 export type ColumnInfo = ColumnInfo_Serialize | ColumnInfo_Deserialize;
@@ -614,7 +624,11 @@ export type ExportSummary_Serialize = {
 	warnings: IpcError_Serialize[],
 };
 
-export type FilterOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Like" | "IsNull" | "IsNotNull";
+export type FilterOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Like" | "IsNull" | "IsNotNull" | 
+/**  `col IN (..)` over [`ColumnFilter::values`]. */
+"In" | 
+/**  `col NOT IN (..)` over [`ColumnFilter::values`]. */
+"NotIn";
 
 export type Group = Group_Serialize | Group_Deserialize;
 

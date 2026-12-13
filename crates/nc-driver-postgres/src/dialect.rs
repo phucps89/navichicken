@@ -439,11 +439,13 @@ mod tests {
                     column: "my-col".into(),
                     op: FilterOp::Eq,
                     value: Some(Value::Text(nasty.into())),
+                    values: Vec::new(),
                 },
                 ColumnFilter {
                     column: "a\"b".into(),
                     op: FilterOp::Like,
                     value: Some(Value::Text("x%".into())),
+                    values: Vec::new(),
                 },
             ],
             raw_where: None,

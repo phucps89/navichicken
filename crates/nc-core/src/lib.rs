@@ -26,7 +26,8 @@ pub use error::{NcError, NcResult, codes};
 pub use exec::*;
 pub use ids::*;
 pub use paging::{
-    ColumnFilter, FilterOp, PageRequest, SortSpec, build_count_select, build_paged_select,
+    ColumnFilter, FilterOp, MAX_FILTER_VALUES, PageRequest, SortSpec, build_count_select,
+    build_paged_select,
 };
 pub use redact::{RedactingWriter, redact_sql, redact_uri};
 pub use registry::DriverRegistry;

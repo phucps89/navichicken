@@ -1776,6 +1776,7 @@ async fn pg_dialect_statements_roundtrip_weird_identifiers(version: &str) {
                     column: "my-col".into(),
                     op: FilterOp::Eq,
                     value: Some(key.clone()),
+                    values: Vec::new(),
                 }],
                 raw_where: None,
             };

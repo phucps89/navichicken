@@ -278,6 +278,7 @@ async fn open_table_page_has_more_uses_limit_plus_one() {
             column: "email".into(),
             op: FilterOp::IsNull,
             value: None,
+            values: Vec::new(),
         }],
         raw_where: Some("id > 1".into()),
         ..page(0, 10)
@@ -370,6 +371,53 @@ async fn count_rows_counts_on_the_data_session() {
         h.fake.executed().last().unwrap(),
         "SELECT COUNT(*) FROM `shop`.`users` WHERE (id > 0)"
     );
+}
+
+#[tokio::test]
+async fn in_filters_apply_to_pages_and_counts_alike() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    let filters = vec![ColumnFilter {
+        column: "name".into(),
+        op: FilterOp::In,
+        value: None,
+        values: vec![Value::Text("An".into()), Value::Text("O'Neil".into())],
+    }];
+    let req = PageRequest {
+        filters: filters.clone(),
+        ..page(0, 5)
+    };
+    h.engine
+        .open_table_page(cfg.id, &users(), req)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.fake.executed().last().unwrap(),
+        "SELECT * FROM `shop`.`users` WHERE `name` IN ('An', 'O''Neil') \
+         ORDER BY `id` ASC LIMIT 6 OFFSET 0"
+    );
+    h.engine
+        .count_rows(cfg.id, &users(), &filters, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.fake.executed().last().unwrap(),
+        "SELECT COUNT(*) FROM `shop`.`users` WHERE `name` IN ('An', 'O''Neil')"
+    );
+    // A NOT IN list holding NULL is refused before anything runs.
+    let ran = h.fake.executed().len();
+    let null_in = [ColumnFilter {
+        op: FilterOp::NotIn,
+        values: vec![Value::Null],
+        ..filters[0].clone()
+    }];
+    let e = h
+        .engine
+        .count_rows(cfg.id, &users(), &null_in, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::PAGING_NOT_IN_NULL);
+    assert_eq!(h.fake.executed().len(), ran);
 }
 
 #[tokio::test]

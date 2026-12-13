@@ -1,5 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { i18n } from "@/i18n";
@@ -111,6 +111,38 @@ describe("ConnectionTree", () => {
     await user.click(await screen.findByRole("menuitem", { name: t("tree.menu.edit") }));
     expect(useConnectionsUi.getState().form).toEqual({ mode: "edit", connection: conn });
     expect(screen.queryByRole("menuitem", { name: t("tree.menu.edit") })).not.toBeInTheDocument();
+  });
+
+  it("double-click opens the connection (not the edit form); on an open one it only expands", async () => {
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    fireEvent.doubleClick(row);
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "open_connection", args: { id: "c1" } }));
+    expect(useConnectionsUi.getState().form).toBeNull();
+    expect(await within(row).findByRole("img", { name: t("tree.connected") })).toHaveClass("bg-green-500");
+    // Opening expands it; collapsed again, a double-click expands it without reopening.
+    await waitFor(() => expect(row).toHaveAttribute("aria-expanded", "true"));
+    fireEvent.click(within(row).getByRole("button", { name: t("explorer.collapse") }));
+    expect(row).toHaveAttribute("aria-expanded", "false");
+    fireEvent.doubleClick(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(calls.filter((c) => c.cmd === "open_connection")).toHaveLength(1);
+    expect(useConnectionsUi.getState().form).toBeNull();
+  });
+
+  it("double-click on a connection whose tunnel is down opens it again", async () => {
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    act(() => {
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "PostgreSQL", version: "16.4" }, via_tunnel: true, warnings: [] });
+      useSessions.getState().applyStatus({
+        conn_id: "c1",
+        status: { state: "down", error: { code: "ssh.timeout", params: {}, detail: null } },
+      });
+    });
+    fireEvent.doubleClick(row);
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "open_connection", args: { id: "c1" } }));
+    expect(useConnectionsUi.getState().form).toBeNull();
   });
 
   it("Open in the context menu opens the connection, then offers Close", async () => {
