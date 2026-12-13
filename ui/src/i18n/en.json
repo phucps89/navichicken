@@ -204,6 +204,9 @@
     },
     "saved_query": {
       "invalid_id": "The saved query id is not valid: {{id}}."
+    },
+    "paging": {
+      "filter_value_required": "The filter on column {{column}} needs a value to compare with."
     }
   },
   "env": {

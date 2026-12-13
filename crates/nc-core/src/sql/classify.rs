@@ -642,11 +642,20 @@ impl Cx<'_> {
         let Some(main) = find_top_level(&toks[1..], WITH_MAIN).map(|i| i + 1) else {
             return StatementKind::Unknown;
         };
-        if toks[main].is_any(&["SELECT", "VALUES", "TABLE"]) {
+        let mut kind = if toks[main].is_any(&["SELECT", "VALUES", "TABLE"]) {
             query(toks)
         } else {
             self.classify_one(&toks[main..])
+        };
+        // A data-modifying CTE (`WITH x AS (DELETE FROM t RETURNING *) ..`) runs in
+        // full whatever the main statement is: its own danger counts.
+        for body in cte_bodies(&toks[..main]) {
+            let inner = self.classify_one(body);
+            if matches!(inner, StatementKind::Dangerous(_)) && severity(&inner) > severity(&kind) {
+                kind = inner;
+            }
         }
+        kind
     }
 
     fn explain(self, after: &[Tok<'_>]) -> StatementKind {
@@ -781,6 +790,10 @@ const BACKSTOP_FUNCTIONS: &[&str] = &[
     "CURSOR_TO_XML",
     "DBLINK",
     "DBLINK_EXEC",
+    "DBLINK_SEND_QUERY",
+    "DBLINK_OPEN",
+    "TS_STAT",
+    "TS_REWRITE",
 ];
 
 /// Whether `toks[i..]` starts a Postgres Unicode-escape identifier
@@ -857,8 +870,45 @@ fn skip(toks: &[Tok<'_>], mut i: usize, keywords: &[&str]) -> usize {
     i
 }
 
+/// Whether the statement has its own `WHERE`: outside parentheses (a subquery's
+/// `WHERE` filters the subquery, not the rows changed) and not inside a MySQL
+/// executable comment.
 fn has_where(toks: &[Tok<'_>]) -> bool {
-    toks.iter().any(|t| !t.hidden && t.is("WHERE"))
+    let mut depth = 0usize;
+    toks.iter().any(|t| {
+        if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth = depth.saturating_sub(1);
+        }
+        depth == 0 && !t.hidden && t.is("WHERE")
+    })
+}
+
+/// The bodies of the common table expressions in `toks` (a `WITH` clause up to
+/// its main statement): the tokens inside each top-level `AS (..)` /
+/// `AS [NOT] MATERIALIZED (..)`. Column lists `x(a, b)` are not bodies.
+fn cte_bodies<'t, 'a>(toks: &'t [Tok<'a>]) -> Vec<&'t [Tok<'a>]> {
+    let mut bodies = Vec::new();
+    let mut depth = 0usize;
+    let mut open = None;
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct("(") {
+            if depth == 0 && i > 0 && toks[i - 1].is_any(&["AS", "MATERIALIZED"]) {
+                open = Some(i);
+            }
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth = depth.saturating_sub(1);
+            if depth == 0
+                && let Some(start) = open.take()
+                && i > start + 1
+            {
+                bodies.push(&toks[start + 1..i]);
+            }
+        }
+    }
+    bodies
 }
 
 /// Object kinds of more than one word after `DROP`.
@@ -1161,6 +1211,22 @@ mod tests {
             ),
             ("SELECT 1; DROP TABLE t", drop_table("t")),
             ("WITH x AS (SELECT 1) DELETE FROM t", delete_all("t")),
+            (
+                "UPDATE users SET role_id = (SELECT id FROM roles WHERE name='admin')",
+                update_all("users"),
+            ),
+            (
+                "DELETE FROM t WHERE id IN (SELECT id FROM u WHERE x = 1)",
+                Write,
+            ),
+            (
+                "UPDATE t SET a = (SELECT max(b) FROM u WHERE u.k = t.k) WHERE t.id = 1",
+                Write,
+            ),
+            (
+                "WITH x AS (SELECT * FROM a WHERE id = 1) DELETE FROM t",
+                delete_all("t"),
+            ),
         ]);
         check(&[
             ("drop table if exists `order`", MySql, drop_table("order")),
@@ -1209,6 +1275,31 @@ mod tests {
                 }),
             ),
             ("EXPLAIN ANALYZE DELETE FROM t", Postgres, delete_all("t")),
+            (
+                "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+                Postgres,
+                delete_all("t"),
+            ),
+            (
+                "WITH x (a) AS MATERIALIZED (UPDATE t SET a = 1 RETURNING a) SELECT a FROM x",
+                Postgres,
+                update_all("t"),
+            ),
+            (
+                "WITH x AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM x",
+                Postgres,
+                Write,
+            ),
+            (
+                "WITH y AS (SELECT 1), x AS NOT MATERIALIZED (DELETE FROM t RETURNING *) INSERT INTO z SELECT * FROM x",
+                Postgres,
+                delete_all("t"),
+            ),
+            (
+                "WITH x (a, b) AS (SELECT 1, 2) SELECT * FROM x",
+                Postgres,
+                Read,
+            ),
         ]);
     }
 
@@ -1570,6 +1661,22 @@ mod tests {
                 Write,
             ),
             ("SELECT \"dblink_exec\"('db', 'x')", Postgres, Write),
+            (
+                "SELECT dblink_send_query('db', 'DELETE FROM t')",
+                Postgres,
+                Write,
+            ),
+            ("SELECT dblink_open('db', 'c', 'SELECT 1')", Postgres, Write),
+            (
+                "SELECT * FROM ts_stat('SELECT v FROM docs')",
+                Postgres,
+                Write,
+            ),
+            (
+                "SELECT ts_rewrite('a & b'::tsquery, 'SELECT t, s FROM aliases')",
+                Postgres,
+                Write,
+            ),
         ]);
     }
 

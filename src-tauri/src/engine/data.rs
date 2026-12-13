@@ -199,6 +199,28 @@ fn session_database(table: &TableRef) -> Option<String> {
     (!table.database.is_empty()).then(|| table.database.clone())
 }
 
+/// Ends `sort` with the table's primary key (or first unique NOT NULL key)
+/// columns it does not already hold, so `OFFSET` paging has a total order:
+/// rows that tie on the user's sort would otherwise come back in any order
+/// and repeat or go missing between pages. A table without such a key keeps
+/// the sort as given.
+fn add_key_tie_breaker(sort: &mut Vec<SortSpec>, keys: &TableKeys) {
+    let Some(key) = std::iter::once(&keys.primary)
+        .chain(&keys.unique_not_null)
+        .find(|k| !k.is_empty())
+    else {
+        return;
+    };
+    for column in key {
+        if !sort.iter().any(|s| &s.column == column) {
+            sort.push(SortSpec {
+                column: column.clone(),
+                desc: false,
+            });
+        }
+    }
+}
+
 /// Every `UPDATE` / `DELETE` must name its row by exactly a key of the
 /// table (its primary key or a unique NOT NULL key, as read from the
 /// server): a key the grid made up could match many rows
@@ -372,8 +394,8 @@ impl Engine {
 
     /// One page of `table`: `req.limit` rows (at most [`MAX_PAGE_ROWS`])
     /// from `req.offset`, read as `limit + 1` rows to tell whether more
-    /// follow. Without a sort, rows come in primary (or unique) key order so
-    /// pages do not overlap. The page is held for `fetch_cell` until
+    /// follow. The primary (or unique) key columns always end the sort, so
+    /// pages neither overlap nor skip rows that tie on the requested sort. The page is held for `fetch_cell` until
     /// released (or the connection closes).
     pub async fn open_table_page(
         &self,
@@ -390,22 +412,10 @@ impl Engine {
         let introspector = sql_conn.introspector();
         let (keys, edit) =
             editability(introspector.as_ref(), table, dialect.flavor(), false, None).await;
-        if req.sort.is_empty() {
-            let order = std::iter::once(&keys.primary)
-                .chain(&keys.unique_not_null)
-                .find(|k| !k.is_empty());
-            req.sort = order
-                .into_iter()
-                .flatten()
-                .map(|c| SortSpec {
-                    column: c.clone(),
-                    desc: false,
-                })
-                .collect();
-        }
+        add_key_tie_breaker(&mut req.sort, &keys);
         let limit = req.limit.clamp(1, MAX_PAGE_ROWS);
         req.limit = limit + 1;
-        let sql = build_paged_select(dialect.as_ref(), table, &req);
+        let sql = build_paged_select(dialect.as_ref(), table, &req)?;
         let mut result = self.data_read(&conn, session_database(table), &sql).await?;
         // A page cut by the buffer's byte cap (huge cells) is short, not last.
         let has_more = result.truncated || result.rows.len() > limit as usize;
@@ -451,7 +461,7 @@ impl Engine {
             .as_sql()
             .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?
             .dialect();
-        let sql = build_count_select(dialect.as_ref(), table, filters, raw_where);
+        let sql = build_count_select(dialect.as_ref(), table, filters, raw_where)?;
         let result = self.data_read(&conn, session_database(table), &sql).await?;
         let count = result.rows.first().and_then(|r| r.first());
         match count {

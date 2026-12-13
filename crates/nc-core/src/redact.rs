@@ -8,17 +8,39 @@ use std::sync::LazyLock;
 /// A single- or double-quoted string, honouring `\x` and doubled-quote escapes.
 const QUOTED: &str = r#"(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")"#;
 
-/// `(pattern, replacement)` pairs, all case-insensitive and compiled once.
-static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+/// A PostgreSQL string-literal prefix: `E'…'` (escape string) or `U&'…'` (Unicode escapes).
+const PG_PREFIX: &str = r"(?:[Ee]|[Uu]&)?";
+
+/// One part of a MySQL account name: quoted, backticked or bare.
+const ACCOUNT_PART: &str =
+    r#"(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`|[^\s=@'"`;]+)"#;
+
+/// Rules for SQL text and log lines, all case-insensitive and compiled once. They run
+/// in order, so a later rule may rely on an earlier one having masked a literal.
+static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     let rules: [(String, &str); 6] = [
         // MySQL: IDENTIFIED [WITH plugin] BY 'x'
         (
             format!(r"(?i)(\bIDENTIFIED\s+(?:WITH\s+\w+\s+)?BY\s+){QUOTED}"),
             "${1}'***'",
         ),
-        // PASSWORD 'x', PASSWORD = 'x', PASSWORD('x')
+        // MySQL 8: SET PASSWORD FOR 'u'@'h' = 'x'
         (
-            format!(r"(?i)(\bPASSWORD\s*(?:=\s*|\(\s*)?){QUOTED}"),
+            format!(
+                r"(?i)(\bSET\s+PASSWORD\s+FOR\s+{ACCOUNT_PART}(?:\s*@\s*{ACCOUNT_PART})?\s*=\s*){QUOTED}"
+            ),
+            "${1}'***'",
+        ),
+        // PASSWORD 'x', PASSWORD = 'x', PASSWORD('x'), PG PASSWORD E'x' / U&'x'
+        (
+            format!(r"(?i)(\bPASSWORD\s*(?:=\s*|\(\s*)?){PG_PREFIX}{QUOTED}"),
+            "${1}'***'",
+        ),
+        // MySQL 8: `… = '***' REPLACE 'old'` / `IDENTIFIED BY '***' REPLACE 'old'`. Runs
+        // after the rules above, so it only fires on the current-password clause of a
+        // statement whose new password was already masked.
+        (
+            format!(r"(?i)('\*\*\*'\)?\s+REPLACE\s+){QUOTED}"),
             "${1}'***'",
         ),
         // Redis AUTH [user] pass: only at the start of a line, so `SELECT auth FROM t`
@@ -28,6 +50,13 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             format!(r"(?i)(\bCONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(?:{QUOTED}|\S+)"),
             "${1}'***'",
         ),
+    ];
+    compile(rules)
+});
+
+/// Rules for connection URIs; also applied to SQL text and log lines.
+static URI_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    let rules: [(String, &str); 2] = [
         // scheme://user:pass@host. The password runs to the LAST `@` of the token, so
         // unencoded `@` and `/` inside it cannot leak. Conservative: a `host:port/..?x=a@b`
         // URL with a later `@` is over-redacted.
@@ -41,14 +70,24 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             "${1}***",
         ),
     ];
+    compile(rules)
+});
+
+/// The opening tag of a PG dollar-quoted password: `PASSWORD $$…$$` / `PASSWORD $tag$…$tag$`.
+static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bPASSWORD(?:\s*=\s*|\s+)(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)")
+        .expect("static redaction pattern")
+});
+
+fn compile<const N: usize>(rules: [(String, &'static str); N]) -> Vec<(Regex, &'static str)> {
     rules
         .into_iter()
         .map(|(p, r)| (Regex::new(&p).expect("static redaction pattern"), r))
         .collect()
-});
+}
 
-fn apply<'a>(rules: &[(Regex, &'static str)], text: &'a str) -> Cow<'a, str> {
-    let mut cur = Cow::Borrowed(text);
+fn apply<'a>(rules: &[(Regex, &'static str)], text: Cow<'a, str>) -> Cow<'a, str> {
+    let mut cur = text;
     for (re, rep) in rules {
         let replaced = match re.replace_all(&cur, *rep) {
             Cow::Owned(s) => Some(s),
@@ -61,19 +100,48 @@ fn apply<'a>(rules: &[(Regex, &'static str)], text: &'a str) -> Cow<'a, str> {
     cur
 }
 
+/// Masks PG dollar-quoted passwords. The `regex` crate has no back-references, so the
+/// closing tag is found by hand; an unterminated quote masks the rest of the text.
+fn redact_dollar_quoted(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !PG_DOLLAR_PASSWORD.is_match(&text) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(caps) = PG_DOLLAR_PASSWORD.captures_at(&text, pos) {
+        let tag = caps.get(1).expect("group 1 always participates");
+        out.push_str(&text[pos..tag.start()]);
+        out.push_str("'***'");
+        pos = match text[tag.end()..].find(tag.as_str()) {
+            Some(close) => tag.end() + close + tag.len(),
+            None => text.len(),
+        };
+    }
+    out.push_str(&text[pos..]);
+    Cow::Owned(out)
+}
+
 /// Replaces secrets in `sql` with `'***'`. Returns the input untouched
 /// (`Cow::Borrowed`) when nothing matched.
 pub fn redact_sql(sql: &str) -> Cow<'_, str> {
-    apply(&RULES, sql)
+    let text = redact_dollar_quoted(Cow::Borrowed(sql));
+    let text = apply(&SQL_RULES, text);
+    apply(&URI_RULES, text)
 }
 
 /// Masks the password of a connection URI (`scheme://user:pass@host`, `?password=`).
 pub fn redact_uri(uri: &str) -> String {
-    apply(&RULES[4..], uri).into_owned()
+    apply(&URI_RULES, Cow::Borrowed(uri)).into_owned()
 }
 
+/// Longest partial line held back before it is redacted and written anyway, so a
+/// runaway line without `\n` cannot grow the buffer without bound.
+const MAX_PENDING: usize = 64 * 1024;
+
 /// Wraps a log writer and redacts every complete line before it is written.
-/// A partial line is held back until its newline arrives, on `flush`, or on drop.
+/// A partial line is held back until its newline arrives, on `flush`, on drop, or
+/// once it reaches [`MAX_PENDING`] bytes. A failed write keeps the bytes buffered
+/// before it, so nothing is lost when the caller retries.
 pub struct RedactingWriter<W: Write> {
     inner: W,
     pending: Vec<u8>,
@@ -87,27 +155,34 @@ impl<W: Write> RedactingWriter<W> {
         }
     }
 
-    fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn emit(inner: &mut W, bytes: &[u8]) -> io::Result<()> {
         let text = String::from_utf8_lossy(bytes);
-        self.inner.write_all(redact_sql(&text).as_bytes())
+        inner.write_all(redact_sql(&text).as_bytes())
     }
 }
 
 impl<W: Write> Write for RedactingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let before = self.pending.len();
         self.pending.extend_from_slice(buf);
-        if let Some(last_nl) = self.pending.iter().rposition(|&b| b == b'\n') {
-            let rest = self.pending.split_off(last_nl + 1);
-            let complete = std::mem::replace(&mut self.pending, rest);
-            self.emit(&complete)?;
+        let cut = match self.pending.iter().rposition(|&b| b == b'\n') {
+            Some(last_nl) => last_nl + 1,
+            None if self.pending.len() >= MAX_PENDING => self.pending.len(),
+            None => return Ok(buf.len()),
+        };
+        if let Err(e) = Self::emit(&mut self.inner, &self.pending[..cut]) {
+            // Report `buf` as not written and keep what was buffered before it.
+            self.pending.truncate(before);
+            return Err(e);
         }
+        self.pending.drain(..cut);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.pending.is_empty() {
-            let partial = std::mem::take(&mut self.pending);
-            self.emit(&partial)?;
+            Self::emit(&mut self.inner, &self.pending)?;
+            self.pending.clear();
         }
         self.inner.flush()
     }
@@ -154,6 +229,87 @@ mod tests {
             redact_sql("CREATE ROLE r ENCRYPTED PASSWORD 'hunter2' NOSUPERUSER"),
             "CREATE ROLE r ENCRYPTED PASSWORD '***' NOSUPERUSER"
         );
+    }
+
+    #[test]
+    fn redact_mysql8_set_password_for_and_replace() {
+        for (sql, want) in [
+            (
+                "SET PASSWORD FOR 'app'@'%' = 'Secr3t!'",
+                "SET PASSWORD FOR 'app'@'%' = '***'",
+            ),
+            (
+                "set password for `app`@`localhost`='Secr3t!'; select 1",
+                "set password for `app`@`localhost`='***'; select 1",
+            ),
+            (
+                "SET PASSWORD FOR app = \"Secr3t!\"",
+                "SET PASSWORD FOR app = '***'",
+            ),
+            (
+                "SET PASSWORD FOR 'a=b'@'%' = 'Secr3t!'",
+                "SET PASSWORD FOR 'a=b'@'%' = '***'",
+            ),
+            ("SET PASSWORD = 'Secr3t!'", "SET PASSWORD = '***'"),
+            (
+                "SET PASSWORD FOR 'app'@'%' = 'Secr3t!' REPLACE 'oldOne'",
+                "SET PASSWORD FOR 'app'@'%' = '***' REPLACE '***'",
+            ),
+            (
+                "SET PASSWORD = 'Secr3t!' REPLACE 'oldOne' RETAIN CURRENT PASSWORD",
+                "SET PASSWORD = '***' REPLACE '***' RETAIN CURRENT PASSWORD",
+            ),
+            (
+                "ALTER USER CURRENT_USER() IDENTIFIED BY 'Secr3t!' REPLACE 'oldOne'",
+                "ALTER USER CURRENT_USER() IDENTIFIED BY '***' REPLACE '***'",
+            ),
+        ] {
+            let out = redact_sql(sql);
+            assert_eq!(out, want, "{sql}");
+            assert!(!out.contains("Secr3t") && !out.contains("oldOne"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn redact_pg_password_literal_forms() {
+        for (sql, want) in [
+            (
+                "ALTER ROLE bob PASSWORD $$hunter2$$",
+                "ALTER ROLE bob PASSWORD '***'",
+            ),
+            (
+                "ALTER ROLE bob PASSWORD $pw$hun$$ter2$pw$ VALID UNTIL 'x'",
+                "ALTER ROLE bob PASSWORD '***' VALID UNTIL 'x'",
+            ),
+            (
+                "ALTER ROLE bob PASSWORD $pw$unterminated hunter2",
+                "ALTER ROLE bob PASSWORD '***'",
+            ),
+            (
+                "ALTER ROLE bob PASSWORD E'hun\\'ter2' LOGIN",
+                "ALTER ROLE bob PASSWORD '***' LOGIN",
+            ),
+            (
+                "CREATE ROLE r PASSWORD U&'hunter\\0032'",
+                "CREATE ROLE r PASSWORD '***'",
+            ),
+            (
+                "ALTER ROLE a PASSWORD $$x1$$; ALTER ROLE b PASSWORD $$x2$$",
+                "ALTER ROLE a PASSWORD '***'; ALTER ROLE b PASSWORD '***'",
+            ),
+        ] {
+            let out = redact_sql(sql);
+            assert_eq!(out, want, "{sql}");
+            assert!(!out.contains("hun") && !out.contains("x1"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn redact_replace_function_left_alone() {
+        let sql = "UPDATE t SET a = REPLACE(a, 'x', 'y')";
+        assert!(matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql));
+        let sql = "REPLACE INTO t VALUES ('a')";
+        assert!(matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql));
     }
 
     #[test]
@@ -219,6 +375,7 @@ mod tests {
             "SELECT auth FROM t",
             "UPDATE t SET note = 'password policy'",
             "SELECT 'http://example.com/a:b'",
+            "SELECT $$PASSWORD$$",
         ] {
             assert!(
                 matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql),
@@ -255,5 +412,66 @@ mod tests {
             String::from_utf8_lossy(&sink),
             "a \u{fffd} b\nPASSWORD '***'"
         );
+    }
+
+    /// Fails the first `failures` writes, then appends to `out`.
+    struct Flaky {
+        failures: usize,
+        out: Vec<u8>,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(io::Error::other("disk full"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn redacting_writer_keeps_bytes_when_inner_write_fails() {
+        let mut w = RedactingWriter::new(Flaky {
+            failures: 1,
+            out: Vec::new(),
+        });
+        w.write_all(b"first ").unwrap();
+        // The emit for this line fails: the call reports nothing written…
+        assert!(w.write(b"line\n").is_err());
+        // …and keeps the earlier partial, so a retry loses nothing and duplicates nothing.
+        w.write_all(b"line\n").unwrap();
+        assert_eq!(w.inner.out, b"first line\n");
+
+        let mut w = RedactingWriter::new(Flaky {
+            failures: 1,
+            out: Vec::new(),
+        });
+        w.write_all(b"PASSWORD 'p' tail").unwrap();
+        assert!(w.flush().is_err());
+        w.flush().unwrap();
+        assert_eq!(w.inner.out, b"PASSWORD '***' tail");
+    }
+
+    #[test]
+    fn redacting_writer_caps_pending_partial_line() {
+        let mut w = RedactingWriter::new(Vec::new());
+        let chunk = vec![b'a'; 1024];
+        for _ in 0..(MAX_PENDING / chunk.len() - 1) {
+            w.write_all(&chunk).unwrap();
+        }
+        assert!(w.inner.is_empty());
+        w.write_all(&chunk).unwrap();
+        assert_eq!(w.inner.len(), MAX_PENDING);
+        assert!(w.pending.is_empty());
+        w.write_all(b" PASSWORD 'p'").unwrap();
+        assert_eq!(w.pending.len(), 13);
+        w.flush().unwrap();
+        assert!(w.inner.ends_with(b" PASSWORD '***'"));
     }
 }

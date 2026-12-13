@@ -331,7 +331,7 @@ mod tests {
             raw_where: None,
         };
         assert_eq!(
-            build_paged_select(&d, &t, &req),
+            build_paged_select(&d, &t, &req).unwrap(),
             "SELECT * FROM `shop`.`order` WHERE `my-col` = _utf8mb4 X'4F275265696C6C795C' \
              AND `a``b` LIKE _utf8mb4 X'780079' ORDER BY `tên khách` DESC LIMIT 500 OFFSET 500"
         );

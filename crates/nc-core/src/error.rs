@@ -179,6 +179,9 @@ pub mod codes {
     /// Warning: the exported result had been cut at the buffer cap, so the
     /// file holds only the buffered rows (`params.rows`).
     pub const EXPORT_RESULT_TRUNCATED: &str = "export.result_truncated";
+    /// A `<`, `<=`, `>`, `>=` or `LIKE` table filter has no value (or NULL), which
+    /// never matches a row; `params.column` names its column.
+    pub const PAGING_FILTER_VALUE_REQUIRED: &str = "paging.filter_value_required";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

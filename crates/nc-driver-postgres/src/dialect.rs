@@ -449,7 +449,7 @@ mod tests {
             raw_where: None,
         };
         assert_eq!(
-            build_paged_select(&d, &t, &req),
+            build_paged_select(&d, &t, &req).unwrap(),
             "SELECT * FROM \"my schema\".\"order\" WHERE \"my-col\" = E'O''Reilly\\\\' \
              AND \"a\"\"b\" LIKE 'x%' ORDER BY \"tên khách\" DESC LIMIT 500 OFFSET 500"
         );

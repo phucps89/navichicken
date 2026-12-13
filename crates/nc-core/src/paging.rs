@@ -5,6 +5,7 @@
 //! `FilterOp` hold no `Value` and can cross IPC directly.
 
 use crate::driver::SqlDialect;
+use crate::error::{NcError, NcResult, codes};
 use crate::schema::TableRef;
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
@@ -48,18 +49,26 @@ pub struct PageRequest {
     pub raw_where: Option<String>,
 }
 
-fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> String {
+fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> NcResult<String> {
     let col = d.quote_ident(&f.column);
     let null = Value::Null;
     let value = f.value.as_ref().unwrap_or(&null);
     // `= NULL` / `<> NULL` never match; treat them as the null tests the user meant.
     let is_null = matches!(value, Value::Null);
-    let cmp = |op: &str| format!("{col} {op} {}", d.render_literal(value));
+    let cmp = |op: &str| {
+        if is_null {
+            // `col < NULL` is never true: the filter needs a value.
+            return Err(
+                NcError::new(codes::PAGING_FILTER_VALUE_REQUIRED).with_param("column", &f.column)
+            );
+        }
+        Ok(format!("{col} {op} {}", d.render_literal(value)))
+    };
     match f.op {
-        FilterOp::IsNull => format!("{col} IS NULL"),
-        FilterOp::IsNotNull => format!("{col} IS NOT NULL"),
-        FilterOp::Eq if is_null => format!("{col} IS NULL"),
-        FilterOp::Ne if is_null => format!("{col} IS NOT NULL"),
+        FilterOp::IsNull => Ok(format!("{col} IS NULL")),
+        FilterOp::IsNotNull => Ok(format!("{col} IS NOT NULL")),
+        FilterOp::Eq if is_null => Ok(format!("{col} IS NULL")),
+        FilterOp::Ne if is_null => Ok(format!("{col} IS NOT NULL")),
         FilterOp::Eq => cmp("="),
         FilterOp::Ne => cmp("<>"),
         FilterOp::Lt => cmp("<"),
@@ -72,8 +81,15 @@ fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> String {
 
 /// ` WHERE ..` for the filters and the raw `WHERE` body (empty when there is
 /// neither).
-fn where_sql(d: &dyn SqlDialect, filters: &[ColumnFilter], raw_where: Option<&str>) -> String {
-    let mut conds: Vec<String> = filters.iter().map(|f| filter_sql(d, f)).collect();
+fn where_sql(
+    d: &dyn SqlDialect,
+    filters: &[ColumnFilter],
+    raw_where: Option<&str>,
+) -> NcResult<String> {
+    let mut conds = filters
+        .iter()
+        .map(|f| filter_sql(d, f))
+        .collect::<NcResult<Vec<_>>>()?;
     if let Some(raw) = raw_where.map(str::trim)
         && !raw.is_empty()
     {
@@ -86,16 +102,18 @@ fn where_sql(d: &dyn SqlDialect, filters: &[ColumnFilter], raw_where: Option<&st
         };
         conds.push(format!("({raw}{close}"));
     }
-    if conds.is_empty() {
+    Ok(if conds.is_empty() {
         String::new()
     } else {
         format!(" WHERE {}", conds.join(" AND "))
-    }
+    })
 }
 
-pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -> String {
+/// The `SELECT` for one page. Fails with `paging.filter_value_required` when a
+/// comparison filter (`<`, `<=`, `>`, `>=`, `LIKE`) has no value or a NULL one.
+pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -> NcResult<String> {
     let mut sql = format!("SELECT * FROM {}", d.qualified(t));
-    sql.push_str(&where_sql(d, &req.filters, req.raw_where.as_deref()));
+    sql.push_str(&where_sql(d, &req.filters, req.raw_where.as_deref())?);
 
     if !req.sort.is_empty() {
         let parts: Vec<String> = req
@@ -114,21 +132,22 @@ pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -
     }
 
     sql.push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
-    sql
+    Ok(sql)
 }
 
-/// `SELECT COUNT(*)` over the rows the same filters select.
+/// `SELECT COUNT(*)` over the rows the same filters select (same errors as
+/// [`build_paged_select`]).
 pub fn build_count_select(
     d: &dyn SqlDialect,
     t: &TableRef,
     filters: &[ColumnFilter],
     raw_where: Option<&str>,
-) -> String {
-    format!(
+) -> NcResult<String> {
+    Ok(format!(
         "SELECT COUNT(*) FROM {}{}",
         d.qualified(t),
-        where_sql(d, filters, raw_where)
-    )
+        where_sql(d, filters, raw_where)?
+    ))
 }
 
 #[cfg(test)]
@@ -177,13 +196,13 @@ mod tests {
             raw_where: Some("a = 1 OR b = 2".into()),
         };
         assert_eq!(
-            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req),
+            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req).unwrap(),
             "SELECT * FROM `shop`.`order` WHERE `age` >= 18 AND `name` LIKE 'A%' \
              AND `deleted_at` IS NULL AND `x` IS NOT NULL AND (a = 1 OR b = 2) \
              ORDER BY `name` ASC, `id` DESC LIMIT 500 OFFSET 1000"
         );
         assert_eq!(
-            build_paged_select(&TestDialect(SqlFlavor::Postgres), &table(), &req),
+            build_paged_select(&TestDialect(SqlFlavor::Postgres), &table(), &req).unwrap(),
             "SELECT * FROM \"public\".\"order\" WHERE \"age\" >= 18 AND \"name\" LIKE 'A%' \
              AND \"deleted_at\" IS NULL AND \"x\" IS NOT NULL AND (a = 1 OR b = 2) \
              ORDER BY \"name\" ASC, \"id\" DESC LIMIT 500 OFFSET 1000"
@@ -199,11 +218,12 @@ mod tests {
                 &table(),
                 &[filter("tên", FilterOp::Eq, Some(Value::Text("A".into())))],
                 Some("a = 1"),
-            ),
+            )
+            .unwrap(),
             "SELECT COUNT(*) FROM `shop`.`order` WHERE `tên` = 'A' AND (a = 1)"
         );
         assert_eq!(
-            build_count_select(&d, &table(), &[], Some("  ")),
+            build_count_select(&d, &table(), &[], Some("  ")).unwrap(),
             "SELECT COUNT(*) FROM `shop`.`order`"
         );
     }
@@ -218,7 +238,7 @@ mod tests {
             raw_where: Some("a = 1 -- note".into()),
         };
         assert_eq!(
-            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req),
+            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req).unwrap(),
             "SELECT * FROM `shop`.`order` WHERE (a = 1 -- note\n) LIMIT 5 OFFSET 0"
         );
     }
@@ -233,7 +253,7 @@ mod tests {
             raw_where: Some("   ".into()),
         };
         assert_eq!(
-            build_paged_select(&TestDialect(SqlFlavor::Postgres), &table(), &req),
+            build_paged_select(&TestDialect(SqlFlavor::Postgres), &table(), &req).unwrap(),
             "SELECT * FROM \"public\".\"order\" LIMIT 10 OFFSET 0"
         );
     }
@@ -258,10 +278,37 @@ mod tests {
             raw_where: None,
         };
         assert_eq!(
-            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req),
+            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req).unwrap(),
             "SELECT * FROM `shop`.`order` WHERE `tên khách` IS NULL AND `my-col` IS NOT NULL \
              AND `c` < 1 AND `c` <= 1 AND `c` > 1 AND `c` IS NOT NULL \
              ORDER BY `a``b` ASC LIMIT 5 OFFSET 0"
         );
+    }
+
+    #[test]
+    fn comparison_filter_without_value_is_an_error() {
+        let d = TestDialect(SqlFlavor::Postgres);
+        for op in [
+            FilterOp::Lt,
+            FilterOp::Le,
+            FilterOp::Gt,
+            FilterOp::Ge,
+            FilterOp::Like,
+        ] {
+            for value in [None, Some(Value::Null)] {
+                let req = PageRequest {
+                    offset: 0,
+                    limit: 5,
+                    sort: vec![],
+                    filters: vec![filter("tên", op, value.clone())],
+                    raw_where: None,
+                };
+                let err = build_paged_select(&d, &table(), &req).unwrap_err();
+                assert_eq!(err.code, codes::PAGING_FILTER_VALUE_REQUIRED, "{op:?}");
+                assert_eq!(err.params["column"], "tên");
+                let err = build_count_select(&d, &table(), &req.filters, None).unwrap_err();
+                assert_eq!(err.code, codes::PAGING_FILTER_VALUE_REQUIRED, "{op:?}");
+            }
+        }
     }
 }

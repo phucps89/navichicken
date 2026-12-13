@@ -1511,7 +1511,7 @@ async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
         let plan = plan_edits(d.as_ref(), &t, &[RowEdit::Insert { values: row }]).unwrap();
         assert_eq!(run(s.as_mut(), &plan[0].sql).await.affected(), [Some(1)]);
 
-        let select = build_paged_select(d.as_ref(), &t, &page);
+        let select = build_paged_select(d.as_ref(), &t, &page).unwrap();
         let expected = vec![
             key.clone(),
             evil.clone(),
@@ -1585,12 +1585,12 @@ async fn mysql_nul_in_identifier_cannot_inject(version: &str) {
         filters: vec![],
         raw_where: None,
     };
-    let select = build_paged_select(d.as_ref(), &tref(&db, evil), &page);
+    let select = build_paged_select(d.as_ref(), &tref(&db, evil), &page).unwrap();
     assert!(!select.contains('\0'), "{select:?}");
     let err = try_run(s.as_mut(), &select).await.err().expect("must fail");
     assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
     // The same name as a sort column of the real table.
-    let select = build_paged_select(d.as_ref(), &tref(&db, "sentinel"), &page);
+    let select = build_paged_select(d.as_ref(), &tref(&db, "sentinel"), &page).unwrap();
     assert!(try_run(s.as_mut(), &select).await.is_err());
     let plan = plan_edits(
         d.as_ref(),

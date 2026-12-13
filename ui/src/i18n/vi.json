@@ -204,6 +204,9 @@
     },
     "saved_query": {
       "invalid_id": "Mã query đã lưu không hợp lệ: {{id}}."
+    },
+    "paging": {
+      "filter_value_required": "Bộ lọc trên cột {{column}} cần một giá trị để so sánh."
     }
   },
   "env": {

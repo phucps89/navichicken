@@ -122,7 +122,19 @@ impl Value {
             Value::Int(i) => IpcValue::BigInt(i.to_string()),
             Value::UInt(u) if *u <= MAX_SAFE_INT as u64 => IpcValue::Int(*u as i64),
             Value::UInt(u) => IpcValue::BigInt(u.to_string()),
-            Value::Float(f) => IpcValue::Float(*f),
+            Value::Float(f) if f.is_finite() => IpcValue::Float(*f),
+            // JSON has no NaN/Infinity (serde_json writes `null`): send them as text.
+            Value::Float(f) => IpcValue::Other {
+                type_name: "float".to_owned(),
+                text: if f.is_nan() {
+                    "NaN"
+                } else if f.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                }
+                .to_owned(),
+            },
             Value::Decimal(d) => IpcValue::Decimal(d.clone()),
             Value::Text(t) if t.len() > TEXT_PREVIEW_LIMIT => IpcValue::TextPreview {
                 preview: truncate_at_boundary(t, TEXT_PREVIEW_LIMIT).to_owned(),
@@ -359,6 +371,21 @@ mod tests {
             IpcValue::Json(r#"{"a":1}"#.into())
         );
         assert_eq!(Value::Float(1.5).to_ipc(), IpcValue::Float(1.5));
+        for (f, text) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            let ipc = Value::Float(f).to_ipc();
+            assert_eq!(
+                ipc,
+                IpcValue::Other {
+                    type_name: "float".into(),
+                    text: text.into()
+                }
+            );
+            assert!(serde_json::to_string(&ipc).unwrap().contains(text));
+        }
         assert_eq!(
             Value::Array(vec![Value::Int(1), Value::UInt(u64::MAX), Value::Null]).to_ipc(),
             IpcValue::Array(vec![

@@ -1766,7 +1766,7 @@ async fn pg_dialect_statements_roundtrip_weird_identifiers(version: &str) {
                 "scs={scs}"
             );
 
-            let select = build_paged_select(d.as_ref(), &t, &page);
+            let select = build_paged_select(d.as_ref(), &t, &page).unwrap();
             let expected = vec![
                 key.clone(),
                 Value::Text(evil.into()),
@@ -1846,7 +1846,7 @@ async fn pg_dialect_statements_roundtrip_weird_identifiers(version: &str) {
         filters: vec![],
         raw_where: None,
     };
-    let select = build_paged_select(d.as_ref(), &tref(&db, None, evil_name), &page);
+    let select = build_paged_select(d.as_ref(), &tref(&db, None, evil_name), &page).unwrap();
     assert!(!select.contains('\0'), "{select:?}");
     let err = try_run(s.as_mut(), &select).await.err().unwrap();
     assert_eq!(err.params["sqlstate"], "42P01", "{err:?}");

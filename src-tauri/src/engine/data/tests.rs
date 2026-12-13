@@ -267,7 +267,8 @@ async fn open_table_page_has_more_uses_limit_plus_one() {
     assert_eq!(opened[0].database.as_deref(), Some("shop"));
     assert!(opened[0].read_only);
 
-    // A requested sort and filters replace the default order.
+    // A requested sort and filters replace the default order; the key still
+    // ends it so rows tying on `name` cannot repeat or vanish across pages.
     let req = PageRequest {
         sort: vec![SortSpec {
             column: "name".into(),
@@ -288,8 +289,43 @@ async fn open_table_page_has_more_uses_limit_plus_one() {
     assert_eq!(
         h.fake.executed().last().unwrap(),
         "SELECT * FROM `shop`.`users` WHERE `email` IS NULL AND (id > 1) \
-         ORDER BY `name` DESC LIMIT 11 OFFSET 0"
+         ORDER BY `name` DESC, `id` ASC LIMIT 11 OFFSET 0"
     );
+}
+
+#[test]
+fn key_tie_breaker_appends_missing_key_columns() {
+    let spec = |column: &str, desc: bool| SortSpec {
+        column: column.into(),
+        desc,
+    };
+    let keys = TableKeys {
+        primary: vec!["a".into(), "b".into()],
+        unique_not_null: vec![vec!["u".into()]],
+    };
+    let mut sort = vec![spec("name", true), spec("b", true)];
+    add_key_tie_breaker(&mut sort, &keys);
+    assert_eq!(
+        sort,
+        [spec("name", true), spec("b", true), spec("a", false)],
+        "a key column already sorted keeps its direction"
+    );
+
+    let mut sort = Vec::new();
+    add_key_tie_breaker(&mut sort, &keys);
+    assert_eq!(sort, [spec("a", false), spec("b", false)]);
+
+    let unique_only = TableKeys {
+        primary: Vec::new(),
+        unique_not_null: vec![Vec::new(), vec!["u".into()]],
+    };
+    let mut sort = vec![spec("name", false)];
+    add_key_tie_breaker(&mut sort, &unique_only);
+    assert_eq!(sort, [spec("name", false), spec("u", false)]);
+
+    let mut sort = vec![spec("name", false)];
+    add_key_tie_breaker(&mut sort, &TableKeys::default());
+    assert_eq!(sort, [spec("name", false)], "no key: sort as given");
 }
 
 #[tokio::test]
