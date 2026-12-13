@@ -9,6 +9,10 @@ export interface TabDrag {
   draggingId: string | null;
   /** Where the dragged tab would be inserted: 0..tabs.length (before that tab; length = after the last). */
   dropIndex: number | null;
+  /** The pointer's x while dragging, for the floating copy of the tab. */
+  pointerX: number | null;
+  /** The strip's top edge (viewport px), measured when the drag starts. */
+  stripTop: number;
   /** Attach to each tab's `onPointerDown`. */
   onPointerDown: (e: ReactPointerEvent<HTMLElement>, id: string) => void;
 }
@@ -21,6 +25,8 @@ export interface TabDrag {
 export function useTabDrag(stripRef: RefObject<HTMLElement | null>): TabDrag {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const [pointerX, setPointerX] = useState<number | null>(null);
+  const [stripTop, setStripTop] = useState(0);
   const cleanup = useRef<(() => void) | null>(null);
 
   useEffect(() => () => cleanup.current?.(), []);
@@ -48,19 +54,27 @@ export function useTabDrag(stripRef: RefObject<HTMLElement | null>): TabDrag {
         window.removeEventListener("pointerup", up);
         window.removeEventListener("pointercancel", stop);
         window.removeEventListener("keydown", key);
+        window.removeEventListener("dragstart", block, true);
+        window.removeEventListener("selectstart", block, true);
         cleanup.current = null;
         setDraggingId(null);
         setDropIndex(null);
+        setPointerX(null);
       };
       const move = (ev: PointerEvent) => {
         if (!dragging) {
           if (Math.abs(ev.clientX - startX) < DRAG_THRESHOLD) return;
           dragging = true;
+          setStripTop(stripRef.current?.getBoundingClientRect().top ?? 0);
           setDraggingId(id);
         }
         index = insertionIndex(ev.clientX);
         setDropIndex(index);
+        setPointerX(ev.clientX);
       };
+      // While the button is held, a native drag or a text selection would
+      // cancel the pointer stream in WebKit: keep both from starting.
+      const block = (ev: Event) => ev.preventDefault();
       const up = () => {
         if (dragging && index !== null) {
           const { tabs, move: moveTab } = useTabs.getState();
@@ -77,10 +91,12 @@ export function useTabDrag(stripRef: RefObject<HTMLElement | null>): TabDrag {
       window.addEventListener("pointerup", up);
       window.addEventListener("pointercancel", stop);
       window.addEventListener("keydown", key);
+      window.addEventListener("dragstart", block, true);
+      window.addEventListener("selectstart", block, true);
       cleanup.current = stop;
     },
     [stripRef],
   );
 
-  return { draggingId, dropIndex, onPointerDown };
+  return { draggingId, dropIndex, pointerX, stripTop, onPointerDown };
 }

@@ -155,11 +155,39 @@ describe("tab drag to reorder", () => {
     const third = order()[2];
     fireEvent.pointerDown(prodTab, { button: 0, clientX: 50 });
     fireEvent.pointerMove(window, { clientX: 260 }); // past the middle of tab 3 (250)
-    expect(prodTab).toHaveClass("opacity-50");
+    expect(prodTab).toHaveClass("opacity-40", "border-dashed");
     expect(screen.getByTestId("tab-drop-marker")).toBeInTheDocument();
+    // A floating copy of the tab follows the pointer.
+    const ghost = screen.getByTestId("tab-drag-ghost");
+    expect(ghost).toHaveTextContent("Query 1");
+    expect(ghost.style.left).toBe("272px");
     fireEvent.pointerUp(window, { clientX: 260 });
     expect(order()).toEqual(["t-dev", third, "t-prod"]);
     expect(screen.queryByTestId("tab-drop-marker")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("tab-drag-ghost")).not.toBeInTheDocument();
+  });
+
+  it("no drop marker where dropping would leave the tab in place", async () => {
+    renderWithProviders(<TabsHost />);
+    const devTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 2", connection: "shop-dev" }) })).parentElement!;
+    layOut();
+    fireEvent.pointerDown(devTab, { button: 0, clientX: 150 });
+    fireEvent.pointerMove(window, { clientX: 120 }); // still before its own middle: insertion index 1 = its own slot
+    expect(screen.getByTestId("tab-drag-ghost")).toBeInTheDocument();
+    expect(screen.queryByTestId("tab-drop-marker")).not.toBeInTheDocument();
+    fireEvent.pointerMove(window, { clientX: 20 }); // before tab 0: a real move
+    expect(screen.getByTestId("tab-drop-marker")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+  });
+
+  it("while a tab is held, native drags and text selection are blocked", async () => {
+    renderWithProviders(<TabsHost />);
+    const devTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 2", connection: "shop-dev" }) })).parentElement!;
+    fireEvent.pointerDown(devTab, { button: 0, clientX: 150 });
+    expect(fireEvent(devTab, new Event("dragstart", { bubbles: true, cancelable: true }))).toBe(false);
+    expect(fireEvent(devTab, new Event("selectstart", { bubbles: true, cancelable: true }))).toBe(false);
+    fireEvent.pointerUp(window, { clientX: 150 });
+    expect(fireEvent(devTab, new Event("dragstart", { bubbles: true, cancelable: true }))).toBe(true);
   });
 
   it("a small wiggle is a click, not a drag; Esc cancels a drag; the close button never starts one", async () => {

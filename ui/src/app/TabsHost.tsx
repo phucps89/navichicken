@@ -39,6 +39,13 @@ export function TabsHost() {
   useWindowTitle(activeEnv);
   const stripRef = useRef<HTMLDivElement>(null);
   const drag = useTabDrag(stripRef);
+  const draggedIndex = tabs.findIndex((tab) => tab.id === drag.draggingId);
+  const dragged = draggedIndex >= 0 ? tabs[draggedIndex] : undefined;
+  // No marker where dropping would leave the tab where it is.
+  const dropIndex =
+    dragged && drag.dropIndex !== null && drag.dropIndex !== draggedIndex && drag.dropIndex !== draggedIndex + 1
+      ? drag.dropIndex
+      : null;
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">
@@ -60,11 +67,11 @@ export function TabsHost() {
             count={tabs.length}
             dragging={drag.draggingId === tab.id}
             dropMarker={
-              drag.draggingId === null || drag.dropIndex === null
+              dropIndex === null
                 ? null
-                : drag.dropIndex === index
+                : dropIndex === index
                   ? "before"
-                  : drag.dropIndex === tabs.length && index === tabs.length - 1
+                  : dropIndex === tabs.length && index === tabs.length - 1
                     ? "after"
                     : null
             }
@@ -72,6 +79,19 @@ export function TabsHost() {
           />
         ))}
       </div>
+      {dragged && drag.pointerX !== null ? (
+        // A floating copy of the dragged tab that follows the pointer.
+        <div
+          aria-hidden
+          data-testid="tab-drag-ghost"
+          className="pointer-events-none fixed z-50 flex h-8 max-w-60 items-center gap-1 truncate rounded-t-md border border-b-0 border-blue-500 bg-background px-2 text-xs font-semibold text-foreground opacity-95 shadow-lg ring-2 ring-blue-500/40"
+          style={{ left: drag.pointerX + 12, top: drag.stripTop + 16 }}
+        >
+          {dragged.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
+          {dragged.kind === "ddl" && dragged.object ? <ObjectKindIcon kind={dragged.object.kind} className="size-3.5" /> : null}
+          <span className="truncate">{dragged.title}</span>
+        </div>
+      ) : null}
       {autosave.error ? (
         <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
           {autosave.phase === "load"
@@ -143,7 +163,7 @@ function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerD
                   "border-x-transparent border-t-2 bg-muted text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                   env?.tabTopMuted ?? "border-t-transparent",
                 ),
-            dragging && "opacity-50",
+            dragging && "border-dashed border-blue-400 opacity-40",
           )}
           onPointerDown={onPointerDown}
           onAuxClick={(e) => {
@@ -155,8 +175,8 @@ function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerD
               aria-hidden
               data-testid="tab-drop-marker"
               className={cn(
-                "pointer-events-none absolute inset-y-0.5 w-0.5 rounded bg-blue-500",
-                dropMarker === "before" ? "-left-0.75" : "-right-0.75",
+                "pointer-events-none absolute -inset-y-0.5 z-10 w-1 rounded-full bg-blue-500 shadow-[0_0_0_2px_rgb(59_130_246/0.35)]",
+                dropMarker === "before" ? "-left-1" : "-right-1",
               )}
             />
           ) : null}
