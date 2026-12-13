@@ -3,7 +3,7 @@ import { commands, type ObjectRef_Serialize, type ObjectScope_Deserialize } from
 import { call } from "@/ipc/client";
 
 /** Tree data is kept until the user refreshes it (or for this long). */
-const TREE_STALE_MS = 5 * 60 * 1000;
+export const TREE_STALE_MS = 5 * 60 * 1000;
 
 /** Everything under `["explorer", connId]` is one connection's metadata (refresh invalidates it). */
 export const explorerKeys = {
@@ -16,13 +16,17 @@ export const explorerKeys = {
     ["explorer", connId, "ddl", obj.kind, obj.database, obj.schema, obj.name, obj.parent] as const,
 };
 
-export function useDatabases(connId: string | null, enabled: boolean) {
-  return useQuery({
-    queryKey: explorerKeys.databases(connId ?? ""),
-    queryFn: () => call(commands.listDatabases(connId!)),
-    enabled: enabled && connId !== null,
+/** The query of a connection's database list (also read by the explorer filter). */
+export function databasesQuery(connId: string) {
+  return {
+    queryKey: explorerKeys.databases(connId),
+    queryFn: () => call(commands.listDatabases(connId)),
     staleTime: TREE_STALE_MS,
-  });
+  };
+}
+
+export function useDatabases(connId: string | null, enabled: boolean) {
+  return useQuery({ ...databasesQuery(connId ?? ""), enabled: enabled && connId !== null });
 }
 
 export function useSchemas(connId: string, db: string, enabled: boolean) {

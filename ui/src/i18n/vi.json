@@ -27,7 +27,7 @@
     "empty": "Chưa có kết nối nào.",
     "no_profile": "Hãy tạo một profile để bắt đầu thêm kết nối.",
     "no_profile_open": "Chưa mở profile nào. Hãy chọn một profile trong menu Profile.",
-    "no_match": "Không có kết nối nào khớp với bộ lọc.",
+    "no_match": "Không tìm thấy.",
     "read_only": "Chỉ đọc",
     "menu": {
       "open": "Mở",

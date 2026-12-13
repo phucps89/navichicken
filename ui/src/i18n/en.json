@@ -27,7 +27,7 @@
     "empty": "No connections yet.",
     "no_profile": "Create a profile to start adding connections.",
     "no_profile_open": "No profile is open. Choose one from the Profile menu.",
-    "no_match": "No connection matches the filter.",
+    "no_match": "No matches.",
     "read_only": "Read-only",
     "menu": {
       "open": "Open",

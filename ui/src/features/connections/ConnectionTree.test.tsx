@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
+import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { renderWithProviders } from "@/test/render";
 import { ConnectionTree } from "./ConnectionTree";
 import { useConnectionsUi } from "./connectionsStore";
@@ -99,8 +100,8 @@ describe("ConnectionTree", () => {
     renderWithProviders(<ConnectionTree />);
     await screen.findByRole("treeitem", { name: /orders/ });
     await user.type(screen.getByLabelText(t("tree.filter_placeholder")), "nothing-like-this");
+    expect(await screen.findByText(t("tree.no_match"))).toBeInTheDocument();
     expect(screen.queryByRole("treeitem", { name: /orders/ })).not.toBeInTheDocument();
-    expect(screen.getByText(t("tree.no_match"))).toBeInTheDocument();
   });
 
   it("the context menu edits a connection", async () => {
@@ -201,5 +202,117 @@ describe("ConnectionTree", () => {
     await user.click(screen.getByRole("menuitem", { name: t("tree.menu.reopen") }));
     await waitFor(() => expect(calls).toContainEqual({ cmd: "open_connection", args: { id: "c1" } }));
     expect(await within(row).findByRole("img", { name: t("tree.connected") })).toBeInTheDocument();
+  });
+});
+
+describe("the quick filter", () => {
+  const khach: ConnectionView_Serialize = {
+    ...conn,
+    config: { ...conn.config, id: "c2", name: "Khách hàng VN", kind: "MySql", group_id: "g1" },
+  };
+  const filterBox = () => screen.getByLabelText(t("tree.filter_placeholder"));
+  /** The row of a connection (a group's treeitem names its children too). */
+  const connectionRow = (name: string) =>
+    screen.queryAllByRole("treeitem").find((el) => el.hasAttribute("draggable") && el.textContent?.includes(name)) ?? null;
+  const completionCalls = () => calls.filter((c) => c.cmd === "completion_schema");
+
+  beforeEach(() => {
+    useExplorerUi.setState({ expanded: {} });
+    mockIPC((cmd, args) => {
+      const a = args as Record<string, unknown>;
+      calls.push({ cmd, args: a });
+      switch (cmd) {
+        case "list_profiles":
+          return { profiles: [], active: "p1", os_keychain_available: true };
+        case "list_connections":
+          return [conn, khach];
+        case "list_groups":
+          return [prod];
+        case "list_databases":
+          return ["shop", "analytics", "information_schema"];
+        case "completion_schema":
+          return a.db === "shop"
+            ? [{ schema: "public", name: "customers", columns: ["id"] }, { schema: "public", name: "orders_2024", columns: [] }]
+            : a.db === "analytics"
+              ? [{ schema: "public", name: "events", columns: [] }]
+              : [];
+        default:
+          throw { code: "test.unknown_command", params: {}, detail: cmd };
+      }
+    });
+  });
+
+  it("matches connection names; the groups leading to them are expanded", async () => {
+    const user = userEvent.setup();
+    useConnectionsUi.setState({ collapsed: { g1: true } });
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    expect(connectionRow("Khách hàng VN")).toBeNull();
+
+    await user.type(filterBox(), "Khách");
+    await waitFor(() => expect(connectionRow("Khách hàng VN")).not.toBeNull());
+    expect(screen.getAllByRole("treeitem").find((el) => el.textContent?.startsWith("Production"))).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(connectionRow("orders")).toBeNull());
+
+    // Clearing the filter restores the expansion the user had.
+    await user.clear(filterBox());
+    await waitFor(() => expect(connectionRow("orders")).not.toBeNull());
+    expect(screen.getAllByRole("treeitem").find((el) => el.textContent?.startsWith("Production"))).toHaveAttribute("aria-expanded", "false");
+    expect(connectionRow("Khách hàng VN")).toBeNull();
+  });
+
+  it("ignores case and Vietnamese diacritics", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    await user.type(filterBox(), "KHACH HANG");
+    await waitFor(() => expect(connectionRow("Khách hàng VN")).not.toBeNull());
+    await waitFor(() => expect(connectionRow("orders")).toBeNull());
+  });
+
+  it("finds tables of an open connection from the completion schema, with their database expanded", async () => {
+    const user = userEvent.setup();
+    act(() => {
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "PostgreSQL", version: "16.4" }, via_tunnel: false, warnings: [] });
+    });
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    // Nothing is read until the user filters.
+    expect(completionCalls()).toEqual([]);
+
+    await user.type(filterBox(), "custom");
+    const table = await screen.findByRole("treeitem", { name: "customers" });
+    expect(table).toBeInTheDocument();
+    expect(screen.getByRole("treeitem", { name: "shop" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("treeitem", { name: "public" })).toHaveAttribute("aria-expanded", "true");
+    expect(connectionRow("orders")).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("treeitem", { name: "events" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("treeitem", { name: "analytics" })).not.toBeInTheDocument();
+    expect(connectionRow("Khách hàng VN")).toBeNull();
+    // One read per user database, once (not per keystroke; system databases skipped).
+    expect(completionCalls().map((c) => c.args.db).sort()).toEqual(["analytics", "shop"]);
+    await user.type(filterBox(), "ers");
+    expect(await screen.findByRole("treeitem", { name: "customers" })).toBeInTheDocument();
+    expect(completionCalls()).toHaveLength(2);
+
+    // A database name matches too.
+    await user.clear(filterBox());
+    await user.type(filterBox(), "analyt");
+    expect(await screen.findByRole("treeitem", { name: "analytics" })).toBeInTheDocument();
+    expect(screen.queryByRole("treeitem", { name: "customers" })).not.toBeInTheDocument();
+
+    // The explorer's own expansion is untouched once the filter is cleared.
+    await user.clear(filterBox());
+    await waitFor(() => expect(screen.queryByRole("treeitem", { name: "analytics" })).not.toBeInTheDocument());
+    expect(useExplorerUi.getState().expanded).toEqual({});
+  });
+
+  it("says so when nothing matches", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    await user.type(filterBox(), "zzz-nothing");
+    expect(await screen.findByText(t("tree.no_match"))).toBeInTheDocument();
+    expect(connectionRow("orders")).toBeNull();
   });
 });

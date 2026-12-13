@@ -1,5 +1,5 @@
 import { CircleAlert, CircleCheck, Search, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
@@ -8,17 +8,8 @@ import { useConnections } from "@/features/connections/queries";
 import { formatDuration, formatNumber } from "@/i18n/format";
 import type { HistoryEntry_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { useDebounced } from "@/lib/useDebounced";
 import { useClearHistory, useHistory } from "./queries";
-
-/** `value`, once it has stopped changing for `ms`. */
-function useDebounced<T>(value: T, ms: number): T {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const id = setTimeout(() => setDebounced(value), ms);
-    return () => clearTimeout(id);
-  }, [value, ms]);
-  return debounced;
-}
 
 /**
  * The "History" tab of the result panel: statements run in this profile

@@ -45,11 +45,15 @@ export function buildSchemaMap(tables: CompletionTable_Serialize[]): Record<stri
  * connection is not open.
  */
 export function useCompletionSchema(connId: string | null, db: string | null, enabled: boolean) {
-  return useQuery({
-    queryKey: completionKey(connId ?? "", db ?? ""),
-    queryFn: () => call(commands.completionSchema(connId!, db!, null)),
-    enabled: enabled && connId !== null && !!db,
+  return useQuery({ ...completionQuery(connId ?? "", db ?? ""), enabled: enabled && connId !== null && !!db });
+}
+
+/** The query of `db`'s completion schema (also read by the explorer filter). */
+export function completionQuery(connId: string, db: string) {
+  return {
+    queryKey: completionKey(connId, db),
+    queryFn: () => call(commands.completionSchema(connId, db, null)),
     staleTime: COMPLETION_TTL_MS,
-    meta: { connId: connId ?? "", db: db ?? "" } satisfies CompletionMeta,
-  });
+    meta: { connId, db } satisfies CompletionMeta,
+  };
 }

@@ -13,13 +13,16 @@ import {
 import { Input } from "@/components/ui/input";
 import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { fold } from "@/lib/fold";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
+import { useDebounced } from "@/lib/useDebounced";
 import { cn } from "@/lib/utils";
 import { openQueryTab } from "@/app/tabActions";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
-import { ObjectTree } from "@/features/explorer/ObjectTree";
+import { FilteredObjectTree, ObjectTree } from "@/features/explorer/ObjectTree";
 import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 import { explorerKeys } from "@/features/explorer/queries";
+import { type DatabaseHit, useExplorerSearch } from "@/features/explorer/search";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
 import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
@@ -40,7 +43,17 @@ import { buildTree, type TreeNode } from "./tree";
 /** Drag payload type: the id of the dragged connection. */
 const DRAG_TYPE = "application/x-navichicken-connection";
 
-/** Left panel: connections of the open profile, in nested groups, with a quick filter. */
+/** Filter matches in open connections' objects, by connection id. */
+type ObjectHits = Map<string, DatabaseHit[]>;
+
+/** How long the filter waits for typing to pause before it is applied. */
+const FILTER_DEBOUNCE_MS = 200;
+
+/**
+ * Left panel: connections of the open profile, in nested groups, with a
+ * quick filter over group and connection names and, in open connections,
+ * database, schema and object names (ignoring case and diacritics).
+ */
 export function ConnectionTree() {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -57,9 +70,12 @@ export function ConnectionTree() {
   const duplicate = useDuplicateConnection();
   const active = profiles?.active ?? null;
 
+  const applied = useDebounced(filter, FILTER_DEBOUNCE_MS).trim();
+  const filtering = applied !== "";
+  const hits = useExplorerSearch(fold(applied));
   const nodes = useMemo(
-    () => buildTree(groups.data ?? [], connections.data ?? [], filter),
-    [groups.data, connections.data, filter],
+    () => buildTree(groups.data ?? [], connections.data ?? [], applied, (id) => hits.has(id)),
+    [groups.data, connections.data, applied, hits],
   );
 
   /** Moves a connection to `groupId` (`null` = root); secrets are kept as they are. */
@@ -111,11 +127,11 @@ export function ConnectionTree() {
               }}
             >
               {nodes.map((n) => (
-                <TreeRow key={n.id} node={n} depth={0} filtering={filter.trim() !== ""} actions={actions} />
+                <TreeRow key={n.id} node={n} depth={0} filtering={filtering} hits={hits} actions={actions} />
               ))}
               <UnboundSavedQueries />
               {nodes.length === 0 && connections.data ? (
-                <p className="px-1 text-muted-foreground">{filter.trim() ? t("tree.no_match") : t("tree.empty")}</p>
+                <p className="px-1 text-muted-foreground">{filtering ? t("tree.no_match") : t("tree.empty")}</p>
               ) : null}
             </div>
           </ContextMenuTrigger>
@@ -155,11 +171,16 @@ interface RowActions {
   duplicate: (connectionId: string) => void;
 }
 
-function TreeRow(props: { node: TreeNode; depth: number; filtering: boolean; actions: RowActions }) {
+function TreeRow(props: { node: TreeNode; depth: number; filtering: boolean; hits: ObjectHits; actions: RowActions }) {
   return props.node.kind === "group" ? (
     <GroupRow {...props} group={props.node.group} nodes={props.node.children} />
   ) : (
-    <ConnectionRow connection={props.node.connection} depth={props.depth} actions={props.actions} />
+    <ConnectionRow
+      connection={props.node.connection}
+      depth={props.depth}
+      actions={props.actions}
+      hits={props.filtering ? props.hits.get(props.node.id) : undefined}
+    />
   );
 }
 
@@ -171,6 +192,7 @@ function GroupRow(props: {
   nodes: TreeNode[];
   depth: number;
   filtering: boolean;
+  hits: ObjectHits;
   actions: RowActions;
 }) {
   const { t } = useTranslation();
@@ -232,7 +254,7 @@ function GroupRow(props: {
       {expanded && nodes.length > 0 ? (
         <div role="group">
           {nodes.map((n) => (
-            <TreeRow key={n.id} node={n} depth={depth + 1} filtering={props.filtering} actions={props.actions} />
+            <TreeRow key={n.id} node={n} depth={depth + 1} filtering={props.filtering} hits={props.hits} actions={props.actions} />
           ))}
         </div>
       ) : null}
@@ -244,10 +266,13 @@ function ConnectionRow({
   connection,
   depth,
   actions,
+  hits,
 }: {
   connection: ConnectionView_Serialize;
   depth: number;
   actions: RowActions;
+  /** While filtering: what matched in its objects (shown expanded, in place of its tree). */
+  hits?: DatabaseHit[];
 }) {
   const { t } = useTranslation();
   const openForm = useConnectionsUi((s) => s.openForm);
@@ -260,8 +285,8 @@ function ConnectionRow({
   const openConnection = useOpenConnection();
   const closeConnection = useCloseConnection();
   const queryClient = useQueryClient();
-  // An open connection expands into its objects.
-  const expanded = useExplorerUi((s) => s.expanded[config.id] === true) && link !== undefined;
+  // An open connection expands into its objects; matches inside it are always shown.
+  const expanded = (useExplorerUi((s) => s.expanded[config.id] === true) || hits !== undefined) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
   const Chevron = expanded ? ChevronDown : ChevronRight;
   /**
@@ -378,7 +403,13 @@ function ConnectionRow({
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
-      {expanded ? <ObjectTree connection={connection} depth={depth + 1} /> : null}
+      {expanded ? (
+        hits ? (
+          <FilteredObjectTree connection={connection} hits={hits} depth={depth + 1} />
+        ) : (
+          <ObjectTree connection={connection} depth={depth + 1} />
+        )
+      ) : null}
       <ConnectionSavedQueries connId={config.id} depth={depth + 1} />
     </>
   );

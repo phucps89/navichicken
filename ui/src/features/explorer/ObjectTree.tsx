@@ -16,6 +16,7 @@ import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectKindIcon } from "./objectKindIcon";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
+import type { DatabaseHit } from "./search";
 
 const MYSQL_KINDS: ObjectKind[] = ["Table", "View", "Procedure", "Function", "Trigger"];
 const PG_KINDS: ObjectKind[] = ["Table", "View", "Sequence", "Function", "Procedure", "Trigger"];
@@ -42,6 +43,60 @@ export function ObjectTree({ connection, depth }: { connection: ConnectionView_S
       ))}
       {databases.data?.length === 0 ? <Empty depth={depth} /> : null}
     </div>
+  );
+}
+
+/**
+ * The explorer filter's matches in an open connection: matching databases,
+ * schemas and objects, with the nodes leading to them expanded (without
+ * changing the user's own expansion, which is back once the filter is
+ * cleared). A matching database or schema with nothing matching inside is
+ * shown as usual.
+ */
+export function FilteredObjectTree(props: { connection: ConnectionView_Serialize; hits: DatabaseHit[]; depth: number }) {
+  const { t } = useTranslation();
+  const { connection, depth } = props;
+  return (
+    <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
+      {props.hits.map((hit) =>
+        hit.objects.length === 0 ? (
+          <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth} />
+        ) : (
+          <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth}>
+            <FilteredObjects connId={connection.config.id} hit={hit} depth={depth + 1} />
+          </DatabaseNode>
+        ),
+      )}
+    </div>
+  );
+}
+
+function FilteredObjects({ connId, hit, depth }: { connId: string; hit: DatabaseHit; depth: number }) {
+  const client = useQueryClient();
+  const { db } = hit;
+  const refreshOf = (obj: ObjectRef_Serialize) => () =>
+    void client.invalidateQueries({ queryKey: explorerKeys.objects(connId, { database: db, schema: obj.schema, kind: obj.kind }) });
+  const objects = hit.objects.filter((o) => o.kind !== "Schema");
+  const schemas = [...new Set([...hit.objects.map((o) => o.schema).filter((s): s is string => s !== null)])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  const node = (obj: ObjectRef_Serialize, d: number) => (
+    <ObjectNode key={`${obj.kind}/${obj.parent ?? ""}/${obj.name}`} connId={connId} obj={obj} depth={d} onRefresh={refreshOf(obj)} />
+  );
+  return (
+    <>
+      {objects.filter((o) => o.schema === null).map((o) => node(o, depth))}
+      {schemas.map((schema) => {
+        const inside = objects.filter((o) => o.schema === schema);
+        return inside.length === 0 ? (
+          <SchemaNode key={schema} connId={connId} db={db} schema={schema} depth={depth} />
+        ) : (
+          <SchemaNode key={schema} connId={connId} db={db} schema={schema} depth={depth}>
+            {inside.map((o) => node(o, depth + 1))}
+          </SchemaNode>
+        );
+      })}
+    </>
   );
 }
 
@@ -86,8 +141,10 @@ function Node(props: {
   onOpen?: () => void;
   /** F5 / ⌘/Ctrl+R: reads the node's children again. */
   onRefresh?: () => void;
+  /** Shown expanded whatever the user's expansion (filter results); that expansion is kept. */
+  forceExpanded?: boolean;
 }) {
-  const expanded = useExplorerUi((s) => s.expanded[props.nodeKey] === true);
+  const expanded = useExplorerUi((s) => s.expanded[props.nodeKey] === true) || props.forceExpanded === true;
   const toggle = useExplorerUi((s) => s.toggle);
   const Chevron = expanded ? ChevronDown : ChevronRight;
   const activate = () => (props.leaf ? props.onOpen?.() : toggle(props.nodeKey));
@@ -160,7 +217,18 @@ function NodeMenu(props: { connId: string; db: string; obj?: ObjectRef_Serialize
   );
 }
 
-function DatabaseNode({ connection, db, depth }: { connection: ConnectionView_Serialize; db: string; depth: number }) {
+function DatabaseNode({
+  connection,
+  db,
+  depth,
+  children,
+}: {
+  connection: ConnectionView_Serialize;
+  db: string;
+  depth: number;
+  /** While filtering: the matches inside, shown expanded instead of the database's tree. */
+  children?: ReactNode;
+}) {
   const connId = connection.config.id;
   const key = `${connId}/${db}`;
   const obj: ObjectRef_Serialize = { kind: "Database", database: db, schema: null, name: db, parent: null };
@@ -176,43 +244,50 @@ function DatabaseNode({ connection, db, depth }: { connection: ConnectionView_Se
         void client.invalidateQueries({ queryKey: ["explorer", connId, "schemas", db] });
         void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db] });
       }}
+      forceExpanded={children !== undefined}
       menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={db} />}
     >
-      {pg ? (
+      {children ?? (pg ? (
         <SchemaList connId={connId} db={db} depth={depth + 1} />
       ) : (
         <KindGroups connId={connId} db={db} schema={null} kinds={MYSQL_KINDS} depth={depth + 1} parentKey={key} />
-      )}
+      ))}
     </Node>
   );
 }
 
 function SchemaList({ connId, db, depth }: { connId: string; db: string; depth: number }) {
   const errorText = useErrorText();
-  const client = useQueryClient();
   const schemas = useSchemas(connId, db, true);
   return (
     <>
       <Status depth={depth - 1} loading={schemas.isPending} error={schemas.error ? errorText(schemas.error) : null} />
-      {schemas.data?.map((schema) => {
-        const key = `${connId}/${db}/${schema}`;
-        const obj: ObjectRef_Serialize = { kind: "Schema", database: db, schema, name: schema, parent: null };
-        return (
-          <Node
-            key={schema}
-            nodeKey={key}
-            depth={depth}
-            kind="Schema"
-            label={schema}
-            onRefresh={() => void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db, schema] })}
-            menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={schema} />}
-          >
-            <KindGroups connId={connId} db={db} schema={schema} kinds={PG_KINDS} depth={depth + 1} parentKey={key} />
-          </Node>
-        );
-      })}
+      {schemas.data?.map((schema) => (
+        <SchemaNode key={schema} connId={connId} db={db} schema={schema} depth={depth} />
+      ))}
       {schemas.data?.length === 0 ? <Empty depth={depth - 1} /> : null}
     </>
+  );
+}
+
+/** A Postgres schema: its object kinds (or, while filtering, `children` instead, expanded). */
+function SchemaNode(props: { connId: string; db: string; schema: string; depth: number; children?: ReactNode }) {
+  const { connId, db, schema, depth } = props;
+  const client = useQueryClient();
+  const key = `${connId}/${db}/${schema}`;
+  const obj: ObjectRef_Serialize = { kind: "Schema", database: db, schema, name: schema, parent: null };
+  return (
+    <Node
+      nodeKey={key}
+      depth={depth}
+      kind="Schema"
+      label={schema}
+      forceExpanded={props.children !== undefined}
+      onRefresh={() => void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db, schema] })}
+      menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={schema} />}
+    >
+      {props.children ?? <KindGroups connId={connId} db={db} schema={schema} kinds={PG_KINDS} depth={depth + 1} parentKey={key} />}
+    </Node>
   );
 }
 

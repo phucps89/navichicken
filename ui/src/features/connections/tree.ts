@@ -1,4 +1,5 @@
 import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
+import { fold, foldedIncludes } from "@/lib/fold";
 
 export type TreeNode =
   | { kind: "group"; id: string; name: string; group: Group_Serialize; children: TreeNode[] }
@@ -14,21 +15,23 @@ function host(c: ConnectionView_Serialize): string {
 }
 
 function matches(c: ConnectionView_Serialize, needle: string): boolean {
-  return c.config.name.toLowerCase().includes(needle) || host(c).toLowerCase().includes(needle);
+  return foldedIncludes(c.config.name, needle) || foldedIncludes(host(c), needle);
 }
 
 /**
  * Groups (nested) then connections, each level sorted. With a filter, only
- * connections whose name or host contains it are kept, with the groups leading
- * to them; a group whose own name matches keeps everything inside it.
- * Connections of a group that no longer exists are shown at the root.
+ * connections whose name or host contains it (ignoring case and diacritics),
+ * or that `hasMatchingObjects`, are kept, with the groups leading to them; a
+ * group whose own name matches keeps everything inside it. Connections of a
+ * group that no longer exists are shown at the root.
  */
 export function buildTree(
   groups: Group_Serialize[],
   connections: ConnectionView_Serialize[],
   filter: string,
+  hasMatchingObjects: (connId: string) => boolean = () => false,
 ): TreeNode[] {
-  const needle = filter.trim().toLowerCase();
+  const needle = fold(filter.trim());
   const known = new Set(groups.map((g) => g.id));
   const parentOf = (g: Group_Serialize) => (g.parent_id && known.has(g.parent_id) ? g.parent_id : null);
   const groupOf = (c: ConnectionView_Serialize) =>
@@ -39,13 +42,13 @@ export function buildTree(
       .filter((g) => parentOf(g) === parent)
       .sort(byOrder)
       .flatMap((g) => {
-        const all = keepAll || (needle !== "" && g.name.toLowerCase().includes(needle));
+        const all = keepAll || (needle !== "" && foldedIncludes(g.name, needle));
         const children = level(g.id, all);
         if (needle && !all && children.length === 0) return [];
         return [{ kind: "group" as const, id: g.id, name: g.name, group: g, children }];
       });
     const conns: TreeNode[] = connections
-      .filter((c) => groupOf(c) === parent && (keepAll || !needle || matches(c, needle)))
+      .filter((c) => groupOf(c) === parent && (keepAll || !needle || matches(c, needle) || hasMatchingObjects(c.config.id)))
       .sort(byName)
       .map((c) => ({ kind: "connection" as const, id: c.config.id, name: c.config.name, connection: c }));
     return [...subgroups, ...conns];
