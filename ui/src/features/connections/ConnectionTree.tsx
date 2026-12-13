@@ -18,6 +18,7 @@ import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
+import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { useConnectionsUi } from "./connectionsStore";
@@ -108,6 +109,7 @@ export function ConnectionTree() {
               {nodes.map((n) => (
                 <TreeRow key={n.id} node={n} depth={0} filtering={filter.trim() !== ""} actions={actions} />
               ))}
+              <UnboundSavedQueries />
               {nodes.length === 0 && connections.data ? (
                 <p className="px-1 text-muted-foreground">{filter.trim() ? t("tree.no_match") : t("tree.empty")}</p>
               ) : null}
@@ -123,6 +125,7 @@ export function ConnectionTree() {
           </ContextMenuContent>
         </ContextMenu>
       )}
+      <SavedQueryDialogs />
     </nav>
   );
 }
@@ -348,6 +351,7 @@ function ConnectionRow({
         </ContextMenuContent>
       </ContextMenu>
       {expanded ? <ObjectTree connection={connection} depth={depth + 1} /> : null}
+      <ConnectionSavedQueries connId={config.id} depth={depth + 1} />
     </>
   );
 }

@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { HistorySettings } from "@/features/history/HistorySettings";
 import { KnownHostsSection } from "@/features/known-hosts/KnownHostsSection";
 import type { Theme } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
@@ -57,6 +58,7 @@ export function SettingsDialog() {
             {errorText(save.error)}
           </p>
         ) : null}
+        <HistorySettings />
         <KnownHostsSection />
       </DialogContent>
     </Dialog>

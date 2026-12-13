@@ -466,7 +466,9 @@
     "format": "Định dạng SQL",
     "format_hint": "Định dạng SQL (⌘/Ctrl+Shift+F)",
     "refresh_completion": "Tải lại tên bảng và cột cho phần gợi ý",
-    "connection_missing": "Kết nối của tab này không còn nữa. Hãy copy nội dung sang một tab của kết nối khác."
+    "connection_missing": "Kết nối của tab này không còn nữa. Hãy copy nội dung sang một tab của kết nối khác.",
+    "save": "Lưu query",
+    "save_hint": "Lưu query (⌘/Ctrl+S)"
   },
   "results": {
     "result_n": "Kết quả {{n}}",
@@ -592,5 +594,39 @@
     "more": "cuộn xuống để tải thêm",
     "connection_closed": "Kết nối chưa được mở.",
     "grid_label": "Dữ liệu của {{name}}"
+  },
+  "saved": {
+    "title": "Query đã lưu",
+    "unbound": "Không gắn kết nối",
+    "save_title": "Lưu query",
+    "name": "Tên query",
+    "rename_title": "Đổi tên query",
+    "delete_title": "Xoá query đã lưu",
+    "delete_description": "Xoá query “{{name}}”? Thao tác này không hoàn tác được.",
+    "menu": {
+      "open": "Mở trong tab mới",
+      "rename": "Đổi tên…",
+      "delete": "Xoá…"
+    }
+  },
+  "history": {
+    "title": "Lịch sử",
+    "search": "Tìm trong lịch sử…",
+    "empty": "Chưa có câu lệnh nào trong lịch sử.",
+    "no_match": "Không có mục nào khớp.",
+    "clear": "Xoá lịch sử",
+    "clear_title": "Xoá toàn bộ lịch sử?",
+    "clear_description": "Mọi câu lệnh đã ghi trong profile này sẽ bị xoá. Thao tác này không hoàn tác được.",
+    "insert_hint": "Bấm để chèn vào editor",
+    "ok": "Thành công",
+    "failed": "Lỗi",
+    "rows_one": "{{n}} dòng",
+    "rows_other": "{{n}} dòng",
+    "settings": {
+      "title": "Lịch sử query",
+      "enabled": "Ghi lại lịch sử query",
+      "description": "Khi tắt, các câu lệnh chạy từ bây giờ sẽ không được ghi lại; lịch sử đã có vẫn được giữ. Thay đổi có hiệu lực ngay.",
+      "no_profile": "Hãy mở một profile để đổi cài đặt lịch sử của nó."
+    }
   }
 }

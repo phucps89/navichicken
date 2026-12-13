@@ -8,7 +8,7 @@ import type { Tab } from "@/app/tabsStore";
 import { useTabs } from "@/app/tabsStore";
 import { useSessions } from "@/features/connections/sessionStore";
 import { i18n } from "@/i18n";
-import type { ConnectionView_Serialize, RunMode, RunOutcome_Serialize } from "@/ipc/bindings";
+import type { ConnectionView_Serialize, RunMode, RunOutcome_Serialize, SavedQuery_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { SqlEditorTab } from "./SqlEditorTab";
 
@@ -41,6 +41,7 @@ let outcome: RunOutcome_Serialize;
 let runError: unknown;
 let released: string[];
 let sessionsOpened: { connId: string; database: string | null }[];
+let savedQueries: SavedQuery_Serialize[];
 
 const completed: RunOutcome_Serialize = {
   kind: "completed",
@@ -90,6 +91,7 @@ beforeEach(async () => {
   runError = null;
   released = [];
   sessionsOpened = [];
+  savedQueries = [];
   useTabs.getState().restore("p1", [tab()]);
   useSessions.getState().reset();
   useSessions.getState().opened({
@@ -121,6 +123,13 @@ beforeEach(async () => {
         return ["shop", "crm"];
       case "completion_schema":
         return [{ schema: null, name: "users", columns: ["id", "name"] }];
+      case "list_saved_queries":
+        return savedQueries;
+      case "save_query": {
+        const q = a.query as SavedQuery_Serialize;
+        savedQueries = [...savedQueries.filter((x) => x.id !== q.id), q];
+        return null;
+      }
       case "run_script":
         if (runError) throw runError;
         runs.push({ script: a.script as string, mode: a.mode as RunMode, confirmToken: a.confirmToken as string | null });
@@ -368,5 +377,41 @@ describe("SqlEditorTab", () => {
     expect(messages).toHaveTextContent(
       t("results.blocked", { n: 3, message: t("errors.safety.read_only_blocked") }),
     );
+  });
+
+  it("save_query_prompts_name_first_time_only", async () => {
+    const user = userEvent.setup();
+    function Harness() {
+      const current = useTabs((s) => s.tabs.find((x) => x.id === "t1")!);
+      return <SqlEditorTab tab={current} active />;
+    }
+    renderWithProviders(<Harness />);
+    await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+    const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)!;
+
+    // ⌘/Ctrl+S must not reach the webview's own "save page".
+    const first = new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => {
+      view.contentDOM.dispatchEvent(first);
+    });
+    expect(first.defaultPrevented).toBe(true);
+
+    // First save: asks for a name, then stores the text on the tab's connection.
+    const dialog = await screen.findByRole("dialog", { name: t("saved.save_title") });
+    await user.type(within(dialog).getByRole("textbox", { name: t("saved.name") }), "Đơn hàng 🍜");
+    await user.click(within(dialog).getByRole("button", { name: t("common.save") }));
+    await waitFor(() => expect(savedQueries).toHaveLength(1));
+    expect(savedQueries[0]).toMatchObject({ name: "Đơn hàng 🍜", connection_id: "c1", database: "shop", sql: SCRIPT });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const id = savedQueries[0]!.id;
+    expect(useTabs.getState().tabs[0]).toMatchObject({ savedQueryId: id, title: "Đơn hàng 🍜" });
+
+    // Later saves update that query silently: no dialog, same id and name.
+    act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "SELECT 2;\n" } }));
+    press(view, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(savedQueries[0]!.sql).toBe(`${SCRIPT}SELECT 2;\n`));
+    expect(savedQueries).toHaveLength(1);
+    expect(savedQueries[0]).toMatchObject({ id, name: "Đơn hàng 🍜" });
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

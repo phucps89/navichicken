@@ -466,7 +466,9 @@
     "format": "Format SQL",
     "format_hint": "Format SQL (⌘/Ctrl+Shift+F)",
     "refresh_completion": "Reload table and column names for autocompletion",
-    "connection_missing": "The connection of this tab no longer exists. Copy the text into a tab on another connection."
+    "connection_missing": "The connection of this tab no longer exists. Copy the text into a tab on another connection.",
+    "save": "Save query",
+    "save_hint": "Save query (⌘/Ctrl+S)"
   },
   "results": {
     "result_n": "Result {{n}}",
@@ -592,5 +594,39 @@
     "more": "scroll for more",
     "connection_closed": "The connection is not open.",
     "grid_label": "Data of {{name}}"
+  },
+  "saved": {
+    "title": "Saved queries",
+    "unbound": "No connection",
+    "save_title": "Save query",
+    "name": "Query name",
+    "rename_title": "Rename query",
+    "delete_title": "Delete saved query",
+    "delete_description": "Delete the query “{{name}}”? This cannot be undone.",
+    "menu": {
+      "open": "Open in new tab",
+      "rename": "Rename…",
+      "delete": "Delete…"
+    }
+  },
+  "history": {
+    "title": "History",
+    "search": "Search history…",
+    "empty": "No statements in the history yet.",
+    "no_match": "No entry matches.",
+    "clear": "Clear history",
+    "clear_title": "Clear the whole history?",
+    "clear_description": "Every statement recorded in this profile will be deleted. This cannot be undone.",
+    "insert_hint": "Click to insert into the editor",
+    "ok": "Succeeded",
+    "failed": "Failed",
+    "rows_one": "{{n}} row",
+    "rows_other": "{{n}} rows",
+    "settings": {
+      "title": "Query history",
+      "enabled": "Record query history",
+      "description": "When off, statements run from now on are not recorded; the history already stored is kept. The change takes effect at once.",
+      "no_profile": "Open a profile to change its history setting."
+    }
   }
 }

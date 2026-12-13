@@ -2,12 +2,22 @@ import type { TFunction } from "i18next";
 import type { ObjectRef_Serialize } from "@/ipc/bindings";
 import { useTabs } from "./tabsStore";
 
-/** Opens a new SQL tab on `connId` (and `database`), titled "Query N". */
-export function openQueryTab(t: TFunction, connId: string, database: string | null, content = ""): string {
+/**
+ * Opens a new SQL tab on `connId` (and `database`), titled "Query N" unless
+ * `saved` says it holds a saved query (then it takes that query's name).
+ */
+export function openQueryTab(
+  t: TFunction,
+  connId: string,
+  database: string | null,
+  content = "",
+  saved?: { id: string; name: string },
+): string {
   const n = useTabs.getState().tabs.filter((tab) => tab.kind === "sql").length + 1;
   return useTabs.getState().open({
     kind: "sql",
-    title: t("tabs.query_title", { n }),
+    title: saved?.name ?? t("tabs.query_title", { n }),
+    savedQueryId: saved?.id,
     connId,
     database,
     content,

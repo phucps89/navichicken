@@ -81,6 +81,18 @@ export const commands = {
 	 * `None`) with their column names, for autocompletion.
 	 */
 	completionSchema: (connId: ConnectionId, db: string, schema: string | null, options?: InvokeOptions) => typedError<CompletionTable_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("completion_schema", { connId, db, schema }, options)),
+	listSavedQueries: (connId: ConnectionId | null, options?: InvokeOptions) => typedError<SavedQuery_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_saved_queries", { connId }, options)),
+	saveQuery: (query: SavedQuery_Deserialize, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_query", { query }, options)),
+	/**
+	 * `id` travels as a string; one that is not a UUID matches no saved query,
+	 * so deleting it is a no-op like any other missing id.
+	 */
+	deleteSavedQuery: (id: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_saved_query", { id }, options)),
+	/** History entries whose SQL contains `text` (empty: all), newest first. */
+	searchHistory: (text: string, limit: number, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit }, options)),
+	clearHistory: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("clear_history", undefined, options)),
+	getHistoryEnabled: (options?: InvokeOptions) => typedError<boolean, IpcError_Serialize>(__TAURI_INVOKE("get_history_enabled", undefined, options)),
+	setHistoryEnabled: (enabled: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_history_enabled", { enabled }, options)),
 	saveTabs: (tabs: EditorTab_Deserialize[], options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_tabs", { tabs }, options)),
 	loadTabs: (options?: InvokeOptions) => typedError<EditorTab_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("load_tabs", undefined, options)),
 	/** The UI saved its tabs after [`EXIT_REQUESTED_EVENT`]: quit now. */
@@ -591,6 +603,30 @@ export type Group_Serialize = {
 	sort: number,
 };
 
+export type HistoryEntry = HistoryEntry_Serialize | HistoryEntry_Deserialize;
+
+export type HistoryEntry_Deserialize = {
+	id?: number | null,
+	connection_id?: ConnectionId | null,
+	database?: string | null,
+	sql: string,
+	executed_at: string,
+	duration_ms: number,
+	ok: boolean,
+	rows?: number | null,
+};
+
+export type HistoryEntry_Serialize = {
+	id: number | null,
+	connection_id: ConnectionId | null,
+	database: string | null,
+	sql: string,
+	executed_at: string,
+	duration_ms: number,
+	ok: boolean,
+	rows: number | null,
+};
+
 /**  Asks the user whether to trust a host key seen for the first time. */
 export type HostKeyPrompt = {
 	/**  Pass back to `answer_host_key`. */
@@ -892,6 +928,26 @@ statements: StatementResults_Serialize[]; in_transaction: boolean;
  *  be reopened first.
  */
 warnings: IpcError_Serialize[] };
+
+export type SavedQuery = SavedQuery_Serialize | SavedQuery_Deserialize;
+
+export type SavedQuery_Deserialize = {
+	id: string,
+	name: string,
+	connection_id?: ConnectionId | null,
+	database?: string | null,
+	sql: string,
+	updated_at: string,
+};
+
+export type SavedQuery_Serialize = {
+	id: string,
+	name: string,
+	connection_id: ConnectionId | null,
+	database: string | null,
+	sql: string,
+	updated_at: string,
+};
 
 /**  Which secrets are stored for a connection. Never the values. */
 export type SecretFlags = {

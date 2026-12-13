@@ -1,6 +1,7 @@
 import { Compartment, EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { Check, ListChecks, Play, PlayCircle, RefreshCw, Square, Undo2, WandSparkles } from "lucide-react";
+import { Check, ListChecks, Play, PlayCircle, RefreshCw, Save, Square, Undo2, WandSparkles } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -10,6 +11,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
 import { useSessions } from "@/features/connections/sessionStore";
 import { useDatabases } from "@/features/explorer/queries";
+import { useSaveQueryFromTab } from "@/features/saved-queries/useSaveQueryFromTab";
 import { ConfirmDialog } from "@/features/safety/ConfirmDialog";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
@@ -48,12 +50,25 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
   if (active && !shown) setShown(true);
   const session = useEditorSession(tab.connId, database, connectionOpen && shown);
   const refreshSession = session.refresh;
-  const afterRun = useCallback(() => void refreshSession(), [refreshSession]);
+  const queryClient = useQueryClient();
+  const afterRun = useCallback(() => {
+    void refreshSession();
+    // The run was recorded in the history.
+    void queryClient.invalidateQueries({ queryKey: ["history"] });
+  }, [refreshSession, queryClient]);
   const runner = useRunner(session.sessionId, afterRun);
   const completion = useCompletionSchema(tab.connId, database, connectionOpen && shown);
   const [formatError, setFormatError] = useState<unknown>(null);
 
   const viewRef = useRef<EditorView | null>(null);
+  const saveQuery = useSaveQueryFromTab(tab, database, () => viewRef.current?.state.doc.toString() ?? "");
+  const insertText = (text: string) => {
+    const view = viewRef.current;
+    if (!view) return;
+    // At the cursor, or over the selection; never runs anything.
+    view.dispatch({ ...view.state.replaceSelection(text), scrollIntoView: true });
+    view.focus();
+  };
   const kind = connection?.config.kind;
   const actions: EditorActions = {
     run: (mode: RunMode) => {
@@ -70,6 +85,7 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
           setFormatError({ code: "editor.format_failed", params: {}, detail: e instanceof Error ? e.message : String(e) }),
       );
     },
+    save: () => void saveQuery.request(),
     cancel: runner.cancel,
   };
   const latestActions = useRef(actions);
@@ -105,10 +121,13 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
         }}
         onCancel={() => void runner.cancel()}
         onFormat={actions.format}
+        onSave={actions.save}
         onRefreshCompletion={() => void completion.refetch()}
         completionLoading={completion.isFetching}
       />
       {formatError ? <ErrorLine error={formatError} /> : null}
+      {saveQuery.error ? <ErrorLine error={saveQuery.error} /> : null}
+      {saveQuery.dialog}
       <Group orientation="vertical" className="min-h-0 flex-1">
         <Panel id="editor" defaultSize="55" minSize="15">
           <div ref={host} className="h-full overflow-hidden" />
@@ -120,6 +139,7 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
             connId={tab.connId}
             kind={kind ?? "MySql"}
             readOnly={connection?.config.read_only ?? true}
+            onInsert={insertText}
           />
         </Panel>
       </Group>
@@ -222,6 +242,7 @@ function EditorBar(props: {
   onRun: (scope: "statement" | "all") => void;
   onCancel: () => void;
   onFormat: () => void;
+  onSave: () => void;
   onRefreshCompletion: () => void;
   completionLoading: boolean;
 }) {
@@ -318,6 +339,9 @@ function EditorBar(props: {
           {tx.in_transaction ? t("editor.tx.in_transaction") : t("editor.tx.autocommit")}
         </span>
         <span className="ml-auto flex items-center gap-1">
+          <Button size="icon-xs" variant="ghost" onClick={props.onSave} aria-label={t("editor.save")} title={t("editor.save_hint")}>
+            <Save />
+          </Button>
           <Button size="icon-xs" variant="ghost" onClick={props.onFormat} aria-label={t("editor.format")} title={t("editor.format_hint")}>
             <WandSparkles />
           </Button>

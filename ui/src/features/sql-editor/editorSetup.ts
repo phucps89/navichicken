@@ -65,11 +65,13 @@ export function sqlLanguage(kind: DataSourceKind | undefined, schema: Record<str
 export interface EditorActions {
   run: (mode: RunMode) => void;
   format: () => void;
+  /** Saves the text as a saved query. */
+  save: () => void;
   /** Cancels the running statement; `false` when nothing runs (Esc then does its usual job). */
   cancel: () => boolean;
 }
 
-/** ⌘/Ctrl+↵ runs the statement (or selection), ⌘/Ctrl+⇧+↵ everything, ⌘/Ctrl+⇧+F formats, Esc cancels. */
+/** ⌘/Ctrl+↵ runs the statement (or selection), ⌘/Ctrl+⇧+↵ everything, ⌘/Ctrl+⇧+F formats, ⌘/Ctrl+S saves the query, Esc cancels. */
 export function editorKeymap(actions: () => EditorActions): Extension {
   return Prec.highest(
     keymap.of([
@@ -91,6 +93,13 @@ export function editorKeymap(actions: () => EditorActions): Extension {
         key: "Mod-Shift-f",
         run: () => {
           actions().format();
+          return true;
+        },
+      },
+      {
+        key: "Mod-s",
+        run: () => {
+          actions().save();
           return true;
         },
       },

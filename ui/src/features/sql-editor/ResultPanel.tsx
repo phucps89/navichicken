@@ -5,10 +5,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { HistoryPanel } from "@/features/history/HistoryPanel";
 import { ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
 const MESSAGES = "messages";
+const HISTORY = "history";
 
 /** The tab shown after a run: the messages when something failed, else the first result set. */
 function defaultTab(state: RunState): string {
@@ -17,8 +19,8 @@ function defaultTab(state: RunState): string {
 }
 
 /**
- * Below the editor: one "Result N" tab per result set of the run, and
- * "Messages" (row counts, timings, warnings, errors). When a run finishes,
+ * Below the editor: one "Result N" tab per result set of the run,
+ * "Messages" (row counts, timings, warnings, errors) and "History". When a run finishes,
  * the panel switches to the first result set, or to Messages if a statement
  * failed or nothing returned rows; afterwards the user's choice stays.
  */
@@ -27,12 +29,15 @@ export function ResultPanel({
   connId,
   kind,
   readOnly,
+  onInsert,
 }: {
   state: RunState;
   /** The connection the results come from (edits of `editable_table` results go there). */
   connId: string | null;
   kind: DataSourceKind;
   readOnly: boolean;
+  /** Inserts SQL from the history at the editor's cursor (or over its selection). */
+  onInsert: (sql: string) => void;
 }) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState(() => defaultTab(state));
@@ -42,7 +47,7 @@ export function ResultPanel({
     setWasRunning(state.running);
     if (!state.running) setSelected(defaultTab(state));
   }
-  const exists = selected === MESSAGES || state.results.some((r) => `result-${r.n}` === selected);
+  const exists = selected === MESSAGES || selected === HISTORY || state.results.some((r) => `result-${r.n}` === selected);
   const value = exists ? selected : MESSAGES;
 
   return (
@@ -56,6 +61,9 @@ export function ResultPanel({
           ))}
           <TabsTrigger value={MESSAGES} className="px-3 text-xs">
             {t("results.messages")}
+          </TabsTrigger>
+          <TabsTrigger value={HISTORY} className="px-3 text-xs">
+            {t("history.title")}
           </TabsTrigger>
         </TabsList>
         {state.running ? (
@@ -80,6 +88,9 @@ export function ResultPanel({
             ))}
           </ul>
         )}
+      </TabsContent>
+      <TabsContent value={HISTORY} className="min-h-0">
+        <HistoryPanel onInsert={onInsert} />
       </TabsContent>
     </Tabs>
   );
