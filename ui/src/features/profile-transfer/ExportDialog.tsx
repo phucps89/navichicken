@@ -1,4 +1,3 @@
-import { save } from "@tauri-apps/plugin-dialog";
 import { type FormEvent, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -16,6 +15,7 @@ import { useConnections } from "@/features/connections/queries";
 import { useProfiles } from "@/features/profile/queries";
 import type { ExportOptions_Deserialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { saveFileDialog } from "@/lib/fileDialog";
 import { usePassphraseStrength } from "./passphraseStrength";
 import {
   MIN_EXPORT_PASSPHRASE_CHARS,
@@ -103,7 +103,7 @@ function ExportForm() {
     setOutcome(null);
     let path: string | null;
     try {
-      path = await save({
+      path = await saveFileDialog({
         defaultPath: `${safeFileName(profileName)}.${PROFILE_FILE_EXTENSION}`,
         filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
       });

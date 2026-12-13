@@ -11,7 +11,7 @@ mod transfer;
 
 pub use db::ProfileDb;
 pub use manager::{NewProtection, OpenProfile, ProfileManager};
-pub use paths::AppPaths;
+pub use paths::{AppPaths, DATA_DIR_ENV, DataDirSource};
 pub use repo::*;
 pub use settings::{AppSettings, ProfileMeta, ProtectionKind, Theme};
 pub use transfer::*;

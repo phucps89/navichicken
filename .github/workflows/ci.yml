@@ -79,7 +79,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec tsc --noEmit
+      # The app and the E2E specs (ui/e2e/tsconfig.json).
+      - run: pnpm typecheck
       - run: pnpm exec eslint .
       # check-i18n (vi/en key parity) + vitest.
       - run: pnpm test
@@ -92,6 +93,89 @@ jobs:
         working-directory: .
       - run: git diff --exit-code ui/src/ipc/bindings.ts
         working-directory: .
+
+  # WebdriverIO + tauri-driver against the real app (ui/wdio.conf.ts). tauri-driver
+  # has no macOS support: macOS is checked by hand (docs/acceptance/phase-1.md).
+  e2e:
+    name: e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            postgres: 16
+            # setup-postgres's superuser (trusted on 127.0.0.1).
+            pg-admin: runner
+          # setup-postgres supports only PostgreSQL 17 on windows-2025.
+          - os: windows-latest
+            postgres: 17
+            pg-admin: postgres
+    env:
+      # Throwaway password of the test users (also ui/e2e/env.ts's default).
+      NC_E2E_DB_PASSWORD: ncE2ePassw0rd7319
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ankane/setup-mysql@v1
+        with:
+          mysql-version: "8.0"
+      - uses: ankane/setup-postgres@v1
+        with:
+          postgres-version: ${{ matrix.postgres }}
+      # Users with a password, so the specs check that the saved password
+      # really travels through export/import.
+      - name: Create the E2E users and databases
+        shell: bash
+        env:
+          PG_ADMIN: ${{ matrix.pg-admin }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then mysql_root=(sudo mysql -u root); else mysql_root=(mysql -u root); fi
+          "${mysql_root[@]}" -e "CREATE USER 'nc_e2e'@'%' IDENTIFIED BY '$NC_E2E_DB_PASSWORD'; CREATE DATABASE nc_e2e; GRANT ALL PRIVILEGES ON nc_e2e.* TO 'nc_e2e'@'%';"
+          psql -h 127.0.0.1 -U "$PG_ADMIN" -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE nc_e2e LOGIN PASSWORD '$NC_E2E_DB_PASSWORD'" \
+            -c "CREATE DATABASE nc_e2e OWNER nc_e2e"
+      # webkit2gtk-driver: the native WebDriver tauri-driver drives; xvfb: a display.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS webkit2gtk-driver xvfb
+      - uses: dtolnay/rust-toolchain@stable
+      # The msedgedriver matching the runner's WebView2, on PATH for tauri-driver.
+      - if: runner.os == 'Windows'
+        name: Install msedgedriver
+        shell: pwsh
+        run: |
+          cargo install --git https://github.com/chippers/msedgedriver-tool
+          & "$HOME/.cargo/bin/msedgedriver-tool.exe"
+          $PWD.Path >> $env:GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install tauri-driver --locked
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: ui
+      # Builds a debug app with the E2E dialog hook, then runs ui/e2e/*.e2e.ts.
+      - if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum pnpm e2e
+        working-directory: ui
+        env:
+          NC_E2E_ROOT: ${{ runner.temp }}/navichicken-e2e
+      - if: runner.os == 'Windows'
+        run: pnpm e2e
+        working-directory: ui
+        env:
+          NC_E2E_ROOT: ${{ runner.temp }}/navichicken-e2e
+      # The app logs of each spec (redacted; only test credentials exist here).
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/navichicken-e2e/*/logs/
+          if-no-files-found: ignore
 
   deny:
     name: cargo deny

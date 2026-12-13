@@ -8,7 +8,7 @@ pub mod ipc;
 pub mod logging;
 pub mod state;
 
-use nc_profile::AppPaths;
+use nc_profile::{AppPaths, DATA_DIR_ENV, DataDirSource};
 use state::AppState;
 use std::path::PathBuf;
 use tauri::Manager;
@@ -22,8 +22,27 @@ pub const RDS_CA_RESOURCE: &str = "resources/rds-ca-bundle.pem";
 /// Keeps the background log writer alive (and flushing) for the app's lifetime.
 struct LogGuard(#[allow(dead_code)] tracing_appender::non_blocking::WorkerGuard);
 
-fn app_paths(app: &tauri::App) -> tauri::Result<AppPaths> {
-    Ok(AppPaths::new(app.path().data_dir()?.join(APP_DIR_NAME)))
+/// The OS data dir, or `NC_DATA_DIR` when it holds an absolute path (logs go
+/// there too: they live under the data dir).
+fn app_paths(app: &tauri::App) -> tauri::Result<(AppPaths, DataDirSource)> {
+    Ok(AppPaths::from_env(
+        app.path().data_dir()?.join(APP_DIR_NAME),
+    ))
+}
+
+/// Says where the data dir comes from, once logging is up.
+fn log_data_dir(paths: &AppPaths, source: &DataDirSource) {
+    match source {
+        DataDirSource::Default => {}
+        DataDirSource::Env => {
+            tracing::info!(root = %paths.root.display(), "data dir set by {DATA_DIR_ENV}");
+        }
+        DataDirSource::IgnoredRelative(dir) => tracing::warn!(
+            value = %dir.display(),
+            root = %paths.root.display(),
+            "{DATA_DIR_ENV} is not an absolute path; ignored"
+        ),
+    }
 }
 
 /// The RDS CA bundle, or an empty one (logged) when the resource is missing:
@@ -128,7 +147,7 @@ pub fn run() {
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
-            let paths = app_paths(app)?;
+            let (paths, source) = app_paths(app)?;
             match logging::init(&paths.logs_dir()) {
                 Ok(guard) => {
                     app.manage(LogGuard(guard));
@@ -138,6 +157,7 @@ pub fn run() {
             }
             log_panics();
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting");
+            log_data_dir(&paths, &source);
             let rds_ca = load_rds_ca(app);
             let state = AppState::init(paths, rds_ca);
             state.events.attach(app.handle().clone());

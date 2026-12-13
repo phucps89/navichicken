@@ -1,4 +1,3 @@
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -24,6 +23,7 @@ import type {
   NewProtectionInput,
 } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { openFileDialog } from "@/lib/fileDialog";
 import { useUiStore } from "@/stores/ui";
 import { PROFILE_FILE_EXTENSION, dialogErrorText, discardImport, useApplyImport, useReadImport } from "./queries";
 
@@ -120,11 +120,9 @@ function FileStep(props: {
     setDialogError(null);
     try {
       const picked = await openFileDialog({
-        multiple: false,
-        directory: false,
         filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
       });
-      if (typeof picked === "string") props.onPath(picked);
+      if (picked !== null) props.onPath(picked);
     } catch (e) {
       setDialogError(e);
     }

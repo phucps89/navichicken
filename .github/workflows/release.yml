@@ -1,0 +1,120 @@
+name: release
+
+# A tag `v*` (e.g. v0.1.0, v0.1.0-rc.1) builds the installers and attaches them
+# to a draft GitHub release: macOS universal .dmg (signed with the project's
+# self-signed certificate, not notarized), Windows .msi (unsigned), Linux
+# .AppImage and .deb. See docs/INSTALL.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # tauri-action creates the draft release and uploads to it
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same list as ci.yml: Tauri's system deps (and libdbus for keyring).
+  LINUX_DEPS: >-
+    pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+    librsvg2-dev libxdo-dev libssl-dev patchelf
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+            args: --target universal-apple-darwin --bundles dmg
+          - name: windows
+            os: windows-latest
+            args: --bundles msi
+          # The oldest supported Ubuntu: the AppImage then runs on older glibc too.
+          - name: linux
+            os: ubuntu-22.04
+            args: --bundles appimage,deb
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Both architectures for the universal macOS binary; unused elsewhere.
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: ui
+
+      # The self-signed code-signing certificate (docs/INSTALL.md) goes into a
+      # temporary keychain; its common name becomes APPLE_SIGNING_IDENTITY, so
+      # every release is signed by the same identity and the macOS Keychain
+      # keeps trusting the app across updates. No notarization.
+      - name: Import the signing certificate (macOS)
+        if: runner.os == 'macOS'
+        shell: bash # -e and pipefail
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "::error::Secrets MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD are required (docs/INSTALL.md)."
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/navichicken-signing.keychain-db"
+          cert="$RUNNER_TEMP/navichicken-signing.p12"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$cert"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert" -k "$keychain" -f pkcs12 -P "$MACOS_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security > /dev/null
+          rm -f "$cert"
+          # Lets codesign use the key without a UI prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # Searched first by codesign; the login keychain stays in the list.
+          # shellcheck disable=SC2046 # one keychain path per word
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # A self-signed identity is listed as not trusted; codesign uses it all the same.
+          identity="$(security find-identity -p codesigning "$keychain" | sed -n 's/^ *1) [0-9A-F]\{40\} "\(.*\)".*$/\1/p' | head -n 1)"
+          if [ -z "$identity" ]; then
+            echo "::error::No code-signing identity in the certificate from MACOS_CERT_P12_BASE64."
+            exit 1
+          fi
+          echo "Signing as: $identity"
+          echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # `pnpm tauri` (ui/package.json) runs the CLI from the repo root.
+          tauriScript: pnpm -C ui tauri
+          args: ${{ matrix.args }}
+          tagName: ${{ github.ref_name }}
+          releaseName: Navichicken ${{ github.ref_name }}
+          releaseBody: See docs/INSTALL.md to install (the macOS build is not notarized, the Windows build is unsigned).
+          releaseDraft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+      - name: Delete the temporary keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/navichicken-signing.p12"
+          security delete-keychain "$RUNNER_TEMP/navichicken-signing.keychain-db" 2> /dev/null || true
