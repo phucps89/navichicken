@@ -172,6 +172,15 @@ pub trait SqlSession: Send {
     fn client_charset(&self) -> Option<String> {
         None
     }
+    /// The session's current database as the server reports it now (MySQL
+    /// `SELECT DATABASE()`). The app re-reads it after a statement that may
+    /// switch it (a `USE x` in a script), so a reopened session and the
+    /// query history use the database the user switched to. `Ok(None)` when
+    /// no database is selected or SQL cannot switch it (Postgres); the app
+    /// then keeps what it knew. Fails like `execute`.
+    async fn current_database(&mut self) -> NcResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Dialect-specific SQL rendering. Splitting and classification use the shared

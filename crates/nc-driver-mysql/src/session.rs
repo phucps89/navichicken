@@ -376,6 +376,14 @@ impl SqlSession for MySqlSession {
         self.client_charset.clone()
     }
 
+    async fn current_database(&mut self) -> NcResult<Option<String>> {
+        self.conn()?;
+        self.canceller.wait_for_pending_kill().await;
+        let res: Result<Option<Option<String>>, _> =
+            self.conn()?.query_first("SELECT DATABASE()").await;
+        res.map(Option::flatten).map_err(|e| self.fail(&e))
+    }
+
     async fn is_alive(&mut self) -> bool {
         let Some(conn) = self.conn.as_mut() else {
             return false;

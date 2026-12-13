@@ -256,6 +256,19 @@ pub fn changes_client_charset(stmt: &str, flavor: SqlFlavor, mode: LexerMode) ->
         .any(changes_client_charset_one)
 }
 
+/// Whether running `stmt` may switch the session's current database: a MySQL
+/// `USE db` (also inside an executable comment). Postgres cannot switch from
+/// SQL. The app re-reads the current database after such a statement.
+pub fn may_change_database(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> bool {
+    if flavor != SqlFlavor::MySql {
+        return false;
+    }
+    let mut toks = Vec::new();
+    collect(stmt, 0, flavor, mode, false, &mut toks);
+    toks.split(|t| t.kind == TokenKind::Terminator)
+        .any(|s| skip_parens(s).first().is_some_and(|t| t.is("USE")))
+}
+
 /// Settings that decide where strings end.
 const LEXER_SETTINGS: &[&str] = &["SQL_MODE", "STANDARD_CONFORMING_STRINGS"];
 
@@ -1729,6 +1742,36 @@ mod tests {
             ("SELECT a & b FROM t", Postgres, Read),
             ("SELECT U&'d\\0061ta'", Postgres, Read),
         ]);
+    }
+
+    #[test]
+    fn use_may_change_the_database_on_mysql_only() {
+        for sql in [
+            "USE shop",
+            "use `my db`;",
+            "/*!40000 USE shop */",
+            "SELECT 1; USE shop",
+        ] {
+            assert!(
+                may_change_database(sql, MySql, LexerMode::for_flavor(MySql)),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT 'USE x'",
+            "SELECT use_count FROM t",
+            "-- USE x\nSELECT 1",
+        ] {
+            assert!(
+                !may_change_database(sql, MySql, LexerMode::for_flavor(MySql)),
+                "{sql}"
+            );
+        }
+        assert!(!may_change_database(
+            "USE shop",
+            Postgres,
+            LexerMode::for_flavor(Postgres)
+        ));
     }
 
     #[test]

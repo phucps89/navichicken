@@ -185,7 +185,8 @@ impl EditorSession {
         self.health != Health::Alive
     }
 
-    /// The database the session uses (as asked for; `None` = server default).
+    /// The database the session uses (as asked for, or as switched to by a
+    /// `USE` it ran; `None` = server default).
     pub fn database(&self) -> Option<&str> {
         self.database.as_deref()
     }
@@ -319,6 +320,20 @@ impl EditorSession {
         let had_tx = self.session.in_transaction();
         let res = self.session.rollback().await;
         self.note(had_tx, res)
+    }
+
+    /// Re-reads the current database from the server after a statement that
+    /// may have switched it (`USE x` in a script), so a reopened session and
+    /// the history use it. Keeps the known database when the driver reports
+    /// none.
+    pub async fn refresh_database(&mut self) -> NcResult<()> {
+        self.ensure_alive()?;
+        let had_tx = self.session.in_transaction();
+        let res = self.session.current_database().await;
+        if let Some(db) = self.note(had_tx, res)? {
+            self.database = Some(db);
+        }
+        Ok(())
     }
 
     /// Switches the current database; a reopened session uses it too.

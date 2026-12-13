@@ -7,7 +7,9 @@
 //!   database (set by `SessionOptions::database` or `use_database`) when it has one.
 //!   A `SELECT a, b AS x FROM t` select list picks (and renames) table columns;
 //!   any other item is an expression column (no source table, `NULL` values).
-//! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state.
+//! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state;
+//!   `USE db` switches the session's current database (MySQL sessions report it
+//!   from `current_database`).
 //! - A read ending in `LIMIT n [OFFSET m]` streams only those rows; a
 //!   `SELECT COUNT(*) FROM t` returns the table's row count.
 //! - Every other statement is a write that reports `affected = Some(0)` (see
@@ -503,6 +505,8 @@ enum Stmt {
     Rollback,
     Read,
     Write,
+    /// `USE db`, with the name unquoted.
+    Use(String),
 }
 
 fn classify(sql: &str) -> Stmt {
@@ -516,6 +520,14 @@ fn classify(sql: &str) -> Stmt {
         "begin" | "start" => Stmt::Begin,
         "commit" | "end" => Stmt::Commit,
         "rollback" => Stmt::Rollback,
+        "use" => Stmt::Use(
+            sql.split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .trim_matches(['`', '"'])
+                .to_owned(),
+        ),
         "select" | "with" | "show" | "values" | "table" | "explain" | "describe" | "desc" => {
             Stmt::Read
         }
@@ -742,6 +754,7 @@ impl FakeSession {
             Stmt::Begin => self.set_tx(TxEvent::Begin),
             Stmt::Commit => self.set_tx(TxEvent::Commit),
             Stmt::Rollback => self.set_tx(TxEvent::Rollback),
+            Stmt::Use(db) => self.database = Some(db),
             Stmt::Write if self.read_only => {
                 return Err(NcError::new(codes::READ_ONLY_TRANSACTION));
             }
@@ -917,6 +930,14 @@ impl SqlSession for FakeSession {
         self.ensure_alive()?;
         lock(&self.state).lexer_mode_refreshes += 1;
         Ok(self.lexer_mode())
+    }
+
+    async fn current_database(&mut self) -> NcResult<Option<String>> {
+        self.ensure_alive()?;
+        Ok(match self.flavor {
+            SqlFlavor::MySql => self.database.clone(),
+            SqlFlavor::Postgres => None,
+        })
     }
 }
 

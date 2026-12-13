@@ -45,8 +45,8 @@ use crate::ipc::error::IpcError;
 use base64::Engine as _;
 use nc_core::sql::{
     DangerReason, FromTable, StatementSpan, changes_client_charset, changes_lexer_mode,
-    changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, single_table_select,
-    split_with, statement_at, utf16_to_byte,
+    changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, may_change_database,
+    single_table_select, split_with, statement_at, utf16_to_byte,
 };
 use nc_core::{
     BufferedResult, ColumnMeta, ConfirmReason, ConnectionConfig, ConnectionId, Environment,
@@ -422,6 +422,13 @@ impl Engine {
             let place = (session.conn_id, session.database().map(str::to_owned));
             self.record_history(ctx, place, span, executed_at, elapsed_ms, &views)
                 .await;
+            if failure.is_none()
+                && may_change_database(&span.text, flavor, lexer)
+                && let Err(e) = session.refresh_database().await
+            {
+                // A lost connection marks the session dead; the next run reopens it.
+                tracing::warn!(%session_id, code = %e.code, "could not re-read the current database");
+            }
             on_event(RunEvent::StatementFinished {
                 index,
                 results: views.clone(),

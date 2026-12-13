@@ -955,6 +955,43 @@ async fn history_recorded_per_statement_redacted() {
 }
 
 #[tokio::test]
+async fn use_in_a_script_switches_the_session_database_for_history_and_reopen() {
+    let h = harness();
+    let sid = h.session(Environment::Dev, false).await;
+    completed_all(h.run(sid, "USE `other`; SELECT 1").await);
+    let history = h.history();
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history[0].database, None,
+        "USE itself ran before the switch"
+    );
+    assert_eq!(history[1].database.as_deref(), Some("other"));
+    assert_eq!(
+        h.engine
+            .editor_session(sid)
+            .unwrap()
+            .lock()
+            .await
+            .database(),
+        Some("other")
+    );
+
+    // After the connection is lost, the reopened session uses the database
+    // the script switched to, not the one the tab was opened with.
+    h.fake.drop_connection_after(0);
+    h.run(sid, "SELECT 2").await;
+    h.run(sid, "SELECT 3").await;
+    let opened = h.fake.sessions_opened();
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[0].database, None);
+    assert_eq!(opened[1].database.as_deref(), Some("other"));
+    assert_eq!(
+        h.history().last().unwrap().database.as_deref(),
+        Some("other")
+    );
+}
+
+#[tokio::test]
 async fn manual_tx_begins_and_commit_rollback() {
     let h = harness();
     let sid = h.session(Environment::Dev, false).await;

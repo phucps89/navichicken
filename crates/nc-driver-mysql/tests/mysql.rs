@@ -622,6 +622,12 @@ async fn mysql_transaction_state_and_use_database(version: &str) {
     );
     let err = s.use_database("nc_no_such_db_4711").await.unwrap_err();
     assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+    // A `USE` run as a statement is what `current_database` reports.
+    run(s.as_mut(), "USE mysql").await;
+    assert_eq!(
+        s.current_database().await.expect("current database"),
+        Some("mysql".to_owned())
+    );
 
     let mut other = session(
         conn.as_ref(),

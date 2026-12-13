@@ -23,7 +23,7 @@ mod split;
 
 pub use classify::{
     DangerReason, FromTable, StatementKind, changes_client_charset, changes_lexer_mode,
-    changes_lexer_mode_midway, classify, classify_with, single_table_select,
+    changes_lexer_mode_midway, classify, classify_with, may_change_database, single_table_select,
 };
 pub use lexer::{LexerMode, client_charset_is_ascii_safe};
 pub use offset::{byte_to_utf16, utf16_to_byte};
