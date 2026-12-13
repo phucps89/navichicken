@@ -762,6 +762,36 @@ mod tests {
     }
 
     #[test]
+    fn flatten_page_keeps_first_seen_order_within_a_document() {
+        let doc: Json = serde_json::from_str(r#"{"b": 1, "_id": 2, "a": 3}"#).unwrap();
+        let (columns, rows) = flatten_page(&[doc]);
+        assert_eq!(columns, ["_id", "b", "a"]);
+        assert_eq!(
+            rows[0],
+            [IpcValue::Int(2), IpcValue::Int(1), IpcValue::Int(3)]
+        );
+    }
+
+    #[test]
+    fn ejson_objects_keep_insertion_order() {
+        // BSON field order is data: a document saved unchanged must keep it.
+        let text = r#"{"z":{"$numberInt":"1"},"_id":{"$oid":"64b000000000000000000001"},"a":{"y":1,"b":2}}"#;
+        let doc: Json = serde_json::from_str(text).unwrap();
+        let keys: Vec<&str> = doc
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["z", "_id", "a"]);
+        assert_eq!(doc.to_string(), text);
+        assert_eq!(
+            ejson_cell(&doc["a"]),
+            IpcValue::Json(r#"{"y":1,"b":2}"#.into())
+        );
+    }
+
+    #[test]
     fn doc_column_is_one_bson_column() {
         let c = doc_column();
         assert_eq!((c.name.as_str(), c.db_type.as_str()), ("document", "bson"));

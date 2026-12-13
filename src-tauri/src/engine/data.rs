@@ -788,8 +788,8 @@ fn json_value(v: &Value) -> serde_json::Value {
     }
 }
 
-/// A row as a JSON object with its keys in column order (`serde_json::Map`
-/// would sort them).
+/// A row as a JSON object with its keys in column order, serialised
+/// directly (no `serde_json::Map` built per row).
 struct JsonRow<'a> {
     keys: &'a [String],
     values: Vec<serde_json::Value>,

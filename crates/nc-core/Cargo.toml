@@ -17,7 +17,7 @@ uuid.workspace = true
 secrecy.workspace = true
 url.workspace = true
 chrono.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 percent-encoding.workspace = true
 regex.workspace = true
 async-trait.workspace = true
