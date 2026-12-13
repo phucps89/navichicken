@@ -125,4 +125,21 @@ describe("ObjectTree", () => {
       expect.objectContaining({ kind: "table", connId: "c1", table: { database: "shop", schema: null, name: "users" } }),
     ]);
   });
+
+  it("shows each kind's icon on group and object rows", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    const iconOf = (row: HTMLElement) => row.querySelector("svg[data-kind]")?.getAttribute("data-kind");
+    const db = await screen.findByRole("treeitem", { name: "shop" });
+    expect(iconOf(db)).toBe("Database");
+    await user.click(db);
+    const schema = await screen.findByRole("treeitem", { name: "public" });
+    expect(iconOf(schema)).toBe("Schema");
+    await user.click(schema);
+    for (const kind of ["Table", "View", "Sequence", "Function", "Procedure", "Trigger"] as const) {
+      expect(iconOf(screen.getByRole("treeitem", { name: t(`explorer.kind.${kind}`) })), kind).toBe(kind);
+    }
+    await user.click(screen.getByRole("treeitem", { name: t("explorer.kind.Table") }));
+    expect(iconOf(await screen.findByRole("treeitem", { name: "users" }))).toBe("Table");
+  });
 });

@@ -10,6 +10,7 @@ import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { type Tab, useTabs } from "./tabsStore";
+import { ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 
 /**
  * The workspace tabs: a tab strip (environment colour on each tab) and the
@@ -89,6 +90,8 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
         if (e.button === 1) close();
       }}
     >
+      {tab.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
+      {tab.kind === "ddl" && tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null}
       <button
         type="button"
         role="tab"

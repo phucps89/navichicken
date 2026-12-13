@@ -130,6 +130,16 @@ describe("ConnectionTree", () => {
     expect(useConnectionsUi.getState().form).toBeNull();
   });
 
+  it("a connection row shows the database icon and a letter badge for its driver", async () => {
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    expect(row.querySelector("svg[data-kind]")).toHaveAttribute("data-kind", "Database");
+    const badge = row.querySelector("[data-driver]")!;
+    expect(badge).toHaveAttribute("data-driver", "Postgres");
+    expect(badge).toHaveAttribute("aria-hidden", "true");
+    expect(badge).toHaveTextContent(t("tree.driver_short.Postgres"));
+  });
+
   it("F5 on an open connection reads its databases again", async () => {
     renderWithProviders(<ConnectionTree />);
     const row = await screen.findByRole("treeitem", { name: /orders/ });

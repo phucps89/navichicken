@@ -10,6 +10,7 @@ import type { CompletionMeta } from "@/features/sql-editor/completion";
 import type { CompletionTable_Serialize, ObjectRef_Serialize } from "@/ipc/bindings";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
+import { ObjectKindIcon } from "./objectKindIcon";
 
 const MAX_ITEMS = 50;
 
@@ -141,6 +142,7 @@ function QuickOpenContent({ onDone }: { onDone: () => void }) {
             onMouseEnter={() => setSelected(i)}
             onClick={() => choose(item)}
           >
+            <ObjectKindIcon kind={item.obj.kind} />
             <span className="truncate font-medium">{item.obj.name}</span>
             <span className="truncate text-xs text-muted-foreground">
               {t("quick_open.where", {

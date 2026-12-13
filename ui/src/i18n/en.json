@@ -42,7 +42,11 @@
       "reopen": "Open again"
     },
     "connected": "Connected",
-    "connecting": "Connecting…"
+    "connecting": "Connecting…",
+    "driver_short": {
+      "MySql": "MY",
+      "Postgres": "PG"
+    }
   },
   "tabs": {
     "title": "Workspace",

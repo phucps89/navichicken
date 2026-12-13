@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, Database, Folder, Lock, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, Lock, Search } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { openQueryTab } from "@/app/tabActions";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { ObjectTree } from "@/features/explorer/ObjectTree";
+import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 import { explorerKeys } from "@/features/explorer/queries";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
@@ -337,7 +338,8 @@ function ConnectionRow({
             ) : (
               <span className="size-4 shrink-0" aria-hidden />
             )}
-            <Database className="size-4 shrink-0 text-muted-foreground" />
+            <ObjectKindIcon kind="Database" />
+            <DriverBadge kind={config.kind} label={t(`tree.driver_short.${config.kind}`)} />
             <span className={cn("truncate border-l-2 pl-1", env.border)}>{config.name}</span>
             <LinkDot link={link} opening={opening} />
             {config.read_only ? (

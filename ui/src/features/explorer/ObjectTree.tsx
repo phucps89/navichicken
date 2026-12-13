@@ -1,18 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  ChevronDown,
-  ChevronRight,
-  Cog,
-  Database,
-  Eye,
-  FolderTree,
-  Hash,
-  Layers,
-  type LucideIcon,
-  SquareFunction,
-  Table2,
-  Zap,
-} from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { hasData, openDdlTab, openQueryTab, openTableTab } from "@/app/tabActions";
@@ -27,19 +14,11 @@ import type { ConnectionView_Serialize, ObjectKind, ObjectRef_Serialize } from "
 import { useErrorText } from "@/ipc/client";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
+import { ObjectKindIcon } from "./objectKindIcon";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
 
 const MYSQL_KINDS: ObjectKind[] = ["Table", "View", "Procedure", "Function", "Trigger"];
 const PG_KINDS: ObjectKind[] = ["Table", "View", "Sequence", "Function", "Procedure", "Trigger"];
-
-const KIND_ICON: Partial<Record<ObjectKind, LucideIcon>> = {
-  Table: Table2,
-  View: Eye,
-  Procedure: Cog,
-  Function: SquareFunction,
-  Trigger: Zap,
-  Sequence: Hash,
-};
 
 const rowClass =
   "flex w-full cursor-default items-center gap-1.5 rounded-sm py-0.5 pr-1 text-sm outline-none select-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring";
@@ -96,7 +75,8 @@ function Empty({ depth }: { depth: number }) {
 function Node(props: {
   nodeKey: string;
   depth: number;
-  icon: LucideIcon;
+  /** The kind whose icon the row shows (`objectKindIcon`). */
+  kind: ObjectKind;
   label: ReactNode;
   title?: string;
   menu: ReactNode;
@@ -110,7 +90,6 @@ function Node(props: {
   const expanded = useExplorerUi((s) => s.expanded[props.nodeKey] === true);
   const toggle = useExplorerUi((s) => s.toggle);
   const Chevron = expanded ? ChevronDown : ChevronRight;
-  const Icon = props.icon;
   const activate = () => (props.leaf ? props.onOpen?.() : toggle(props.nodeKey));
   const onKeyDown = (e: KeyboardEvent) => {
     if (handleShortcuts(e, { "tree.refresh": props.onRefresh })) return;
@@ -145,7 +124,7 @@ function Node(props: {
             ) : (
               <Chevron className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             )}
-            <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <ObjectKindIcon kind={props.kind} />
             <span className="truncate">{props.label}</span>
           </div>
         </ContextMenuTrigger>
@@ -191,7 +170,7 @@ function DatabaseNode({ connection, db, depth }: { connection: ConnectionView_Se
     <Node
       nodeKey={key}
       depth={depth}
-      icon={Database}
+      kind="Database"
       label={db}
       onRefresh={() => {
         void client.invalidateQueries({ queryKey: ["explorer", connId, "schemas", db] });
@@ -223,7 +202,7 @@ function SchemaList({ connId, db, depth }: { connId: string; db: string; depth: 
             key={schema}
             nodeKey={key}
             depth={depth}
-            icon={Layers}
+            kind="Schema"
             label={schema}
             onRefresh={() => void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db, schema] })}
             menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={schema} />}
@@ -272,7 +251,7 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
     <Node
       nodeKey={key}
       depth={depth}
-      icon={FolderTree}
+      kind={kind}
       label={label}
       onRefresh={refresh}
       menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} />}
@@ -298,7 +277,6 @@ function ObjectNode({
   depth: number;
   onRefresh: () => void;
 }) {
-  const icon = KIND_ICON[obj.kind] ?? Table2;
   const label = obj.parent ? (
     <>
       {obj.name} <span className="text-xs text-muted-foreground">{obj.parent}</span>
@@ -311,7 +289,7 @@ function ObjectNode({
     <Node
       nodeKey={`${connId}/${obj.database}/${obj.schema ?? ""}/${obj.kind}/${obj.parent ?? ""}/${obj.name}`}
       depth={depth}
-      icon={icon}
+      kind={obj.kind}
       label={label}
       title={obj.schema ? `${obj.schema}.${obj.name}` : obj.name}
       leaf

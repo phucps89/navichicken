@@ -42,7 +42,11 @@
       "reopen": "Mở lại"
     },
     "connected": "Đã kết nối",
-    "connecting": "Đang kết nối…"
+    "connecting": "Đang kết nối…",
+    "driver_short": {
+      "MySql": "MY",
+      "Postgres": "PG"
+    }
   },
   "tabs": {
     "title": "Vùng làm việc",
