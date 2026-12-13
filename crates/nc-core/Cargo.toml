@@ -29,8 +29,11 @@ unicode-normalization = "0.1.26"
 specta = { workspace = true, optional = true, features = ["derive"] }
 # Process-wide rustls crypto provider shared by every driver (see `tls::ensure_crypto_provider`).
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+# Public web PKI roots, the default trust store when a profile supplies no CA.
+webpki-roots = "1"
 
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

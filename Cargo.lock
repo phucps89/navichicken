@@ -3843,6 +3843,7 @@ dependencies = [
  "insta",
  "percent-encoding",
  "proptest",
+ "rcgen",
  "regex",
  "rustls",
  "secrecy",
@@ -3853,6 +3854,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3885,7 +3887,6 @@ dependencies = [
  "nc-testkit",
  "nc-tunnel",
  "rcgen",
- "rustls",
  "secrecy",
  "serde_json",
  "tokio",
@@ -3894,7 +3895,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]
