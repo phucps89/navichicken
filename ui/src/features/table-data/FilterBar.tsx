@@ -4,10 +4,11 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
-import type { ColumnFilterInput_Deserialize, FilterOp, SortSpec } from "@/ipc/bindings";
+import type { ColumnFilterInput_Deserialize, DataSourceKind, FilterOp, SortSpec } from "@/ipc/bindings";
 import { temporalKind } from "@/features/grid/temporal";
 import { TemporalInput } from "@/features/grid/TemporalInput";
 import { parseValueList } from "./valueList";
+import { WhereInput } from "./WhereInput";
 import { codeInputProps } from "@/lib/codeInput";
 
 /** What the table data tab asks the server for (besides paging). */
@@ -48,7 +49,8 @@ function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawW
 /**
  * Filters per column (sent as quoted identifiers and literals; `IN` /
  * `NOT IN` take a comma-separated list, see `parseValueList`), one sort
- * column and a free `WHERE` body, applied together on the server. The
+ * column and a free `WHERE` body (a one-line SQL field completing the
+ * table's columns; Enter applies), applied together on the server. The
  * `WHERE` body must keep the query a plain read (the backend refuses
  * anything else).
  */
@@ -57,12 +59,15 @@ export function FilterBar({
   disabled,
   disabledHint,
   onApply,
+  kind = "MySql",
 }: {
   /** The table's columns with their types (date / time columns get a picker). */
   columns: { name: string; dbType: string }[];
   disabled: boolean;
   disabledHint: string;
   onApply: (q: TableQuery) => void;
+  /** The connection's dialect (WHERE highlighting and identifier quoting). */
+  kind?: DataSourceKind;
 }) {
   const { t } = useTranslation();
   const id = useId();
@@ -73,7 +78,7 @@ export function FilterBar({
   const [desc, setDesc] = useState(false);
   const [rawWhere, setRawWhere] = useState("");
   const update = (i: number, patch: Partial<DraftFilter>) => setFilters((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
-  const apply = () => onApply(toQuery(filters, sortColumn, desc, rawWhere));
+  const apply = (where = rawWhere) => onApply(toQuery(filters, sortColumn, desc, where));
 
   return (
     <form
@@ -191,13 +196,18 @@ export function FilterBar({
           <option value="desc">{t("table_data.desc")}</option>
         </NativeSelect>
         <span className="ml-2 font-mono text-muted-foreground">{t("table_data.where")}</span>
-        <Input
-          {...codeInputProps}
-          aria-label={t("table_data.raw_where")}
+        <WhereInput
+          label={t("table_data.raw_where")}
           placeholder={t("table_data.raw_where_placeholder")}
-          className="h-7 min-w-48 flex-1 font-mono text-xs"
+          className="min-w-48 flex-1"
           value={rawWhere}
-          onChange={(e) => setRawWhere(e.target.value)}
+          onChange={setRawWhere}
+          onSubmit={(text) => {
+            setRawWhere(text);
+            if (!disabled) apply(text);
+          }}
+          columns={columns}
+          kind={kind}
         />
         <Button type="submit" size="sm" className="h-7 px-2 text-xs" disabled={disabled} title={disabled ? disabledHint : undefined}>
           <Filter className="size-3" aria-hidden />

@@ -109,9 +109,12 @@ export function editorKeymap(actions: () => EditorActions): Extension {
   );
 }
 
+/** The editors' monospace font stack. */
+export const EDITOR_FONT = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
 const theme = EditorView.theme({
   "&": { height: "100%", fontSize: "13px", backgroundColor: "transparent" },
-  ".cm-scroller": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" },
+  ".cm-scroller": { fontFamily: EDITOR_FONT },
   ".cm-gutters": { backgroundColor: "transparent", borderRight: "1px solid var(--border)" },
   "&.cm-focused": { outline: "none" },
 });
