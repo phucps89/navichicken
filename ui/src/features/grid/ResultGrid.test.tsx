@@ -274,6 +274,41 @@ describe("copying full values through the backend", () => {
     expect(calls).toEqual([]);
   });
 
+  it("Ctrl+C on whole rows with pending changes or added rows keeps the grid's own copy, like a range", async () => {
+    const user = userEvent.setup();
+    mockClipboard();
+    const updates = new Map([[1, { key: [], cells: new Map([[1, { t: "text" as const, v: "edited" }]]) }]]);
+    const inserts = [new Map([[1, { t: "text" as const, v: "added" }]])];
+    const grid = renderCopyGrid(undefined, { state: { ...EMPTY_EDITS, updates, inserts } as never, dispatch: vi.fn() });
+    const ctrlC = () => {
+      const e = new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true });
+      grid.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+
+    // Row 2 has a pending change: the grid copies what it shows ("edited").
+    fireEvent.click(marker(2));
+    expect(ctrlC()).toBe(false);
+    // Every row, the added one (6) included: the grid's copy too (nothing dropped).
+    fireEvent.keyDown(grid, { key: "a", ctrlKey: true });
+    expect(selectedRowNumbers()).toHaveLength(6);
+    expect(ctrlC()).toBe(false);
+    expect(calls).toEqual([]);
+
+    // The selected rows' menu copies the values shown.
+    fireEvent.click(marker(2));
+    fireEvent.click(marker(6), { ctrlKey: true });
+    fireEvent.contextMenu(marker(2));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_tsv", { count: 2 }) }));
+    expect(writeText).toHaveBeenLastCalledWith("2\tedited\n\tadded");
+    expect(calls).toEqual([]);
+
+    // Rows without changes: full values from copy_rows as before.
+    fireEvent.click(marker(1));
+    expect(ctrlC()).toBe(true);
+    await waitFor(() => expect(calls.at(-1)).toMatchObject({ parts: [{ result_id: "r1", rows: [0] }], columns: null, format: "Tsv" }));
+  });
+
   it("Copy as INSERT goes through copy_rows with the table and dialect; an unknown table says so", async () => {
     const table = { database: "shop", schema: "public", name: "users" };
     const grid = renderCopyGrid(table);

@@ -199,5 +199,8 @@ describe("saved queries grouped by database", () => {
     expect(resavedDatabase(null, "crm", "shop")).toBe("crm");
     expect(resavedDatabase("crm", "shop", "shop")).toBe("shop");
     expect(resavedDatabase("crm", null, "shop")).toBeNull();
+    // Its database was missing on opening (the tab is on the default): kept, unless the tab moved on.
+    expect(resavedDatabase("gone", "shop", "shop", "gone")).toBe("gone");
+    expect(resavedDatabase("gone", "crm", "shop", "gone")).toBe("crm");
   });
 });

@@ -1,12 +1,15 @@
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Tab } from "@/app/tabsStore";
 import { useTabs } from "@/app/tabsStore";
 import { useSessions } from "@/features/connections/sessionStore";
+import { explorerKeys } from "@/features/explorer/queries";
+import { I18nextProvider } from "react-i18next";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, RunMode, RunOutcome_Serialize, SavedQuery_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
@@ -44,6 +47,8 @@ let sessionsOpened: { connId: string; database: string | null }[];
 let savedQueries: SavedQuery_Serialize[];
 /** The session's current database as `session_state` reports it (changes after a `USE`). */
 let sessionDb: string | null;
+/** What `list_databases` answers. */
+let databases: string[];
 
 const completed: RunOutcome_Serialize = {
   kind: "completed",
@@ -99,6 +104,7 @@ beforeEach(async () => {
   sessionsOpened = [];
   savedQueries = [];
   sessionDb = "shop";
+  databases = ["shop", "crm"];
   useTabs.getState().restore("p1", [tab()]);
   useSessions.getState().reset();
   useSessions.getState().opened({
@@ -127,7 +133,7 @@ beforeEach(async () => {
       case "session_state":
         return { in_transaction: false, manual_tx: false, database: sessionDb };
       case "list_databases":
-        return ["shop", "crm"];
+        return databases;
       case "completion_schema":
         return [{ schema: null, name: "users", columns: ["id", "name"] }];
       case "list_saved_queries":
@@ -607,6 +613,38 @@ describe("SqlEditorTab", () => {
       // Non-blocking: the editor works; the warning can be dismissed.
       await userEvent.setup().click(within(warning).getByRole("button", { name: t("common.close") }));
       expect(screen.queryByRole("status")).toBeNull();
+    });
+
+    it("a database created since the list was cached is not reported missing", async () => {
+      // The explorer cached the list (fresh for 5 minutes) before CREATE DATABASE fresh.
+      databases = ["shop", "crm", "fresh"];
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(explorerKeys.databases("c1"), ["shop", "crm"]);
+      useTabs.getState().restore("p1", [{ ...tab(), database: "fresh", verifyDatabase: true, savedQueryId: "q-1" }]);
+      render(
+        <QueryClientProvider client={client}>
+          <I18nextProvider i18n={i18n}>
+            <Harness />
+          </I18nextProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+      expect(sessionsOpened.map((o) => o.database)).toEqual(["fresh"]);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(useTabs.getState().tabs[0]).toMatchObject({ database: "fresh", verifyDatabase: undefined });
+    });
+
+    it("re-saving a query whose database was missing keeps that database", async () => {
+      savedQueries = [
+        { id: "q-1", name: "Cũ", connection_id: "c1", database: "gone", sql: "SELECT 1", updated_at: "2026-12-12T10:00:00Z" },
+      ];
+      useTabs.getState().restore("p1", [{ ...tab(), database: "gone", verifyDatabase: true, savedQueryId: "q-1" }]);
+      const view = await mounted();
+      await screen.findByRole("status");
+      // The tab runs on the default database meanwhile, but ⌘S does not move the query there.
+      press(view, { key: "s", ctrlKey: true });
+      await waitFor(() => expect(savedQueries[0]!.sql).toBe(SCRIPT));
+      expect(savedQueries[0]!.database).toBe("gone");
     });
 
     it("a saved query whose database exists opens its session there", async () => {

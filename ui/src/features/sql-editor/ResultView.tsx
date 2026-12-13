@@ -1,9 +1,9 @@
-import { type KeyboardEvent, useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { qualifiedName, quoteIdent } from "@/features/grid/cellContent";
 import { ExportMenu } from "@/features/grid/exportMenu";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
-import type { GridSort } from "@/features/grid/sorting";
+import { type GridSort, nextSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
 import type { ColumnMeta_Serialize, DataSourceKind, TableRef_Serialize } from "@/ipc/bindings";
@@ -68,18 +68,51 @@ export function ResultView({
     [view, rows.row, rows.requestRows, table],
   );
   const resetRows = rows.reset;
+  // One sort at a time: clicks while one runs queue the latest wanted sort,
+  // sent when it returns, so the backend's order, the rows and the header
+  // always end on the last click.
+  const sortRun = useRef<{ wanted: GridSort[]; shown: GridSort[]; running: boolean; queued: boolean }>({
+    wanted: [],
+    shown: [],
+    running: false,
+    queued: false,
+  });
+  const runSort = (next: GridSort[]) => {
+    const run = sortRun.current;
+    run.running = true;
+    const done = () => {
+      run.running = false;
+      if (!run.queued) return false;
+      run.queued = false;
+      runSort(run.wanted);
+      return true;
+    };
+    call(commands.sortResult(view.result_id, next.map((s) => ({ column: s.col, desc: s.desc })))).then(
+      (sorted) => {
+        // A later click is waiting: its sort replaces this one.
+        if (done()) return;
+        run.shown = next;
+        resetRows(sorted.first_page);
+        setSortBy(next);
+      },
+      (e: unknown) => {
+        if (done()) return;
+        // The backend keeps the order shown: the next click starts from it.
+        run.wanted = run.shown;
+        setSortError(e);
+      },
+    );
+  };
   const sorting: GridSorting = {
     by: sortBy,
     disabledHint: edits.pending > 0 ? t("table_data.pending_first") : null,
-    onChange: (next) => {
+    onChange: (_next, { col, multi }) => {
+      const run = sortRun.current;
+      // From the latest requested sort (a double click: ascending, then descending).
+      run.wanted = nextSort(run.wanted, col, multi);
       setSortError(null);
-      call(commands.sortResult(view.result_id, next.map((s) => ({ column: s.col, desc: s.desc })))).then(
-        (sorted) => {
-          resetRows(sorted.first_page);
-          setSortBy(next);
-        },
-        setSortError,
-      );
+      if (run.running) run.queued = true;
+      else runSort(run.wanted);
     },
   };
   const sourceTable = table ?? view.columns[0]?.source_table ?? null;

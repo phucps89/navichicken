@@ -80,7 +80,12 @@ export interface GridSource {
 /** Sorting by clicking column headers (the owner sorts and passes `by` back). */
 export interface GridSorting {
   by: GridSort[];
-  onChange: (next: GridSort[]) => void;
+  /**
+   * A header was clicked: `next` is the sort after it, from `by`. An owner
+   * whose sort takes a while may compute its own from the click instead
+   * (`nextSort` over the latest sort it requested).
+   */
+  onChange: (next: GridSort[], click: { col: number; multi: boolean }) => void;
   /** Why headers cannot sort right now (e.g. pending edits); `null` when they can. */
   disabledHint: string | null;
 }
@@ -225,7 +230,7 @@ export function ResultGrid({
   /** A header click (or Enter / Space on its sort button): sorts, unless disabled. */
   const sortColumn = (col: number, multi: boolean) => {
     if (!sorting || sorting.disabledHint) return;
-    sorting.onChange(nextSort(sorting.by, col, multi));
+    sorting.onChange(nextSort(sorting.by, col, multi), { col, multi });
   };
   const sortTooltip = (col: number): string => {
     if (!sorting) return "";
@@ -360,6 +365,27 @@ export function ResultGrid({
   /** ⌘/Ctrl+Shift+C: the selected rows of the result as INSERT statements. */
   const copySelectedAsInsert = () => copyRowsAsInsert(selectedRows(selection, source.rowCount));
   /**
+   * Whether `rows` (in `cols`, else in any column) include added rows or
+   * pending changes: the backend and the loaded rows have only the
+   * original values, so such copies take the values the grid shows.
+   */
+  const touchesPending = (rows: number[], cols: number[] | null) =>
+    rows.some((row) => {
+      if (row >= source.rowCount) return true;
+      const cells = edits?.updates.get(row)?.cells;
+      return cells !== undefined && (cols ? cols.some((c) => cells.has(c)) : cells.size > 0);
+    });
+  /** A row as the grid shows it: pending changes over the loaded values; added rows as typed. */
+  const shownRow = (row: number): IpcValue[] | undefined => {
+    const typed = (v: CellInput | undefined): IpcValue => (v?.t === "text" ? { t: "text", v: v.v } : { t: "null" });
+    if (row >= source.rowCount) {
+      const added = edits?.inserts[row - source.rowCount];
+      return source.columns.map((_, c) => typed(added?.get(c)));
+    }
+    const cells = edits?.updates.get(row)?.cells;
+    return source.row(row)?.map((v, c) => (cells?.has(c) ? typed(cells.get(c)) : v));
+  };
+  /**
    * ⌘/Ctrl+C on a cell range (or one cell): its full values as TSV through
    * the backend. A range touching added rows or pending changes keeps the
    * grid's own copy (the backend has only the original values).
@@ -369,9 +395,15 @@ export function ResultGrid({
     if (!r || !source.copyParts) return undefined;
     const rows = Array.from({ length: r.height }, (_, i) => r.y + i);
     const cols = Array.from({ length: r.width }, (_, i) => r.x + i);
-    const pending = rows.some((row) => row >= source.rowCount || cols.some((c) => edits?.updates.get(row)?.cells.has(c)));
-    return pending ? undefined : () => copyAs("Tsv", rows, cols);
+    return touchesPending(rows, cols) ? undefined : () => copyAs("Tsv", rows, cols);
   };
+  /**
+   * ⌘/Ctrl+C with whole rows selected: as the range above, selected rows
+   * with added rows or pending changes keep the grid's own copy (which
+   * copies what it shows).
+   */
+  const rowsCopy = (): (() => void) | undefined =>
+    touchesPending(selectedRows(selection, total), null) ? undefined : () => copySelectedRows();
   /**
    * Rows (and optionally only some columns) as TSV / CSV / JSON, from the
    * backend's full values (`copy_rows`) when the source has them, else (TSV
@@ -394,8 +426,21 @@ export function ResultGrid({
     const names = source.columns.map((c) => c.name);
     copy(rowsToTsv(rowsFor(existing).map(pick), header ? (cols ? cols.map((c) => names[c] ?? "") : names) : undefined));
   };
-  /** ⌘/Ctrl+C with whole rows selected: those rows, tab-separated (optionally with the column names). */
-  const copySelectedRows = (withHeader = false) => copyAs("Tsv", selectedRows(selection, source.rowCount), null, withHeader);
+  /**
+   * The selected rows, tab-separated (optionally with the column names).
+   * With added rows or pending changes among them: the values shown.
+   */
+  const copySelectedRows = (withHeader = false) => {
+    const rows = selectedRows(selection, total);
+    if (!touchesPending(rows, null)) {
+      copyAs("Tsv", rows, null, withHeader);
+      return;
+    }
+    const shown = rows.map(shownRow).filter((r): r is IpcValue[] => r !== undefined);
+    setCopyError(null);
+    setInsertNote(false);
+    copy(rowsToTsv(shown, withHeader ? source.columns.map((c) => c.name) : undefined));
+  };
   /** The cell range under the context menu (or just its cell): rows and columns. */
   const menuRange = (): { rows: number[]; cols: number[] } | null => {
     if (!menu) return null;
@@ -444,7 +489,7 @@ export function ResultGrid({
           "grid.delete_rows": editing ? deleteSelected : undefined,
           "grid.copy_insert": copySelectedAsInsert,
           // Whole rows, else the cell range: full values as TSV.
-          "grid.copy_rows": rowsSelected > 0 ? () => copySelectedRows() : rangeCopy(),
+          "grid.copy_rows": rowsSelected > 0 ? rowsCopy() : rangeCopy(),
           "grid.select_all": selectAllRows,
         });
       }}

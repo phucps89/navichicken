@@ -102,6 +102,16 @@ describe("WHERE field in the filter bar", () => {
     expect(view.state.doc.toString()).toBe("created_at > '2026-01-01'");
   });
 
+  it("Enter applies right after typing, while the completion is still being worked out", () => {
+    const { view, onApply } = renderBar();
+    // Typed (not pasted): CodeMirror starts looking for completions.
+    act(() => view.dispatch({ ...view.state.replaceSelection("id = 1"), userEvent: "input.type" }));
+    expect(completionStatus(view.state)).toBe("pending");
+    key(view, "Enter");
+    expect(onApply).toHaveBeenCalledWith(expect.objectContaining({ rawWhere: "id = 1" }));
+    expect(view.state.doc.toString()).toBe("id = 1");
+  });
+
   it("Enter does not apply while the bar is disabled (pending edits)", () => {
     const { view, onApply } = renderBar("MySql", true);
     type(view, "id = 1");

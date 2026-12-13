@@ -23,8 +23,13 @@ export interface Tab {
    * Not kept across restarts.
    */
   verifyDatabase?: boolean;
-  /** The saved query's database that no longer existed (warned about until dismissed). Not kept. */
+  /**
+   * The saved query's database that no longer existed (the tab is on the
+   * connection's default instead; a re-save keeps it). Not kept.
+   */
   missingDatabase?: string;
+  /** The warning about `missingDatabase` was dismissed. */
+  missingDismissed?: boolean;
   /** The table a `table` tab shows. */
   table?: TableRef_Serialize;
   /** The object a `ddl` tab shows. */

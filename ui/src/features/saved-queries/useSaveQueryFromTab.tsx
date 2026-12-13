@@ -16,8 +16,8 @@ import { savedQueryKeys, useSaveQuery } from "./queries";
  * `database` is the tab's current database (the session's, which follows
  * `USE`); a new query is saved on it. A re-save keeps the query's stored
  * database unless the tab is now on another database than the one the
- * query opens on (its own, else `defaultDatabase`): then the query moves
- * to the current one (see `resavedDatabase`).
+ * query opens on (its own, else `defaultDatabase`, also when its own was
+ * missing): then the query moves to the current one (see `resavedDatabase`).
  */
 export function useSaveQueryFromTab(
   tab: Tab,
@@ -56,7 +56,8 @@ export function useSaveQueryFromTab(
         // The name is read back so a rename from the tree is not undone.
         const existing = all.find((q) => q.id === id);
         if (existing) {
-          const database = resavedDatabase(existing.database, latest.current.database, latest.current.defaultDatabase);
+          const { database: current, defaultDatabase, tab } = latest.current;
+          const database = resavedDatabase(existing.database, current, defaultDatabase, tab.missingDatabase ?? null);
           await save.mutateAsync({ ...existing, ...fields(), database });
           return;
         }
@@ -105,8 +106,15 @@ export function useSaveQueryFromTab(
 /**
  * The database a re-saved query keeps: its stored one (`null` = none) while
  * the tab is still on the database the query opens on (the stored one, else
- * the connection's default), else the tab's current one.
+ * the connection's default; the default too when the stored one was found
+ * `missing` on opening), else the tab's current one.
  */
-export function resavedDatabase(stored: string | null, current: string | null, defaultDatabase: string | null): string | null {
-  return current === (stored ?? defaultDatabase) ? stored : current;
+export function resavedDatabase(
+  stored: string | null,
+  current: string | null,
+  defaultDatabase: string | null,
+  missing: string | null = null,
+): string | null {
+  const opensOn = stored !== null && stored !== missing ? stored : defaultDatabase;
+  return current === opensOn ? stored : current;
 }

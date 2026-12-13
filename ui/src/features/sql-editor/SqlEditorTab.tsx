@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
 import { useSessions } from "@/features/connections/sessionStore";
-import { useDatabases } from "@/features/explorer/queries";
+import { databasesQuery, useDatabases } from "@/features/explorer/queries";
 import { useSaveQueryFromTab } from "@/features/saved-queries/useSaveQueryFromTab";
 import { ConfirmDialog } from "@/features/safety/ConfirmDialog";
 import { EnvBadge } from "@/features/safety/EnvBadge";
@@ -265,24 +265,41 @@ function useCodeMirror(
 
 /**
  * Checks a saved query's database (`tab.verifyDatabase`) once the connection
- * is open (and known): one that no longer exists is dropped from the tab, so
- * the connection's default is used, and named in `db` (`tab.missingDatabase`)
- * for a non-blocking warning. A failed check
+ * is open (and known), against a freshly fetched list (a cached one may
+ * predate the database: `CREATE DATABASE` since): one that no longer exists
+ * is dropped from the tab, so the connection's default is used, and named
+ * in `db` (`tab.missingDatabase`) for a non-blocking warning. A failed check
  * keeps the database (opening the session then reports the problem).
  */
 function useVerifiedDatabase(tab: Tab, connectionReady: boolean) {
+  const client = useQueryClient();
   const checking = tab.verifyDatabase === true && connectionReady;
-  const databases = useDatabases(tab.connId, checking);
+  const connId = tab.connId;
   useEffect(() => {
-    if (!checking || (!databases.data && !databases.error)) return;
+    if (!checking || connId === null) return;
+    let current = true;
     const wanted = tab.database ?? null;
-    if (databases.data && wanted !== null && !databases.data.includes(wanted)) {
-      useTabs.getState().update(tab.id, { database: null, verifyDatabase: undefined, missingDatabase: wanted });
-    } else {
-      useTabs.getState().update(tab.id, { verifyDatabase: undefined });
-    }
-  }, [checking, databases.data, databases.error, tab.id, tab.database]);
-  return { db: tab.missingDatabase ?? null, dismiss: () => useTabs.getState().update(tab.id, { missingDatabase: undefined }) };
+    client.fetchQuery({ ...databasesQuery(connId), staleTime: 0 }).then(
+      (databases) => {
+        if (!current) return;
+        if (wanted !== null && !databases.includes(wanted)) {
+          useTabs.getState().update(tab.id, { database: null, verifyDatabase: undefined, missingDatabase: wanted });
+        } else {
+          useTabs.getState().update(tab.id, { verifyDatabase: undefined });
+        }
+      },
+      () => {
+        if (current) useTabs.getState().update(tab.id, { verifyDatabase: undefined });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [checking, client, connId, tab.id, tab.database]);
+  return {
+    db: tab.missingDismissed ? null : (tab.missingDatabase ?? null),
+    dismiss: () => useTabs.getState().update(tab.id, { missingDismissed: true }),
+  };
 }
 
 function ErrorLine({ error }: { error: unknown }) {

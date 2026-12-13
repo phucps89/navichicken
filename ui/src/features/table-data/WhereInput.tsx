@@ -140,9 +140,11 @@ export function WhereInput(props: {
             keymap.of([
               {
                 key: "Enter",
-                // The completion's own Enter (higher precedence) accepts; never a line break.
+                // The completion's own Enter (higher precedence) accepts an open list;
+                // otherwise (also while completions are still being looked up after a
+                // keystroke) Enter applies. Never a line break.
                 run: (v) => {
-                  if (completionStatus(v.state) === null) latest.current.onSubmit(v.state.doc.toString());
+                  if (completionStatus(v.state) !== "active") latest.current.onSubmit(v.state.doc.toString());
                   return true;
                 },
               },

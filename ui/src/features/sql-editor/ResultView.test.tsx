@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -208,6 +208,60 @@ describe("ResultView", () => {
         { column: 1, desc: false },
         { column: 0, desc: false },
       ]);
+    });
+
+    it("clicks while a sort runs are queued: rows and header end on the last click", async () => {
+      // Each sort_result answers only when the test says so.
+      const pending: { sorts: { column: number; desc: boolean }[]; resolve: () => void }[] = [];
+      const rows = two.view.first_page;
+      mockIPC((cmd, args) => {
+        const a = args as Record<string, unknown>;
+        if (cmd === "list_connections") return [];
+        if (cmd !== "sort_result") throw { code: "test.unknown_command", params: {}, detail: cmd };
+        const sorts = a.sorts as { column: number; desc: boolean }[];
+        return new Promise((resolve) => {
+          // Sorted by id descending or by tên ascending: id 2 first.
+          const first = sorts.length > 0 && (sorts[0]!.column === 1) !== sorts[0]!.desc ? [rows[1]!, rows[0]!] : rows;
+          pending.push({ sorts, resolve: () => resolve({ first_page: first, total_buffered: 2, truncated: false }) });
+        });
+      });
+      const sortState = (column: string, state: string) =>
+        screen.queryByRole("button", { name: t("grid.sort_by_state", { column, state }) });
+      renderWithProviders(<ResultView result={two} connId="c1" kind="MySql" readOnly={false} />);
+
+      // A double click on tên: ascending, then descending (not ascending twice).
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      // Then id while those run.
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0]!.sorts).toEqual([{ column: 1, desc: false }]);
+
+      // The first sort returns: the latest wanted sort (id) is sent next, the
+      // stale answer is not shown.
+      act(() => pending[0]!.resolve());
+      await waitFor(() => expect(pending).toHaveLength(2));
+      expect(pending[1]!.sorts).toEqual([{ column: 0, desc: false }]);
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+      expect(sortState("tên", t("grid.sort_state_asc"))).toBeNull();
+
+      act(() => pending[1]!.resolve());
+      await waitFor(() => expect(sortState("id", t("grid.sort_state_asc"))).not.toBeNull());
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+      expect(pending).toHaveLength(2);
+
+      // Two clicks on id while idle-then-running: descending, then none.
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      await waitFor(() => expect(pending).toHaveLength(3));
+      expect(pending[2]!.sorts).toEqual([{ column: 0, desc: true }]);
+      act(() => pending[2]!.resolve());
+      await waitFor(() => expect(pending).toHaveLength(4));
+      expect(pending[3]!.sorts).toEqual([]);
+      act(() => pending[3]!.resolve());
+      await waitFor(() => expect(sortState("id", t("grid.sort_state_desc"))).toBeNull());
+      expect(screen.getByRole("button", { name: t("grid.sort_by", { column: "id" }) })).toBeInTheDocument();
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
     });
 
     it("an edit after sorting addresses the row shown (its key); no sorting while edits are pending", async () => {
