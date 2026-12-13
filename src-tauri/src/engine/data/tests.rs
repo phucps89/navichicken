@@ -950,11 +950,12 @@ async fn copy_json_types_values_and_keys() {
             col("when", 9, false),
             col("int", 10, false),
             col("null", 11, false),
+            col("safe", 12, false),
         ],
         vec![vec![
             Value::Int(9_007_199_254_740_992),
             Value::UInt(u64::MAX),
-            Value::Int(-9_007_199_254_740_993),
+            Value::Int(-9_007_199_254_740_992),
             Value::Decimal("12.3400".into()),
             Value::Float(f64::NAN),
             Value::Float(f64::NEG_INFINITY),
@@ -968,6 +969,7 @@ async fn copy_json_types_values_and_keys() {
             ),
             Value::Bool(true),
             Value::Null,
+            Value::Int(-9_007_199_254_740_991),
         ]],
         None,
     )
@@ -978,16 +980,17 @@ async fn copy_json_types_values_and_keys() {
         .await
         .unwrap();
     assert!(
-        text.starts_with("[\n  {\n    \"int\": 9007199254740992,"),
+        text.starts_with("[\n  {\n    \"int\": \"9007199254740992\","),
         "{text}"
     );
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         json,
         serde_json::json!([{
-            "int": 9_007_199_254_740_992_u64,
+            // ±2^53 is not a safe integer in JavaScript: a string.
+            "int": "9007199254740992",
             "big": "18446744073709551615",
-            "neg_big": "-9007199254740993",
+            "neg_big": "-9007199254740992",
             "dec": "12.3400",
             "nan": "NaN",
             "inf": "-Infinity",
@@ -996,6 +999,7 @@ async fn copy_json_types_values_and_keys() {
             "when": "2026-11-28T02:16:50",
             "int_2": true,
             "null": null,
+            "safe": -9_007_199_254_740_991_i64,
         }])
     );
 }

@@ -317,14 +317,20 @@ impl ResultStore {
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
     }
 
-    /// Sets the display order of a result (`None`: as received).
-    fn set_order(&self, id: ResultId, order: Option<Vec<usize>>) -> NcResult<()> {
+    /// Sets the display order of a result (`None`: as received) and returns
+    /// the result in that order: the order just set, even if another sort
+    /// replaces it right after.
+    fn set_order(&self, id: ResultId, order: Option<Vec<usize>>) -> NcResult<ResultView> {
         let mut map = self.map();
         let stored = map
             .get_mut(&id)
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))?;
-        stored.order = order.map(Arc::new);
-        Ok(())
+        let order = order.map(Arc::new);
+        stored.order = order.clone();
+        Ok(ResultView {
+            result: stored.result.clone(),
+            order,
+        })
     }
 
     /// Drops one result; releasing an unknown id does nothing.
@@ -698,8 +704,9 @@ impl Engine {
                 sorts.iter().map(|s| (s.column as usize, s.desc)).collect();
             Some(blocking(move || Ok(value_order::sort_order(&result.rows, &sorts))).await?)
         };
-        self.results.set_order(result_id, order)?;
-        let view = self.results.get(result_id)?;
+        // The page of the order computed here: re-reading the store could
+        // return the order of another sort that finished meanwhile.
+        let view = self.results.set_order(result_id, order)?;
         Ok(SortedResult {
             first_page: page_of(&view, 0, FIRST_PAGE_ROWS),
             total_buffered: view.len() as u64,

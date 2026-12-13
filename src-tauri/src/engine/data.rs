@@ -751,11 +751,12 @@ fn json_keys<'a>(columns: impl IntoIterator<Item = &'a ColumnMeta>) -> Vec<Strin
         .collect()
 }
 
-/// Integers up to this size are exact as JSON numbers (2^53).
-const JSON_SAFE_INT: u64 = 1 << 53;
+/// Integers up to this size are exact as JSON numbers in JavaScript
+/// (`Number.MAX_SAFE_INTEGER`, 2^53 − 1), as over IPC.
+const JSON_SAFE_INT: u64 = nc_core::value::MAX_SAFE_INT as u64;
 
 /// A value as JSON (file export and clipboard alike): booleans; integers as
-/// numbers within ±2^53, beyond that (and decimals) as strings, to keep
+/// numbers within ±(2^53 − 1), beyond that (and decimals) as strings, to keep
 /// every digit; floats as numbers (`NaN`, `Infinity`, `-Infinity` as
 /// strings); JSON columns embedded; arrays as arrays; dates and times as
 /// ISO 8601 text, bytes as `0x…` hex, everything else as its display text.

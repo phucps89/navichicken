@@ -1661,3 +1661,52 @@ async fn sort_result_sorts_every_buffered_row_and_pages_follow() {
         .unwrap_err();
     assert_eq!(err.code, codes::RUN_RESULT_NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_sorts_each_return_the_page_of_their_own_order() {
+    let t = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "t".into(),
+    };
+    // Column 0 ascending is column 1 descending: the two sorts disagree on every row.
+    let rows: Vec<Vec<Value>> = (0..20)
+        .map(|i| vec![Value::Int(i), Value::Int(19 - i)])
+        .collect();
+    let fake = FakeDriver::new().with_table(t, vec![col("a", 1, true), col("b", 2, false)], rows);
+    let h = Arc::new(harness_with(fake, None));
+    let sid = h.session(Environment::Dev, false).await;
+    let results = completed(h.run(sid, "SELECT * FROM t").await);
+    let (id, _, _, _, _) = rows_view(&results[0]);
+    // Sorts by the two columns race each other: each response is the page
+    // of the order it computed, never the other sort's.
+    let tasks: Vec<_> = (0..4u32)
+        .map(|n| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                let column = n % 2;
+                for _ in 0..1500 {
+                    let sorted = h
+                        .engine
+                        .sort_result(
+                            id,
+                            vec![ResultSort {
+                                column,
+                                desc: false,
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        sorted.first_page[0][column as usize],
+                        IpcValue::Int(0),
+                        "sort by column {column}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
