@@ -70,19 +70,32 @@ fn filter_sql(d: &dyn SqlDialect, f: &ColumnFilter) -> String {
     }
 }
 
-pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -> String {
-    let mut sql = format!("SELECT * FROM {}", d.qualified(t));
-
-    let mut conds: Vec<String> = req.filters.iter().map(|f| filter_sql(d, f)).collect();
-    if let Some(raw) = req.raw_where.as_deref().map(str::trim)
+/// ` WHERE ..` for the filters and the raw `WHERE` body (empty when there is
+/// neither).
+fn where_sql(d: &dyn SqlDialect, filters: &[ColumnFilter], raw_where: Option<&str>) -> String {
+    let mut conds: Vec<String> = filters.iter().map(|f| filter_sql(d, f)).collect();
+    if let Some(raw) = raw_where.map(str::trim)
         && !raw.is_empty()
     {
-        conds.push(format!("({raw})"));
+        // A line comment (`--`, MySQL `#`) must not swallow the closing
+        // parenthesis, ORDER BY and LIMIT: end the body on its own line.
+        let close = if raw.contains("--") || raw.contains('#') {
+            "\n)"
+        } else {
+            ")"
+        };
+        conds.push(format!("({raw}{close}"));
     }
-    if !conds.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&conds.join(" AND "));
+    if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
     }
+}
+
+pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -> String {
+    let mut sql = format!("SELECT * FROM {}", d.qualified(t));
+    sql.push_str(&where_sql(d, &req.filters, req.raw_where.as_deref()));
 
     if !req.sort.is_empty() {
         let parts: Vec<String> = req
@@ -102,6 +115,20 @@ pub fn build_paged_select(d: &dyn SqlDialect, t: &TableRef, req: &PageRequest) -
 
     sql.push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
     sql
+}
+
+/// `SELECT COUNT(*)` over the rows the same filters select.
+pub fn build_count_select(
+    d: &dyn SqlDialect,
+    t: &TableRef,
+    filters: &[ColumnFilter],
+    raw_where: Option<&str>,
+) -> String {
+    format!(
+        "SELECT COUNT(*) FROM {}{}",
+        d.qualified(t),
+        where_sql(d, filters, raw_where)
+    )
 }
 
 #[cfg(test)]
@@ -160,6 +187,39 @@ mod tests {
             "SELECT * FROM \"public\".\"order\" WHERE \"age\" >= 18 AND \"name\" LIKE 'A%' \
              AND \"deleted_at\" IS NULL AND \"x\" IS NOT NULL AND (a = 1 OR b = 2) \
              ORDER BY \"name\" ASC, \"id\" DESC LIMIT 500 OFFSET 1000"
+        );
+    }
+
+    #[test]
+    fn count_select_uses_the_same_where() {
+        let d = TestDialect(SqlFlavor::MySql);
+        assert_eq!(
+            build_count_select(
+                &d,
+                &table(),
+                &[filter("tên", FilterOp::Eq, Some(Value::Text("A".into())))],
+                Some("a = 1"),
+            ),
+            "SELECT COUNT(*) FROM `shop`.`order` WHERE `tên` = 'A' AND (a = 1)"
+        );
+        assert_eq!(
+            build_count_select(&d, &table(), &[], Some("  ")),
+            "SELECT COUNT(*) FROM `shop`.`order`"
+        );
+    }
+
+    #[test]
+    fn raw_where_line_comment_cannot_swallow_the_limit() {
+        let req = PageRequest {
+            offset: 0,
+            limit: 5,
+            sort: vec![],
+            filters: vec![],
+            raw_where: Some("a = 1 -- note".into()),
+        };
+        assert_eq!(
+            build_paged_select(&TestDialect(SqlFlavor::MySql), &table(), &req),
+            "SELECT * FROM `shop`.`order` WHERE (a = 1 -- note\n) LIMIT 5 OFFSET 0"
         );
     }
 

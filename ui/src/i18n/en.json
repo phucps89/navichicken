@@ -50,7 +50,6 @@
     "label": "{{title}} · {{connection}}",
     "close": "Close {{title}}",
     "save_failed": "Could not save the editor tabs: {{message}}",
-    "table_coming": "The data of {{name}} will be shown here in the data grid, which is not available yet.",
     "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again."
   },
   "status": {
@@ -121,7 +120,10 @@
     },
     "edit": {
       "missing_key": "The table has no primary or unique key, so rows cannot be edited safely.",
-      "no_changes": "There are no changes to save."
+      "no_changes": "There are no changes to save.",
+      "affected_rows_mismatch": "Statement {{statement}} changed {{actual}} rows instead of {{expected}} (the row may have been changed or deleted meanwhile). Everything was rolled back.",
+      "key_value_truncated": "A key value of this row is too long to identify it (only its start was loaded). The row cannot be edited here.",
+      "inherited_table": "Other tables inherit from this table, so its rows cannot be edited here. Query it with FROM ONLY to edit it."
     },
     "tls": {
       "ca_unreadable": "Cannot read the certificate file {{path}}.",
@@ -186,6 +188,14 @@
     },
     "editor": {
       "format_failed": "The SQL could not be formatted."
+    },
+    "data": {
+      "query_not_read": "The filter must keep the query a single read (SELECT). Nothing was executed."
+    },
+    "export": {
+      "io": "Could not write the export file.",
+      "invalid_path": "Choose where to save the file in the save dialog.",
+      "result_truncated": "The result had been cut off at the buffer limit: only its first {{rows}} rows were exported."
     }
   },
   "env": {
@@ -441,8 +451,6 @@
     "running": "Running…",
     "footer_one": "Statement {{statement}} · {{count}} row · {{ms}} ms",
     "footer_other": "Statement {{statement}} · {{count}} rows · {{ms}} ms",
-    "first_rows_one": "showing the first {{count}} row",
-    "first_rows_other": "showing the first {{count}} rows",
     "truncated": "the result was cut off at the buffer limit",
     "no_messages": "Run a query to see its messages here.",
     "rows_one": "Statement {{n}}: {{count}} row · {{ms}} ms",
@@ -462,5 +470,111 @@
       "dangerous": "dangerous statement"
     },
     "confirm_unavailable": "Confirming statements is not available in this version yet."
+  },
+  "grid": {
+    "length_one": "{{count}} B",
+    "length_other": "{{count}} B",
+    "default": "DEFAULT",
+    "copy": "Copy",
+    "set_null": "Set to NULL",
+    "view_value": "View full value",
+    "copy_cell": "Copy cell",
+    "copy_row_tsv": "Copy row (tab-separated)",
+    "copy_row_insert": "Copy row as INSERT",
+    "edit_value": "Edit value…",
+    "revert_cell": "Revert cell",
+    "revert_row": "Revert row",
+    "delete_row": "Delete row",
+    "viewer": {
+      "title": "Value of {{column}}",
+      "edit_hint": "The whole value. Change it here, or set it to NULL; nothing is saved until you apply the changes.",
+      "read_hint": "The whole value of the cell.",
+      "loading": "Loading the full value…",
+      "bytes_one": "{{count}} byte (hex; at most the first 64 KB are shown)",
+      "bytes_other": "{{count}} bytes (hex; at most the first 64 KB are shown)",
+      "value": "Value",
+      "chars_one": "{{count}} character",
+      "chars_other": "{{count}} characters",
+      "is_null": "The value is NULL.",
+      "apply": "Use this value"
+    },
+    "export": {
+      "button": "Export",
+      "csv": "CSV (Excel)…",
+      "json": "JSON…",
+      "csv_filter": "CSV file",
+      "json_filter": "JSON file",
+      "running": "Exporting…",
+      "done_one": "Exported {{count}} row",
+      "done_other": "Exported {{count}} rows",
+      "truncated": "only the buffered rows: the result was cut off at the buffer limit",
+      "default_name": "result-{{n}}"
+    }
+  },
+  "edit": {
+    "apply_title": "Apply changes",
+    "apply_description": "These statements run in one transaction. If any of them fails or changes another number of rows than expected, everything is rolled back.",
+    "preparing": "Preparing the statements…",
+    "confirm_needed": "Production connection: confirm these statements before they run. Nothing was executed yet.",
+    "type_name": "Type {{name}} to confirm",
+    "confirm_apply": "Confirm and apply",
+    "apply_one": "Apply {{count}} statement",
+    "apply_other": "Apply {{count}} statements",
+    "read_only": "Read-only: {{reason}}",
+    "why": {
+      "safety_read_only_blocked": "the connection is read-only.",
+      "edit_missing_key": "the result has no primary key or unique NOT NULL key of its table, so rows cannot be told apart safely.",
+      "edit_inherited_table": "other tables inherit from this table and its rows include theirs. Query it with FROM ONLY to edit it."
+    },
+    "add_row": "Add row",
+    "discard": "Discard changes",
+    "apply_n_one": "Apply ({{count}} row)",
+    "apply_n_other": "Apply ({{count}} rows)",
+    "applied_one": "{{count}} statement applied.",
+    "applied_other": "{{count}} statements applied.",
+    "applied_rerun_one": "{{count}} statement applied. Run the query again to see the current data.",
+    "applied_rerun_other": "{{count}} statements applied. Run the query again to see the current data."
+  },
+  "table_data": {
+    "filters": "Filters",
+    "filter_column": "Column",
+    "choose_column": "(choose a column)",
+    "filter_op": "Operator",
+    "op": {
+      "Eq": "=",
+      "Ne": "≠",
+      "Lt": "<",
+      "Le": "≤",
+      "Gt": ">",
+      "Ge": "≥",
+      "Like": "LIKE",
+      "IsNull": "IS NULL",
+      "IsNotNull": "IS NOT NULL"
+    },
+    "filter_value": "Value",
+    "remove_filter": "Remove filter",
+    "add_filter": "Filter",
+    "sort": "Sort by",
+    "sort_column": "Sort column",
+    "default_order": "(key order)",
+    "sort_direction": "Sort direction",
+    "asc": "ascending",
+    "desc": "descending",
+    "where": "WHERE",
+    "raw_where": "WHERE condition",
+    "raw_where_placeholder": "e.g. created_at > '2026-01-01'",
+    "apply_filters": "Apply",
+    "pending_first": "Apply or discard the pending changes first.",
+    "refresh": "Refresh",
+    "count": "Count rows",
+    "counted_one": "{{count}} row",
+    "counted_other": "{{count}} rows",
+    "counting": "Counting rows…",
+    "loading": "Loading…",
+    "loaded_one": "{{count}} row loaded",
+    "loaded_other": "{{count}} rows loaded",
+    "more": "scroll for more",
+    "connection_closed": "The connection is not open.",
+    "grid_label": "Data of {{name}}"
   }
 }

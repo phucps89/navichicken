@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
-import { afterEach } from "vitest";
+import { afterEach, vi } from "vitest";
 
 // jsdom has no ResizeObserver; react-resizable-panels needs one.
 class NoopResizeObserver {
@@ -15,6 +15,13 @@ globalThis.ResizeObserver ??= NoopResizeObserver as unknown as typeof ResizeObse
 const noRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
 Range.prototype.getClientRects ??= noRects;
 Range.prototype.getBoundingClientRect ??= () => new DOMRect();
+
+// jsdom has no canvas: Glide Data Grid is replaced by a table built from the same cells.
+vi.mock("@glideapps/glide-data-grid", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@glideapps/glide-data-grid")>();
+  const { MockDataEditor } = await import("./glideMock");
+  return { ...actual, DataEditor: MockDataEditor };
+});
 
 afterEach(() => {
   cleanup();

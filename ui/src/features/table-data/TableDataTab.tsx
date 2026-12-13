@@ -1,0 +1,222 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { Hash, Loader2, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import type { Tab } from "@/app/tabsStore";
+import { Button } from "@/components/ui/button";
+import { useConnections, useOpenConnection } from "@/features/connections/queries";
+import { useSessions } from "@/features/connections/sessionStore";
+import { qualifiedName } from "@/features/grid/cellContent";
+import { type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import { envStyles } from "@/features/safety/envStyles";
+import { commands, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
+import { call, useErrorText } from "@/ipc/client";
+import { cn } from "@/lib/utils";
+import { EMPTY_QUERY, FilterBar, type TableQuery } from "./FilterBar";
+import { EditBar, useGridEdits } from "./useGridEdits";
+
+/** Rows per `open_table_page` call. */
+const PAGE_ROWS = 500;
+/** Load the next page when the grid shows a row this close to the last loaded one. */
+const PREFETCH_ROWS = 100;
+
+function releaseAll(ids: Iterable<string>) {
+  for (const id of ids) call(commands.releaseResult(id)).catch(() => undefined);
+}
+
+/**
+ * The data of one table: pages read on the server (sorted and filtered
+ * there, 500 rows at a time as the grid scrolls), editing with pending
+ * changes applied in one transaction, and a row count on demand.
+ */
+export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const connections = useConnections();
+  const connection = connections.data?.find((c) => c.config.id === tab.connId);
+  const isOpen = useSessions((s) => (tab.connId ? s.open[tab.connId] !== undefined : false));
+  const openConnection = useOpenConnection();
+  const [shown, setShown] = useState(active);
+  if (active && !shown) setShown(true);
+  const [query, setQuery] = useState<TableQuery>(EMPTY_QUERY);
+  const [reload, setReload] = useState(0);
+  const [count, setCount] = useState<{ value: number } | { error: unknown } | { loading: true } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const table = tab.table as TableRef_Serialize;
+  const connId = tab.connId ?? "";
+
+  const pages = useInfiniteQuery({
+    queryKey: ["table-page", connId, table, query, reload],
+    queryFn: ({ pageParam }) =>
+      call(
+        commands.openTablePage(connId, table, {
+          offset: pageParam,
+          limit: PAGE_ROWS,
+          sort: query.sort,
+          filters: query.filters,
+          raw_where: query.rawWhere.trim() === "" ? null : query.rawWhere,
+        }),
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (last: TablePage_Serialize, all: TablePage_Serialize[]) =>
+      last.has_more ? all.reduce((n, p) => n + p.rows.length, 0) : undefined,
+    enabled: isOpen && shown && tab.table !== undefined,
+    gcTime: 0,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+
+  // Page results are held by the backend for `fetch_cell`: release those no longer shown.
+  const held = useRef(new Set<string>());
+  useEffect(() => {
+    const current = new Set((pages.data?.pages ?? []).map((p) => p.result_id));
+    releaseAll([...held.current].filter((id) => !current.has(id)));
+    held.current = current;
+  }, [pages.data]);
+  useEffect(() => () => releaseAll(held.current), []);
+
+  const loaded = pages.data?.pages;
+  const first = loaded?.[0];
+  const rows = useMemo(() => loaded?.flatMap((p) => p.rows) ?? [], [loaded]);
+  const columns = useMemo(() => first?.columns ?? [], [first]);
+  const editable = first !== undefined && first.key_columns.length > 0 && first.read_only_reason === null;
+  const edits = useGridEdits(
+    editable ? { connId, table } : null,
+    {
+      keyColumns: first?.key_columns ?? [],
+      // `SELECT *` of the table: display names are the table's column names.
+      sourceColumns: columns.map((c) => c.source_column ?? c.name),
+      original: (i) => rows[i],
+    },
+    (n) => {
+      setNotice(t("edit.applied", { count: n }));
+      setCount(null);
+      setReload((r) => r + 1);
+    },
+  );
+
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
+  const source: GridSource | null = useMemo(() => {
+    if (!loaded || !first) return null;
+    return {
+      key: first.result_id,
+      columns,
+      rowCount: rows.length,
+      row: (i) => rows[i],
+      requestRows: (_start, end) => {
+        if (end >= rows.length - PREFETCH_ROWS && hasNextPage && !isFetchingNextPage) void fetchNextPage();
+      },
+      fetchFull: (i, col) => {
+        let offset = i;
+        for (const page of loaded) {
+          if (offset < page.rows.length) return call(commands.fetchCell(page.result_id, offset, col));
+          offset -= page.rows.length;
+        }
+        return Promise.reject(new Error(`row ${i} is not loaded`));
+      },
+    };
+  }, [loaded, first, columns, rows, hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  if (!tab.table) return null;
+  if (connections.data && !connection) {
+    return <p className="p-6 text-center text-muted-foreground">{t("editor.connection_missing")}</p>;
+  }
+  const kind = connection?.config.kind ?? "MySql";
+  const env = connection ? envStyles(connection.config.environment) : null;
+  const busy = edits.pending > 0;
+
+  const countRows = () => {
+    setCount({ loading: true });
+    call(commands.countRows(connId, table, query.filters, query.rawWhere.trim() === "" ? null : query.rawWhere)).then(
+      (value) => setCount({ value }),
+      (error: unknown) => setCount({ error }),
+    );
+  };
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className={cn("flex flex-wrap items-center gap-2 border-b border-t-2 px-2 py-1 text-xs", env?.border)}>
+        {env ? <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold", env.color)}>{t(env.label)}</span> : null}
+        <span className="font-medium">{qualifiedName(table, kind)}</span>
+        {connection ? <span className="text-muted-foreground">{connection.config.name}</span> : null}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-6 px-2 text-xs"
+          disabled={!isOpen || busy}
+          title={busy ? t("table_data.pending_first") : undefined}
+          onClick={() => {
+            setNotice(null);
+            setCount(null);
+            setReload((r) => r + 1);
+          }}
+        >
+          <RefreshCw className="size-3" aria-hidden />
+          {t("table_data.refresh")}
+        </Button>
+        <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" disabled={!isOpen} onClick={countRows}>
+          <Hash className="size-3" aria-hidden />
+          {t("table_data.count")}
+        </Button>
+        {count && "value" in count ? <span role="status">{t("table_data.counted", { count: count.value })}</span> : null}
+        {count && "loading" in count ? <Loader2 className="size-3 animate-spin" aria-label={t("table_data.counting")} /> : null}
+        {count && "error" in count ? (
+          <span role="alert" className="text-destructive">
+            {errorText(count.error)}
+          </span>
+        ) : null}
+        <span className="ml-auto text-muted-foreground">
+          {pages.isFetching ? t("table_data.loading") : t("table_data.loaded", { count: rows.length })}
+          {hasNextPage ? ` · ${t("table_data.more")}` : null}
+        </span>
+      </div>
+      {!isOpen ? (
+        <div className="grid justify-items-center gap-2 p-6 text-center text-muted-foreground">
+          <p>{t("table_data.connection_closed")}</p>
+          {connection ? (
+            <Button type="button" size="sm" disabled={openConnection.isPending} onClick={() => openConnection.mutate(connection)}>
+              {t("editor.open_connection")}
+            </Button>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          <FilterBar
+            columns={columns.map((c) => c.name)}
+            disabled={busy}
+            disabledHint={t("table_data.pending_first")}
+            onApply={(q) => {
+              setNotice(null);
+              setCount(null);
+              setQuery(q);
+            }}
+          />
+          <EditBar edits={edits} readOnlyReason={first?.read_only_reason ?? null} notice={notice} />
+          {pages.error ? (
+            <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+              {errorText(pages.error)}
+            </p>
+          ) : null}
+          <div className="min-h-0 flex-1">
+            {source ? (
+              <ResultGrid
+                source={source}
+                kind={kind}
+                tableName={qualifiedName(table, kind)}
+                editing={edits.editing}
+                label={t("table_data.grid_label", { name: table.name })}
+              />
+            ) : pages.isFetching ? (
+              <p className="flex items-center justify-center gap-2 p-6 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" aria-hidden />
+                {t("table_data.loading")}
+              </p>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

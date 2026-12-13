@@ -67,6 +67,8 @@ const completed: RunOutcome_Serialize = {
           truncated: false,
           elapsed_ms: 12,
           editable_table: null,
+          key_columns: [],
+          read_only_reason: null,
         },
       ],
     },

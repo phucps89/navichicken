@@ -1,0 +1,657 @@
+//! Table pages, grid edits and export, against `FakeDriver`.
+
+use super::*;
+use crate::engine::run::tests::{
+    H, col, completed, config, harness, harness_with, rows_view, user_cols, user_rows, users,
+};
+use crate::engine::{ConfirmReasonView, StatementResultView};
+use nc_core::{ConnectionConfig, DataSourceKind, Environment, FilterOp, SortSpec, Value};
+use nc_testkit::{FakeDriver, TxEvent};
+
+fn kv(column: &str, value: Value) -> (String, Value) {
+    (column.to_owned(), value)
+}
+
+fn page(offset: u64, limit: u32) -> PageRequest {
+    PageRequest {
+        offset,
+        limit,
+        sort: Vec::new(),
+        filters: Vec::new(),
+        raw_where: None,
+    }
+}
+
+/// Saves and opens a MySQL connection with these settings.
+async fn open(h: &H, environment: Environment, read_only: bool) -> ConnectionConfig {
+    let cfg = config(DataSourceKind::MySql, environment, read_only);
+    h.open(&cfg).await;
+    cfg
+}
+
+fn three_edits() -> Vec<RowEdit> {
+    vec![
+        RowEdit::Update {
+            key: vec![kv("id", Value::Int(1))],
+            changes: vec![kv("name", Value::Text("Bé Na".into()))],
+        },
+        RowEdit::Delete {
+            key: vec![kv("id", Value::Int(2))],
+        },
+        RowEdit::Insert {
+            values: vec![kv("name", Value::Text("new".into()))],
+        },
+    ]
+}
+
+/// The statements that reached the fake that are not reads.
+fn writes(h: &H) -> Vec<String> {
+    h.fake
+        .executed()
+        .into_iter()
+        .filter(|s| !s.starts_with("SELECT"))
+        .collect()
+}
+
+#[tokio::test]
+async fn apply_edits_commits_on_success() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    h.fake.write_result(1, None);
+    let out = h
+        .engine
+        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .await
+        .unwrap();
+    assert_eq!(out, ApplyOutcome::Applied { statements: 3 });
+    assert_eq!(
+        writes(&h),
+        [
+            "UPDATE `shop`.`users` SET `name` = 'Bé Na' WHERE `id` = 1",
+            "DELETE FROM `shop`.`users` WHERE `id` = 2",
+            "INSERT INTO `shop`.`users` (`name`) VALUES ('new')",
+        ]
+    );
+    assert_eq!(h.fake.transactions(), [TxEvent::Begin, TxEvent::Commit]);
+    // A fresh session with the connection's read-only setting.
+    let opened = h.fake.sessions_opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].database.as_deref(), Some("shop"));
+    assert!(!opened[0].read_only);
+    // The preview shows exactly what runs.
+    let preview = h
+        .engine
+        .preview_edits(cfg.id, &users(), &three_edits())
+        .await
+        .unwrap();
+    assert_eq!(preview, writes(&h));
+}
+
+#[tokio::test]
+async fn apply_edits_rolls_back_on_affected_mismatch() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    // The first UPDATE matches one row, the DELETE none.
+    h.fake.queue_affected(&[1, 0]);
+    let err = h
+        .engine
+        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH);
+    assert_eq!(err.params["statement"], "2");
+    assert_eq!(err.params["expected"], "1");
+    assert_eq!(err.params["actual"], "0");
+    assert_eq!(h.fake.transactions(), [TxEvent::Begin, TxEvent::Rollback]);
+    // The INSERT after it never ran.
+    assert_eq!(writes(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn apply_edits_needs_confirmation_on_prod() {
+    let h = harness();
+    let cfg = open(&h, Environment::Prod, false).await;
+    h.fake.write_result(1, None);
+    let edits = three_edits();
+    let token = match h
+        .engine
+        .apply_edits(cfg.id, &users(), &edits, None)
+        .await
+        .unwrap()
+    {
+        ApplyOutcome::NeedsConfirmation { token, items } => {
+            assert_eq!(items.len(), 3);
+            assert!(
+                items
+                    .iter()
+                    .all(|i| i.reason == ConfirmReasonView::ProdWrite)
+            );
+            assert_eq!(
+                items[1].sql_preview,
+                "DELETE FROM `shop`.`users` WHERE `id` = 2"
+            );
+            token
+        }
+        other => panic!("expected NeedsConfirmation, got {other:?}"),
+    };
+    assert!(writes(&h).is_empty(), "nothing runs before confirming");
+    assert!(h.fake.transactions().is_empty());
+
+    // A token for other edits does not confirm these.
+    let other = vec![RowEdit::Delete {
+        key: vec![kv("id", Value::Int(3))],
+    }];
+    let out = h
+        .engine
+        .apply_edits(cfg.id, &users(), &other, Some(token.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(out, ApplyOutcome::NeedsConfirmation { .. }));
+    assert!(writes(&h).is_empty());
+
+    // The token is single-use: that call took it, so ask again.
+    let token = match h
+        .engine
+        .apply_edits(cfg.id, &users(), &edits, None)
+        .await
+        .unwrap()
+    {
+        ApplyOutcome::NeedsConfirmation { token, .. } => token,
+        other => panic!("expected NeedsConfirmation, got {other:?}"),
+    };
+    let out = h
+        .engine
+        .apply_edits(cfg.id, &users(), &edits, Some(token.clone()))
+        .await
+        .unwrap();
+    assert_eq!(out, ApplyOutcome::Applied { statements: 3 });
+    assert_eq!(writes(&h).len(), 3);
+    let again = h
+        .engine
+        .apply_edits(cfg.id, &users(), &edits, Some(token))
+        .await
+        .unwrap();
+    assert!(matches!(again, ApplyOutcome::NeedsConfirmation { .. }));
+    assert_eq!(writes(&h).len(), 3);
+}
+
+#[tokio::test]
+async fn apply_edits_blocked_when_read_only() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, true).await;
+    let out = h
+        .engine
+        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        ApplyOutcome::Blocked {
+            code: codes::SAFETY_READ_ONLY_BLOCKED.into()
+        }
+    );
+    assert!(writes(&h).is_empty());
+    assert!(h.fake.transactions().is_empty());
+}
+
+#[tokio::test]
+async fn apply_edits_refuses_a_key_that_is_not_the_tables() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    let edits = [RowEdit::Update {
+        key: vec![kv("name", Value::Text("user 1".into()))],
+        changes: vec![kv("email", Value::Text("x".into()))],
+    }];
+    for err in [
+        h.engine
+            .apply_edits(cfg.id, &users(), &edits, None)
+            .await
+            .unwrap_err(),
+        h.engine
+            .preview_edits(cfg.id, &users(), &edits)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, codes::EDIT_MISSING_KEY);
+    }
+    assert!(writes(&h).is_empty());
+}
+
+#[tokio::test]
+async fn open_table_page_has_more_uses_limit_plus_one() {
+    let rows: Vec<Vec<Value>> = (1..=5)
+        .map(|i| vec![Value::Int(i), Value::Text(format!("user {i}")), Value::Null])
+        .collect();
+    let h = harness_with(
+        FakeDriver::new().with_table(users(), user_cols(), rows),
+        None,
+    );
+    let cfg = open(&h, Environment::Dev, false).await;
+    let first = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(0, 2))
+        .await
+        .unwrap();
+    assert_eq!(first.rows.len(), 2);
+    assert!(first.has_more);
+    assert_eq!(first.rows[0][0], IpcValue::Int(1));
+    assert_eq!(first.keys.primary, ["id"]);
+    assert_eq!(first.key_columns, ["id"]);
+    assert_eq!(first.read_only_reason, None);
+    assert_eq!(first.columns.len(), 3);
+    // Pages are ordered by the primary key unless a sort is given.
+    assert_eq!(
+        h.fake.executed().last().unwrap(),
+        "SELECT * FROM `shop`.`users` ORDER BY `id` ASC LIMIT 3 OFFSET 0"
+    );
+
+    let last = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(4, 2))
+        .await
+        .unwrap();
+    assert_eq!(last.rows.len(), 1);
+    assert!(!last.has_more);
+    let exact = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(3, 2))
+        .await
+        .unwrap();
+    assert_eq!(exact.rows.len(), 2);
+    assert!(!exact.has_more, "the extra row is only asked for");
+
+    // One data session, read-only as the connection, kept across pages.
+    let opened = h.fake.sessions_opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].database.as_deref(), Some("shop"));
+
+    // A requested sort and filters replace the default order.
+    let req = PageRequest {
+        sort: vec![SortSpec {
+            column: "name".into(),
+            desc: true,
+        }],
+        filters: vec![ColumnFilter {
+            column: "email".into(),
+            op: FilterOp::IsNull,
+            value: None,
+        }],
+        raw_where: Some("id > 1".into()),
+        ..page(0, 10)
+    };
+    h.engine
+        .open_table_page(cfg.id, &users(), req)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.fake.executed().last().unwrap(),
+        "SELECT * FROM `shop`.`users` WHERE `email` IS NULL AND (id > 1) \
+         ORDER BY `name` DESC LIMIT 11 OFFSET 0"
+    );
+}
+
+#[tokio::test]
+async fn open_table_page_refuses_a_where_that_is_not_a_read() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    for raw in [
+        "1 = 1; DELETE FROM users",
+        "id IN (SELECT 1) FOR UPDATE; DROP TABLE x",
+    ] {
+        let req = PageRequest {
+            raw_where: Some(raw.into()),
+            ..page(0, 10)
+        };
+        let err = h
+            .engine
+            .open_table_page(cfg.id, &users(), req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::DATA_QUERY_NOT_READ, "{raw}");
+        let err = h
+            .engine
+            .count_rows(cfg.id, &users(), &[], Some(raw))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::DATA_QUERY_NOT_READ, "{raw}");
+    }
+    assert!(h.fake.executed().iter().all(|s| !s.contains("DELETE")));
+}
+
+#[tokio::test]
+async fn count_rows_counts_on_the_data_session() {
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    let n = h
+        .engine
+        .count_rows(cfg.id, &users(), &[], Some("id > 0"))
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(
+        h.fake.executed().last().unwrap(),
+        "SELECT COUNT(*) FROM `shop`.`users` WHERE (id > 0)"
+    );
+}
+
+#[tokio::test]
+async fn open_table_page_says_why_it_is_read_only() {
+    let notes = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "notes".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_table(users(), user_cols(), user_rows())
+        .with_table(
+            notes.clone(),
+            vec![col("body", 1, false)],
+            vec![vec![Value::Text("x".into())]],
+        );
+    let h = harness_with(fake, None);
+    let dev = open(&h, Environment::Dev, false).await;
+    let ro = open(&h, Environment::Dev, true).await;
+    let reason = |p: TablePage| (p.read_only_reason, p.key_columns);
+    assert_eq!(
+        reason(
+            h.engine
+                .open_table_page(dev.id, &notes, page(0, 5))
+                .await
+                .unwrap()
+        ),
+        (Some(codes::EDIT_MISSING_KEY.to_owned()), vec![])
+    );
+    assert_eq!(
+        reason(
+            h.engine
+                .open_table_page(ro.id, &users(), page(0, 5))
+                .await
+                .unwrap()
+        ),
+        (Some(codes::SAFETY_READ_ONLY_BLOCKED.to_owned()), vec![])
+    );
+    assert!(h.fake.sessions_opened().iter().any(|o| o.read_only));
+
+    // Postgres: a table with inheritance children is read-only.
+    let parent = TableRef {
+        database: "shop".into(),
+        schema: Some("public".into()),
+        name: "users".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_kind(DataSourceKind::Postgres)
+        .with_table(parent.clone(), user_cols(), user_rows())
+        .with_inheritance_children(&parent);
+    let h = harness_with(fake, None);
+    let cfg = config(DataSourceKind::Postgres, Environment::Dev, false);
+    h.open(&cfg).await;
+    assert_eq!(
+        reason(
+            h.engine
+                .open_table_page(cfg.id, &parent, page(0, 5))
+                .await
+                .unwrap()
+        ),
+        (Some(codes::EDIT_INHERITED_TABLE.to_owned()), vec![])
+    );
+}
+
+#[tokio::test]
+async fn fetch_cell_returns_full_value() {
+    let big = "Tiếng Việt ".repeat(10_000);
+    let fake = FakeDriver::new().with_table(
+        users(),
+        user_cols(),
+        vec![vec![
+            Value::Int(1),
+            Value::Text(big.clone()),
+            Value::Bytes(vec![7; 5000]),
+        ]],
+    );
+    let h = harness_with(fake, None);
+    let cfg = open(&h, Environment::Dev, false).await;
+    let p = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(0, 10))
+        .await
+        .unwrap();
+    assert!(matches!(p.rows[0][1], IpcValue::TextPreview { len, .. } if len == big.len()));
+    assert!(matches!(
+        p.rows[0][2],
+        IpcValue::BytesPreview { len: 5000, .. }
+    ));
+    assert_eq!(
+        h.engine.fetch_cell(p.result_id, 0, 1).unwrap(),
+        crate::engine::IpcFullValue::Text(big)
+    );
+    // Page results go with their connection.
+    h.engine.close(cfg.id).await;
+    assert_eq!(
+        h.engine.fetch_cell(p.result_id, 0, 1).unwrap_err().code,
+        codes::RUN_RESULT_NOT_FOUND
+    );
+}
+
+/// A result of `rows` over the columns `cols`, from an editor run.
+async fn result_of(
+    cols: Vec<nc_core::ColumnInfo>,
+    rows: Vec<Vec<Value>>,
+    limits: Option<(usize, usize)>,
+) -> (H, ResultId) {
+    let table = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "t".into(),
+    };
+    let h = harness_with(FakeDriver::new().with_table(table, cols, rows), limits);
+    let sid = h.session(Environment::Dev, false).await;
+    let view = completed(h.run(sid, "SELECT * FROM t").await).remove(0);
+    let id = rows_view(&view).0;
+    (h, id)
+}
+
+#[tokio::test]
+async fn export_csv_bom_header_nulls_and_quotes() {
+    let long = "x".repeat(70_000);
+    let (h, id) = result_of(
+        vec![
+            col("id", 1, true),
+            col("ghi chú", 2, false),
+            col("a,b", 3, false),
+        ],
+        vec![
+            vec![Value::Int(1), Value::Null, Value::Text("plain".into())],
+            vec![
+                Value::Int(2),
+                Value::Text("a,b".into()),
+                Value::Text("say \"hi\"".into()),
+            ],
+            vec![
+                Value::Int(3),
+                Value::Text("line1\nline2".into()),
+                Value::Text("tiếng Việt".into()),
+            ],
+            vec![
+                Value::Int(4),
+                Value::Text(long.clone()),
+                Value::Text(String::new()),
+            ],
+        ],
+        None,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.csv");
+    let summary = h
+        .engine
+        .export_result(id, ExportFormat::Csv, path.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        summary,
+        ExportSummary {
+            rows: 4,
+            warnings: vec![]
+        }
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..3], b"\xEF\xBB\xBF", "UTF-8 BOM");
+    let text = std::str::from_utf8(&bytes[3..]).unwrap();
+    let expected = format!(
+        "id,ghi chú,\"a,b\"\r\n\
+         1,,plain\r\n\
+         2,\"a,b\",\"say \"\"hi\"\"\"\r\n\
+         3,\"line1\nline2\",tiếng Việt\r\n\
+         4,{long},\r\n"
+    );
+    assert_eq!(text, expected, "the full value, not the 64 KB preview");
+    // Only the target is left in the folder (the temporary file was renamed).
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // Overwrites an existing file.
+    std::fs::write(&path, "old").unwrap();
+    h.engine
+        .export_result(id, ExportFormat::Csv, path.clone())
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read(&path)
+            .unwrap()
+            .starts_with(b"\xEF\xBB\xBFid,")
+    );
+}
+
+#[tokio::test]
+async fn export_json_types() {
+    let (h, id) = result_of(
+        vec![
+            col("int", 1, true),
+            col("big", 2, false),
+            col("float", 3, false),
+            col("dec", 4, false),
+            col("bool", 5, false),
+            col("null", 6, false),
+            col("text", 7, false),
+            col("json", 8, false),
+            col("bytes", 9, false),
+            col("text", 10, false),
+        ],
+        vec![vec![
+            Value::Int(-5),
+            Value::UInt(u64::MAX),
+            Value::Float(1.5),
+            Value::Decimal("12.3400".into()),
+            Value::Bool(true),
+            Value::Null,
+            Value::Text("Bé Na".into()),
+            Value::Json(serde_json::json!({"a": [1, null]})),
+            Value::Bytes(vec![0xde, 0xad]),
+            Value::Text("second".into()),
+        ]],
+        None,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let summary = h
+        .engine
+        .export_result(id, ExportFormat::Json, path.clone())
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 1);
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([{
+            "int": -5,
+            "big": u64::MAX,
+            "float": 1.5,
+            "dec": "12.3400",
+            "bool": true,
+            "null": null,
+            "text": "Bé Na",
+            "json": {"a": [1, null]},
+            "bytes": "0xdead",
+            // A repeated column name keeps both values.
+            "text (2)": "second",
+        }])
+    );
+}
+
+#[tokio::test]
+async fn export_warns_when_the_result_was_truncated_and_refuses_relative_paths() {
+    let (h, id) = result_of(user_cols(), user_rows(), Some((2, 1 << 20))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let summary = h
+        .engine
+        .export_result(id, ExportFormat::Csv, dir.path().join("t.csv"))
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 2);
+    assert_eq!(summary.warnings.len(), 1);
+    assert_eq!(summary.warnings[0].code, codes::EXPORT_RESULT_TRUNCATED);
+    assert_eq!(summary.warnings[0].params["rows"], "2");
+
+    let err = h
+        .engine
+        .export_result(id, ExportFormat::Csv, PathBuf::from("relative.csv"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EXPORT_INVALID_PATH);
+    let err = h
+        .engine
+        .export_result(
+            id,
+            ExportFormat::Csv,
+            dir.path().join("missing").join("t.csv"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EXPORT_IO);
+}
+
+#[tokio::test]
+async fn editor_results_of_an_inherited_pg_table_are_read_only_unless_only() {
+    let parent = TableRef {
+        database: "shop".into(),
+        schema: Some("public".into()),
+        name: "users".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_kind(DataSourceKind::Postgres)
+        .with_table(parent.clone(), user_cols(), user_rows())
+        .with_inheritance_children(&parent);
+    let h = harness_with(fake, None);
+    let sid = h
+        .session_for(&config(DataSourceKind::Postgres, Environment::Dev, false))
+        .await;
+    let edit_info = |v: &StatementResultView| match v {
+        StatementResultView::Rows {
+            editable_table,
+            key_columns,
+            read_only_reason,
+            ..
+        } => (
+            editable_table.clone(),
+            key_columns.clone(),
+            read_only_reason.clone(),
+        ),
+        other => panic!("expected Rows, got {other:?}"),
+    };
+    let view = completed(h.run(sid, "SELECT * FROM users").await).remove(0);
+    assert_eq!(
+        edit_info(&view),
+        (None, vec![], Some(codes::EDIT_INHERITED_TABLE.to_owned()))
+    );
+    let view = completed(h.run(sid, "SELECT * FROM ONLY users").await).remove(0);
+    assert_eq!(
+        edit_info(&view),
+        (Some(parent), vec!["id".to_owned()], None)
+    );
+    // No key among the columns: read-only, and said why.
+    let view = completed(h.run(sid, "SELECT name FROM ONLY users").await).remove(0);
+    assert_eq!(
+        edit_info(&view),
+        (None, vec![], Some(codes::EDIT_MISSING_KEY.to_owned()))
+    );
+}

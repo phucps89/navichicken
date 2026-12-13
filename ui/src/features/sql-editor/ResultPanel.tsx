@@ -3,10 +3,10 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { ConfirmItem_Serialize } from "@/ipc/bindings";
+import type { ConfirmItem_Serialize, DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
-import { ResultTablePlaceholder } from "./ResultTablePlaceholder";
+import { ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
 const MESSAGES = "messages";
@@ -26,9 +26,16 @@ function defaultTab(state: RunState): string {
 export function ResultPanel({
   state,
   onDismissConfirm,
+  connId,
+  kind,
+  readOnly,
 }: {
   state: RunState;
   onDismissConfirm: () => void;
+  /** The connection the results come from (edits of `editable_table` results go there). */
+  connId: string | null;
+  kind: DataSourceKind;
+  readOnly: boolean;
 }) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState(() => defaultTab(state));
@@ -64,14 +71,7 @@ export function ResultPanel({
       </div>
       {state.results.map((r) => (
         <TabsContent key={r.n} value={`result-${r.n}`} className="flex min-h-0 flex-col">
-          <div className="min-h-0 flex-1">
-            <ResultTablePlaceholder view={r.view} label={t("results.result_n", { n: r.n })} />
-          </div>
-          <p className="border-t px-2 py-1 text-xs text-muted-foreground">
-            {t("results.footer", { statement: r.statement, count: r.view.total_buffered, ms: r.view.elapsed_ms })}
-            {r.view.has_more ? ` · ${t("results.first_rows", { count: r.view.first_page.length })}` : null}
-            {r.view.truncated ? ` · ${t("results.truncated")}` : null}
-          </p>
+          <ResultView result={r} connId={connId} kind={kind} readOnly={readOnly} />
         </TabsContent>
       ))}
       <TabsContent value={MESSAGES} className="min-h-0 overflow-auto p-2">

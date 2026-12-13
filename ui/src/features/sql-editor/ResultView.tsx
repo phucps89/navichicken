@@ -1,0 +1,86 @@
+import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { qualifiedName, quoteIdent } from "@/features/grid/cellContent";
+import { ExportMenu } from "@/features/grid/exportMenu";
+import { type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import { useResultRows } from "@/features/grid/useResultRows";
+import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
+import type { DataSourceKind } from "@/ipc/bindings";
+import { call, useErrorText } from "@/ipc/client";
+import { commands } from "@/ipc/bindings";
+import type { ResultSet } from "./runModel";
+
+/**
+ * One result set of a run in the data grid: rows load in blocks as it
+ * scrolls, export writes the whole buffer, and a result over one table with
+ * its key (`editable_table`) can be edited like the table data tab. Applied
+ * changes do not change the buffered result: run the query again to see them.
+ */
+export function ResultView({
+  result,
+  connId,
+  kind,
+  readOnly,
+}: {
+  result: ResultSet;
+  connId: string | null;
+  kind: DataSourceKind;
+  /** The connection is read-only: never editable. */
+  readOnly: boolean;
+}) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const view = result.view;
+  const rows = useResultRows(view.result_id, view.total_buffered, view.first_page);
+  const [notice, setNotice] = useState<string | null>(null);
+  const table = view.editable_table;
+  const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly;
+  const edits = useGridEdits(
+    editable ? { connId, table } : null,
+    { keyColumns: view.key_columns, sourceColumns: view.source_columns, original: rows.row },
+    (n) => setNotice(t("edit.applied_rerun", { count: n })),
+  );
+  const source: GridSource = useMemo(
+    () => ({
+      key: view.result_id,
+      columns: view.columns,
+      rowCount: view.total_buffered,
+      row: rows.row,
+      requestRows: rows.requestRows,
+      fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col)),
+    }),
+    [view, rows.row, rows.requestRows],
+  );
+  const sourceTable = table ?? view.columns[0]?.source_table ?? null;
+  const tableName = sourceTable ? qualifiedName(sourceTable, kind) : quoteIdent("result", kind);
+  const readOnlyReason = table && readOnly ? "safety.read_only_blocked" : view.read_only_reason;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <EditBar edits={edits} readOnlyReason={readOnlyReason} notice={notice} />
+      <div className="min-h-0 flex-1">
+        <ResultGrid
+          source={source}
+          kind={kind}
+          tableName={tableName}
+          editing={edits.editing}
+          label={t("results.result_n", { n: result.n })}
+        />
+      </div>
+      <div className="flex items-center gap-2 border-t px-2 py-0.5 text-xs text-muted-foreground">
+        <span>
+          {t("results.footer", { statement: result.statement, count: view.total_buffered, ms: view.elapsed_ms })}
+          {view.truncated ? ` · ${t("results.truncated")}` : null}
+        </span>
+        {rows.error ? (
+          <span role="alert" className="text-destructive">
+            {errorText(rows.error)}
+          </span>
+        ) : null}
+        <span className="ml-auto">
+          <ExportMenu resultId={view.result_id} baseName={sourceTable?.name ?? t("grid.export.default_name", { n: result.n })} />
+        </span>
+      </div>
+    </div>
+  );
+}

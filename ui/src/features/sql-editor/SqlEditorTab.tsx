@@ -113,7 +113,13 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
         </Panel>
         <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" />
         <Panel id="results" minSize="10">
-          <ResultPanel state={runner.state} onDismissConfirm={runner.dismissConfirm} />
+          <ResultPanel
+            state={runner.state}
+            onDismissConfirm={runner.dismissConfirm}
+            connId={tab.connId}
+            kind={kind ?? "MySql"}
+            readOnly={connection?.config.read_only ?? true}
+          />
         </Panel>
       </Group>
     </div>

@@ -10,6 +10,7 @@
 use super::connect::{
     self, CLOSE_GRACE, ConnectInput, Established, StepLog, TestReport, TestStepKind, db_timeout,
 };
+use super::data::DataState;
 use super::host_keys::{AppHostKeyVerifier, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompts, PromptSink};
 use super::run::ResultStore;
 use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
@@ -56,6 +57,8 @@ pub struct OpenConnection {
     tunnel_status: Option<watch::Receiver<TunnelStatus>>,
     pub server: ServerInfo,
     pub warnings: Vec<NcError>,
+    /// Data sessions and the pending edit confirmation (see [`super::data`]).
+    pub(super) data: DataState,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -72,6 +75,7 @@ impl OpenConnection {
             conn: est.conn,
             server,
             warnings,
+            data: DataState::default(),
         }
     }
 
@@ -597,7 +601,9 @@ impl Engine {
     /// and its tunnel. Closing a connection that is not open does nothing.
     pub async fn close(&self, id: ConnectionId) {
         let (conn, sessions) = self.take(id);
-        let ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+        let mut ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+        // Table pages read through the connection's data sessions.
+        ids.extend(conn.as_ref().map(|c| c.data.tag));
         self.results.release_sessions(&ids);
         shutdown(
             conn.into_iter().collect(),

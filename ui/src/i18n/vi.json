@@ -50,7 +50,6 @@
     "label": "{{title}} · {{connection}}",
     "close": "Đóng {{title}}",
     "save_failed": "Không lưu được các tab editor: {{message}}",
-    "table_coming": "Dữ liệu của {{name}} sẽ hiện ở đây trong lưới dữ liệu, tính năng này chưa có.",
     "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile."
   },
   "status": {
@@ -121,7 +120,10 @@
     },
     "edit": {
       "missing_key": "Bảng không có khoá chính hoặc khoá duy nhất nên không thể sửa dòng một cách an toàn.",
-      "no_changes": "Không có thay đổi nào để lưu."
+      "no_changes": "Không có thay đổi nào để lưu.",
+      "affected_rows_mismatch": "Câu {{statement}} làm thay đổi {{actual}} dòng thay vì {{expected}} (có thể dòng đã bị sửa hoặc xoá trong lúc đó). Toàn bộ đã được rollback.",
+      "key_value_truncated": "Giá trị khoá của dòng này quá dài để xác định dòng (chỉ mới tải phần đầu). Không thể sửa dòng này ở đây.",
+      "inherited_table": "Có bảng khác kế thừa bảng này nên không sửa được dòng ở đây. Hãy query bằng FROM ONLY để sửa."
     },
     "tls": {
       "ca_unreadable": "Không đọc được file chứng chỉ {{path}}.",
@@ -186,6 +188,14 @@
     },
     "editor": {
       "format_failed": "Không định dạng được câu SQL này."
+    },
+    "data": {
+      "query_not_read": "Bộ lọc phải giữ câu truy vấn là một câu đọc (SELECT) duy nhất. Chưa có gì được thực thi."
+    },
+    "export": {
+      "io": "Không ghi được tệp xuất.",
+      "invalid_path": "Hãy chọn nơi lưu tệp trong hộp thoại lưu.",
+      "result_truncated": "Kết quả đã bị cắt vì vượt giới hạn bộ đệm: chỉ {{rows}} dòng đầu được xuất."
     }
   },
   "env": {
@@ -441,8 +451,6 @@
     "running": "Đang chạy…",
     "footer_one": "Câu {{statement}} · {{count}} dòng · {{ms}} ms",
     "footer_other": "Câu {{statement}} · {{count}} dòng · {{ms}} ms",
-    "first_rows_one": "đang hiện {{count}} dòng đầu",
-    "first_rows_other": "đang hiện {{count}} dòng đầu",
     "truncated": "kết quả bị cắt vì vượt giới hạn bộ đệm",
     "no_messages": "Chạy một query để xem thông báo ở đây.",
     "rows_one": "Câu {{n}}: {{count}} dòng · {{ms}} ms",
@@ -462,5 +470,111 @@
       "dangerous": "câu lệnh nguy hiểm"
     },
     "confirm_unavailable": "Phiên bản này chưa hỗ trợ xác nhận câu lệnh."
+  },
+  "grid": {
+    "length_one": "{{count}} B",
+    "length_other": "{{count}} B",
+    "default": "DEFAULT",
+    "copy": "Sao chép",
+    "set_null": "Đặt thành NULL",
+    "view_value": "Xem đầy đủ giá trị",
+    "copy_cell": "Sao chép ô",
+    "copy_row_tsv": "Sao chép dòng (phân cách bằng tab)",
+    "copy_row_insert": "Sao chép dòng dạng INSERT",
+    "edit_value": "Sửa giá trị…",
+    "revert_cell": "Hoàn tác ô",
+    "revert_row": "Hoàn tác dòng",
+    "delete_row": "Xoá dòng",
+    "viewer": {
+      "title": "Giá trị của {{column}}",
+      "edit_hint": "Toàn bộ giá trị. Sửa ở đây hoặc đặt thành NULL; chưa có gì được lưu cho đến khi bạn áp dụng thay đổi.",
+      "read_hint": "Toàn bộ giá trị của ô.",
+      "loading": "Đang tải toàn bộ giá trị…",
+      "bytes_one": "{{count}} byte (hex; chỉ hiện tối đa 64 KB đầu)",
+      "bytes_other": "{{count}} byte (hex; chỉ hiện tối đa 64 KB đầu)",
+      "value": "Giá trị",
+      "chars_one": "{{count}} ký tự",
+      "chars_other": "{{count}} ký tự",
+      "is_null": "Giá trị là NULL.",
+      "apply": "Dùng giá trị này"
+    },
+    "export": {
+      "button": "Xuất",
+      "csv": "CSV (Excel)…",
+      "json": "JSON…",
+      "csv_filter": "Tệp CSV",
+      "json_filter": "Tệp JSON",
+      "running": "Đang xuất…",
+      "done_one": "Đã xuất {{count}} dòng",
+      "done_other": "Đã xuất {{count}} dòng",
+      "truncated": "chỉ gồm các dòng trong bộ đệm: kết quả đã bị cắt vì vượt giới hạn bộ đệm",
+      "default_name": "ket-qua-{{n}}"
+    }
+  },
+  "edit": {
+    "apply_title": "Áp dụng thay đổi",
+    "apply_description": "Các câu lệnh này chạy trong một transaction. Nếu có câu nào lỗi hoặc làm thay đổi số dòng khác với dự kiến thì toàn bộ sẽ được rollback.",
+    "preparing": "Đang chuẩn bị câu lệnh…",
+    "confirm_needed": "Kết nối production: hãy xác nhận các câu lệnh này trước khi chạy. Chưa có gì được thực thi.",
+    "type_name": "Gõ {{name}} để xác nhận",
+    "confirm_apply": "Xác nhận và áp dụng",
+    "apply_one": "Áp dụng {{count}} câu lệnh",
+    "apply_other": "Áp dụng {{count}} câu lệnh",
+    "read_only": "Chỉ đọc: {{reason}}",
+    "why": {
+      "safety_read_only_blocked": "kết nối đang ở chế độ chỉ đọc.",
+      "edit_missing_key": "kết quả không chứa khoá chính hoặc khoá duy nhất NOT NULL của bảng, nên không phân biệt được các dòng một cách an toàn.",
+      "edit_inherited_table": "có bảng khác kế thừa bảng này và các dòng của bảng gồm cả dòng của chúng. Hãy query bằng FROM ONLY để sửa."
+    },
+    "add_row": "Thêm dòng",
+    "discard": "Huỷ thay đổi",
+    "apply_n_one": "Áp dụng ({{count}} dòng)",
+    "apply_n_other": "Áp dụng ({{count}} dòng)",
+    "applied_one": "Đã áp dụng {{count}} câu lệnh.",
+    "applied_other": "Đã áp dụng {{count}} câu lệnh.",
+    "applied_rerun_one": "Đã áp dụng {{count}} câu lệnh. Chạy lại query để xem dữ liệu hiện tại.",
+    "applied_rerun_other": "Đã áp dụng {{count}} câu lệnh. Chạy lại query để xem dữ liệu hiện tại."
+  },
+  "table_data": {
+    "filters": "Bộ lọc",
+    "filter_column": "Cột",
+    "choose_column": "(chọn cột)",
+    "filter_op": "Toán tử",
+    "op": {
+      "Eq": "=",
+      "Ne": "≠",
+      "Lt": "<",
+      "Le": "≤",
+      "Gt": ">",
+      "Ge": "≥",
+      "Like": "LIKE",
+      "IsNull": "IS NULL",
+      "IsNotNull": "IS NOT NULL"
+    },
+    "filter_value": "Giá trị",
+    "remove_filter": "Bỏ bộ lọc",
+    "add_filter": "Lọc",
+    "sort": "Sắp xếp theo",
+    "sort_column": "Cột sắp xếp",
+    "default_order": "(thứ tự khoá)",
+    "sort_direction": "Chiều sắp xếp",
+    "asc": "tăng dần",
+    "desc": "giảm dần",
+    "where": "WHERE",
+    "raw_where": "Điều kiện WHERE",
+    "raw_where_placeholder": "ví dụ: created_at > '2026-01-01'",
+    "apply_filters": "Áp dụng",
+    "pending_first": "Hãy áp dụng hoặc huỷ các thay đổi đang chờ trước.",
+    "refresh": "Tải lại",
+    "count": "Đếm dòng",
+    "counted_one": "{{count}} dòng",
+    "counted_other": "{{count}} dòng",
+    "counting": "Đang đếm dòng…",
+    "loading": "Đang tải…",
+    "loaded_one": "Đã tải {{count}} dòng",
+    "loaded_other": "Đã tải {{count}} dòng",
+    "more": "cuộn xuống để tải thêm",
+    "connection_closed": "Kết nối chưa được mở.",
+    "grid_label": "Dữ liệu của {{name}}"
   }
 }

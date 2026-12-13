@@ -25,7 +25,9 @@ pub use driver::*;
 pub use error::{NcError, NcResult, codes};
 pub use exec::*;
 pub use ids::*;
-pub use paging::{ColumnFilter, FilterOp, PageRequest, SortSpec, build_paged_select};
+pub use paging::{
+    ColumnFilter, FilterOp, PageRequest, SortSpec, build_count_select, build_paged_select,
+};
 pub use redact::{RedactingWriter, redact_sql, redact_uri};
 pub use registry::DriverRegistry;
 pub use result_buffer::{BufferedResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ResultBuffer};

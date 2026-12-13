@@ -167,6 +167,17 @@ const UNIQUE_KEYS_SQL: &str = concat!(
      ORDER BY i.indisprimary DESC, ic.relname, k.ord"
 );
 
+/// Whether a plain table (not a partitioned one: partitions do not count)
+/// has inheritance children.
+const INHERITANCE_CHILDREN_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h \
+         JOIN pg_catalog.pg_class c ON c.oid = h.inhparent \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind <> 'p' AND ",
+    is_relation!(),
+    ")"
+);
+
 /// Tables and views of the scope (at most `$2`, by schema and name) and
 /// their columns in table order. A relation without columns gives one row
 /// with a NULL column.
@@ -591,6 +602,20 @@ impl SchemaIntrospector for PgIntrospector {
             })
             .collect::<NcResult<Vec<_>>>()?;
         Ok(group_keys(parts))
+    }
+
+    /// `true` when other tables inherit from this plain table. Partitions of
+    /// a partitioned table do not count: its unique keys hold across them.
+    async fn has_inheritance_children(&self, table: &TableRef) -> NcResult<bool> {
+        let schema = table.schema.as_deref();
+        let rows = self
+            .rows(
+                &table.database,
+                INHERITANCE_CHILDREN_SQL,
+                &[&schema, &table.name],
+            )
+            .await?;
+        rows.first().map_or(Ok(false), |r| get(r, 0))
     }
 
     /// DDL of `obj` (in `obj.schema`; without one, as found on the search

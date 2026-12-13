@@ -1,0 +1,749 @@
+//! Table data (spec §9, §9.1): paged reads of one table, grid edits and
+//! result export.
+//!
+//! * Reads (`open_table_page`, `count_rows`) run on the connection's **data
+//!   session** (one per database, opened on first use with the connection's
+//!   read-only setting, kept in [`super::OpenConnection`]). Only one plain read
+//!   statement may reach it: the built `SELECT` is split and classified
+//!   under the session's current lexer mode first, so a `WHERE` typed by the
+//!   user cannot smuggle a write in (`data.query_not_read`).
+//! * Edits are planned with [`plan_edits`], then judged by the same safety
+//!   gate as editor scripts ([`safety_gate`]: blocked on a read-only
+//!   connection, confirmed with a single-use token on Prod), then applied in
+//!   one transaction on a fresh session: any statement whose affected-row
+//!   count differs from what its key promises rolls everything back
+//!   (`edit.affected_rows_mismatch`).
+//! * Export writes a buffered result in full (not the grid's previews) to a
+//!   temporary file next to the target, then renames it over the target.
+
+use super::Engine;
+use super::run::{
+    ConfirmItem, Gate, MAX_PAGE_ROWS, TokenHasher, bounded, confirmed, query_timeout, safety_gate,
+};
+use super::sessions::{OpenConnection, blocking};
+use crate::ipc::error::IpcError;
+use nc_core::sql::{StatementKind, classify_with, client_charset_is_ascii_safe, split_with};
+use nc_core::{
+    BufferedResult, ColumnFilter, ColumnMeta, ConnectionId, ExecOptions, IpcValue, LexerMode,
+    NcError, NcResult, PageRequest, ResultBuffer, ResultId, RowEdit, SchemaIntrospector, SessionId,
+    SessionOptions, SortSpec, SqlFlavor, SqlSession, TableKeys, TableRef, Value,
+    build_count_select, build_paged_select, codes, plan_edits,
+};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// One page of a table, from `open_table_page`.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct TablePage {
+    /// The page's rows, held for `fetch_cell` / `release_result`.
+    pub result_id: ResultId,
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<IpcValue>>,
+    pub keys: TableKeys,
+    /// The key the grid identifies rows by (the primary key, else a unique
+    /// NOT NULL key); empty when the table cannot be edited.
+    pub key_columns: Vec<String>,
+    /// More rows follow this page.
+    pub has_more: bool,
+    /// Why the grid is read-only (an error code: `safety.read_only_blocked`,
+    /// `edit.missing_key`, `edit.inherited_table`), `None` when editable.
+    pub read_only_reason: Option<String>,
+}
+
+/// How applying grid edits ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApplyOutcome {
+    /// Every statement ran and the transaction was committed.
+    Applied { statements: u32 },
+    /// Confirm `items`, then apply the same edits again with `token`.
+    /// Nothing was executed.
+    NeedsConfirmation {
+        token: String,
+        items: Vec<ConfirmItem>,
+    },
+    /// The edits may not run on this connection; nothing was executed.
+    Blocked { code: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// RFC 4180, UTF-8 with a BOM, header row, NULL as an empty field.
+    Csv,
+    /// An array of objects, one per row, keyed by column name.
+    Json,
+}
+
+/// What `export_result` wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct ExportSummary {
+    pub rows: u64,
+    /// E.g. `export.result_truncated` when the result had hit the buffer cap.
+    pub warnings: Vec<IpcError>,
+}
+
+/// The data sessions of one open connection and its pending edit
+/// confirmation.
+pub struct DataState {
+    /// One session per database (Postgres sessions cannot leave theirs).
+    sessions: tokio::sync::Mutex<HashMap<Option<String>, Box<dyn SqlSession>>>,
+    /// Tags the page results in the [`super::ResultStore`] (released with
+    /// the connection) and identifies this opening of the connection in
+    /// confirmation tokens.
+    pub(super) tag: SessionId,
+    /// The token handed out by the last `apply_edits` that needed one.
+    edit_confirm: Mutex<Option<String>>,
+}
+
+impl Default for DataState {
+    fn default() -> Self {
+        Self {
+            sessions: tokio::sync::Mutex::default(),
+            tag: SessionId::new(),
+            edit_confirm: Mutex::default(),
+        }
+    }
+}
+
+impl DataState {
+    fn take_confirm(&self) -> Option<String> {
+        self.edit_confirm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Bound on each metadata lookup (table keys, inheritance) made for editing.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the grid may edit rows of a table, and by which key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Editability {
+    /// Rows are identified by these columns (source names).
+    Editable(Vec<String>),
+    /// Read-only, with the reason when there is one to tell (an error code).
+    ReadOnly(Option<&'static str>),
+}
+
+/// The table's keys and whether its rows can be edited when the grid holds
+/// the source columns `available` (`None`: every column). The key is the
+/// primary key, else the first unique NOT NULL key, among `available`. A
+/// Postgres table with inheritance children is read-only unless read with
+/// `ONLY` (`only`): its rows include the children's. Metadata that cannot be
+/// read leaves the table read-only (logged).
+pub(super) async fn editability(
+    introspector: &dyn SchemaIntrospector,
+    table: &TableRef,
+    flavor: SqlFlavor,
+    only: bool,
+    available: Option<&[&str]>,
+) -> (TableKeys, Editability) {
+    let keys = match tokio::time::timeout(METADATA_TIMEOUT, introspector.table_keys(table)).await {
+        Ok(Ok(keys)) => keys,
+        Ok(Err(e)) => {
+            tracing::warn!(code = %e.code, "cannot read table keys; read-only");
+            return (TableKeys::default(), Editability::ReadOnly(None));
+        }
+        Err(_) => {
+            tracing::warn!("reading table keys timed out; read-only");
+            return (TableKeys::default(), Editability::ReadOnly(None));
+        }
+    };
+    let covered = |key: &[String]| {
+        !key.is_empty()
+            && available.is_none_or(|cols| key.iter().all(|k| cols.contains(&k.as_str())))
+    };
+    let key = std::iter::once(&keys.primary)
+        .chain(&keys.unique_not_null)
+        .find(|k| covered(k))
+        .cloned();
+    let Some(key) = key else {
+        return (keys, Editability::ReadOnly(Some(codes::EDIT_MISSING_KEY)));
+    };
+    if flavor == SqlFlavor::Postgres && !only {
+        let check = introspector.has_inheritance_children(table);
+        match tokio::time::timeout(METADATA_TIMEOUT, check).await {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => {
+                return (
+                    keys,
+                    Editability::ReadOnly(Some(codes::EDIT_INHERITED_TABLE)),
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(code = %e.code, "cannot check table inheritance; read-only");
+                return (keys, Editability::ReadOnly(None));
+            }
+            Err(_) => {
+                tracing::warn!("checking table inheritance timed out; read-only");
+                return (keys, Editability::ReadOnly(None));
+            }
+        }
+    }
+    (keys, Editability::Editable(key))
+}
+
+/// The database a session for `table` must use (`None`: server default).
+fn session_database(table: &TableRef) -> Option<String> {
+    (!table.database.is_empty()).then(|| table.database.clone())
+}
+
+/// Every `UPDATE` / `DELETE` must name its row by exactly a key of the
+/// table (its primary key or a unique NOT NULL key): a key the grid made up
+/// could match many rows. Read from the server (`edit.missing_key` when not).
+async fn check_edit_keys(
+    introspector: &dyn SchemaIntrospector,
+    table: &TableRef,
+    edits: &[RowEdit],
+) -> NcResult<()> {
+    let row_keys: Vec<&[(String, Value)]> = edits
+        .iter()
+        .filter_map(|e| match e {
+            RowEdit::Update { key, .. } | RowEdit::Delete { key } => Some(key.as_slice()),
+            RowEdit::Insert { .. } => None,
+        })
+        .collect();
+    if row_keys.is_empty() {
+        return Ok(());
+    }
+    let keys = tokio::time::timeout(METADATA_TIMEOUT, introspector.table_keys(table))
+        .await
+        .map_err(|_| NcError::new(codes::DB_TIMEOUT))??;
+    let is_key = |given: &[(String, Value)]| {
+        let names: HashSet<&str> = given.iter().map(|(c, _)| c.as_str()).collect();
+        names.len() == given.len()
+            && std::iter::once(&keys.primary)
+                .chain(&keys.unique_not_null)
+                .any(|k| {
+                    !k.is_empty()
+                        && k.len() == names.len()
+                        && k.iter().all(|c| names.contains(c.as_str()))
+                })
+    };
+    if row_keys.into_iter().all(is_key) {
+        Ok(())
+    } else {
+        Err(NcError::new(codes::EDIT_MISSING_KEY))
+    }
+}
+
+/// Refuses a session whose client charset could hide a quote from the
+/// splitter (as `run_script` does).
+fn check_charset(session: &dyn SqlSession) -> NcResult<()> {
+    match session.client_charset() {
+        Some(cs) if !client_charset_is_ascii_safe(session.flavor(), &cs) => {
+            Err(NcError::new(codes::RUN_UNSAFE_CLIENT_CHARSET).with_param("charset", cs))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// How one read on a data session ended.
+enum ReadEnd {
+    Done(BufferedResult),
+    /// Failed; `drop` when the session is no longer usable.
+    Failed {
+        error: NcError,
+        drop: bool,
+    },
+}
+
+impl Engine {
+    /// An open SQL connection (`session.connection_not_open`,
+    /// `db.not_implemented`).
+    fn sql_conn(&self, conn_id: ConnectionId) -> NcResult<Arc<OpenConnection>> {
+        let conn = self.connection(conn_id).ok_or_else(|| {
+            NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id)
+        })?;
+        if conn.conn.as_sql().is_none() {
+            return Err(NcError::new(codes::DB_NOT_IMPLEMENTED));
+        }
+        Ok(conn)
+    }
+
+    /// Runs `sql`, which must be one plain read, on the connection's data
+    /// session for `database` (opened on first use, read-only as the
+    /// connection). A session that was lost or could not be stopped is
+    /// dropped (the next read opens a new one); nothing is re-run.
+    async fn data_read(
+        &self,
+        conn: &OpenConnection,
+        database: Option<String>,
+        sql: &str,
+    ) -> NcResult<BufferedResult> {
+        let sql_conn = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let mut sessions = conn.data.sessions.lock().await;
+        let session = match sessions.entry(database.clone()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let opts = SessionOptions {
+                    database: database.clone(),
+                    read_only: conn.config.read_only,
+                };
+                e.insert(sql_conn.open_session(opts).await?)
+            }
+        };
+        let end = self
+            .read_on(session.as_mut(), sql, query_timeout(&conn.config))
+            .await;
+        match end {
+            ReadEnd::Done(result) => Ok(result),
+            ReadEnd::Failed { error, drop } => {
+                if drop {
+                    sessions.remove(&database);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn read_on(
+        &self,
+        session: &mut dyn SqlSession,
+        sql: &str,
+        timeout: Option<Duration>,
+    ) -> ReadEnd {
+        let failed = |error: NcError| ReadEnd::Failed {
+            drop: error.code == codes::SESSION_CONNECTION_LOST,
+            error,
+        };
+        let flavor = session.flavor();
+        let lexer = match session.refresh_lexer_mode().await {
+            Ok(lexer) => lexer,
+            Err(e) => return failed(e),
+        };
+        if let Err(e) = check_charset(session) {
+            return failed(e);
+        }
+        let single = split_with(sql, flavor, lexer).len() == 1;
+        if !single || classify_with(sql, flavor, lexer) != StatementKind::Read {
+            return failed(NcError::new(codes::DATA_QUERY_NOT_READ));
+        }
+        let mut buffer = ResultBuffer::new(self.result_limits.0, self.result_limits.1);
+        let canceller = session.canceller();
+        let opts = ExecOptions::default();
+        match bounded(
+            session.execute(sql, &opts, &mut buffer),
+            timeout,
+            canceller.as_ref(),
+        )
+        .await
+        {
+            Ok(Ok(())) => ReadEnd::Done(
+                buffer
+                    .into_results()
+                    .into_iter()
+                    .find(|r| !r.columns.is_empty())
+                    .unwrap_or_default(),
+            ),
+            Ok(Err(e)) => failed(e),
+            Err(abandoned) => ReadEnd::Failed {
+                error: abandoned,
+                drop: true,
+            },
+        }
+    }
+
+    /// One page of `table`: `req.limit` rows (at most [`MAX_PAGE_ROWS`])
+    /// from `req.offset`, read as `limit + 1` rows to tell whether more
+    /// follow. Without a sort, rows come in primary (or unique) key order so
+    /// pages do not overlap. The page is held for `fetch_cell` until
+    /// released (or the connection closes).
+    pub async fn open_table_page(
+        &self,
+        conn_id: ConnectionId,
+        table: &TableRef,
+        mut req: PageRequest,
+    ) -> NcResult<TablePage> {
+        let conn = self.sql_conn(conn_id)?;
+        let sql_conn = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let dialect = sql_conn.dialect();
+        let introspector = sql_conn.introspector();
+        let (keys, edit) =
+            editability(introspector.as_ref(), table, dialect.flavor(), false, None).await;
+        if req.sort.is_empty() {
+            let order = std::iter::once(&keys.primary)
+                .chain(&keys.unique_not_null)
+                .find(|k| !k.is_empty());
+            req.sort = order
+                .into_iter()
+                .flatten()
+                .map(|c| SortSpec {
+                    column: c.clone(),
+                    desc: false,
+                })
+                .collect();
+        }
+        let limit = req.limit.clamp(1, MAX_PAGE_ROWS);
+        req.limit = limit + 1;
+        let sql = build_paged_select(dialect.as_ref(), table, &req);
+        let mut result = self.data_read(&conn, session_database(table), &sql).await?;
+        let has_more = result.rows.len() > limit as usize;
+        result.rows.truncate(limit as usize);
+        let (key_columns, read_only_reason) = match edit {
+            _ if conn.config.read_only => (Vec::new(), Some(codes::SAFETY_READ_ONLY_BLOCKED)),
+            Editability::Editable(key) => (key, None),
+            Editability::ReadOnly(reason) => (Vec::new(), reason),
+        };
+        Ok(TablePage {
+            rows: result
+                .rows
+                .iter()
+                .map(|r| r.iter().map(Value::to_ipc).collect())
+                .collect(),
+            columns: result.columns.clone(),
+            keys,
+            key_columns,
+            has_more,
+            read_only_reason: read_only_reason.map(str::to_owned),
+            result_id: self.results.insert(conn.data.tag, result),
+        })
+    }
+
+    /// The number of rows the filters select (run only when asked: a full
+    /// count can be slow on big tables).
+    pub async fn count_rows(
+        &self,
+        conn_id: ConnectionId,
+        table: &TableRef,
+        filters: &[ColumnFilter],
+        raw_where: Option<&str>,
+    ) -> NcResult<u64> {
+        let conn = self.sql_conn(conn_id)?;
+        let dialect = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?
+            .dialect();
+        let sql = build_count_select(dialect.as_ref(), table, filters, raw_where);
+        let result = self.data_read(&conn, session_database(table), &sql).await?;
+        let count = result.rows.first().and_then(|r| r.first());
+        match count {
+            Some(Value::Int(n)) => u64::try_from(*n).ok(),
+            Some(Value::UInt(n)) => Some(*n),
+            Some(Value::Decimal(s) | Value::Text(s)) => s.parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| NcError::new(codes::APP_INTERNAL).with_detail("unexpected COUNT(*) value"))
+    }
+
+    /// The statements `apply_edits` would run for `edits`, in order.
+    pub async fn preview_edits(
+        &self,
+        conn_id: ConnectionId,
+        table: &TableRef,
+        edits: &[RowEdit],
+    ) -> NcResult<Vec<String>> {
+        let conn = self.sql_conn(conn_id)?;
+        let sql_conn = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        check_edit_keys(sql_conn.introspector().as_ref(), table, edits).await?;
+        let planned = plan_edits(sql_conn.dialect().as_ref(), table, edits)?;
+        Ok(planned.into_iter().map(|p| p.sql).collect())
+    }
+
+    /// Applies grid edits (see the module docs). `confirm_token` is the
+    /// token of the [`ApplyOutcome::NeedsConfirmation`] the user just
+    /// confirmed; any call takes the pending token, so it works once.
+    ///
+    /// Errors: `edit.missing_key` / `edit.no_changes`, a session that cannot
+    /// be opened, `edit.affected_rows_mismatch` or a failed statement (both
+    /// rolled back, with `statement`: its 1-based number), `run.timeout`.
+    pub async fn apply_edits(
+        &self,
+        conn_id: ConnectionId,
+        table: &TableRef,
+        edits: &[RowEdit],
+        confirm_token: Option<String>,
+    ) -> NcResult<ApplyOutcome> {
+        let conn = self.sql_conn(conn_id)?;
+        let issued = conn.data.take_confirm();
+        let sql_conn = conn
+            .conn
+            .as_sql()
+            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        check_edit_keys(sql_conn.introspector().as_ref(), table, edits).await?;
+        let planned = plan_edits(sql_conn.dialect().as_ref(), table, edits)?;
+        if planned.is_empty() {
+            return Err(NcError::new(codes::EDIT_NO_CHANGES));
+        }
+        let config = &conn.config;
+        let mut session = sql_conn
+            .open_session(SessionOptions {
+                database: session_database(table),
+                read_only: config.read_only,
+            })
+            .await?;
+        let flavor = session.flavor();
+        let lexer = session.refresh_lexer_mode().await?;
+        check_charset(session.as_ref())?;
+        let texts: Vec<&str> = planned.iter().map(|p| p.sql.as_str()).collect();
+        match safety_gate(&texts, flavor, lexer, config.environment, config.read_only) {
+            Gate::Allow => {}
+            Gate::Blocked { code, .. } => {
+                return Ok(ApplyOutcome::Blocked {
+                    code: code.to_owned(),
+                });
+            }
+            Gate::Confirm(items) => {
+                let token = edit_token(&conn, table, lexer, session.client_charset(), &texts);
+                if !confirmed(confirm_token.as_deref(), issued.as_deref(), &token) {
+                    *conn
+                        .data
+                        .edit_confirm
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+                    return Ok(ApplyOutcome::NeedsConfirmation { token, items });
+                }
+            }
+        }
+
+        let timeout = query_timeout(config);
+        session.begin().await?;
+        for (i, statement) in planned.iter().enumerate() {
+            let number = i + 1;
+            let mut buffer = ResultBuffer::new(self.result_limits.0, self.result_limits.1);
+            let canceller = session.canceller();
+            let opts = ExecOptions::default();
+            let res = bounded(
+                session.execute(&statement.sql, &opts, &mut buffer),
+                timeout,
+                canceller.as_ref(),
+            )
+            .await;
+            let failure = match res {
+                Ok(Ok(())) => {
+                    let actual: u64 = buffer.results().iter().filter_map(|r| r.affected).sum();
+                    match statement.expect_affected {
+                        Some(expected) if expected != actual => Some(
+                            NcError::new(codes::EDIT_AFFECTED_ROWS_MISMATCH)
+                                .with_param("expected", expected)
+                                .with_param("actual", actual),
+                        ),
+                        _ => None,
+                    }
+                }
+                Ok(Err(e)) => Some(e),
+                // The session is given up (dropped below), and its
+                // uncommitted transaction with it.
+                Err(abandoned) => return Err(abandoned.with_param("statement", number)),
+            };
+            if let Some(e) = failure {
+                if let Err(r) = session.rollback().await {
+                    tracing::warn!(code = %r.code, "rollback after a failed edit failed");
+                }
+                return Err(e.with_param("statement", number));
+            }
+        }
+        let commit = session.commit();
+        match timeout {
+            None => commit.await?,
+            Some(limit) => tokio::time::timeout(limit, commit).await.map_err(|_| {
+                NcError::new(codes::RUN_TIMEOUT)
+                    .with_param("secs", limit.as_secs())
+                    .with_param("outcome_unknown", true)
+            })??,
+        }
+        Ok(ApplyOutcome::Applied {
+            statements: u32::try_from(planned.len()).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Writes a buffered result in full to `path` (absolute, from the save
+    /// dialog): to a temporary file beside it, renamed over it once complete.
+    pub async fn export_result(
+        &self,
+        result_id: ResultId,
+        format: ExportFormat,
+        path: PathBuf,
+    ) -> NcResult<ExportSummary> {
+        let result = self.results.get(result_id)?;
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(NcError::new(codes::EXPORT_INVALID_PATH));
+        }
+        let rows = blocking(move || write_export(&result, format, &path).map(|()| result)).await?;
+        let warnings = if rows.truncated {
+            vec![IpcError::from(
+                NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", rows.rows.len()),
+            )]
+        } else {
+            Vec::new()
+        };
+        Ok(ExportSummary {
+            rows: rows.rows.len() as u64,
+            warnings,
+        })
+    }
+}
+
+/// The token confirming these edit statements: bound to this opening of the
+/// connection, the table, the lexer mode and charset they were judged
+/// under, and every statement's text.
+fn edit_token(
+    conn: &OpenConnection,
+    table: &TableRef,
+    lexer: LexerMode,
+    charset: Option<String>,
+    statements: &[&str],
+) -> String {
+    let mut h = TokenHasher::new();
+    h.field(b"apply_edits")
+        .field(conn.config.id.to_string().as_bytes())
+        .field(conn.data.tag.to_string().as_bytes())
+        .field(table.database.as_bytes())
+        .field(table.schema.as_deref().unwrap_or("").as_bytes())
+        .field(table.name.as_bytes())
+        .field(charset.as_deref().unwrap_or("").as_bytes())
+        .field(&[
+            u8::from(lexer.backslash_escapes),
+            u8::from(lexer.ansi_quotes),
+        ]);
+    for s in statements {
+        h.field(s.as_bytes());
+    }
+    h.finish()
+}
+
+fn io_error(e: &std::io::Error) -> NcError {
+    NcError::new(codes::EXPORT_IO).with_detail(e.to_string())
+}
+
+/// Writes the export to a temporary file next to `path`, then renames it
+/// over `path`; the temporary file is removed on failure.
+fn write_export(result: &BufferedResult, format: ExportFormat, path: &Path) -> NcResult<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| NcError::new(codes::EXPORT_INVALID_PATH))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut out = std::io::BufWriter::new(file);
+        match format {
+            ExportFormat::Csv => write_csv(&mut out, result)?,
+            ExportFormat::Json => write_json(&mut out, result)?,
+        }
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io_error(&e)
+    })
+}
+
+/// One CSV field (RFC 4180): quoted when it holds a comma, a quote or a line
+/// break, with inner quotes doubled.
+fn csv_field(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    if text.contains([',', '"', '\r', '\n']) {
+        write!(out, "\"{}\"", text.replace('"', "\"\""))
+    } else {
+        out.write_all(text.as_bytes())
+    }
+}
+
+fn csv_record<'a>(
+    out: &mut impl Write,
+    fields: impl Iterator<Item = std::borrow::Cow<'a, str>>,
+) -> std::io::Result<()> {
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        csv_field(out, &field)?;
+    }
+    out.write_all(b"\r\n")
+}
+
+/// UTF-8 BOM (so Excel reads Vietnamese right), a header, then one record
+/// per row; NULL is an empty field, other values their display text.
+fn write_csv(out: &mut impl Write, result: &BufferedResult) -> std::io::Result<()> {
+    out.write_all("\u{FEFF}".as_bytes())?;
+    csv_record(out, result.columns.iter().map(|c| c.name.as_str().into()))?;
+    for row in &result.rows {
+        csv_record(
+            out,
+            row.iter().map(|v| match v {
+                Value::Null => "".into(),
+                v => v.to_display_string().into(),
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Object keys for the columns: a repeated name gets ` (2)`, ` (3)`, ..
+/// so no value is lost.
+fn json_keys(columns: &[ColumnMeta]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    columns
+        .iter()
+        .map(|c| {
+            let mut key = c.name.clone();
+            let mut n = 1;
+            while !seen.insert(key.clone()) {
+                n += 1;
+                key = format!("{} ({n})", c.name);
+            }
+            key
+        })
+        .collect()
+}
+
+/// A value as JSON: numbers and booleans as such (decimals as strings, to
+/// keep their digits), JSON columns embedded, everything else as its
+/// display text.
+fn json_value(v: &Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        Value::Null => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Int(i) => J::from(*i),
+        Value::UInt(u) => J::from(*u),
+        Value::Float(f) => {
+            serde_json::Number::from_f64(*f).map_or_else(|| J::String(f.to_string()), J::Number)
+        }
+        Value::Json(j) => j.clone(),
+        Value::Array(items) => J::Array(items.iter().map(json_value).collect()),
+        other => J::String(other.to_display_string()),
+    }
+}
+
+fn write_json(out: &mut impl Write, result: &BufferedResult) -> std::io::Result<()> {
+    let keys = json_keys(&result.columns);
+    out.write_all(b"[")?;
+    for (i, row) in result.rows.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(b"\n")?;
+        let object: serde_json::Map<String, serde_json::Value> = keys
+            .iter()
+            .cloned()
+            .zip(row.iter().map(json_value))
+            .collect();
+        serde_json::to_writer(&mut *out, &object)?;
+    }
+    out.write_all(b"\n]\n")
+}
+
+#[cfg(test)]
+mod tests;

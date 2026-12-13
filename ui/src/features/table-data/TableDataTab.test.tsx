@@ -1,0 +1,171 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Tab } from "@/app/tabsStore";
+import { useSessions } from "@/features/connections/sessionStore";
+import { i18n } from "@/i18n";
+import type { ConnectionView_Serialize, RowEditInput, TablePage_Serialize } from "@/ipc/bindings";
+import { renderWithProviders } from "@/test/render";
+import { TableDataTab } from "./TableDataTab";
+
+const t = i18n.getFixedT("en");
+
+function connection(environment: "Prod" | "Dev"): ConnectionView_Serialize {
+  return {
+    config: {
+      id: "c1",
+      name: "shop-prod",
+      kind: "MySql",
+      group_id: null,
+      environment,
+      read_only: false,
+      endpoint: { Tcp: { host: "db", port: 3306 } },
+      auth: { username: "app", method: "Password" },
+      default_database: "shop",
+      tls: { mode: "Prefer", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+      ssh: null,
+      timeouts: { connect_secs: 10, query_secs: null, keepalive_secs: 30 },
+      options: {},
+    },
+    secrets: { db_password: true, ssh_password: false, ssh_key_passphrase: false, ssh_private_key: false, tls_client_key: false },
+  };
+}
+
+const table = { database: "shop", schema: null, name: "users" };
+
+function page(readOnlyReason: string | null): TablePage_Serialize {
+  const col = (name: string) => ({
+    name,
+    db_type: "VARCHAR",
+    nullable: true,
+    is_primary_key: name === "id",
+    source_table: table,
+    source_column: name,
+  });
+  return {
+    result_id: `page-${pages}`,
+    columns: [col("id"), col("tên")],
+    rows: [
+      [
+        { t: "int", v: 1 },
+        { t: "text", v: "An" },
+      ],
+      [
+        { t: "int", v: 2 },
+        { t: "text_preview", v: { preview: "Bình…", len: 70000 } },
+      ],
+    ],
+    keys: { primary: ["id"], unique_not_null: [] },
+    key_columns: readOnlyReason ? [] : ["id"],
+    has_more: false,
+    read_only_reason: readOnlyReason,
+  };
+}
+
+let pages: number;
+let readOnlyReason: string | null;
+let env: "Prod" | "Dev";
+let applied: { edits: RowEditInput[]; token: string | null }[];
+let released: string[];
+
+function tab(): Tab {
+  return { id: "t1", kind: "table", title: "users", connId: "c1", table };
+}
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  pages = 0;
+  readOnlyReason = null;
+  env = "Prod";
+  applied = [];
+  released = [];
+  useSessions.getState().reset();
+  useSessions.getState().opened({ conn_id: "c1", server: { product: "MySQL", version: "8.0.36" }, via_tunnel: false, warnings: [] });
+  mockIPC((cmd, args) => {
+    const a = args as Record<string, unknown>;
+    switch (cmd) {
+      case "list_profiles":
+        return { profiles: [], active: "p1", os_keychain_available: true };
+      case "list_connections":
+        return [connection(env)];
+      case "list_groups":
+        return [];
+      case "open_table_page":
+        pages += 1;
+        return page(readOnlyReason);
+      case "release_result":
+        released.push(a.resultId as string);
+        return null;
+      case "count_rows":
+        return 1000000;
+      case "fetch_cell":
+        return { t: "text", v: "Bình đầy đủ" };
+      case "preview_edits":
+        return ["DELETE FROM `shop`.`users` WHERE `id` = 1"];
+      case "apply_edits":
+        applied.push({ edits: a.edits as RowEditInput[], token: a.confirmToken as string | null });
+        return a.confirmToken === "tok"
+          ? { kind: "applied", statements: 1 }
+          : {
+              kind: "needs_confirmation",
+              token: "tok",
+              items: [
+                {
+                  statement_index: 0,
+                  sql_preview: "DELETE FROM `shop`.`users` WHERE `id` = 1",
+                  reason: { kind: "prod_write" },
+                  type_name: null,
+                },
+              ],
+            };
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+describe("TableDataTab", () => {
+  it("deletes a row: preview, confirm on Prod with the token, then reloads", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<TableDataTab tab={tab()} active />);
+    const grid = await screen.findByRole("region", { name: t("table_data.grid_label", { name: "users" }) });
+    expect(within(grid).getByRole("cell", { name: "An" })).toBeInTheDocument();
+    // A preview shows its start, "…" and the full length.
+    expect(within(grid).getByRole("cell", { name: "Bình…… (70000 B)" })).toBeInTheDocument();
+
+    fireEvent.contextMenu(within(grid).getByRole("cell", { name: "An" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+    await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+
+    const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+    expect(within(dialog).getByText("DELETE FROM `shop`.`users` WHERE `id` = 1")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    // Prod: the gate asks first; nothing ran.
+    await user.click(await within(dialog).findByRole("button", { name: t("edit.confirm_apply") }));
+
+    await waitFor(() => expect(applied).toHaveLength(2));
+    expect(applied[0]).toEqual({ edits: [{ kind: "delete", key: [{ column: "id", value: { t: "int", v: 1 } }] }], token: null });
+    expect(applied[1]!.token).toBe("tok");
+    expect(await screen.findByText(t("edit.applied", { count: 1 }))).toBeInTheDocument();
+    // Reloaded from the server; the first page's result is released.
+    await waitFor(() => expect(pages).toBe(2));
+    await waitFor(() => expect(released).toContain("page-1"));
+  });
+
+  it("is read-only with the reason, counts rows on demand and shows a preview in full", async () => {
+    readOnlyReason = "edit.missing_key";
+    env = "Dev";
+    const user = userEvent.setup();
+    renderWithProviders(<TableDataTab tab={tab()} active />);
+    expect(await screen.findByText(t("edit.read_only", { reason: t("edit.why.edit_missing_key") }))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: t("edit.add_row") })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: t("table_data.count") }));
+    expect(await screen.findByText(t("table_data.counted", { count: 1000000 }))).toBeInTheDocument();
+
+    fireEvent.doubleClick(screen.getByRole("cell", { name: "Bình…… (70000 B)" }));
+    const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "tên" }) });
+    expect(await within(viewer).findByDisplayValue("Bình đầy đủ")).toBeInTheDocument();
+  });
+});

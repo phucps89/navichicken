@@ -145,6 +145,27 @@ pub mod codes {
     /// backslash from the splitter. Only a pure-ASCII statement changing the
     /// charset, run on its own, is accepted until it is changed back.
     pub const RUN_UNSAFE_CLIENT_CHARSET: &str = "run.unsafe_client_charset";
+    /// A grid edit's `UPDATE` / `DELETE` affected another number of rows
+    /// than its key promises (`params.statement`: 1-based number among the
+    /// planned statements, `params.expected`, `params.actual`). Everything
+    /// was rolled back.
+    pub const EDIT_AFFECTED_ROWS_MISMATCH: &str = "edit.affected_rows_mismatch";
+    /// A key value of the edited row reached the grid only as a preview (a
+    /// long text or binary value), so it cannot identify the row.
+    pub const EDIT_KEY_VALUE_TRUNCATED: &str = "edit.key_value_truncated";
+    /// The Postgres table has inheritance children: its rows include theirs,
+    /// so the grid does not edit it (query it with `FROM ONLY` to edit).
+    pub const EDIT_INHERITED_TABLE: &str = "edit.inherited_table";
+    /// A table data query (filters, `WHERE` typed by the user) is not one
+    /// plain read; nothing was executed.
+    pub const DATA_QUERY_NOT_READ: &str = "data.query_not_read";
+    /// Writing the export file failed; `detail` holds the OS message.
+    pub const EXPORT_IO: &str = "export.io";
+    /// The export path must be an absolute file path (from the save dialog).
+    pub const EXPORT_INVALID_PATH: &str = "export.invalid_path";
+    /// Warning: the exported result had been cut at the buffer cap, so the
+    /// file holds only the buffered rows (`params.rows`).
+    pub const EXPORT_RESULT_TRUNCATED: &str = "export.result_truncated";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

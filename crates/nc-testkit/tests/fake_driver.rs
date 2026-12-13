@@ -434,3 +434,42 @@ async fn fake_driver_connection_warnings_and_close_count() {
     conn.close().await;
     assert_eq!(driver.closed_connections(), 1);
 }
+
+#[tokio::test]
+async fn limit_offset_count_and_queued_affected() {
+    let driver = fake_with_users(10);
+    let mut s = open_session(&driver).await;
+    let opts = ExecOptions::default();
+    let mut buf = ResultBuffer::new(1000, 1 << 20);
+    s.execute("SELECT * FROM shop.users LIMIT 3 OFFSET 8", &opts, &mut buf)
+        .await
+        .unwrap();
+    let ids: Vec<Value> = buf.results()[0].rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(ids, vec![Value::Int(8), Value::Int(9)]);
+
+    let mut buf = ResultBuffer::new(1000, 1 << 20);
+    s.execute("SELECT COUNT(*) FROM shop.users WHERE x", &opts, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.results()[0].rows, vec![vec![Value::Int(10)]]);
+
+    driver.write_result(7, None).queue_affected(&[1, 0]);
+    let mut affected = Vec::new();
+    for _ in 0..3 {
+        let mut buf = ResultBuffer::new(10, 1 << 20);
+        s.execute("UPDATE shop.users SET name = 'x'", &opts, &mut buf)
+            .await
+            .unwrap();
+        affected.push(buf.results()[0].affected);
+    }
+    assert_eq!(affected, vec![Some(1), Some(0), Some(7)]);
+
+    let conn = driver
+        .clone()
+        .with_inheritance_children(&users())
+        .connect(params())
+        .await
+        .unwrap();
+    let i = conn.as_sql().unwrap().introspector();
+    assert!(i.has_inheritance_children(&users()).await.unwrap());
+}

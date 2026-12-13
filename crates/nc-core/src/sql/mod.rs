@@ -372,6 +372,23 @@ mod lexer_mode_tests {
             parts("SELECT * FROM `Shop`.Users u", MySql, m),
             Some(vec!["Shop".to_owned(), "Users".to_owned()])
         );
+        // Postgres `ONLY t`: the table is still `t`, read without its children.
+        let only = single_table_select("SELECT * FROM ONLY public.t x", Postgres, p).unwrap();
+        assert_eq!(only.parts, vec!["public".to_owned(), "t".to_owned()]);
+        assert!(only.only);
+        assert!(
+            !single_table_select("SELECT * FROM t", Postgres, p)
+                .unwrap()
+                .only
+        );
+        assert!(
+            !single_table_select("SELECT * FROM \"only\"", Postgres, p)
+                .unwrap()
+                .only
+        );
+        // MySQL has no ONLY: `only` is a table name there, aliased `t`.
+        let my = single_table_select("SELECT * FROM only t", MySql, m).unwrap();
+        assert_eq!((my.parts, my.only), (vec!["only".to_owned()], false));
         assert_eq!(parts("SELECT * FROM a.b.c.d", Postgres, p), None);
         assert_eq!(parts("SELECT * FROM U&\"t\"", Postgres, p), None);
         for sql in [

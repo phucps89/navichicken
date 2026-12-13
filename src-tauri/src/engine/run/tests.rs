@@ -1,4 +1,5 @@
-//! `run_script` and the result commands, against `FakeDriver`.
+//! `run_script` and the result commands, against `FakeDriver`. The harness
+//! is shared with the table data tests (`engine::data`).
 
 use super::*;
 use crate::commands::profile::{self, NewProtectionInput};
@@ -16,21 +17,21 @@ use nc_testkit::{FakeDriver, TxEvent};
 use secrecy::SecretString;
 use std::time::Duration;
 
-struct NoStatus;
+pub(crate) struct NoStatus;
 
 impl StatusSink for NoStatus {
     fn connection_status(&self, _event: ConnectionStatus) {}
 }
 
-struct H {
+pub(crate) struct H {
     _dir: tempfile::TempDir,
     _st: AppState,
-    fake: FakeDriver,
-    engine: Engine,
-    ctx: EngineCtx,
+    pub(crate) fake: FakeDriver,
+    pub(crate) engine: Engine,
+    pub(crate) ctx: EngineCtx,
 }
 
-fn harness_with(fake: FakeDriver, limits: Option<(usize, usize)>) -> H {
+pub(crate) fn harness_with(fake: FakeDriver, limits: Option<(usize, usize)>) -> H {
     let dir = tempfile::tempdir().unwrap();
     let st = state(dir.path());
     let meta = profile::create(&st, "Work", NewProtectionInput::Os).unwrap();
@@ -55,14 +56,14 @@ fn harness_with(fake: FakeDriver, limits: Option<(usize, usize)>) -> H {
     }
 }
 
-fn harness() -> H {
+pub(crate) fn harness() -> H {
     harness_with(
         FakeDriver::new().with_table(users(), user_cols(), user_rows()),
         None,
     )
 }
 
-fn users() -> TableRef {
+pub(crate) fn users() -> TableRef {
     TableRef {
         database: "shop".into(),
         schema: None,
@@ -70,7 +71,7 @@ fn users() -> TableRef {
     }
 }
 
-fn col(name: &str, ordinal: u32, pk: bool) -> ColumnInfo {
+pub(crate) fn col(name: &str, ordinal: u32, pk: bool) -> ColumnInfo {
     ColumnInfo {
         name: name.into(),
         db_type: "TEXT".into(),
@@ -81,7 +82,7 @@ fn col(name: &str, ordinal: u32, pk: bool) -> ColumnInfo {
     }
 }
 
-fn user_cols() -> Vec<ColumnInfo> {
+pub(crate) fn user_cols() -> Vec<ColumnInfo> {
     vec![
         col("id", 1, true),
         col("name", 2, false),
@@ -89,7 +90,7 @@ fn user_cols() -> Vec<ColumnInfo> {
     ]
 }
 
-fn user_rows() -> Vec<Vec<Value>> {
+pub(crate) fn user_rows() -> Vec<Vec<Value>> {
     (1..=3)
         .map(|i| {
             vec![
@@ -101,7 +102,11 @@ fn user_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn config(kind: DataSourceKind, environment: Environment, read_only: bool) -> ConnectionConfig {
+pub(crate) fn config(
+    kind: DataSourceKind,
+    environment: Environment,
+    read_only: bool,
+) -> ConnectionConfig {
     ConnectionConfig {
         id: nc_core::ConnectionId::new(),
         name: "fake".into(),
@@ -126,7 +131,8 @@ fn config(kind: DataSourceKind, environment: Environment, read_only: bool) -> Co
 }
 
 impl H {
-    async fn session_for(&self, cfg: &ConnectionConfig) -> SessionId {
+    /// Saves `cfg` and opens the connection.
+    pub(crate) async fn open(&self, cfg: &ConnectionConfig) {
         ConnectionRepo::save_with_secrets(
             &self.ctx.profile.db,
             cfg,
@@ -137,11 +143,15 @@ impl H {
         )
         .unwrap();
         self.engine.open(&self.ctx, cfg.id).await.unwrap();
+    }
+
+    pub(crate) async fn session_for(&self, cfg: &ConnectionConfig) -> SessionId {
+        self.open(cfg).await;
         self.engine.open_editor_session(cfg.id, None).await.unwrap()
     }
 
     /// A session on a MySQL connection with these settings.
-    async fn session(&self, environment: Environment, read_only: bool) -> SessionId {
+    pub(crate) async fn session(&self, environment: Environment, read_only: bool) -> SessionId {
         self.session_for(&config(DataSourceKind::MySql, environment, read_only))
             .await
     }
@@ -163,7 +173,7 @@ impl H {
         Ok((out, events))
     }
 
-    async fn run(&self, sid: SessionId, script: &str) -> RunOutcome {
+    pub(crate) async fn run(&self, sid: SessionId, script: &str) -> RunOutcome {
         self.run_with(sid, script, RunMode::All, None)
             .await
             .unwrap()
@@ -178,7 +188,7 @@ impl H {
 }
 
 /// Every statement's views, in order.
-fn completed_all(out: RunOutcome) -> Vec<StatementResults> {
+pub(crate) fn completed_all(out: RunOutcome) -> Vec<StatementResults> {
     match out {
         RunOutcome::Completed { statements, .. } => {
             for (i, s) in statements.iter().enumerate() {
@@ -192,7 +202,7 @@ fn completed_all(out: RunOutcome) -> Vec<StatementResults> {
 }
 
 /// The one view of each statement (for statements with a single result).
-fn completed(out: RunOutcome) -> Vec<StatementResultView> {
+pub(crate) fn completed(out: RunOutcome) -> Vec<StatementResultView> {
     completed_all(out)
         .into_iter()
         .map(|mut s| {
@@ -202,7 +212,7 @@ fn completed(out: RunOutcome) -> Vec<StatementResultView> {
         .collect()
 }
 
-fn token_of(out: &RunOutcome) -> (String, Vec<ConfirmItem>) {
+pub(crate) fn token_of(out: &RunOutcome) -> (String, Vec<ConfirmItem>) {
     match out {
         RunOutcome::NeedsConfirmation { token, items } => (token.clone(), items.clone()),
         other => panic!("expected NeedsConfirmation, got {other:?}"),
@@ -216,7 +226,9 @@ fn error_code(view: &StatementResultView) -> Option<&str> {
     }
 }
 
-fn rows_view(view: &StatementResultView) -> (ResultId, &[Vec<IpcValue>], u64, bool, bool) {
+pub(crate) fn rows_view(
+    view: &StatementResultView,
+) -> (ResultId, &[Vec<IpcValue>], u64, bool, bool) {
     match view {
         StatementResultView::Rows {
             result_id,

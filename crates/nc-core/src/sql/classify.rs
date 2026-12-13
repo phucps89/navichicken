@@ -318,6 +318,9 @@ fn changes_lexer_mode_one(toks: &[Tok<'_>], flavor: SqlFlavor) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FromTable {
     pub parts: Vec<String>,
+    /// Postgres `FROM ONLY t`: the rows of `t` itself, without those of its
+    /// inheritance children.
+    pub only: bool,
 }
 
 /// The table `stmt` reads when it is one plain query over exactly one
@@ -371,7 +374,14 @@ pub fn single_table_select(stmt: &str, flavor: SqlFlavor, mode: LexerMode) -> Op
     const CLAUSES: &[&str] = &[
         "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "LOCK",
     ];
-    let (table, mut i) = from_table(toks, from + 1, flavor)?;
+    // Postgres `ONLY t` (ONLY is reserved there: a table named so is quoted).
+    let only = flavor == SqlFlavor::Postgres
+        && toks.get(from + 1).is_some_and(|t| t.is("ONLY"))
+        && toks
+            .get(from + 2)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent));
+    let (mut table, mut i) = from_table(toks, from + 1 + usize::from(only), flavor)?;
+    table.only = only;
     let alias = |t: &Tok<'_>| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent);
     match toks.get(i) {
         Some(t) if t.is_any(CLAUSES) => {}
@@ -414,7 +424,7 @@ fn from_table(toks: &[Tok<'_>], mut i: usize, flavor: SqlFlavor) -> Option<(From
         }
         i += 1;
     }
-    (parts.len() <= 3).then_some((FromTable { parts }, i))
+    (parts.len() <= 3).then_some((FromTable { parts, only: false }, i))
 }
 
 /// A token that carries meaning: not whitespace, a comment or a directive.

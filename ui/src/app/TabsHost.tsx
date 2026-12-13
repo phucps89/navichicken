@@ -4,6 +4,7 @@ import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
 import { envStyles } from "@/features/safety/envStyles";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
+import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
@@ -55,15 +56,13 @@ export function TabsHost() {
 }
 
 function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
-  const { t } = useTranslation();
   switch (tab.kind) {
     case "sql":
       return <SqlEditorTab tab={tab} active={active} />;
     case "ddl":
       return <DdlViewer tab={tab} active={active} />;
     case "table":
-      // The data grid arrives with its own task.
-      return <p className="p-6 text-center text-muted-foreground">{t("tabs.table_coming", { name: tab.title })}</p>;
+      return <TableDataTab tab={tab} active={active} />;
   }
 }
 

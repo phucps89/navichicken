@@ -48,6 +48,23 @@ export const commands = {
 	commit: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("commit", { sessionId }, options)),
 	rollback: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rollback", { sessionId }, options)),
 	sessionState: (sessionId: SessionId, options?: InvokeOptions) => typedError<SessionStateView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("session_state", { sessionId }, options)),
+	/**
+	 * One page of a table (`limit` rows from `offset`, sorted and filtered on
+	 * the server) on the connection's data session.
+	 */
+	openTablePage: (connId: ConnectionId, table: TableRef_Deserialize, req: PageRequestInput_Deserialize, options?: InvokeOptions) => typedError<TablePage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("open_table_page", { connId, table, req }, options)),
+	/** The number of rows the filters select (only when the user asks). */
+	countRows: (connId: ConnectionId, table: TableRef_Deserialize, filters: ColumnFilterInput_Deserialize[], rawWhere: string | null, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("count_rows", { connId, table, filters, rawWhere }, options)),
+	/** The statements applying `edits` would run. */
+	previewEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("preview_edits", { connId, table, edits }, options)),
+	/** Applies `edits` in one transaction, through the safety gate. */
+	applyEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], confirmToken: string | null, options?: InvokeOptions) => typedError<ApplyOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("apply_edits", { connId, table, edits, confirmToken }, options)),
+	/**
+	 * Writes every buffered row of the result (full values, not previews) as
+	 * CSV or JSON to `path`. The summary warns when the result had been cut at
+	 * the buffer cap.
+	 */
+	exportResult: (resultId: ResultId, format: ExportFormat, path: string, options?: InvokeOptions) => typedError<ExportSummary_Serialize, IpcError_Serialize>(__TAURI_INVOKE("export_result", { resultId, format, path }, options)),
 	listDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_databases", { connId }, options)),
 	listSchemas: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_schemas", { connId, db }, options)),
 	listObjects: (connId: ConnectionId, scope: ObjectScope_Deserialize, options?: InvokeOptions) => typedError<ObjectRef_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_objects", { connId, scope }, options)),
@@ -128,6 +145,33 @@ export type AppSettings_Serialize = {
 	profiles: ProfileMeta[],
 };
 
+/**  How applying grid edits ended. */
+export type ApplyOutcome = ApplyOutcome_Serialize | ApplyOutcome_Deserialize;
+
+/**  How applying grid edits ended. */
+export type ApplyOutcome_Deserialize = 
+/**  Every statement ran and the transaction was committed. */
+{ kind: "applied"; statements: number } | 
+/**
+ *  Confirm `items`, then apply the same edits again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Deserialize[] } | 
+/**  The edits may not run on this connection; nothing was executed. */
+{ kind: "blocked"; code: string };
+
+/**  How applying grid edits ended. */
+export type ApplyOutcome_Serialize = 
+/**  Every statement ran and the transaction was committed. */
+{ kind: "applied"; statements: number } | 
+/**
+ *  Confirm `items`, then apply the same edits again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Serialize[] } | 
+/**  The edits may not run on this connection; nothing was executed. */
+{ kind: "blocked"; code: string };
+
 export type AuthConfig = AuthConfig_Serialize | AuthConfig_Deserialize;
 
 export type AuthConfig_Deserialize = {
@@ -141,6 +185,34 @@ export type AuthConfig_Serialize = {
 };
 
 export type AuthMethod = "Password" | "None";
+
+/**  A column set to a typed value. */
+export type CellChangeInput = {
+	column: string,
+	value: CellInput,
+};
+
+/**
+ *  A value typed in the grid: text the server casts to the column's type,
+ *  or NULL.
+ */
+export type CellInput = { t: "null" } | { t: "text"; v: string };
+
+export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_Deserialize;
+
+export type ColumnFilterInput_Deserialize = {
+	column: string,
+	op: FilterOp,
+	/**  Ignored by `IsNull` / `IsNotNull`. */
+	value?: CellInput | null,
+};
+
+export type ColumnFilterInput_Serialize = {
+	column: string,
+	op: FilterOp,
+	/**  Ignored by `IsNull` / `IsNotNull`. */
+	value: CellInput | null,
+};
 
 export type ColumnInfo = ColumnInfo_Serialize | ColumnInfo_Deserialize;
 
@@ -470,6 +542,31 @@ export type Endpoint = ({ Tcp: {
 
 export type Environment = "Dev" | "Staging" | "Prod" | "Other";
 
+export type ExportFormat = 
+/**  RFC 4180, UTF-8 with a BOM, header row, NULL as an empty field. */
+"csv" | 
+/**  An array of objects, one per row, keyed by column name. */
+"json";
+
+/**  What `export_result` wrote. */
+export type ExportSummary = ExportSummary_Serialize | ExportSummary_Deserialize;
+
+/**  What `export_result` wrote. */
+export type ExportSummary_Deserialize = {
+	rows: number,
+	/**  E.g. `export.result_truncated` when the result had hit the buffer cap. */
+	warnings: IpcError_Deserialize[],
+};
+
+/**  What `export_result` wrote. */
+export type ExportSummary_Serialize = {
+	rows: number,
+	/**  E.g. `export.result_truncated` when the result had hit the buffer cap. */
+	warnings: IpcError_Serialize[],
+};
+
+export type FilterOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Like" | "IsNull" | "IsNotNull";
+
 export type Group = Group_Serialize | Group_Deserialize;
 
 export type GroupId = string;
@@ -550,6 +647,8 @@ export type IpcFullValue =
 /**
  *  How a [`Value`] crosses IPC to the frontend. Large or imprecise values are
  *  downgraded to strings or previews. All `len` fields are byte lengths.
+ *  Deserialized when the grid sends back the original key values of an
+ *  edited row.
  */
 export type IpcValue = { t: "null" } | { t: "bool"; v: boolean } | { t: "int"; v: number } | { t: "big_int"; v: string } | { t: "float"; v: number | null } | { t: "decimal"; v: string } | { t: "text"; v: string } | 
 /**  `len` is the full length in bytes. */
@@ -567,6 +666,13 @@ export type IpcValue = { t: "null" } | { t: "bool"; v: boolean } | { t: "int"; v
 	type_name: string,
 	text: string,
 } };
+
+/**  A key column of an edited row and its value as the grid received it. */
+export type KeyValueInput = {
+	/**  The table's column name (the source column, never a display alias). */
+	column: string,
+	value: IpcValue,
+};
 
 export type KnownHost = {
 	host: string,
@@ -621,6 +727,26 @@ export type ObjectScope_Serialize = {
 	database: string,
 	schema: string | null,
 	kind: ObjectKind,
+};
+
+export type PageRequestInput = PageRequestInput_Serialize | PageRequestInput_Deserialize;
+
+export type PageRequestInput_Deserialize = {
+	offset: number,
+	limit: number,
+	sort: SortSpec[],
+	filters: ColumnFilterInput_Deserialize[],
+	/**  A `WHERE` body typed by the user (must keep the query a plain read). */
+	raw_where?: string | null,
+};
+
+export type PageRequestInput_Serialize = {
+	offset: number,
+	limit: number,
+	sort: SortSpec[],
+	filters: ColumnFilterInput_Serialize[],
+	/**  A `WHERE` body typed by the user (must keep the query a plain read). */
+	raw_where: string | null,
 };
 
 /**
@@ -689,6 +815,9 @@ export type ProfilesView_Serialize = {
 export type ProtectionKind = "os_keychain" | "passphrase";
 
 export type ResultId = string;
+
+/**  One pending grid change. */
+export type RowEditInput = { kind: "update"; key: KeyValueInput[]; changes: CellChangeInput[] } | { kind: "insert"; values: CellChangeInput[] } | { kind: "delete"; key: KeyValueInput[] };
 
 /**  Progress of a run, streamed to the editor. */
 export type RunEvent = RunEvent_Serialize | RunEvent_Deserialize;
@@ -827,6 +956,11 @@ export type SessionStateView_Serialize = {
 	database: string | null,
 };
 
+export type SortSpec = {
+	column: string,
+	desc: boolean,
+};
+
 export type SshAuth = "Password" | { PrivateKeyFile: {
 	path: string,
 } } | "PrivateKeyStored" | "Agent";
@@ -866,8 +1000,21 @@ truncated: boolean; elapsed_ms: number;
  *  (not a view over it), and its
  *  primary key (or a unique NOT NULL key) is among them by source
  *  column: the grid may edit rows. Never set for a `CALL`'s results.
+ *  A Postgres table with inheritance children is only editable when
+ *  read with `FROM ONLY`.
  */
-editable_table?: TableRef_Deserialize | null } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
+editable_table?: TableRef_Deserialize | null; 
+/**
+ *  The key (source column names) identifying rows when
+ *  `editable_table` is set; empty otherwise.
+ */
+key_columns: string[]; 
+/**
+ *  Why a result over one table is not editable (an error code:
+ *  `edit.missing_key`, `edit.inherited_table`); `None` when it is
+ *  editable or not a single-table query.
+ */
+read_only_reason?: string | null } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
 
 /**  One result of a statement: a result set, a row count, or the error. */
 export type StatementResultView_Serialize = { kind: "rows"; 
@@ -893,8 +1040,21 @@ truncated: boolean; elapsed_ms: number;
  *  (not a view over it), and its
  *  primary key (or a unique NOT NULL key) is among them by source
  *  column: the grid may edit rows. Never set for a `CALL`'s results.
+ *  A Postgres table with inheritance children is only editable when
+ *  read with `FROM ONLY`.
  */
-editable_table: TableRef_Serialize | null } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
+editable_table: TableRef_Serialize | null; 
+/**
+ *  The key (source column names) identifying rows when
+ *  `editable_table` is set; empty otherwise.
+ */
+key_columns: string[]; 
+/**
+ *  Why a result over one table is not editable (an error code:
+ *  `edit.missing_key`, `edit.inherited_table`); `None` when it is
+ *  editable or not a single-table query.
+ */
+read_only_reason: string | null } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
 
 /**  What one statement of a run produced, in server order. */
 export type StatementResults = StatementResults_Serialize | StatementResults_Deserialize;
@@ -919,6 +1079,57 @@ export type StatementResults_Serialize = {
 	 *  `Error`) view.
 	 */
 	results: StatementResultView_Serialize[],
+};
+
+/**  Keys that identify a row: the primary key, and unique keys whose columns are all NOT NULL. */
+export type TableKeys = {
+	primary: string[],
+	unique_not_null: string[][],
+};
+
+/**  One page of a table, from `open_table_page`. */
+export type TablePage = TablePage_Serialize | TablePage_Deserialize;
+
+/**  One page of a table, from `open_table_page`. */
+export type TablePage_Deserialize = {
+	/**  The page's rows, held for `fetch_cell` / `release_result`. */
+	result_id: ResultId,
+	columns: ColumnMeta_Deserialize[],
+	rows: IpcValue[][],
+	keys: TableKeys,
+	/**
+	 *  The key the grid identifies rows by (the primary key, else a unique
+	 *  NOT NULL key); empty when the table cannot be edited.
+	 */
+	key_columns: string[],
+	/**  More rows follow this page. */
+	has_more: boolean,
+	/**
+	 *  Why the grid is read-only (an error code: `safety.read_only_blocked`,
+	 *  `edit.missing_key`, `edit.inherited_table`), `None` when editable.
+	 */
+	read_only_reason?: string | null,
+};
+
+/**  One page of a table, from `open_table_page`. */
+export type TablePage_Serialize = {
+	/**  The page's rows, held for `fetch_cell` / `release_result`. */
+	result_id: ResultId,
+	columns: ColumnMeta_Serialize[],
+	rows: IpcValue[][],
+	keys: TableKeys,
+	/**
+	 *  The key the grid identifies rows by (the primary key, else a unique
+	 *  NOT NULL key); empty when the table cannot be edited.
+	 */
+	key_columns: string[],
+	/**  More rows follow this page. */
+	has_more: boolean,
+	/**
+	 *  Why the grid is read-only (an error code: `safety.read_only_blocked`,
+	 *  `edit.missing_key`, `edit.inherited_table`), `None` when editable.
+	 */
+	read_only_reason: string | null,
 };
 
 /**  A table (or view) addressed by database, optional schema and name. */

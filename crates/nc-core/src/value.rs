@@ -1,7 +1,7 @@
 //! Driver-neutral cell values and their IPC encoding.
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use uuid::Uuid;
 
@@ -40,7 +40,9 @@ pub enum Value {
 
 /// How a [`Value`] crosses IPC to the frontend. Large or imprecise values are
 /// downgraded to strings or previews. All `len` fields are byte lengths.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Deserialized when the grid sends back the original key values of an
+/// edited row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum IpcValue {

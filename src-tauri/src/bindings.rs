@@ -8,7 +8,9 @@
 //! Adding a command: register it in [`builder`], list it in `build.rs`
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
-use crate::commands::{connections, explorer, known_hosts, profile, query, session, tabs};
+use crate::commands::{
+    connections, data, explorer, export, known_hosts, profile, query, session, tabs,
+};
 use crate::engine::{ConnectionStatus, HostKeyPrompt};
 use crate::exit_gate;
 use crate::ipc;
@@ -54,6 +56,11 @@ pub fn builder() -> Builder<tauri::Wry> {
             query::commit,
             query::rollback,
             query::session_state,
+            data::open_table_page,
+            data::count_rows,
+            data::preview_edits,
+            data::apply_edits,
+            export::export_result,
             explorer::list_databases,
             explorer::list_schemas,
             explorer::list_objects,

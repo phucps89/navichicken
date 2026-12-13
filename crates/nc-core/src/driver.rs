@@ -190,6 +190,13 @@ pub trait SchemaIntrospector: Send + Sync {
     async fn list_objects(&self, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>>;
     async fn list_columns(&self, table: &TableRef) -> NcResult<Vec<ColumnInfo>>;
     async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys>;
+    /// Whether other tables inherit from `table` (Postgres table
+    /// inheritance; partitions of a partitioned table do not count). Reading
+    /// such a table without `ONLY` returns their rows too. `false` for
+    /// databases without inheritance.
+    async fn has_inheritance_children(&self, _table: &TableRef) -> NcResult<bool> {
+        Ok(false)
+    }
     async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String>;
     async fn completion_schema(
         &self,

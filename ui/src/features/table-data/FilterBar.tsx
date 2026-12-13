@@ -1,0 +1,173 @@
+import { Filter, Plus, X } from "lucide-react";
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import type { ColumnFilterInput_Deserialize, FilterOp, SortSpec } from "@/ipc/bindings";
+
+/** What the table data tab asks the server for (besides paging). */
+export interface TableQuery {
+  filters: ColumnFilterInput_Deserialize[];
+  sort: SortSpec[];
+  rawWhere: string;
+}
+
+export const EMPTY_QUERY: TableQuery = { filters: [], sort: [], rawWhere: "" };
+
+const OPS: FilterOp[] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "Like", "IsNull", "IsNotNull"];
+const NO_VALUE: FilterOp[] = ["IsNull", "IsNotNull"];
+
+interface DraftFilter {
+  column: string;
+  op: FilterOp;
+  value: string;
+}
+
+function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawWhere: string): TableQuery {
+  return {
+    filters: filters
+      .filter((f) => f.column !== "")
+      .map((f) => ({
+        column: f.column,
+        op: f.op,
+        value: NO_VALUE.includes(f.op) ? null : { t: "text", v: f.value },
+      })),
+    sort: sortColumn ? [{ column: sortColumn, desc }] : [],
+    rawWhere,
+  };
+}
+
+/**
+ * Filters per column (sent as quoted identifiers and literals), one sort
+ * column and a free `WHERE` body, applied together on the server. The
+ * `WHERE` body must keep the query a plain read (the backend refuses
+ * anything else).
+ */
+export function FilterBar({
+  columns,
+  disabled,
+  disabledHint,
+  onApply,
+}: {
+  columns: string[];
+  disabled: boolean;
+  disabledHint: string;
+  onApply: (q: TableQuery) => void;
+}) {
+  const { t } = useTranslation();
+  const [filters, setFilters] = useState<DraftFilter[]>([]);
+  const [sortColumn, setSortColumn] = useState("");
+  const [desc, setDesc] = useState(false);
+  const [rawWhere, setRawWhere] = useState("");
+  const update = (i: number, patch: Partial<DraftFilter>) => setFilters((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
+  const apply = () => onApply(toQuery(filters, sortColumn, desc, rawWhere));
+
+  return (
+    <form
+      className="grid gap-1 border-b px-2 py-1 text-xs"
+      aria-label={t("table_data.filters")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        apply();
+      }}
+    >
+      {filters.map((f, i) => (
+        <div key={i} className="flex items-center gap-1">
+          <NativeSelect
+            aria-label={t("table_data.filter_column")}
+            className="h-7 w-44 text-xs"
+            value={f.column}
+            onChange={(e) => update(i, { column: e.target.value })}
+          >
+            <option value="">{t("table_data.choose_column")}</option>
+            {columns.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </NativeSelect>
+          <NativeSelect
+            aria-label={t("table_data.filter_op")}
+            className="h-7 w-32 text-xs"
+            value={f.op}
+            onChange={(e) => update(i, { op: e.target.value as FilterOp })}
+          >
+            {OPS.map((op) => (
+              <option key={op} value={op}>
+                {t(`table_data.op.${op}`)}
+              </option>
+            ))}
+          </NativeSelect>
+          {NO_VALUE.includes(f.op) ? null : (
+            <Input
+              aria-label={t("table_data.filter_value")}
+              className="h-7 w-56 text-xs"
+              value={f.value}
+              onChange={(e) => update(i, { value: e.target.value })}
+            />
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 px-1"
+            aria-label={t("table_data.remove_filter")}
+            title={t("table_data.remove_filter")}
+            onClick={() => setFilters((fs) => fs.filter((_, j) => j !== i))}
+          >
+            <X className="size-3" />
+          </Button>
+        </div>
+      ))}
+      <div className="flex flex-wrap items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          onClick={() => setFilters((fs) => [...fs, { column: columns[0] ?? "", op: "Eq", value: "" }])}
+        >
+          <Plus className="size-3" aria-hidden />
+          {t("table_data.add_filter")}
+        </Button>
+        <span className="ml-2 text-muted-foreground">{t("table_data.sort")}</span>
+        <NativeSelect
+          aria-label={t("table_data.sort_column")}
+          className="h-7 w-44 text-xs"
+          value={sortColumn}
+          onChange={(e) => setSortColumn(e.target.value)}
+        >
+          <option value="">{t("table_data.default_order")}</option>
+          {columns.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </NativeSelect>
+        <NativeSelect
+          aria-label={t("table_data.sort_direction")}
+          className="h-7 w-28 text-xs"
+          value={desc ? "desc" : "asc"}
+          disabled={!sortColumn}
+          onChange={(e) => setDesc(e.target.value === "desc")}
+        >
+          <option value="asc">{t("table_data.asc")}</option>
+          <option value="desc">{t("table_data.desc")}</option>
+        </NativeSelect>
+        <span className="ml-2 font-mono text-muted-foreground">{t("table_data.where")}</span>
+        <Input
+          aria-label={t("table_data.raw_where")}
+          placeholder={t("table_data.raw_where_placeholder")}
+          className="h-7 min-w-48 flex-1 font-mono text-xs"
+          value={rawWhere}
+          onChange={(e) => setRawWhere(e.target.value)}
+        />
+        <Button type="submit" size="sm" className="h-7 px-2 text-xs" disabled={disabled} title={disabled ? disabledHint : undefined}>
+          <Filter className="size-3" aria-hidden />
+          {t("table_data.apply_filters")}
+        </Button>
+      </div>
+    </form>
+  );
+}

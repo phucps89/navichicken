@@ -38,6 +38,7 @@
 //! re-split the rest after each statement that changes the lexer mode (with
 //! the mode re-read from the server), never send a pre-split tail.
 
+use super::data::{Editability, editability};
 use super::sessions::{CANCEL_GRACE, EditorSession, blocking};
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
@@ -48,9 +49,9 @@ use nc_core::sql::{
     split_with, statement_at, utf16_to_byte,
 };
 use nc_core::{
-    BufferedResult, ColumnMeta, ConfirmReason, ConnectionId, ExecOptions, IpcValue, LexerMode,
-    NcError, NcResult, QueryCanceller, ResultBuffer, ResultId, SafetyDecision, SchemaIntrospector,
-    SessionId, SqlFlavor, TableRef, Value, codes, evaluate,
+    BufferedResult, ColumnMeta, ConfirmReason, ConnectionConfig, ConnectionId, Environment,
+    ExecOptions, IpcValue, LexerMode, NcError, NcResult, QueryCanceller, ResultBuffer, ResultId,
+    SafetyDecision, SchemaIntrospector, SessionId, SqlFlavor, TableRef, Value, codes, evaluate,
 };
 use nc_profile::{HistoryEntry, HistoryRepo, ProfileSettingsRepo};
 use serde::{Deserialize, Serialize};
@@ -69,8 +70,6 @@ pub const MAX_PAGE_ROWS: u32 = 10_000;
 pub const SQL_PREVIEW_CHARS: usize = 500;
 /// Largest value `fetch_cell` returns (bytes of text or binary).
 pub const MAX_FULL_CELL_BYTES: usize = 64 * 1024 * 1024;
-/// Bound on looking up a result table's keys (for `editable_table`).
-const TABLE_KEYS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which statements of the editor's text to run. Offsets are UTF-16 code
 /// units (CodeMirror's), converted to bytes here.
@@ -159,7 +158,16 @@ pub enum StatementResultView {
         /// (not a view over it), and its
         /// primary key (or a unique NOT NULL key) is among them by source
         /// column: the grid may edit rows. Never set for a `CALL`'s results.
+        /// A Postgres table with inheritance children is only editable when
+        /// read with `FROM ONLY`.
         editable_table: Option<TableRef>,
+        /// The key (source column names) identifying rows when
+        /// `editable_table` is set; empty otherwise.
+        key_columns: Vec<String>,
+        /// Why a result over one table is not editable (an error code:
+        /// `edit.missing_key`, `edit.inherited_table`); `None` when it is
+        /// editable or not a single-table query.
+        read_only_reason: Option<String>,
     },
     Affected {
         rows: u64,
@@ -230,7 +238,7 @@ impl ResultStore {
         self.results.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn insert(&self, session_id: SessionId, result: BufferedResult) -> ResultId {
+    pub(super) fn insert(&self, session_id: SessionId, result: BufferedResult) -> ResultId {
         let id = ResultId::new();
         self.map().insert(
             id,
@@ -242,7 +250,7 @@ impl ResultStore {
         id
     }
 
-    fn get(&self, id: ResultId) -> NcResult<Arc<BufferedResult>> {
+    pub(super) fn get(&self, id: ResultId) -> NcResult<Arc<BufferedResult>> {
         self.map()
             .get(&id)
             .map(|r| r.result.clone())
@@ -329,38 +337,30 @@ impl Engine {
         }
 
         let config = session.config();
-        let (env, read_only) = (config.environment, config.read_only);
-        let decisions: Vec<SafetyDecision> = spans
-            .iter()
-            .map(|s| evaluate(&classify_with(&s.text, flavor, lexer), env, read_only))
-            .collect();
-        for (i, d) in decisions.iter().enumerate() {
-            if let SafetyDecision::Block { code } = d {
+        let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
+        match safety_gate(&texts, flavor, lexer, config.environment, config.read_only) {
+            Gate::Allow => {}
+            Gate::Blocked {
+                statement_index,
+                code,
+            } => {
                 return Ok(RunOutcome::Blocked {
-                    statement_index: index_u32(i),
-                    code: (*code).to_owned(),
+                    statement_index,
+                    code: code.to_owned(),
                 });
             }
-        }
-        let items: Vec<ConfirmItem> = decisions
-            .iter()
-            .zip(&spans)
-            .enumerate()
-            .filter_map(|(i, (d, span))| confirm_item(i, d, span))
-            .collect();
-        if !items.is_empty() {
-            let token = confirmation_token(
-                session_id,
-                &script,
-                &mode,
-                (lexer, charset.as_deref()),
-                &spans,
-            );
-            let confirmed = confirm_token.as_deref() == Some(token.as_str())
-                && issued.as_deref() == Some(token.as_str());
-            if !confirmed {
-                session.pending_confirm = Some(token.clone());
-                return Ok(RunOutcome::NeedsConfirmation { token, items });
+            Gate::Confirm(items) => {
+                let token = confirmation_token(
+                    session_id,
+                    &script,
+                    &mode,
+                    (lexer, charset.as_deref()),
+                    &spans,
+                );
+                if !confirmed(confirm_token.as_deref(), issued.as_deref(), &token) {
+                    session.pending_confirm = Some(token.clone());
+                    return Ok(RunOutcome::NeedsConfirmation { token, items });
+                }
             }
         }
 
@@ -371,12 +371,7 @@ impl Engine {
         if session.manual_tx && !session.in_transaction() {
             session.begin().await?;
         }
-        let query_timeout = session
-            .config()
-            .timeouts
-            .query_secs
-            .filter(|s| *s > 0)
-            .map(|s| Duration::from_secs(u64::from(s)));
+        let query_timeout = query_timeout(session.config());
         let canceller: Arc<dyn QueryCanceller> = entry.canceller.clone();
         let introspector = session.sql_connection().ok().map(|c| c.introspector());
         let mut statements = Vec::with_capacity(spans.len());
@@ -522,9 +517,9 @@ impl Engine {
         result: BufferedResult,
         elapsed_ms: u64,
     ) -> StatementResultView {
-        let editable_table = match check {
+        let (editable_table, key_columns, read_only_reason) = match check {
             Some(check) => editable_table(check, &result.columns).await,
-            None => None,
+            None => (None, Vec::new(), None),
         };
         let first_page = result
             .rows
@@ -544,6 +539,8 @@ impl Engine {
             truncated,
             elapsed_ms,
             editable_table,
+            key_columns,
+            read_only_reason,
             result_id: self.results.insert(session_id, result),
         }
     }
@@ -751,7 +748,95 @@ fn pick_statements(
     Ok(spans)
 }
 
-fn confirm_item(i: usize, decision: &SafetyDecision, span: &StatementSpan) -> Option<ConfirmItem> {
+/// What the safety gate decided for the statements about to run.
+pub(super) enum Gate {
+    /// Every statement may run as is.
+    Allow,
+    /// One statement may not run on this connection: nothing runs.
+    Blocked {
+        statement_index: u32,
+        code: &'static str,
+    },
+    /// These statements must be confirmed first (none is blocked).
+    Confirm(Vec<ConfirmItem>),
+}
+
+/// The safety gate shared by every path that sends statements (scripts,
+/// grid edits): each statement is classified under `lexer` and judged by
+/// [`evaluate`] with the connection's environment and read-only flag. One
+/// blocked statement blocks them all.
+pub(super) fn safety_gate(
+    statements: &[&str],
+    flavor: SqlFlavor,
+    lexer: LexerMode,
+    env: Environment,
+    read_only: bool,
+) -> Gate {
+    let decisions: Vec<SafetyDecision> = statements
+        .iter()
+        .map(|s| evaluate(&classify_with(s, flavor, lexer), env, read_only))
+        .collect();
+    for (i, d) in decisions.iter().enumerate() {
+        if let SafetyDecision::Block { code } = d {
+            return Gate::Blocked {
+                statement_index: index_u32(i),
+                code,
+            };
+        }
+    }
+    let items: Vec<ConfirmItem> = decisions
+        .iter()
+        .zip(statements)
+        .enumerate()
+        .filter_map(|(i, (d, text))| confirm_item(i, d, text))
+        .collect();
+    if items.is_empty() {
+        Gate::Allow
+    } else {
+        Gate::Confirm(items)
+    }
+}
+
+/// Whether the user confirmed `token`: it is the one they sent back and the
+/// one handed out last (and taken by this very call, so it works once).
+pub(super) fn confirmed(given: Option<&str>, issued: Option<&str>, token: &str) -> bool {
+    given == Some(token) && issued == Some(token)
+}
+
+/// The connection's query timeout (`None`: no limit).
+pub(super) fn query_timeout(config: &ConnectionConfig) -> Option<Duration> {
+    config
+        .timeouts
+        .query_secs
+        .filter(|s| *s > 0)
+        .map(|s| Duration::from_secs(u64::from(s)))
+}
+
+/// SHA-256 (hex) over length-prefixed fields, so no two inputs share an
+/// encoding. Confirmation tokens are built with it.
+pub(super) struct TokenHasher(Sha256);
+
+impl TokenHasher {
+    pub(super) fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub(super) fn field(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+        self
+    }
+
+    pub(super) fn finish(self) -> String {
+        self.0
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+fn confirm_item(i: usize, decision: &SafetyDecision, text: &str) -> Option<ConfirmItem> {
     let (reason, type_name) = match decision {
         SafetyDecision::Confirm { reason } => (reason, None),
         SafetyDecision::ConfirmTypeName { reason, name } => (reason, Some(name.clone())),
@@ -759,7 +844,7 @@ fn confirm_item(i: usize, decision: &SafetyDecision, span: &StatementSpan) -> Op
     };
     Some(ConfirmItem {
         statement_index: index_u32(i),
-        sql_preview: span.text.chars().take(SQL_PREVIEW_CHARS).collect(),
+        sql_preview: text.chars().take(SQL_PREVIEW_CHARS).collect(),
         reason: match reason {
             ConfirmReason::ProdWrite => ConfirmReasonView::ProdWrite,
             ConfirmReason::Dangerous(r) => ConfirmReasonView::Dangerous { reason: r.clone() },
@@ -778,13 +863,9 @@ fn confirmation_token(
     (lexer, charset): (LexerMode, Option<&str>),
     spans: &[StatementSpan],
 ) -> String {
-    let mut h = Sha256::new();
-    let mut field = |bytes: &[u8]| {
-        h.update((bytes.len() as u64).to_le_bytes());
-        h.update(bytes);
-    };
-    field(session_id.to_string().as_bytes());
-    field(script.as_bytes());
+    let mut h = TokenHasher::new();
+    h.field(session_id.to_string().as_bytes());
+    h.field(script.as_bytes());
     let mode = match *mode {
         RunMode::All => "all".to_owned(),
         RunMode::Selection {
@@ -793,16 +874,16 @@ fn confirmation_token(
         } => format!("selection:{start_utf16}:{end_utf16}"),
         RunMode::AtCursor { offset_utf16 } => format!("at_cursor:{offset_utf16}"),
     };
-    field(mode.as_bytes());
-    field(charset.unwrap_or("").as_bytes());
-    field(&[
+    h.field(mode.as_bytes());
+    h.field(charset.unwrap_or("").as_bytes());
+    h.field(&[
         u8::from(lexer.backslash_escapes),
         u8::from(lexer.ansi_quotes),
     ]);
     for s in spans {
-        field(format!("{}:{}", s.start, s.end).as_bytes());
+        h.field(format!("{}:{}", s.start, s.end).as_bytes());
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    h.finish()
 }
 
 /// Runs one statement, bounded by `timeout`: when it fires the statement is
@@ -817,30 +898,41 @@ async fn execute_bounded(
     canceller: &dyn QueryCanceller,
 ) -> NcResult<()> {
     let opts = ExecOptions::default();
+    let res = bounded(session.execute(sql, &opts, buffer), timeout, canceller).await;
+    res.unwrap_or_else(|abandoned| {
+        session.abandon();
+        Err(abandoned)
+    })
+}
+
+/// Awaits `exec` (a statement running on some session), bounded by
+/// `timeout`: when it fires the statement is cancelled through `canceller`
+/// and reported as `run.timeout` (or as what it really ended with, if it
+/// finished meanwhile). `Err` when it did not stop within [`CANCEL_GRACE`]:
+/// the caller must give up on that session; the error is `run.timeout` with
+/// `outcome_unknown`.
+pub(super) async fn bounded(
+    exec: impl std::future::Future<Output = NcResult<()>>,
+    timeout: Option<Duration>,
+    canceller: &dyn QueryCanceller,
+) -> Result<NcResult<()>, NcError> {
     let Some(limit) = timeout else {
-        return session.execute(sql, &opts, buffer).await;
+        return Ok(exec.await);
     };
     let timed_out = || NcError::new(codes::RUN_TIMEOUT).with_param("secs", limit.as_secs());
-    let stopped = {
-        let exec = session.execute(sql, &opts, buffer);
-        tokio::pin!(exec);
-        if let Ok(res) = tokio::time::timeout(limit, &mut exec).await {
-            return res;
-        }
-        if let Err(e) = canceller.cancel().await {
-            tracing::warn!(code = %e.code, "cannot cancel a statement that timed out");
-        }
-        tokio::time::timeout(CANCEL_GRACE, &mut exec).await
-    };
-    match stopped {
-        Ok(Err(e)) if e.code == codes::QUERY_CANCELED => Err(timed_out()),
-        Ok(res) => res,
-        Err(_) => {
-            session.abandon();
-            // It may have run to completion: the UI must say so (never re-run
-            // a write blindly).
-            Err(timed_out().with_param("outcome_unknown", true))
-        }
+    tokio::pin!(exec);
+    if let Ok(res) = tokio::time::timeout(limit, &mut exec).await {
+        return Ok(res);
+    }
+    if let Err(e) = canceller.cancel().await {
+        tracing::warn!(code = %e.code, "cannot cancel a statement that timed out");
+    }
+    match tokio::time::timeout(CANCEL_GRACE, &mut exec).await {
+        Ok(Err(e)) if e.code == codes::QUERY_CANCELED => Ok(Err(timed_out())),
+        Ok(res) => Ok(res),
+        // It may have run to completion: the UI must say so (never re-run a
+        // write blindly).
+        Err(_) => Err(timed_out().with_param("outcome_unknown", true)),
     }
 }
 
@@ -883,46 +975,48 @@ fn from_matches(
     }
 }
 
-/// The table the grid may edit: every column read from the same table,
-/// which is the table the statement's `FROM` names (a view reports its base
-/// table, see [`from_matches`]), and that table's primary key (or a unique
-/// NOT NULL key) among the columns' source names (aliases do not matter,
-/// look-alike display names do not count). `None` when the keys cannot be
-/// read.
-async fn editable_table(check: &EditCheck, columns: &[ColumnMeta]) -> Option<TableRef> {
-    let table = columns.first()?.source_table.clone()?;
+/// The table the grid may edit, its key and why not: every column read from
+/// the same table, which is the table the statement's `FROM` names (a view
+/// reports its base table, see [`from_matches`]), and that table's primary
+/// key (or a unique NOT NULL key) among the columns' source names (aliases
+/// do not matter, look-alike display names do not count); see
+/// [`editability`]. Read-only when the keys cannot be read.
+async fn editable_table(
+    check: &EditCheck,
+    columns: &[ColumnMeta],
+) -> (Option<TableRef>, Vec<String>, Option<String>) {
+    const NOT_EDITABLE: (Option<TableRef>, Vec<String>, Option<String>) = (None, Vec::new(), None);
+    let Some(table) = columns.first().and_then(|c| c.source_table.clone()) else {
+        return NOT_EDITABLE;
+    };
     if !from_matches(
         &check.from,
         &table,
         check.flavor,
         check.current_db.as_deref(),
     ) {
-        return None;
+        return NOT_EDITABLE;
     }
     let mut sources = Vec::with_capacity(columns.len());
     for c in columns {
-        if c.source_table.as_ref() != Some(&table) {
-            return None;
+        match (&c.source_table, c.source_column.as_deref()) {
+            (Some(t), Some(source)) if *t == table => sources.push(source),
+            _ => return NOT_EDITABLE,
         }
-        sources.push(c.source_column.as_deref()?);
     }
-    let keys = match tokio::time::timeout(TABLE_KEYS_TIMEOUT, check.introspector.table_keys(&table))
-        .await
-    {
-        Ok(Ok(keys)) => keys,
-        Ok(Err(e)) => {
-            tracing::warn!(code = %e.code, "cannot read table keys; result is read-only");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("reading table keys timed out; result is read-only");
-            return None;
-        }
-    };
-    let covered =
-        |key: &[String]| !key.is_empty() && key.iter().all(|k| sources.contains(&k.as_str()));
-    (covered(&keys.primary) || keys.unique_not_null.iter().any(|k| covered(k))).then_some(table)
+    let (_, edit) = editability(
+        check.introspector.as_ref(),
+        &table,
+        check.flavor,
+        check.from.only,
+        Some(&sources),
+    )
+    .await;
+    match edit {
+        Editability::Editable(key) => (Some(table), key, None),
+        Editability::ReadOnly(reason) => (None, Vec::new(), reason.map(str::to_owned)),
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -8,9 +8,14 @@
 //!   A `SELECT a, b AS x FROM t` select list picks (and renames) table columns;
 //!   any other item is an expression column (no source table, `NULL` values).
 //! - `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` text updates the transaction state.
+//! - A read ending in `LIMIT n [OFFSET m]` streams only those rows; a
+//!   `SELECT COUNT(*) FROM t` returns the table's row count.
 //! - Every other statement is a write that reports `affected = Some(0)` (see
-//!   [`FakeDriver::write_result`]); on a read-only session it fails with
+//!   [`FakeDriver::write_result`], and [`FakeDriver::queue_affected`] for
+//!   per-write counts); on a read-only session it fails with
 //!   `db.read_only_transaction`.
+//! - [`FakeDriver::with_inheritance_children`] makes the introspector report
+//!   a table as having inheritance children.
 //! - Sessions report the lexer mode set with [`FakeDriver::set_lexer_mode`]
 //!   (the flavor's default otherwise); running a statement registered with
 //!   [`FakeDriver::change_lexer_mode_on`] changes it.
@@ -87,6 +92,9 @@ struct State {
     charset_changes: Vec<(String, String)>,
     ignore_cancel: bool,
     fail_next_metadata: Option<NcError>,
+    /// `affected` of the next writes, in order (then `write_result`).
+    affected_queue: std::collections::VecDeque<u64>,
+    inherited: Vec<TableRef>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -186,6 +194,20 @@ impl FakeDriver {
     /// Writes report `affected` rows and `last_insert_id` (default 0 / none).
     pub fn write_result(&self, affected: u64, last_insert_id: Option<u64>) -> &Self {
         lock(&self.state).write_result = (affected, last_insert_id);
+        self
+    }
+
+    /// The next writes report these `affected` counts, one each, in order;
+    /// later writes fall back to [`Self::write_result`].
+    pub fn queue_affected(&self, counts: &[u64]) -> &Self {
+        lock(&self.state).affected_queue.extend(counts);
+        self
+    }
+
+    /// The introspector reports `table` as having inheritance children.
+    #[must_use]
+    pub fn with_inheritance_children(self, table: &TableRef) -> Self {
+        lock(&self.state).inherited.push(table.clone());
         self
     }
 
@@ -498,7 +520,10 @@ fn find_view<'a>(
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
         .filter(|t| !t.is_empty());
     tokens.find(|t| t.eq_ignore_ascii_case("from"))?;
-    let target = tokens.next()?.replace(['`', '"'], "");
+    // Postgres `FROM ONLY t` reads `t`.
+    let target = tokens
+        .find(|t| !t.eq_ignore_ascii_case("only"))?
+        .replace(['`', '"'], "");
     let (_, base) = views
         .iter()
         .find(|(v, _)| v.eq_ignore_ascii_case(&target))?;
@@ -514,7 +539,10 @@ fn find_table<'a>(
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
         .filter(|t| !t.is_empty());
     tokens.find(|t| t.eq_ignore_ascii_case("from"))?;
-    let target = tokens.next()?.replace(['`', '"'], "");
+    // Postgres `FROM ONLY t` reads `t`.
+    let target = tokens
+        .find(|t| !t.eq_ignore_ascii_case("only"))?
+        .replace(['`', '"'], "");
     let mut parts: Vec<&str> = target.split('.').collect();
     let name = parts.pop()?;
     let qualifier = parts.pop();
@@ -661,7 +689,16 @@ impl FakeSession {
     }
 
     fn run(&mut self, sql: &str, opts: &ExecOptions, sink: &mut dyn ExecSink) -> NcResult<()> {
-        let (affected, last_insert_id) = lock(&self.state).write_result;
+        let (affected, last_insert_id) = {
+            let mut st = lock(&self.state);
+            let (affected, id) = st.write_result;
+            match classify(sql) {
+                Stmt::Write if !self.read_only => {
+                    (st.affected_queue.pop_front().unwrap_or(affected), id)
+                }
+                _ => (affected, id),
+            }
+        };
         let done = ExecEvent::ResultEnd {
             affected: Some(affected),
             last_insert_id,
@@ -706,17 +743,67 @@ impl FakeSession {
     }
 }
 
+/// `LIMIT n [OFFSET m]` at the end of `sql`, as (offset, limit).
+fn limit_offset(sql: &str) -> Option<(usize, usize)> {
+    let words: Vec<String> = sql
+        .trim_end_matches([';', ' '])
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    match words.as_slice() {
+        [.., l, n, o, m] if l == "limit" && o == "offset" => {
+            Some((m.parse().ok()?, n.parse().ok()?))
+        }
+        [.., l, n] if l == "limit" => Some((0, n.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// `SELECT COUNT(*) FROM <table> ..`: one row holding the table's row count.
+fn count_rows(table: &FakeTable, sql: &str, sink: &mut dyn ExecSink) -> Option<NcResult<()>> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.trim_start().starts_with("select count(*) from") {
+        return None;
+    }
+    let columns = vec![ColumnMeta {
+        name: "COUNT(*)".into(),
+        db_type: "BIGINT".into(),
+        nullable: Some(false),
+        is_primary_key: false,
+        source_table: None,
+        source_column: None,
+    }];
+    let n = i64::try_from(table.rows.len()).unwrap_or(i64::MAX);
+    let _ = sink.on_event(ExecEvent::ResultStart { columns });
+    let _ = sink.on_event(ExecEvent::Rows(vec![vec![Value::Int(n)]]));
+    let _ = sink.on_event(ExecEvent::ResultEnd {
+        affected: None,
+        last_insert_id: None,
+    });
+    Some(Ok(()))
+}
+
 fn stream_rows(
     table: Option<&FakeTable>,
     sql: &str,
     opts: &ExecOptions,
     sink: &mut dyn ExecSink,
 ) -> NcResult<()> {
+    if let Some(done) = table.and_then(|t| count_rows(t, sql, sink)) {
+        return done;
+    }
     let items = table.and_then(|t| projection(t, sql));
     let items = items.as_deref();
     let (columns, rows) = table.map_or((Vec::new(), &[][..]), |t| {
         (column_meta(t, items), &t.rows[..])
     });
+    let rows = match limit_offset(sql) {
+        Some((offset, limit)) => {
+            let start = offset.min(rows.len());
+            &rows[start..(start + limit).min(rows.len())]
+        }
+        None => rows,
+    };
     if sink.on_event(ExecEvent::ResultStart { columns }).is_break() {
         return Ok(());
     }
@@ -967,6 +1054,11 @@ impl SchemaIntrospector for FakeIntrospector {
             primary: pk.into_iter().map(|c| c.name).collect(),
             unique_not_null: table.unique_not_null,
         })
+    }
+
+    async fn has_inheritance_children(&self, table: &TableRef) -> NcResult<bool> {
+        self.injected_failure()?;
+        Ok(lock(&self.state).inherited.contains(table))
     }
 
     async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
