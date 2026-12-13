@@ -8,7 +8,8 @@ import { i18n } from "@/i18n";
 import { renderWithProviders } from "@/test/render";
 import { ResultView } from "./ResultView";
 import type { IpcValue } from "@/ipc/bindings";
-import type { ResultSet } from "./runModel";
+import { ResultPanel } from "./ResultPanel";
+import type { ResultSet, RunState } from "./runModel";
 
 const t = i18n.getFixedT("en");
 
@@ -354,6 +355,99 @@ describe("ResultView", () => {
         { cmd: "copy_rows", generation: 1 },
         { cmd: "fetch_cell", generation: 1 },
       ]);
+    });
+
+    describe("after switching result tabs away and back", () => {
+      // The backend: sort_result sets the order and its generation at once;
+      // copy_rows refuses another generation, like the real one.
+      let backend: { generation: number; rows: IpcValue[][] };
+      let answers: (() => void)[];
+      let copied: { rows: number[]; generation: number }[];
+      const rows = two.view.first_page;
+      const state: RunState = { running: false, results: [{ ...two, view: { ...two.view, truncated: false } }], messages: [], confirm: null };
+
+      beforeEach(() => {
+        backend = { generation: 0, rows };
+        answers = [];
+        copied = [];
+        mockIPC((cmd, args) => {
+          const a = args as Record<string, unknown>;
+          switch (cmd) {
+            case "list_connections":
+              return [];
+            case "sort_result": {
+              const sorts = a.sorts as unknown[];
+              backend = { generation: backend.generation + 1, rows: sorts.length === 0 ? rows : [rows[1]!, rows[0]!] };
+              const answer = { first_page: backend.rows, total_buffered: 2, truncated: false, generation: backend.generation };
+              return new Promise((resolve) => answers.push(() => resolve(answer)));
+            }
+            case "copy_rows": {
+              const [part] = a.parts as { rows: number[]; generation: number }[];
+              copied.push(part!);
+              if (part!.generation !== backend.generation) throw { code: "run.result_reordered", params: {}, detail: null };
+              return part!.rows.map((r) => (backend.rows[r]![0] as { v: number }).v).join(",");
+            }
+            default:
+              throw { code: "test.unknown_command", params: {}, detail: cmd };
+          }
+        });
+      });
+
+      const panel = () => renderWithProviders(<ResultPanel state={state} connId="c1" kind="MySql" readOnly={false} onInsert={() => undefined} />);
+      const switchAwayAndBack = async (user: ReturnType<typeof userEvent.setup>) => {
+        await user.click(screen.getByRole("tab", { name: t("results.messages") }));
+        expect(screen.queryByRole("columnheader", { name: "tên" })).toBeNull();
+        await user.click(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) }));
+      };
+      const sortedAsc = () => screen.queryByRole("button", { name: t("grid.sort_by_state", { column: "tên", state: t("grid.sort_state_asc") }) });
+
+      it("the sorted rows, header and copies come back as the backend holds them", async () => {
+        const user = userEvent.setup();
+        const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+        panel();
+        fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+        act(() => answers[0]!());
+        await waitFor(() => expect(rowTexts()).toEqual(["2an", "1Bình"]));
+
+        await switchAwayAndBack(user);
+        expect(rowTexts()).toEqual(["2an", "1Bình"]);
+        expect(sortedAsc()).not.toBeNull();
+        Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+        fireEvent.contextMenu(screen.getByRole("cell", { name: "an" }));
+        await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_range_csv") }));
+        await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("2"));
+        expect(copied.at(-1)).toMatchObject({ rows: [0], generation: 1 });
+
+        // The next click goes on from that sort (ascending, then descending).
+        fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+        await waitFor(() => expect(answers).toHaveLength(2));
+        act(() => answers[1]!());
+        await waitFor(() => expect(sortedAsc()).toBeNull());
+        expect(screen.getByRole("button", { name: t("grid.sort_by_state", { column: "tên", state: t("grid.sort_state_desc") }) })).toBeInTheDocument();
+      });
+
+      it("a sort still running when the tab was left is shown once it lands, there or back", async () => {
+        const user = userEvent.setup();
+        panel();
+        // Lands while the tab is away: shown on return.
+        fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+        await waitFor(() => expect(answers).toHaveLength(1));
+        await user.click(screen.getByRole("tab", { name: t("results.messages") }));
+        act(() => answers[0]!());
+        await user.click(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) }));
+        await waitFor(() => expect(rowTexts()).toEqual(["2an", "1Bình"]));
+        expect(sortedAsc()).not.toBeNull();
+
+        // Lands after the return (descending; the mock's order ignores direction).
+        fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+        await waitFor(() => expect(answers).toHaveLength(2));
+        await switchAwayAndBack(user);
+        expect(sortedAsc()).not.toBeNull();
+        act(() => answers[1]!());
+        await waitFor(() => expect(sortedAsc()).toBeNull());
+        expect(screen.getByRole("button", { name: t("grid.sort_by_state", { column: "tên", state: t("grid.sort_state_desc") }) })).toBeInTheDocument();
+        expect(rowTexts()).toEqual(["2an", "1Bình"]);
+      });
     });
 
     it("an edit after sorting addresses the row shown (its key); no sorting while edits are pending", async () => {

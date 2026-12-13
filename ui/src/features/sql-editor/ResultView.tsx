@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { qualifiedName, quoteIdent } from "@/features/grid/cellContent";
 import { ExportMenu } from "@/features/grid/exportMenu";
@@ -6,7 +6,7 @@ import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/R
 import { type GridSort, nextSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
-import type { ColumnMeta_Serialize, DataSourceKind, TableRef_Serialize } from "@/ipc/bindings";
+import type { ColumnMeta_Serialize, DataSourceKind, IpcValue, TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { commands } from "@/ipc/bindings";
@@ -21,29 +21,43 @@ import type { ResultSet } from "./runModel";
  * again to see them and keep editing. Header clicks sort the whole buffer
  * on the backend (`sort_result`; not while changes are pending: they
  * address rows by position until applied).
+ *
+ * The view is unmounted while another result tab is shown: the sort the
+ * backend holds (`sorted`, kept by the owner from `onSorted`) is where it
+ * starts again, so its rows, header and order generation match the backend.
  */
 export function ResultView({
   result,
   connId,
   kind,
   readOnly,
+  sorted,
+  onSorted,
 }: {
   result: ResultSet;
   connId: string | null;
   kind: DataSourceKind;
   /** The connection is read-only: never editable. */
   readOnly: boolean;
+  /** The result's latest sort on the backend, if any (from `onSorted`). */
+  sorted?: ResultSortState;
+  /** A sort was applied on the backend (also after this view was unmounted). */
+  onSorted?: (state: ResultSortState) => void;
 }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const view = result.view;
-  const rows = useResultRows(view.result_id, view.total_buffered, view.first_page);
+  const rows = useResultRows(view.result_id, view.total_buffered, sorted?.firstPage ?? view.first_page);
   const [notice, setNotice] = useState<string | null>(null);
-  const [sortBy, setSortBy] = useState<GridSort[]>([]);
-  // The backend's order of the rows rendered (0, then each applied sort's):
-  // copies and cell opens name it, so a sort landing before the grid shows
-  // it makes them fail (`run.result_reordered`) instead of reading other rows.
-  const [generation, setGeneration] = useState(0);
+  // The order of the rows rendered: the backend's generation of it (0, then
+  // each applied sort's) and the sort it is. Copies and cell opens name the
+  // generation, so a sort landing before the grid shows it makes them fail
+  // (`run.result_reordered`) instead of reading other rows.
+  const [order, setOrder] = useState<{ generation: number; by: GridSort[] }>(() => ({
+    generation: sorted?.generation ?? 0,
+    by: sorted?.by ?? [],
+  }));
+  const { generation, by: sortBy } = order;
   const [sortError, setSortError] = useState<unknown>(null);
   // Set by an apply: the buffered rows are stale from then on.
   const [stale, setStale] = useState(false);
@@ -76,11 +90,20 @@ export function ResultView({
   // sent when it returns, so the backend's order, the rows and the header
   // always end on the last click.
   const sortRun = useRef<{ wanted: GridSort[]; shown: GridSort[]; running: boolean; queued: boolean }>({
-    wanted: [],
-    shown: [],
+    wanted: sorted?.by ?? [],
+    shown: sorted?.by ?? [],
     running: false,
     queued: false,
   });
+  // A sort started before this view was mounted (by its previous mount)
+  // landed since: show it, as the backend now holds it.
+  useEffect(() => {
+    if (!sorted || sorted.generation <= generation || sortRun.current.running) return;
+    sortRun.current.wanted = sorted.by;
+    sortRun.current.shown = sorted.by;
+    resetRows(sorted.firstPage);
+    setOrder({ generation: sorted.generation, by: sorted.by });
+  }, [sorted, generation, resetRows]);
   const runSort = (next: GridSort[]) => {
     const run = sortRun.current;
     run.running = true;
@@ -92,13 +115,13 @@ export function ResultView({
       return true;
     };
     call(commands.sortResult(view.result_id, next.map((s) => ({ column: s.col, desc: s.desc })))).then(
-      (sorted) => {
+      (answer) => {
         // A later click is waiting: its sort replaces this one.
         if (done()) return;
         run.shown = next;
-        resetRows(sorted.first_page);
-        setGeneration(sorted.generation);
-        setSortBy(next);
+        resetRows(answer.first_page);
+        setOrder({ generation: answer.generation, by: next });
+        onSorted?.({ generation: answer.generation, by: next, firstPage: answer.first_page });
       },
       (e: unknown) => {
         if (done()) return;
@@ -178,4 +201,13 @@ function commonSourceTable(columns: ColumnMeta_Serialize[]): TableRef_Serialize 
   const same = (t: TableRef_Serialize | null) =>
     t !== null && t.database === first.database && (t.schema ?? null) === (first.schema ?? null) && t.name === first.name;
   return columns.every((c) => same(c.source_table)) ? first : null;
+}
+
+/** A result's sort as the backend holds it: kept by the owner while the view is unmounted. */
+export interface ResultSortState {
+  /** The backend's generation of the order (`SortedResult.generation`). */
+  generation: number;
+  by: GridSort[];
+  /** The first page in that order. */
+  firstPage: IpcValue[][];
 }

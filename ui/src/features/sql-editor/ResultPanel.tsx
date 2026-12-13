@@ -6,7 +6,7 @@ import type { DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
-import { ResultView } from "./ResultView";
+import { type ResultSortState, ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
 const MESSAGES = "messages";
@@ -47,6 +47,21 @@ export function ResultPanel({
     setWasRunning(state.running);
     if (!state.running) setSelected(defaultTab(state));
   }
+  // Sorts of the results by id: a result tab not shown is unmounted, and
+  // shows the backend's order again when it comes back. Only the newest
+  // generation of a result is kept; results of an earlier run are dropped.
+  const [sorts, setSorts] = useState<ReadonlyMap<string, ResultSortState>>(() => new Map());
+  const [sortsOf, setSortsOf] = useState(state.results);
+  if (sortsOf !== state.results) {
+    setSortsOf(state.results);
+    const ids = new Set(state.results.map((r) => r.view.result_id));
+    if ([...sorts.keys()].some((id) => !ids.has(id))) setSorts(new Map([...sorts].filter(([id]) => ids.has(id))));
+  }
+  const onSorted = (id: string) => (sorted: ResultSortState) =>
+    setSorts((m) => {
+      const known = m.get(id);
+      return known && known.generation >= sorted.generation ? m : new Map(m).set(id, sorted);
+    });
   const exists = selected === MESSAGES || selected === HISTORY || state.results.some((r) => `result-${r.n}` === selected);
   const value = exists ? selected : MESSAGES;
 
@@ -76,7 +91,15 @@ export function ResultPanel({
       {state.results.map((r) => (
         <TabsContent key={r.n} value={`result-${r.n}`} className="flex min-h-0 flex-col">
           {/* Keyed by the result: a new run starts with fresh edit state. */}
-          <ResultView key={r.view.result_id} result={r} connId={connId} kind={kind} readOnly={readOnly} />
+          <ResultView
+            key={r.view.result_id}
+            result={r}
+            connId={connId}
+            kind={kind}
+            readOnly={readOnly}
+            sorted={sorts.get(r.view.result_id)}
+            onSorted={onSorted(r.view.result_id)}
+          />
         </TabsContent>
       ))}
       <TabsContent value={MESSAGES} className="min-h-0 overflow-auto p-2">
