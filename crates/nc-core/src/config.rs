@@ -342,7 +342,7 @@ pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
     // of it in the stored URI. A raw `@` in a query value must be `%40`.
     if tail.contains('@') {
         return Err(invalid(
-            "'@' after the host list; percent-encode the user info",
+            "'@' after the host list; percent-encode '@' in the user info or options (%40)",
         ));
     }
 

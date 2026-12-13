@@ -119,39 +119,110 @@ const CONFIG_SECRET_PARAM_NAMES: [&str; 4] = [
     "tls-client-key-file-pass",
 ];
 
-/// A token without its surrounding quotes.
-fn unquoted(token: &str) -> &str {
-    for q in ['"', '\''] {
-        if let Some(inner) = token.strip_prefix(q) {
-            return inner.strip_suffix(q).unwrap_or(inner);
+/// A console argument as redis-cli reads it: quotes removed, `\xHH` and `\c`
+/// escapes decoded inside double quotes, `\'` inside single quotes. `None` when
+/// redis-cli could not parse it either: a quote left open, or a closing quote
+/// followed by more text.
+fn decode_token(token: &str) -> Option<String> {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'b' => out.push('\u{8}'),
+                            'a' => out.push('\u{7}'),
+                            'x' => {
+                                let mut look = chars.clone();
+                                let hex = look.next().zip(look.next()).and_then(|(h, l)| {
+                                    Some((h.to_digit(16)? * 16 + l.to_digit(16)?) as u8)
+                                });
+                                match hex {
+                                    Some(byte) => {
+                                        out.push(char::from(byte));
+                                        chars = look;
+                                    }
+                                    None => out.push('x'),
+                                }
+                            }
+                            other => out.push(other),
+                        },
+                        c => out.push(c),
+                    }
+                }
+                if chars.as_str().is_empty() {
+                    break;
+                }
+                return None;
+            }
+            '\'' => {
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        '\\' if chars.as_str().starts_with('\'') => {
+                            chars.next();
+                            out.push('\'');
+                        }
+                        c => out.push(c),
+                    }
+                }
+                if chars.as_str().is_empty() {
+                    break;
+                }
+                return None;
+            }
+            c => out.push(c),
         }
     }
-    token
+    Some(out)
 }
 
 /// Masks the credentials in the arguments of one command, keeping the text
-/// between tokens as it is. Keywords match quoted or not, in any case.
+/// between tokens as it is. Keywords are compared as redis-cli decodes them
+/// (quotes and escapes resolved), in any case.
 /// - `ACL SETUSER`: rules `>pass` / `<pass` / `#hash` / `!hash` become `>***` ….
 /// - `MIGRATE`: the token after each `AUTH` and the two after each `AUTH2`
 ///   become `'***'`.
 /// - `HELLO`: everything after the first `AUTH` becomes `'***'`.
-/// - `CONFIG SET`: arguments are `(parameter, value)` pairs; the value of a
-///   [`CONFIG_SECRET_PARAM_NAMES`] parameter becomes `'***'`.
+/// - `CONFIG SET`: every token that follows a [`CONFIG_SECRET_PARAM_NAMES`]
+///   token becomes `'***'`, whatever its position (a value spelled like a
+///   parameter name over-masks rather than shifting the pairs).
+///
+/// Fails closed: when a token cannot be parsed (an open quote), everything
+/// after the command becomes `'***'`.
 fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
+    let parsed: Option<Vec<_>> = REDIS_TOKEN
+        .find_iter(args)
+        .map(|m| decode_token(m.as_str()).map(|text| (m, text)))
+        .collect();
+    let Some(tokens) = parsed else {
+        let gap = args.len() - args.trim_start().len();
+        return format!("{}'***'", &args[..gap]);
+    };
     let mut out = String::with_capacity(args.len());
     let mut pos = 0;
     // How many of the following tokens are credentials.
-    let mut mask_next = 0;
-    for (index, token) in REDIS_TOKEN.find_iter(args).enumerate() {
+    let mut mask_next: u8 = 0;
+    let mut after_secret_name = false;
+    for (token, text) in tokens {
         out.push_str(&args[pos..token.start()]);
         pos = token.end();
-        if mask_next > 0 {
-            mask_next -= 1;
+        let is = |word: &str| text.eq_ignore_ascii_case(word);
+        let mask = mask_next > 0 || after_secret_name;
+        mask_next = mask_next.saturating_sub(1);
+        if let RedisCredentialCommand::ConfigSet = command {
+            after_secret_name = CONFIG_SECRET_PARAM_NAMES.iter().any(|n| is(n));
+        }
+        if mask {
             out.push_str("'***'");
             continue;
         }
-        let text = unquoted(token.as_str());
-        let is = |word: &str| text.eq_ignore_ascii_case(word);
         match command {
             RedisCredentialCommand::AclSetUser => {
                 if let Some(c @ ('>' | '<' | '#' | '!')) = text.chars().next() {
@@ -173,11 +244,6 @@ fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
                     out.push_str(rest);
                 }
                 return out;
-            }
-            RedisCredentialCommand::ConfigSet
-                if index % 2 == 0 && CONFIG_SECRET_PARAM_NAMES.iter().any(|n| is(n)) =>
-            {
-                mask_next = 1;
             }
             _ => {}
         }
@@ -516,10 +582,6 @@ mod tests {
                 "ACL SETUSER bob on \">s3cr3t with spaces\" '>s3cr3t2' +get",
                 "ACL SETUSER bob on >*** >*** +get",
             ),
-            (
-                "ACL SETUSER bob on \">unterminated s3cr3t",
-                "ACL SETUSER bob on >***",
-            ),
             ("ACL GETUSER bob", "ACL GETUSER bob"),
             (
                 "MIGRATE h 6379 k 0 5000 AUTH s3cr3t",
@@ -548,7 +610,7 @@ mod tests {
             ),
             (
                 "CONFIG SET masterauth requirepass maxmemory 1gb",
-                "CONFIG SET masterauth '***' maxmemory 1gb",
+                "CONFIG SET masterauth '***' '***' 1gb",
             ),
             ("CONFIG SET maxmemory 1gb", "CONFIG SET maxmemory 1gb"),
         ] {
@@ -568,15 +630,76 @@ mod tests {
 
     #[test]
     fn redact_redis_config_set_walks_pairs() {
-        // A value spelled like a credential parameter does not shift the pairs.
+        // Every token after a credential name is masked, at any position and even
+        // when that name was itself masked as a value: over-masking, never a leak.
         assert_redacted(&[
             (
                 "CONFIG SET dbfilename requirepass masterauth s3cr3t",
-                "CONFIG SET dbfilename requirepass masterauth '***'",
+                "CONFIG SET dbfilename requirepass '***' '***'",
             ),
             (
                 "CONFIG SET requirepass masterauth masterauth s3cr3t",
-                "CONFIG SET requirepass '***' masterauth '***'",
+                "CONFIG SET requirepass '***' '***' '***'",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_config_set_odd_token_count() {
+        assert_redacted(&[
+            (
+                "CONFIG SET save 3600 1 requirepass s3cr3t",
+                "CONFIG SET save 3600 1 requirepass '***'",
+            ),
+            (
+                "CONFIG SET maxmemory requirepass s3cr3t",
+                "CONFIG SET maxmemory requirepass '***'",
+            ),
+            (
+                "CONFIG SET dbfilename requirepass masterauth s3cr3t",
+                "CONFIG SET dbfilename requirepass '***' '***'",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_unterminated_quote_fails_closed() {
+        assert_redacted(&[
+            ("HELLO 3 \"AUTH alice s3cr3t", "HELLO '***'"),
+            ("hello 3 'auth alice s3cr3t", "hello '***'"),
+            ("MIGRATE h 6379 k 0 5000 \"AUTH s3cr3t", "MIGRATE '***'"),
+            (
+                "ACL SETUSER bob on \">unterminated s3cr3t",
+                "ACL SETUSER '***'",
+            ),
+            ("CONFIG SET requirepass \"s3cr3t", "CONFIG SET '***'"),
+            ("CONFIG SET \"requirepass s3cr3t", "CONFIG SET '***'"),
+            (
+                "PING\nHELLO 3 \"AUTH alice s3cr3t\nPING",
+                "PING\nHELLO '***'\nPING",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_escaped_keywords() {
+        // redis-cli decodes `\xHH` and `\c` escapes inside double quotes.
+        assert_redacted(&[
+            (
+                r#"CONFIG SET "\x72equirepass" s3cr3t"#,
+                r#"CONFIG SET "\x72equirepass" '***'"#,
+            ),
+            (
+                r#"HELLO 3 "\x41UTH" alice s3cr3t"#,
+                r#"HELLO 3 "\x41UTH" '***'"#,
+            ),
+            (
+                r#"MIGRATE h 6379 k 0 5000 "AU\TH" s3cr3t"#,
+                r#"MIGRATE h 6379 k 0 5000 "AU\TH" '***'"#,
+            ),
+            (
+                r#"ACL SETUSER bob on "\x3es3cr3t""#,
+                "ACL SETUSER bob on >***",
             ),
         ]);
     }
@@ -614,6 +737,28 @@ mod tests {
             (
                 "MIGRATE h 6379 k 0 5000 'auth2' bob s3cr3t",
                 "MIGRATE h 6379 k 0 5000 'auth2' '***' '***'",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_token_decoding_edges() {
+        assert_redacted(&[
+            // A closing quote followed by text is unparsable: fail closed.
+            (r#"CONFIG SET "require"pass s3cr3t"#, "CONFIG SET '***'"),
+            // A trailing backslash leaves the quote open.
+            (r#"HELLO 3 "AUTH\"#, "HELLO '***'"),
+            (
+                r#"HELLO 3 'it\'s' AUTH u s3cr3t"#,
+                r#"HELLO 3 'it\'s' AUTH '***'"#,
+            ),
+            (
+                r#"HELLO 3 "\n\r\t\b\a\xZZ" "AUTH" u s3cr3t"#,
+                r#"HELLO 3 "\n\r\t\b\a\xZZ" "AUTH" '***'"#,
+            ),
+            (
+                r#"MIGRATE h 6379 k 0 5000 "AUTH" "s3 \"cr3t\"""#,
+                r#"MIGRATE h 6379 k 0 5000 "AUTH" '***'"#,
             ),
         ]);
     }
