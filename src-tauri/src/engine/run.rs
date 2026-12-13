@@ -233,6 +233,9 @@ struct StoredResult {
     /// The rows' display order after a [`Engine::sort_result`] (indexes
     /// into `result.rows`); `None`: as received.
     order: Option<Arc<Vec<usize>>>,
+    /// Which order `order` is: 0 as received, bumped by every
+    /// [`Engine::sort_result`].
+    generation: u64,
 }
 
 /// A buffered result as currently shown: its rows in display order.
@@ -240,9 +243,15 @@ struct StoredResult {
 pub struct ResultView {
     pub result: Arc<BufferedResult>,
     order: Option<Arc<Vec<usize>>>,
+    generation: u64,
 }
 
 impl ResultView {
+    /// Which display order this is (see [`SortedResult::generation`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn len(&self) -> usize {
         self.result.rows.len()
     }
@@ -281,6 +290,12 @@ pub struct SortedResult {
     pub total_buffered: u64,
     /// The buffer's cap was hit: only the rows held were sorted.
     pub truncated: bool,
+    /// Which order of the result this is: a new result's rows are in order
+    /// 0, and every sort makes a new one. `fetch_cell` and `copy_rows` take
+    /// the order the grid shows and refuse (`run.result_reordered`) when the
+    /// result has been sorted again since, so a row position never reads
+    /// another row.
+    pub generation: u64,
 }
 
 /// Buffered results by id, until released or their session closes.
@@ -302,6 +317,7 @@ impl ResultStore {
                 session_id,
                 result: Arc::new(result),
                 order: None,
+                generation: 0,
             },
         );
         id
@@ -313,8 +329,19 @@ impl ResultStore {
             .map(|r| ResultView {
                 result: r.result.clone(),
                 order: r.order.clone(),
+                generation: r.generation,
             })
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
+    }
+
+    /// The result in display order `generation`, the order the caller shows;
+    /// `run.result_reordered` when it has been sorted again since.
+    pub(super) fn get_at(&self, id: ResultId, generation: u64) -> NcResult<ResultView> {
+        let view = self.get(id)?;
+        if view.generation != generation {
+            return Err(NcError::new(codes::RUN_RESULT_REORDERED));
+        }
+        Ok(view)
     }
 
     /// Sets the display order of a result (`None`: as received) and returns
@@ -327,9 +354,11 @@ impl ResultStore {
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))?;
         let order = order.map(Arc::new);
         stored.order = order.clone();
+        stored.generation = stored.generation.wrapping_add(1);
         Ok(ResultView {
             result: stored.result.clone(),
             order,
+            generation: stored.generation,
         })
     }
 
@@ -711,13 +740,22 @@ impl Engine {
             first_page: page_of(&view, 0, FIRST_PAGE_ROWS),
             total_buffered: view.len() as u64,
             truncated: view.result.truncated,
+            generation: view.generation,
         })
     }
 
     /// One cell in full (up to [`MAX_FULL_CELL_BYTES`], else
-    /// `run.cell_too_large`).
-    pub fn fetch_cell(&self, result_id: ResultId, row: u64, col: u32) -> NcResult<IpcFullValue> {
-        let view = self.results.get(result_id)?;
+    /// `run.cell_too_large`). `row` is a position in display order
+    /// `generation` (the order the grid shows): `run.result_reordered` when
+    /// the result has been sorted again since.
+    pub fn fetch_cell(
+        &self,
+        result_id: ResultId,
+        row: u64,
+        col: u32,
+        generation: u64,
+    ) -> NcResult<IpcFullValue> {
+        let view = self.results.get_at(result_id, generation)?;
         let value = usize::try_from(row)
             .ok()
             .and_then(|r| view.row(r))

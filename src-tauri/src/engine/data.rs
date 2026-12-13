@@ -837,6 +837,10 @@ pub const INSERT_TABLE_PLACEHOLDER: &str = "table_name";
 pub struct CopyPart {
     pub result_id: ResultId,
     pub rows: Vec<u64>,
+    /// The display order `rows` are positions in: the one the grid shows
+    /// (0, or `SortedResult::generation` of the last sort). A result sorted
+    /// again since is refused with `run.result_reordered`.
+    pub generation: u64,
 }
 
 /// The most text `copy_rows` returns (50 MB).
@@ -849,6 +853,8 @@ impl Engine {
     /// all, as in the first part's result); `header` adds a header row to
     /// TSV (CSV always has one); `target` names the table and dialect of
     /// `Insert` (required there). Over [`MAX_COPY_BYTES`]: `copy.too_large`.
+    /// A part whose result was sorted again since the order it names:
+    /// `run.result_reordered`, nothing copied.
     pub async fn copy_rows(
         &self,
         parts: Vec<CopyPart>,
@@ -859,7 +865,7 @@ impl Engine {
     ) -> NcResult<String> {
         let parts = parts
             .into_iter()
-            .map(|p| Ok((self.results.get(p.result_id)?, p.rows)))
+            .map(|p| Ok((self.results.get_at(p.result_id, p.generation)?, p.rows)))
             .collect::<NcResult<Vec<_>>>()?;
         let options = CopyOptions {
             columns,

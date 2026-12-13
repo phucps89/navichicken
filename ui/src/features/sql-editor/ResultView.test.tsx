@@ -3,10 +3,11 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
 import { renderWithProviders } from "@/test/render";
 import { ResultView } from "./ResultView";
+import type { IpcValue } from "@/ipc/bindings";
 import type { ResultSet } from "./runModel";
 
 const t = i18n.getFixedT("en");
@@ -175,7 +176,7 @@ describe("ResultView", () => {
             sortCalls.push({ resultId: a.resultId as string, sorts: a.sorts });
             const rows = two.view.first_page;
             const sorted = (a.sorts as unknown[]).length === 0 ? rows : [rows[1]!, rows[0]!];
-            return { first_page: sorted, total_buffered: 2, truncated: true };
+            return { first_page: sorted, total_buffered: 2, truncated: true, generation: sortCalls.length };
           }
           case "preview_edits":
             edits.push(a.edits);
@@ -222,7 +223,7 @@ describe("ResultView", () => {
         return new Promise((resolve) => {
           // Sorted by id descending or by tên ascending: id 2 first.
           const first = sorts.length > 0 && (sorts[0]!.column === 1) !== sorts[0]!.desc ? [rows[1]!, rows[0]!] : rows;
-          pending.push({ sorts, resolve: () => resolve({ first_page: first, total_buffered: 2, truncated: false }) });
+          pending.push({ sorts, resolve: () => resolve({ first_page: first, total_buffered: 2, truncated: false, generation: pending.length }) });
         });
       });
       const sortState = (column: string, state: string) =>
@@ -262,6 +263,97 @@ describe("ResultView", () => {
       await waitFor(() => expect(sortState("id", t("grid.sort_state_desc"))).toBeNull());
       expect(screen.getByRole("button", { name: t("grid.sort_by", { column: "id" }) })).toBeInTheDocument();
       expect(rowTexts()).toEqual(["1Bình", "2an"]);
+    });
+
+    it("a copy or cell open while a sort is pending never reads the new order's rows", async () => {
+      const user = userEvent.setup();
+      const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      // id 1 holds a long text (a preview in the grid), id 2 a short one.
+      const long: IpcValue = { t: "text_preview", v: { preview: "Bình…", len: 70000 } };
+      const shown: IpcValue[][] = [
+        [{ t: "int", v: 1 }, long],
+        [
+          { t: "int", v: 2 },
+          { t: "text", v: "an" },
+        ],
+      ];
+      const full = new Map([
+        [1, "Bình đầy đủ"],
+        [2, "an"],
+      ]);
+      // The backend: a sort sets its order (and generation) at once, but
+      // answers only when the test says so, like a long sort.
+      let backend = { generation: 0, rows: shown };
+      let answer: (() => void) | null = null;
+      const asked: { cmd: string; generation: unknown }[] = [];
+      const reordered = { code: "run.result_reordered", params: {}, detail: null };
+      const idOf = (row: number) => (backend.rows[row]![0] as { v: number }).v;
+      mockIPC((cmd, args) => {
+        const a = args as Record<string, unknown>;
+        switch (cmd) {
+          case "list_connections":
+            return [];
+          case "sort_result": {
+            backend = { generation: backend.generation + 1, rows: [shown[1]!, shown[0]!] };
+            const sorted = { first_page: backend.rows, total_buffered: 2, truncated: false, generation: backend.generation };
+            return new Promise((resolve) => (answer = () => resolve(sorted)));
+          }
+          case "copy_rows": {
+            const [part] = a.parts as { rows: number[]; generation: number }[];
+            asked.push({ cmd, generation: part!.generation });
+            if (part!.generation !== backend.generation) throw reordered;
+            return part!.rows.map(idOf).join(",");
+          }
+          case "fetch_cell":
+            asked.push({ cmd, generation: a.generation });
+            if (a.generation !== backend.generation) throw reordered;
+            return { t: "text", v: full.get(idOf(a.row as number)) };
+          default:
+            throw { code: "test.unknown_command", params: {}, detail: cmd };
+        }
+      });
+      const view = { ...two, view: { ...two.view, first_page: shown, truncated: false } };
+      renderWithProviders(<ResultView result={view} connId="c1" kind="MySql" readOnly={false} />);
+      const previewCell = "Bình…… (70000 B)";
+      expect(rowTexts()).toEqual(["1" + previewCell, "2an"]);
+
+      // Sorted on the backend (id 2 first), the grid still shows id 1 first.
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      await waitFor(() => expect(answer).not.toBeNull());
+      expect(rowTexts()).toEqual(["1" + previewCell, "2an"]);
+
+      // Copying the row shown first (id 1) must not copy id 2: refused, with a message.
+      fireEvent.contextMenu(screen.getByRole("cell", { name: previewCell }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_range_csv") }));
+      expect(await screen.findByText(t("errors.run.result_reordered"))).toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+
+      // Opening id 1's long text must not show id 2's.
+      fireEvent.doubleClick(screen.getByRole("cell", { name: previewCell }));
+      const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "tên" }) });
+      expect(await within(viewer).findByText(t("errors.run.result_reordered"))).toBeInTheDocument();
+      expect(within(viewer).queryByDisplayValue("an")).toBeNull();
+      expect(asked).toEqual([
+        { cmd: "copy_rows", generation: 0 },
+        { cmd: "fetch_cell", generation: 0 },
+      ]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      // The new order lands: actions now name it and read the rows shown.
+      act(() => answer!());
+      await waitFor(() => expect(rowTexts()).toEqual(["2an", "1" + previewCell]));
+      fireEvent.contextMenu(screen.getByRole("cell", { name: previewCell }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_range_csv") }));
+      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("1"));
+      fireEvent.doubleClick(screen.getByRole("cell", { name: previewCell }));
+      const reopened = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "tên" }) });
+      expect(await within(reopened).findByDisplayValue("Bình đầy đủ")).toBeInTheDocument();
+      expect(asked.slice(2)).toEqual([
+        { cmd: "copy_rows", generation: 1 },
+        { cmd: "fetch_cell", generation: 1 },
+      ]);
     });
 
     it("an edit after sorting addresses the row shown (its key); no sorting while edits are pending", async () => {

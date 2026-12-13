@@ -146,6 +146,11 @@ pub mod codes {
     pub const RUN_CELL_NOT_FOUND: &str = "run.cell_not_found";
     /// The cell is larger than `fetch_cell` returns (64 MB); `params.len`.
     pub const RUN_CELL_TOO_LARGE: &str = "run.cell_too_large";
+    /// The result's rows were sorted again since the grid showed them: a
+    /// copy or cell asked for by row position in the order shown would read
+    /// other rows, so nothing is returned (try again once the new order is
+    /// shown).
+    pub const RUN_RESULT_REORDERED: &str = "run.result_reordered";
     /// The session's client character set (`params.charset`) is not
     /// ASCII-safe (GBK, SJIS, ..): a multibyte character can hide a quote or a
     /// backslash from the splitter. Only a pure-ASCII statement changing the

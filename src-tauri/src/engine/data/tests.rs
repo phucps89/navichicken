@@ -506,13 +506,13 @@ async fn fetch_cell_returns_full_value() {
         IpcValue::BytesPreview { len: 5000, .. }
     ));
     assert_eq!(
-        h.engine.fetch_cell(p.result_id, 0, 1).unwrap(),
+        h.engine.fetch_cell(p.result_id, 0, 1, 0).unwrap(),
         crate::engine::IpcFullValue::Text(big)
     );
     // Page results go with their connection.
     h.engine.close(cfg.id).await;
     assert_eq!(
-        h.engine.fetch_cell(p.result_id, 0, 1).unwrap_err().code,
+        h.engine.fetch_cell(p.result_id, 0, 1, 0).unwrap_err().code,
         codes::RUN_RESULT_NOT_FOUND
     );
 }
@@ -888,6 +888,7 @@ fn part(id: ResultId, rows: &[u64]) -> CopyPart {
     CopyPart {
         result_id: id,
         rows: rows.to_vec(),
+        generation: 0,
     }
 }
 

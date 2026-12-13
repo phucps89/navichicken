@@ -29,7 +29,8 @@ pub async fn export_result(
 /// Rows of buffered results as text for the clipboard (TSV, CSV, JSON or
 /// `INSERT` statements, never run; `target` names their table and
 /// dialect), from their full values, formatted like the file export. Over
-/// 50 MB: `copy.too_large`.
+/// 50 MB: `copy.too_large`. Each part names the display order its rows are
+/// positions in; a result sorted again since: `run.result_reordered`.
 #[tauri::command]
 pub async fn copy_rows(
     state: State<'_, AppState>,

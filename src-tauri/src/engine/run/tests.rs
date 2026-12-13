@@ -1076,10 +1076,10 @@ async fn fetch_cell_returns_full_text_beyond_preview() {
     let (id, page, ..) = rows_view(&results[0]);
     assert!(matches!(page[0][1], IpcValue::TextPreview { len, .. } if len == text.len()));
     assert_eq!(
-        h.engine.fetch_cell(id, 0, 1).unwrap(),
+        h.engine.fetch_cell(id, 0, 1, 0).unwrap(),
         IpcFullValue::Text(text)
     );
-    match h.engine.fetch_cell(id, 0, 2).unwrap() {
+    match h.engine.fetch_cell(id, 0, 2, 0).unwrap() {
         IpcFullValue::Bytes { base64, len } => {
             assert_eq!(len, bytes.len());
             assert_eq!(base64.len(), bytes.len().div_ceil(3) * 4);
@@ -1088,16 +1088,16 @@ async fn fetch_cell_returns_full_text_beyond_preview() {
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        h.engine.fetch_cell(id, 0, 0).unwrap(),
+        h.engine.fetch_cell(id, 0, 0, 0).unwrap(),
         IpcFullValue::Value(IpcValue::Int(1))
     );
     for (row, col) in [(1, 0), (0, 3)] {
-        let err = h.engine.fetch_cell(id, row, col).unwrap_err();
+        let err = h.engine.fetch_cell(id, row, col, 0).unwrap_err();
         assert_eq!(err.code, codes::RUN_CELL_NOT_FOUND);
     }
     h.engine.release_result(id);
     assert_eq!(
-        h.engine.fetch_cell(id, 0, 1).unwrap_err().code,
+        h.engine.fetch_cell(id, 0, 1, 0).unwrap_err().code,
         codes::RUN_RESULT_NOT_FOUND
     );
     assert_eq!(
@@ -1121,7 +1121,7 @@ async fn fetch_cell_refuses_values_over_64_mb() {
     let h = harness_with(fake, None);
     let sid = h.session(Environment::Dev, false).await;
     let (id, ..) = rows_view(&completed(h.run(sid, "SELECT * FROM huge").await)[0]);
-    let err = h.engine.fetch_cell(id, 0, 0).unwrap_err();
+    let err = h.engine.fetch_cell(id, 0, 0, 0).unwrap_err();
     assert_eq!(err.code, codes::RUN_CELL_TOO_LARGE);
     assert_eq!(err.params["len"], (MAX_FULL_CELL_BYTES + 1).to_string());
 }
@@ -1622,7 +1622,7 @@ async fn sort_result_sorts_every_buffered_row_and_pages_follow() {
     );
     // fetch_cell follows the display order too.
     assert_eq!(
-        h.engine.fetch_cell(id, 0, 1).unwrap(),
+        h.engine.fetch_cell(id, 0, 1, sorted.generation).unwrap(),
         IpcFullValue::Value(IpcValue::Int(200))
     );
 
@@ -1709,4 +1709,67 @@ async fn overlapping_sorts_each_return_the_page_of_their_own_order() {
     for task in tasks {
         task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn copy_and_fetch_cell_refuse_an_order_the_result_no_longer_has() {
+    let t = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "t".into(),
+    };
+    let rows: Vec<Vec<Value>> = (0..3)
+        .map(|i| vec![Value::Int(i), Value::Int(2 - i)])
+        .collect();
+    let fake = FakeDriver::new().with_table(t, vec![col("a", 1, true), col("b", 2, false)], rows);
+    let h = harness_with(fake, None);
+    let sid = h.session(Environment::Dev, false).await;
+    let results = completed(h.run(sid, "SELECT * FROM t").await);
+    let (id, _, _, _, _) = rows_view(&results[0]);
+    let copy = |generation: u64| {
+        h.engine.copy_rows(
+            vec![crate::engine::CopyPart {
+                result_id: id,
+                rows: vec![0],
+                generation,
+            }],
+            None,
+            crate::engine::CopyFormat::Tsv,
+            false,
+            None,
+        )
+    };
+    // A new result is in order 0.
+    assert_eq!(copy(0).await.unwrap(), "0\t2");
+
+    // The grid still shows order 0 while a sort lands on the backend: row 0
+    // of the new order is another row, so both are refused.
+    let sorted = h
+        .engine
+        .sort_result(
+            id,
+            vec![ResultSort {
+                column: 1,
+                desc: false,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sorted.generation, 1);
+    assert_eq!(copy(0).await.unwrap_err().code, codes::RUN_RESULT_REORDERED);
+    assert_eq!(
+        h.engine.fetch_cell(id, 0, 0, 0).unwrap_err().code,
+        codes::RUN_RESULT_REORDERED
+    );
+    // With the order the response named (what the grid shows after it), the new order.
+    assert_eq!(copy(1).await.unwrap(), "2\t0");
+    assert_eq!(
+        h.engine.fetch_cell(id, 0, 0, 1).unwrap(),
+        IpcFullValue::Value(IpcValue::Int(2))
+    );
+    // Every sort is a new order, also back to the order received.
+    let restored = h.engine.sort_result(id, vec![]).await.unwrap();
+    assert_eq!(restored.generation, 2);
+    assert_eq!(copy(1).await.unwrap_err().code, codes::RUN_RESULT_REORDERED);
+    assert_eq!(copy(2).await.unwrap(), "0\t2");
 }

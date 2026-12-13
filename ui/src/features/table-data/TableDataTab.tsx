@@ -10,7 +10,7 @@ import { qualifiedName } from "@/features/grid/cellContent";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
-import { commands, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
+import { commands, type CopyPart, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
 import { handleShortcuts, isTextTarget, shortcutLabel } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -115,15 +115,16 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
         if (end >= rows.length - PREFETCH_ROWS && hasNextPage && !isFetchingNextPage) void fetchNextPage();
       },
       copyParts: (indexes) => {
-        // Each loaded page is its own buffered result: rows by page, in order.
-        const parts: { result_id: string; rows: number[] }[] = [];
+        // Each loaded page is its own buffered result: rows by page, in order
+        // (never re-sorted on the backend: always its order 0).
+        const parts: CopyPart[] = [];
         for (const i of indexes) {
           let offset = i;
           for (const page of loaded) {
             if (offset < page.rows.length) {
               const last = parts.at(-1);
               if (last?.result_id === page.result_id) last.rows.push(offset);
-              else parts.push({ result_id: page.result_id, rows: [offset] });
+              else parts.push({ result_id: page.result_id, rows: [offset], generation: 0 });
               break;
             }
             offset -= page.rows.length;
@@ -134,7 +135,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       fetchFull: (i, col) => {
         let offset = i;
         for (const page of loaded) {
-          if (offset < page.rows.length) return call(commands.fetchCell(page.result_id, offset, col));
+          if (offset < page.rows.length) return call(commands.fetchCell(page.result_id, offset, col, 0));
           offset -= page.rows.length;
         }
         return Promise.reject(new Error(`row ${i} is not loaded`));

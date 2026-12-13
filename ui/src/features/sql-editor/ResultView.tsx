@@ -40,6 +40,10 @@ export function ResultView({
   const rows = useResultRows(view.result_id, view.total_buffered, view.first_page);
   const [notice, setNotice] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<GridSort[]>([]);
+  // The backend's order of the rows rendered (0, then each applied sort's):
+  // copies and cell opens name it, so a sort landing before the grid shows
+  // it makes them fail (`run.result_reordered`) instead of reading other rows.
+  const [generation, setGeneration] = useState(0);
   const [sortError, setSortError] = useState<unknown>(null);
   // Set by an apply: the buffered rows are stale from then on.
   const [stale, setStale] = useState(false);
@@ -60,12 +64,12 @@ export function ResultView({
       rowCount: view.total_buffered,
       row: rows.row,
       requestRows: rows.requestRows,
-      fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col)),
-      copyParts: (rowIndexes) => [{ result_id: view.result_id, rows: rowIndexes }],
+      fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col, generation)),
+      copyParts: (rowIndexes) => [{ result_id: view.result_id, rows: rowIndexes, generation }],
       // The editable table, else the one table every column comes from; else unknown (a placeholder).
       insertTable: table ?? commonSourceTable(view.columns),
     }),
-    [view, rows.row, rows.requestRows, table],
+    [view, rows.row, rows.requestRows, table, generation],
   );
   const resetRows = rows.reset;
   // One sort at a time: clicks while one runs queue the latest wanted sort,
@@ -93,6 +97,7 @@ export function ResultView({
         if (done()) return;
         run.shown = next;
         resetRows(sorted.first_page);
+        setGeneration(sorted.generation);
         setSortBy(next);
       },
       (e: unknown) => {
