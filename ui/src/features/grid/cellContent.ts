@@ -171,7 +171,8 @@ function tsvField(text: string): string {
   return /[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-/** Rows as tab-separated text (spreadsheets paste it as cells); NULL is an empty field. */
-export function rowsToTsv(rows: IpcValue[][]): string {
-  return rows.map((row) => row.map((v) => (v.t === "null" ? "" : tsvField(cellText(v)))).join("\t")).join("\n");
+/** Rows as tab-separated text (spreadsheets paste it as cells); NULL is an empty field. With `header`, a first row of column names. */
+export function rowsToTsv(rows: IpcValue[][], header?: string[]): string {
+  const lines = rows.map((row) => row.map((v) => (v.t === "null" ? "" : tsvField(cellText(v)))).join("\t"));
+  return (header ? [header.map(tsvField).join("\t"), ...lines] : lines).join("\n");
 }

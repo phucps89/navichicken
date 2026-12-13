@@ -109,6 +109,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       columns,
       rowCount: rows.length,
       row: (i) => rows[i],
+      partial: hasNextPage,
       requestRows: (_start, end) => {
         if (end >= rows.length - PREFETCH_ROWS && hasNextPage && !isFetchingNextPage) void fetchNextPage();
       },

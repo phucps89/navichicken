@@ -10,9 +10,16 @@ import {
   GridCellKind,
   type GridColumn,
   type Item,
-  type Theme,
 } from "@glideapps/glide-data-grid";
-import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   DropdownMenu,
@@ -25,6 +32,7 @@ import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, Ipc
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
+import { DARK_THEME, markerTheme, markerWidth } from "./gridTheme";
 import { drawSortIndicator, type GridSort, nextSort, nextSortAction, SORT_INDICATOR_WIDTH } from "./sorting";
 import { temporalKind } from "./temporal";
 import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
@@ -42,6 +50,8 @@ export interface GridSource {
   requestRows: (start: number, end: number) => void;
   /** The whole value of a cell (`fetch_cell`). */
   fetchFull: (index: number, col: number) => Promise<IpcFullValue>;
+  /** More rows exist than are loaded (selecting all selects the loaded ones). */
+  partial?: boolean;
 }
 
 /** Sorting by clicking column headers (the owner sorts and passes `by` back). */
@@ -82,27 +92,6 @@ const COLORS = {
   dark: { edited: "#422006", inserted: "#052e16", deleted: "#6b7280" },
 };
 
-const DARK_THEME: Partial<Theme> = {
-  bgCell: "#0a0a0a",
-  bgCellMedium: "#171717",
-  bgHeader: "#171717",
-  bgHeaderHasFocus: "#262626",
-  bgHeaderHovered: "#262626",
-  bgBubble: "#262626",
-  bgBubbleSelected: "#404040",
-  bgSearchResult: "#423c24",
-  borderColor: "rgba(255, 255, 255, 0.12)",
-  drilldownBorder: "rgba(255, 255, 255, 0.2)",
-  textDark: "#e5e5e5",
-  textMedium: "#a3a3a3",
-  textLight: "#737373",
-  textBubble: "#e5e5e5",
-  textHeader: "#d4d4d4",
-  textHeaderSelected: "#0a0a0a",
-  bgIconHeader: "#a3a3a3",
-  fgIconHeader: "#0a0a0a",
-  linkColor: "#60a5fa",
-};
 
 function subscribeDark(onChange: () => void) {
   const observer = new MutationObserver(onChange);
@@ -136,9 +125,14 @@ function inputCell(value: CellInput | undefined, defaultLabel: string): GridCell
  * rows). Rows load in blocks as the grid scrolls. Cells copy with ⌘/Ctrl+C
  * (tab-separated); the context menu copies a cell, rows as TSV or as
  * `INSERT` statements (clipboard only, never run), and opens the full value
- * of a preview (also on double-click / Enter). The selected rows can be
- * copied as `INSERT` and (when editing) marked deleted with shortcuts
- * (`SHORTCUTS`).
+ * of a preview (also on double-click / Enter).
+ *
+ * Whole rows are selected in the row-number margin (click; ⌘/Ctrl+click
+ * toggles; Shift+click or dragging selects a range; the corner or ⌘/Ctrl+A
+ * selects every loaded row; Escape clears). Selected rows copy with
+ * ⌘/Ctrl+C (tab-separated), as `INSERT` with ⌘/Ctrl+Shift+C, and (when
+ * editing) are marked deleted with ⌘⌫ / Ctrl+Delete (`SHORTCUTS`); the
+ * context menu of a selected row offers the same.
  *
  * With `editing`, cells are edited in place (pending changes have a light
  * yellow background), rows can be added (green) or deleted (struck through)
@@ -332,6 +326,35 @@ export function ResultGrid({
     const rows = rowsFor(selectedRows(selection, source.rowCount));
     if (rows.length > 0) copy(rowsToInsert(tableName, source.columns.map((c) => c.name), rows, kind));
   };
+  /** ⌘/Ctrl+C with whole rows selected: those rows, tab-separated (optionally with the column names). */
+  const copySelectedRows = (withHeader = false) => {
+    const rows = rowsFor(selectedRows(selection, source.rowCount));
+    if (rows.length > 0) copy(rowsToTsv(rows, withHeader ? source.columns.map((c) => c.name) : undefined));
+  };
+  /** The corner or ⌘/Ctrl+A: every loaded row. */
+  const selectAllRows = () =>
+    setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection([0, total]), current: undefined });
+
+  // Dragging down the margin: the press on a marker anchors a row range.
+  const pressed = useRef(false);
+  const dragAnchor = useRef<number | null>(null);
+  useEffect(() => {
+    const up = () => {
+      pressed.current = false;
+      dragAnchor.current = null;
+    };
+    window.addEventListener("pointerup", up);
+    return () => window.removeEventListener("pointerup", up);
+  }, []);
+  const onSelectionChange = (next: GridSelection) => {
+    setSelection(next);
+    // A marker click (whole row, no cell) while the button is down starts a drag.
+    dragAnchor.current = pressed.current && next.current === undefined && next.rows.length === 1 ? (next.rows.first() ?? null) : null;
+  };
+  const rowsSelected = selection.rows.length;
+  const notLoaded =
+    source.partial || selection.rows.toArray().some((r) => r < source.rowCount && source.row(r) === undefined);
+  const menuOnSelectedRows = menu !== null && rowsSelected > 0 && selection.rows.hasIndex(menu.row);
 
   return (
     <div
@@ -344,12 +367,32 @@ export function ResultGrid({
         handleShortcuts(e, {
           "grid.delete_rows": editing ? deleteSelected : undefined,
           "grid.copy_insert": copySelectedAsInsert,
+          // Whole rows: our TSV; a cell range keeps the grid's own copy.
+          "grid.copy_rows": rowsSelected > 0 ? () => copySelectedRows() : undefined,
+          "grid.select_all": selectAllRows,
         });
+      }}
+      onPointerDownCapture={() => {
+        pressed.current = true;
       }}
     >
       <DataEditor
         gridSelection={selection}
-        onGridSelectionChange={setSelection}
+        onGridSelectionChange={onSelectionChange}
+        rowSelect="multi"
+        rowSelectionMode="auto"
+        // ⌘/Ctrl+A selects rows (handled above), not a cell range.
+        keybindings={{ selectAll: false }}
+        onMouseMove={(args) => {
+          const anchor = dragAnchor.current;
+          if (anchor === null || (args.buttons & 1) === 0 || args.kind !== "cell") return;
+          const row = args.location[1];
+          setSelection({
+            columns: CompactSelection.empty(),
+            rows: CompactSelection.fromSingleSelection([Math.min(anchor, row), Math.max(anchor, row) + 1]),
+            current: undefined,
+          });
+        }}
         columns={columns}
         rows={total}
         getCellContent={getCellContent}
@@ -361,7 +404,11 @@ export function ResultGrid({
         }}
         onCellContextMenu={([col, row], event) => {
           event.preventDefault();
-          setMenu({ x: event.bounds.x + event.localEventX, y: event.bounds.y + event.localEventY, col, row });
+          // On the margin: the row is selected first (its menu acts on the selection).
+          if (col < 0 && !selection.rows.hasIndex(row)) {
+            setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(row), current: undefined });
+          }
+          setMenu({ x: event.bounds.x + event.localEventX, y: event.bounds.y + event.localEventY, col: Math.max(0, col), row });
         }}
         onVisibleRegionChanged={(range) => source.requestRows(range.y, range.y + range.height)}
         onColumnResize={(_column, width, index) => setWidths((w) => ({ ...w, [index]: width }))}
@@ -374,20 +421,43 @@ export function ResultGrid({
           sortColumn(col, event.shiftKey);
         }}
         onItemHovered={(args) => setHoveredHeader(args.kind === "header" ? args.location[0] : null)}
-        rowMarkers="number"
+        rowMarkers={{ kind: "clickable-number", width: markerWidth(total), theme: markerTheme(dark) }}
         smoothScrollX
         smoothScrollY
         width="100%"
         height="100%"
         theme={dark ? DARK_THEME : undefined}
       />
+      {rowsSelected > 0 ? (
+        <p
+          role="status"
+          className="pointer-events-none absolute bottom-1 left-1 rounded border bg-popover px-1.5 py-0.5 text-xs text-popover-foreground shadow-sm"
+        >
+          {t("grid.rows_selected", { count: rowsSelected })}
+          {notLoaded ? ` · ${t("grid.loaded_rows_only")}` : null}
+        </p>
+      ) : null}
       {sorting ? <SortButtons columns={source.columns.map((c) => c.name)} sortOf={sortOf} tooltip={sortTooltip} onSort={sortColumn} disabled={sorting.disabledHint !== null} /> : null}
       <DropdownMenu open={menu !== null} onOpenChange={(open) => (open ? undefined : setMenu(null))}>
         <DropdownMenuTrigger asChild>
           <span aria-hidden className="pointer-events-none fixed size-0" style={{ left: menu?.x ?? 0, top: menu?.y ?? 0 }} />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="min-w-52">
-          {menu ? (
+          {menu && menuOnSelectedRows ? (
+            <>
+              <DropdownMenuItem onSelect={() => copySelectedRows()}>{t("grid.copy_rows_tsv", { count: rowsSelected })}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => copySelectedRows(true)}>{t("grid.copy_rows_header")}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={copySelectedAsInsert}>{t("grid.copy_rows_insert", { count: rowsSelected })}</DropdownMenuItem>
+              {editing ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem className="text-destructive" onSelect={deleteSelected}>
+                    {t("grid.delete_rows", { count: rowsSelected })}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+            </>
+          ) : menu ? (
             <>
               {menuValue && isPreview(menuValue) ? (
                 <DropdownMenuItem onSelect={() => openViewer(menu.col, menu.row, false)}>{t("grid.view_value")}</DropdownMenuItem>

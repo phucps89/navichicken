@@ -186,7 +186,11 @@ describe("ResultView", () => {
       });
     });
 
-    const rowTexts = () => screen.getAllByRole("row").slice(1).map((r) => r.textContent);
+    const rowTexts = () =>
+      screen
+        .getAllByRole("row")
+        .slice(1)
+        .map((r) => within(r).getAllByRole("cell").map((c) => c.textContent).join(""));
 
     it("sorts the whole buffer on the backend and shows the rows in the new order", async () => {
       renderWithProviders(<ResultView result={two} connId="c1" kind="MySql" readOnly={false} />);
