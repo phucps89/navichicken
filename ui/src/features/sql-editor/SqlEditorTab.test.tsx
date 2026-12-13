@@ -616,4 +616,11 @@ describe("SqlEditorTab", () => {
       expect(screen.queryByRole("status")).toBeNull();
     });
   });
+
+  it("the editor takes code as typed (no spell check, autocorrect or capitalisation)", async () => {
+    const view = await editor();
+    for (const [name, value] of [["spellcheck", "false"], ["autocorrect", "off"], ["autocapitalize", "off"], ["autocomplete", "off"]]) {
+      expect(view.contentDOM).toHaveAttribute(name!, value!);
+    }
+  });
 });

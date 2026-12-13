@@ -7,6 +7,7 @@ pub mod exit_gate;
 pub mod ipc;
 pub mod logging;
 pub mod state;
+pub mod text_input;
 
 use nc_profile::{AppPaths, DATA_DIR_ENV, DataDirSource};
 use state::AppState;
@@ -132,6 +133,9 @@ fn log_panics() {
 pub fn run() {
     // Before any driver builds a TLS config.
     nc_core::tls::ensure_crypto_provider();
+    // Before the first webview: WebKit reads these once (smart quotes off).
+    #[cfg(target_os = "macos")]
+    text_input::disable_text_substitutions();
     let builder = bindings::builder();
     let app = tauri::Builder::default();
     #[cfg(target_os = "macos")]

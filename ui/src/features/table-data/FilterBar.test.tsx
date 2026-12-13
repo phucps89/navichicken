@@ -11,6 +11,14 @@ beforeEach(async () => {
   await i18n.changeLanguage("en");
 });
 
+/** Code-like text is never rewritten by spell checking, autocorrection, autofill or capitalisation. */
+function expectCodeInput(el: Element) {
+  expect(el).toHaveAttribute("spellcheck", "false");
+  expect(el).toHaveAttribute("autocomplete", "off");
+  expect(el).toHaveAttribute("autocorrect", "off");
+  expect(el).toHaveAttribute("autocapitalize", "off");
+}
+
 describe("FilterBar", () => {
   it("a date column gets the date picker for single values, a comma list for IN; typing still works", async () => {
     const user = userEvent.setup();
@@ -51,5 +59,17 @@ describe("FilterBar", () => {
     await user.selectOptions(screen.getByRole("combobox", { name: t("table_data.filter_op") }), "In");
     expect(screen.queryByRole("button", { name: t("temporal.pick") })).toBeNull();
     expect(screen.getByRole("textbox", { name: t("table_data.filter_values") })).toBeInTheDocument();
+  });
+
+  it("the WHERE and value fields take code as typed (no autocorrect, spell check or capitalisation)", async () => {
+    const user = userEvent.setup();
+    render(
+      <I18nextProvider i18n={i18n}>
+        <FilterBar columns={[{ name: "name", dbType: "VARCHAR" }]} disabled={false} disabledHint="" onApply={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expectCodeInput(screen.getByRole("textbox", { name: t("table_data.raw_where") }));
+    await user.click(screen.getByRole("button", { name: t("table_data.add_filter") }));
+    expectCodeInput(screen.getByRole("textbox", { name: t("table_data.filter_value") }));
   });
 });

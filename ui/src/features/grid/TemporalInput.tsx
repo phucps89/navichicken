@@ -17,6 +17,7 @@ import {
   type TemporalKind,
   type TemporalParts,
 } from "./temporal";
+import { codeInputProps } from "@/lib/codeInput";
 
 /**
  * A text field for a date / time value with a picker beside it. The text is
@@ -46,7 +47,7 @@ export function TemporalInput({
   const [open, setOpen] = useState(false);
   return (
     <span className={cn("flex items-center gap-1", className)}>
-      <Input aria-label={label} className="h-7 min-w-0 flex-1 font-mono text-xs" value={value} onChange={(e) => onChange(e.target.value)} />
+      <Input {...codeInputProps} aria-label={label} className="h-7 min-w-0 flex-1 font-mono text-xs" value={value} onChange={(e) => onChange(e.target.value)} />
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button type="button" variant="outline" size="icon" className="size-7 shrink-0" aria-label={t("temporal.pick")} title={t("temporal.pick")}>
@@ -75,6 +76,7 @@ export function TemporalInput({
 function TimePart(props: { label: string; value: number; max: number; onChange: (n: number) => void }) {
   return (
     <Input
+      {...codeInputProps}
       aria-label={props.label}
       inputMode="numeric"
       className="h-7 w-11 px-1 text-center font-mono text-xs"
@@ -126,6 +128,7 @@ function PickerPanel(props: { kind: TemporalKind; value: string; original?: stri
         <label className="flex items-center gap-2">
           {t("temporal.year")}
           <Input
+            {...codeInputProps}
             inputMode="numeric"
             className="h-7 w-20 font-mono text-xs"
             value={String(draft.year)}
@@ -145,6 +148,7 @@ function PickerPanel(props: { kind: TemporalKind; value: string; original?: stri
             <>
               .
               <Input
+                {...codeInputProps}
                 aria-label={t("temporal.fraction")}
                 inputMode="numeric"
                 className="h-7 w-20 px-1 font-mono text-xs"
@@ -159,6 +163,7 @@ function PickerPanel(props: { kind: TemporalKind; value: string; original?: stri
         <label className="flex items-center gap-2">
           {t("temporal.offset")}
           <Input
+            {...codeInputProps}
             className="h-7 w-20 font-mono text-xs"
             value={draft.offset ?? fallbackOffset}
             onChange={(e) => set({ offset: e.target.value })}

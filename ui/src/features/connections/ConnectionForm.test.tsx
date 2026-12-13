@@ -85,6 +85,14 @@ function edit(view: ConnectionView_Serialize, onDone = vitest.fn()) {
   return onDone;
 }
 
+/** Code-like text is never rewritten by spell checking, autocorrection, autofill or capitalisation. */
+function expectCodeInput(el: Element) {
+  expect(el).toHaveAttribute("spellcheck", "false");
+  expect(el).toHaveAttribute("autocomplete", "off");
+  expect(el).toHaveAttribute("autocorrect", "off");
+  expect(el).toHaveAttribute("autocapitalize", "off");
+}
+
 describe("ConnectionForm", () => {
   it("ConnectionForm_password_field_empty_and_shows_saved_hint", async () => {
     const user = userEvent.setup();
@@ -269,5 +277,12 @@ describe("ConnectionForm", () => {
     expect(input.secrets.ssh_password).toBe("Keep");
     expect(calls.some((c) => c.cmd === "save_connection")).toBe(false);
     expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("host, user, database and URI fields take text as typed", () => {
+    edit({ config: config(), secrets: noSecrets });
+    for (const label of ["connections.form.uri", "connections.form.host", "connections.form.username", "connections.form.database"]) {
+      expectCodeInput(screen.getAllByLabelText(t(label))[0]!);
+    }
   });
 });

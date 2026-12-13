@@ -108,4 +108,15 @@ describe("CellViewer date/time picker", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: t("temporal.pick") })).toBeNull());
     expect(viewer()).toBeInTheDocument();
   });
+
+  it("a text value's field takes text as typed", async () => {
+    renderWithProviders(
+      <CellViewer target={{ ...target, temporal: null, value: { t: "text", v: "it's" } }} onSave={() => undefined} onClose={() => undefined} />,
+    );
+    const field = await screen.findByRole("textbox", { name: t("grid.viewer.value") });
+    expect(field).toHaveAttribute("spellcheck", "false");
+    expect(field).toHaveAttribute("autocorrect", "off");
+    expect(field).toHaveAttribute("autocapitalize", "off");
+    expect(field).toHaveAttribute("autocomplete", "off");
+  });
 });

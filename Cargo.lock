@@ -3807,6 +3807,8 @@ dependencies = [
  "nc-secrets",
  "nc-testkit",
  "nc-tunnel",
+ "objc2",
+ "objc2-foundation",
  "percent-encoding",
  "regex",
  "secrecy",

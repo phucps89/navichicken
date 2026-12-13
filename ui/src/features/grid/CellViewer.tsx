@@ -10,6 +10,7 @@ import { useErrorText } from "@/ipc/client";
 import { editText, isPreview } from "./cellContent";
 import type { TemporalKind } from "./temporal";
 import { TemporalInput } from "./TemporalInput";
+import { codeInputProps } from "@/lib/codeInput";
 
 /** Bytes of a binary value shown as hex (the rest is only counted). */
 const HEX_SHOWN = 64 * 1024;
@@ -161,6 +162,7 @@ function ViewerEditor({
         />
       ) : (
         <Textarea
+          {...codeInputProps}
           aria-label={t("grid.viewer.value")}
           className="h-80 font-mono text-xs"
           value={draft}

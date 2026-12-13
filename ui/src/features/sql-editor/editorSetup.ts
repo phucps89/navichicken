@@ -13,6 +13,7 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import type { DataSourceKind, RunMode } from "@/ipc/bindings";
+import { codeContentAttributes } from "@/lib/codeInput";
 
 /**
  * What to run for a shortcut. Offsets are CodeMirror's, i.e. UTF-16 code
@@ -126,6 +127,7 @@ export function baseExtensions(readOnly: boolean): Extension[] {
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     theme,
     EditorView.lineWrapping,
+    EditorView.contentAttributes.of(codeContentAttributes),
   ];
   if (readOnly) return [...common, EditorState.readOnly.of(true), keymap.of([...defaultKeymap, ...searchKeymap])];
   return [

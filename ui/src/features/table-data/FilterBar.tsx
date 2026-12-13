@@ -8,6 +8,7 @@ import type { ColumnFilterInput_Deserialize, FilterOp, SortSpec } from "@/ipc/bi
 import { temporalKind } from "@/features/grid/temporal";
 import { TemporalInput } from "@/features/grid/TemporalInput";
 import { parseValueList } from "./valueList";
+import { codeInputProps } from "@/lib/codeInput";
 
 /** What the table data tab asks the server for (besides paging). */
 export interface TableQuery {
@@ -113,6 +114,7 @@ export function FilterBar({
           {NO_VALUE.includes(f.op) ? null : LIST.includes(f.op) ? (
             <span className="grid gap-0.5">
               <Input
+                {...codeInputProps}
                 aria-label={t("table_data.filter_values")}
                 aria-describedby={`${id}-list-hint-${i}`}
                 className="h-7 w-72 text-xs"
@@ -133,6 +135,7 @@ export function FilterBar({
             />
           ) : (
             <Input
+              {...codeInputProps}
               aria-label={t("table_data.filter_value")}
               className="h-7 w-56 text-xs"
               value={f.value}
@@ -189,6 +192,7 @@ export function FilterBar({
         </NativeSelect>
         <span className="ml-2 font-mono text-muted-foreground">{t("table_data.where")}</span>
         <Input
+          {...codeInputProps}
           aria-label={t("table_data.raw_where")}
           placeholder={t("table_data.raw_where_placeholder")}
           className="h-7 min-w-48 flex-1 font-mono text-xs"

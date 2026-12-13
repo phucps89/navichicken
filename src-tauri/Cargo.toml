@@ -57,6 +57,10 @@ sha2 = "0.10"
 base64 = "0.22"
 chrono.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the tree through tauri/wry; used to turn off smart quotes (text_input.rs).
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSUserDefaults"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 # Fast passphrase vault (low scrypt work factor) for profile tests.
@@ -64,3 +68,6 @@ nc-secrets = { path = "../crates/nc-secrets", features = ["test-util"] }
 regex.workspace = true
 nc-testkit = { path = "../crates/nc-testkit" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"

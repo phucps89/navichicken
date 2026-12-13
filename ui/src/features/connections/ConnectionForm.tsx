@@ -45,6 +45,7 @@ import {
 import { useGroups, useParseUri, useSaveConnection, useTestConnection } from "./queries";
 import { TestConnectionPanel } from "./TestConnectionPanel";
 import { groupPaths } from "./tree";
+import { codeInputProps } from "@/lib/codeInput";
 
 type SecretName = keyof SecretFlags;
 
@@ -288,6 +289,7 @@ export function ConnectionForm({
           <Field id={fid("uri")} label={t("connections.form.uri")} hint={t("connections.form.uri_hint")}>
             <div className="flex gap-2">
               <Input
+                {...codeInputProps}
                 id={fid("uri")}
                 value={uri}
                 placeholder={t("connections.form.uri_placeholder")}
@@ -310,7 +312,7 @@ export function ConnectionForm({
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field id={fid("name")} label={t("connections.form.name")}>
-              <Input id={fid("name")} value={config.name} onChange={(e) => update({ name: e.target.value })} required />
+              <Input {...codeInputProps} id={fid("name")} value={config.name} onChange={(e) => update({ name: e.target.value })} required />
             </Field>
             <Field id={fid("kind")} label={t("connections.form.kind")}>
               <NativeSelect
@@ -368,6 +370,7 @@ export function ConnectionForm({
             <div className="grid grid-cols-[1fr_8rem] gap-3">
               <Field id={fid("host")} label={t("connections.form.host")}>
                 <Input
+                  {...codeInputProps}
                   id={fid("host")}
                   value={tcp.host}
                   spellCheck={false}
@@ -376,6 +379,7 @@ export function ConnectionForm({
               </Field>
               <Field id={fid("port")} label={t("connections.form.port")}>
                 <Input
+                  {...codeInputProps}
                   id={fid("port")}
                   type="number"
                   min={1}
@@ -389,6 +393,7 @@ export function ConnectionForm({
           {config.endpoint.UnixSocket ? (
             <Field id={fid("socket")} label={t("connections.form.socket_path")}>
               <Input
+                {...codeInputProps}
                 id={fid("socket")}
                 value={config.endpoint.UnixSocket.path}
                 spellCheck={false}
@@ -399,6 +404,7 @@ export function ConnectionForm({
           {config.endpoint.Uri ? (
             <Field id={fid("uri-endpoint")} label={t("connections.form.endpoint_uri")} hint={t("connections.form.endpoint_uri_hint")}>
               <Input
+                {...codeInputProps}
                 id={fid("uri-endpoint")}
                 value={config.endpoint.Uri.uri}
                 spellCheck={false}
@@ -409,6 +415,7 @@ export function ConnectionForm({
           <div className="grid grid-cols-2 gap-3">
             <Field id={fid("user")} label={t("connections.form.username")}>
               <Input
+                {...codeInputProps}
                 id={fid("user")}
                 value={config.auth.username ?? ""}
                 autoComplete="off"
@@ -438,6 +445,7 @@ export function ConnectionForm({
           ) : null}
           <Field id={fid("db")} label={t("connections.form.database")}>
             <Input
+              {...codeInputProps}
               id={fid("db")}
               value={config.default_database ?? ""}
               spellCheck={false}
@@ -468,6 +476,7 @@ export function ConnectionForm({
               <div className="grid grid-cols-[1fr_8rem] gap-3">
                 <Field id={fid("ssh-host")} label={t("connections.form.ssh_host")}>
                   <Input
+                    {...codeInputProps}
                     id={fid("ssh-host")}
                     value={ssh.host}
                     spellCheck={false}
@@ -476,6 +485,7 @@ export function ConnectionForm({
                 </Field>
                 <Field id={fid("ssh-port")} label={t("connections.form.port")}>
                   <Input
+                    {...codeInputProps}
                     id={fid("ssh-port")}
                     type="number"
                     min={1}
@@ -488,6 +498,7 @@ export function ConnectionForm({
               <div className="grid grid-cols-2 gap-3">
                 <Field id={fid("ssh-user")} label={t("connections.form.username")}>
                   <Input
+                    {...codeInputProps}
                     id={fid("ssh-user")}
                     value={ssh.username}
                     autoComplete="off"
@@ -544,6 +555,7 @@ export function ConnectionForm({
               ) : null}
               <Field id={fid("ssh-keepalive")} label={t("connections.form.keepalive_secs")}>
                 <Input
+                  {...codeInputProps}
                   id={fid("ssh-keepalive")}
                   type="number"
                   min={0}
@@ -601,6 +613,7 @@ export function ConnectionForm({
           <div className="grid grid-cols-3 gap-3">
             <Field id={fid("connect")} label={t("connections.form.connect_timeout")}>
               <Input
+                {...codeInputProps}
                 id={fid("connect")}
                 type="number"
                 min={1}
@@ -612,6 +625,7 @@ export function ConnectionForm({
             </Field>
             <Field id={fid("query")} label={t("connections.form.query_timeout")} hint={t("connections.form.query_timeout_hint")}>
               <Input
+                {...codeInputProps}
                 id={fid("query")}
                 type="number"
                 min={0}
@@ -628,6 +642,7 @@ export function ConnectionForm({
             </Field>
             <Field id={fid("keepalive")} label={t("connections.form.keepalive_secs")}>
               <Input
+                {...codeInputProps}
                 id={fid("keepalive")}
                 type="number"
                 min={0}
@@ -640,6 +655,7 @@ export function ConnectionForm({
           </div>
           <Field id={fid("options")} label={t("connections.form.options")} hint={t("connections.form.options_hint")}>
             <Textarea
+              {...codeInputProps}
               id={fid("options")}
               value={optionsText}
               spellCheck={false}
@@ -717,7 +733,7 @@ function PathField(props: {
   return (
     <Field id={props.id} label={props.label}>
       <div className="flex gap-2">
-        <Input id={props.id} value={props.value} spellCheck={false} onChange={(e) => props.onChange(e.target.value)} />
+        <Input {...codeInputProps} id={props.id} value={props.value} spellCheck={false} onChange={(e) => props.onChange(e.target.value)} />
         <Button type="button" variant="outline" onClick={props.onBrowse}>
           <FolderOpen />
           {t("connections.form.browse")}
@@ -748,6 +764,7 @@ function SecretInput(props: {
     <Field id={props.id} label={props.label}>
       {props.multiline ? (
         <Textarea
+          {...codeInputProps}
           id={props.id}
           value={field.value}
           placeholder={placeholder}
@@ -758,6 +775,7 @@ function SecretInput(props: {
         />
       ) : (
         <Input
+          {...codeInputProps}
           id={props.id}
           type="password"
           value={field.value}
