@@ -82,11 +82,12 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const columns = useMemo(() => first?.columns ?? [], [first]);
   const editable = first !== undefined && first.key_columns.length > 0 && first.read_only_reason === null;
   const edits = useGridEdits(
-    editable ? { connId, table } : null,
+    editable ? { connId, table, only: false } : null,
     {
       keyColumns: first?.key_columns ?? [],
-      // `SELECT *` of the table: display names are the table's column names.
-      sourceColumns: columns.map((c) => c.source_column ?? c.name),
+      // Never the display name: without a source column the backend marks
+      // the page read-only (`edit.source_column_unknown`).
+      sourceColumns: columns.map((c) => c.source_column),
       original: (i) => rows[i],
     },
     (n) => {

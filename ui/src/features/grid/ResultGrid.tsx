@@ -21,7 +21,7 @@ import {
 import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, IpcValue } from "@/ipc/bindings";
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
-import { isPreview, NULL_TEXT_COLOR, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
+import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
 
 /** Where the grid's rows come from. Rows of the result are indexed from 0. */
 export interface GridSource {
@@ -171,7 +171,7 @@ export function ResultGrid({
         const cell = toGridCell(value, { lengthLabel });
         return { ...cell, themeOverride: { ...cell.themeOverride, textDark: colors.deleted } } as GridCell;
       }
-      const pending = edits?.updates.get(row)?.get(col);
+      const pending = edits?.updates.get(row)?.cells.get(col);
       if (pending) {
         const cell = inputCell(pending, defaultLabel);
         return { ...cell, themeOverride: { ...cell.themeOverride, bgCell: colors.edited } };
@@ -204,7 +204,7 @@ export function ResultGrid({
       const ref = refOf(row);
       const value = original(row, col) ?? { t: "null" as const };
       const pending =
-        ref.kind === "new" ? edits?.inserts[ref.index]?.get(col) : edits?.updates.get(ref.index)?.get(col);
+        ref.kind === "new" ? edits?.inserts[ref.index]?.get(col) : edits?.updates.get(ref.index)?.cells.get(col);
       const deleted = ref.kind === "existing" && edits?.deletes.has(ref.index);
       setViewer({
         row: ref,
@@ -227,11 +227,11 @@ export function ResultGrid({
     ([col, row]: Item, value: { kind: GridCellKind; data?: unknown }) => {
       if (!editing || value.kind !== GridCellKind.Text || typeof value.data !== "string") return;
       const before = original(row, col);
-      // Opening the editor on NULL and leaving it empty is not a change.
-      if (before?.t === "null" && value.data === "" && !edits?.updates.get(row)?.has(col)) return;
+      // Binary values, an empty text over NULL or a non-text value (Delete
+      // key): the reducer ignores them.
       editing.dispatch({ type: "edit", row: refOf(row), col, value: { t: "text", v: value.data }, original: before });
     },
-    [editing, original, refOf, edits],
+    [editing, original, refOf],
   );
 
   const rowsFor = (rows: number[]) => rows.map((r) => source.row(r)).filter((r): r is IpcValue[] => r !== undefined);
@@ -250,7 +250,7 @@ export function ResultGrid({
         onCellEdited={onCellEdited}
         onCellActivated={([col, row]) => {
           const value = original(row, col);
-          if (value && isPreview(value)) openViewer(col, row, true);
+          if (value && opensInViewer(value)) openViewer(col, row, true);
         }}
         onCellContextMenu={([col, row], event) => {
           event.preventDefault();
@@ -326,7 +326,7 @@ export function ResultGrid({
         onClose={() => setViewer(null)}
         onSave={(value) => {
           if (!viewer || !editing) return;
-          editing.dispatch({ type: "edit", row: viewer.row, col: viewer.col, value, original: viewer.original });
+          editing.dispatch({ type: "edit", row: viewer.row, col: viewer.col, value, original: viewer.original, explicit: true });
         }}
       />
     </div>

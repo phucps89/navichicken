@@ -33,7 +33,12 @@ describe("cellContent", () => {
 
     const num = toGridCell({ t: "int", v: 42 }, { editable: true });
     expect(num).toMatchObject({ kind: GridCellKind.Text, data: "42", contentAlign: "right", readonly: false });
-    expect(toGridCell({ t: "bytes", v: { hex: "0fa0" } })).toMatchObject({ displayData: "0x0fa0" });
+    // Binary values are never edited in place, even in an editable grid.
+    expect(toGridCell({ t: "bytes", v: { hex: "0fa0" } }, { editable: true })).toMatchObject({
+      displayData: "0x0fa0",
+      readonly: true,
+      allowOverlay: false,
+    });
   });
 
   it("copy_as_insert_quotes_values", () => {

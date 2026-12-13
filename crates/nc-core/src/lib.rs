@@ -20,7 +20,7 @@ pub mod tls;
 pub mod value;
 
 pub use config::*;
-pub use data_edit::{PlannedStatement, RowEdit, plan_edits};
+pub use data_edit::{PlannedStatement, RowEdit, plan_edits, plan_edits_only};
 pub use driver::*;
 pub use error::{NcError, NcResult, codes};
 pub use exec::*;

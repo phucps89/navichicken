@@ -188,7 +188,7 @@ async fn roundtrip(s: &Setup, table: &TableRef) {
     ];
     let out = s
         .engine
-        .apply_edits(s.conn_id, table, &edits, None)
+        .apply_edits(s.conn_id, table, &edits, false, None)
         .await
         .unwrap();
     assert_eq!(out, ApplyOutcome::Applied { statements: 4 });
@@ -207,7 +207,7 @@ async fn roundtrip(s: &Setup, table: &TableRef) {
     }];
     assert_eq!(
         s.engine
-            .apply_edits(s.conn_id, table, &same, None)
+            .apply_edits(s.conn_id, table, &same, false, None)
             .await
             .unwrap(),
         ApplyOutcome::Applied { statements: 1 }
@@ -223,7 +223,7 @@ async fn roundtrip(s: &Setup, table: &TableRef) {
     ];
     let err = s
         .engine
-        .apply_edits(s.conn_id, table, &stale, None)
+        .apply_edits(s.conn_id, table, &stale, false, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH);
@@ -307,5 +307,34 @@ async fn edit_roundtrip_update_insert_delete_postgres() {
             .unwrap();
         assert_eq!(page.read_only_reason.as_deref(), reason, "{name}");
     }
+
+    // Edits of a parent with children: refused unless the rows were read
+    // `FROM ONLY`; then `UPDATE ONLY` leaves the child's row of the same key.
+    s.run(
+        &db.database,
+        "INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1);",
+    )
+    .await;
+    let parent = TableRef {
+        name: "parent".into(),
+        ..table.clone()
+    };
+    let bump = [RowEdit::Update {
+        key: key(1),
+        changes: vec![text("id", "2")],
+    }];
+    let err = s
+        .engine
+        .apply_edits(s.conn_id, &parent, &bump, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EDIT_INHERITED_TABLE);
+    assert_eq!(
+        s.engine
+            .apply_edits(s.conn_id, &parent, &bump, true, None)
+            .await
+            .unwrap(),
+        ApplyOutcome::Applied { statements: 1 }
+    );
     s.engine.close(s.conn_id).await;
 }

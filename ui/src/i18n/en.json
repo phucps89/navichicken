@@ -123,7 +123,9 @@
       "no_changes": "There are no changes to save.",
       "affected_rows_mismatch": "Statement {{statement}} changed {{actual}} rows instead of {{expected}} (the row may have been changed or deleted meanwhile). Everything was rolled back.",
       "key_value_truncated": "A key value of this row is too long to identify it (only its start was loaded). The row cannot be edited here.",
-      "inherited_table": "Other tables inherit from this table, so its rows cannot be edited here. Query it with FROM ONLY to edit it."
+      "inherited_table": "Other tables inherit from this table, so its rows cannot be edited here. Query it with FROM ONLY to edit it.",
+      "keys_unavailable": "The keys of this table could not be read, so its rows cannot be edited safely.",
+      "source_column_unknown": "A column of the result does not say which table column it is, so rows cannot be edited here."
     },
     "tls": {
       "ca_unreadable": "Cannot read the certificate file {{path}}.",
@@ -524,7 +526,9 @@
     "why": {
       "safety_read_only_blocked": "the connection is read-only.",
       "edit_missing_key": "the result has no primary key or unique NOT NULL key of its table, so rows cannot be told apart safely.",
-      "edit_inherited_table": "other tables inherit from this table and its rows include theirs. Query it with FROM ONLY to edit it."
+      "edit_inherited_table": "other tables inherit from this table and its rows include theirs. Query it with FROM ONLY to edit it.",
+      "edit_keys_unavailable": "the table's keys could not be read (see the log), so rows cannot be told apart safely.",
+      "edit_source_column_unknown": "the server did not say which table column each result column is."
     },
     "add_row": "Add row",
     "discard": "Discard changes",

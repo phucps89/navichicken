@@ -6,19 +6,42 @@ import type { GridEditing } from "@/features/grid/ResultGrid";
 import type { TableRef_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { ApplyEditsDialog, type ApplyRequest } from "./ApplyEditsDialog";
-import { EMPTY_EDITS, editReducer, pendingCount, type RowEditContext, toRowEdits } from "./editState";
+import type { IpcValue } from "@/ipc/bindings";
+import { EMPTY_EDITS, type EditAction, editReducer, pendingCount, rowKeyValues, toRowEdits } from "./editState";
+
+/** How rows of the result map to the table. */
+export interface RowEditContext {
+  /** The table's key columns (source names). */
+  keyColumns: string[];
+  /** Each result column's name in the table (`null`: unknown, never written). */
+  sourceColumns: (string | null)[];
+  /** The row as the grid received it now. */
+  original: (index: number) => IpcValue[] | undefined;
+}
 
 /**
  * Pending grid edits of one result and the way to apply them, shared by
  * the table data tab and editor results over one table (`editable_table`).
- * `target` is `null` while the result cannot be edited.
+ * `target` is `null` while the result cannot be edited (`only`: the rows
+ * were read with Postgres `FROM ONLY`).
+ *
+ * A change to an existing row records the row's key (its original key
+ * values) when it is made, so later reloads cannot redirect it.
  */
 export function useGridEdits(
-  target: { connId: string; table: TableRef_Serialize } | null,
+  target: { connId: string; table: TableRef_Serialize; only: boolean } | null,
   ctx: RowEditContext,
   onApplied: (statements: number) => void,
 ) {
-  const [state, dispatch] = useReducer(editReducer, EMPTY_EDITS);
+  const [state, rawDispatch] = useReducer(editReducer, EMPTY_EDITS);
+  const dispatch = (action: EditAction) => {
+    if ((action.type === "edit" || action.type === "deleteRow") && action.row.kind === "existing" && !action.key) {
+      const key = rowKeyValues(ctx.keyColumns, ctx.sourceColumns, ctx.original(action.row.index));
+      if (key) rawDispatch({ ...action, key });
+      return;
+    }
+    rawDispatch(action);
+  };
   const [request, setRequest] = useState<ApplyRequest | null>(null);
   const [error, setError] = useState<unknown>(null);
   const next = useRef(0);
@@ -26,10 +49,10 @@ export function useGridEdits(
   const start = () => {
     if (!target) return;
     try {
-      const edits = toRowEdits(state, ctx);
+      const edits = toRowEdits(state, ctx.sourceColumns);
       next.current += 1;
       setError(null);
-      setRequest({ id: next.current, connId: target.connId, table: target.table, edits });
+      setRequest({ id: next.current, connId: target.connId, table: target.table, only: target.only, edits });
     } catch (e) {
       setError(e);
     }

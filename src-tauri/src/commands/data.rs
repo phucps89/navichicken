@@ -224,31 +224,38 @@ pub async fn count_rows(
         .await?)
 }
 
-/// The statements applying `edits` would run.
+/// The statements applying `edits` would run. `only`: the rows were read
+/// with Postgres `FROM ONLY` (the result's `from_only`).
 #[tauri::command]
 pub async fn preview_edits(
     state: State<'_, AppState>,
     conn_id: ConnectionId,
     table: TableRef,
     edits: Vec<RowEditInput>,
+    only: bool,
 ) -> Result<Vec<String>, IpcError> {
     let edits = row_edits(edits)?;
-    Ok(state.engine.preview_edits(conn_id, &table, &edits).await?)
+    Ok(state
+        .engine
+        .preview_edits(conn_id, &table, &edits, only)
+        .await?)
 }
 
-/// Applies `edits` in one transaction, through the safety gate.
+/// Applies `edits` in one transaction, through the safety gate (`only` as
+/// for [`preview_edits`]).
 #[tauri::command]
 pub async fn apply_edits(
     state: State<'_, AppState>,
     conn_id: ConnectionId,
     table: TableRef,
     edits: Vec<RowEditInput>,
+    only: bool,
     confirm_token: Option<String>,
 ) -> Result<ApplyOutcome, IpcError> {
     let edits = row_edits(edits)?;
     Ok(state
         .engine
-        .apply_edits(conn_id, &table, &edits, confirm_token)
+        .apply_edits(conn_id, &table, &edits, only, confirm_token)
         .await?)
 }
 

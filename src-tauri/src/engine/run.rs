@@ -165,9 +165,13 @@ pub enum StatementResultView {
         /// `editable_table` is set; empty otherwise.
         key_columns: Vec<String>,
         /// Why a result over one table is not editable (an error code:
-        /// `edit.missing_key`, `edit.inherited_table`); `None` when it is
-        /// editable or not a single-table query.
+        /// `edit.missing_key`, `edit.inherited_table`,
+        /// `edit.keys_unavailable`); `None` when it is editable or not a
+        /// single-table query.
         read_only_reason: Option<String>,
+        /// The statement read the table with Postgres `FROM ONLY`: pass it
+        /// to `preview_edits` / `apply_edits` (statements then use `ONLY`).
+        from_only: bool,
     },
     Affected {
         rows: u64,
@@ -541,6 +545,7 @@ impl Engine {
             editable_table,
             key_columns,
             read_only_reason,
+            from_only: check.is_some_and(|c| c.from.only),
             result_id: self.results.insert(session_id, result),
         }
     }
@@ -980,7 +985,8 @@ fn from_matches(
 /// reports its base table, see [`from_matches`]), and that table's primary
 /// key (or a unique NOT NULL key) among the columns' source names (aliases
 /// do not matter, look-alike display names do not count); see
-/// [`editability`]. Read-only when the keys cannot be read.
+/// [`editability`]. Read-only (`edit.keys_unavailable`) when the keys
+/// cannot be read.
 async fn editable_table(
     check: &EditCheck,
     columns: &[ColumnMeta],
@@ -1014,7 +1020,7 @@ async fn editable_table(
     .await;
     match edit {
         Editability::Editable(key) => (Some(table), key, None),
-        Editability::ReadOnly(reason) => (None, Vec::new(), reason.map(str::to_owned)),
+        Editability::ReadOnly(reason) => (None, Vec::new(), Some(reason.to_owned())),
     }
 }
 

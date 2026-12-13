@@ -54,10 +54,17 @@ export interface CellOptions {
 
 const NUMERIC = new Set<IpcValue["t"]>(["int", "big_int", "float", "decimal"]);
 
+/** A value that is never edited in place: previews (not the whole value) and binary data. */
+export function opensInViewer(v: IpcValue): boolean {
+  return isPreview(v) || v.t === "bytes";
+}
+
 /**
  * The Glide cell for a value. `NULL` is gray; a preview shows its start,
- * "…" and the full length, and is never edited in place (double-click opens
- * the full value); a boolean is a read-only checkbox (edit it as text).
+ * "…" and the full length; previews and binary values are never edited in
+ * place (typed text would be stored as its characters' bytes): double-click
+ * opens the viewer, where binary values can only be set to NULL. A boolean
+ * is a read-only checkbox (edit it as text).
  */
 export function toGridCell(v: IpcValue, opts: CellOptions = {}): GridCell {
   const editable = opts.editable === true;
@@ -87,6 +94,9 @@ export function toGridCell(v: IpcValue, opts: CellOptions = {}): GridCell {
     };
   }
   const text = cellText(v);
+  if (v.t === "bytes") {
+    return { kind: GridCellKind.Text, data: text, displayData: text, readonly: true, allowOverlay: false, copyData: text, cursor: "zoom-in" };
+  }
   return {
     kind: GridCellKind.Text,
     data: text,

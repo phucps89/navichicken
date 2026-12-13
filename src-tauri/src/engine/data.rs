@@ -25,9 +25,9 @@ use crate::ipc::error::IpcError;
 use nc_core::sql::{StatementKind, classify_with, client_charset_is_ascii_safe, split_with};
 use nc_core::{
     BufferedResult, ColumnFilter, ColumnMeta, ConnectionId, ExecOptions, IpcValue, LexerMode,
-    NcError, NcResult, PageRequest, ResultBuffer, ResultId, RowEdit, SchemaIntrospector, SessionId,
-    SessionOptions, SortSpec, SqlFlavor, SqlSession, TableKeys, TableRef, Value,
-    build_count_select, build_paged_select, codes, plan_edits,
+    NcError, NcResult, PageRequest, PlannedStatement, ResultBuffer, ResultId, RowEdit,
+    SchemaIntrospector, SessionId, SessionOptions, SortSpec, SqlConnection, SqlFlavor, SqlSession,
+    TableKeys, TableRef, Value, build_count_select, build_paged_select, codes, plan_edits_only,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -129,8 +129,8 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) enum Editability {
     /// Rows are identified by these columns (source names).
     Editable(Vec<String>),
-    /// Read-only, with the reason when there is one to tell (an error code).
-    ReadOnly(Option<&'static str>),
+    /// Read-only, and why (an error code).
+    ReadOnly(&'static str),
 }
 
 /// The table's keys and whether its rows can be edited when the grid holds
@@ -138,7 +138,7 @@ pub(super) enum Editability {
 /// primary key, else the first unique NOT NULL key, among `available`. A
 /// Postgres table with inheritance children is read-only unless read with
 /// `ONLY` (`only`): its rows include the children's. Metadata that cannot be
-/// read leaves the table read-only (logged).
+/// read leaves the table read-only (`edit.keys_unavailable`, logged).
 pub(super) async fn editability(
     introspector: &dyn SchemaIntrospector,
     table: &TableRef,
@@ -150,11 +150,17 @@ pub(super) async fn editability(
         Ok(Ok(keys)) => keys,
         Ok(Err(e)) => {
             tracing::warn!(code = %e.code, "cannot read table keys; read-only");
-            return (TableKeys::default(), Editability::ReadOnly(None));
+            return (
+                TableKeys::default(),
+                Editability::ReadOnly(codes::EDIT_KEYS_UNAVAILABLE),
+            );
         }
         Err(_) => {
             tracing::warn!("reading table keys timed out; read-only");
-            return (TableKeys::default(), Editability::ReadOnly(None));
+            return (
+                TableKeys::default(),
+                Editability::ReadOnly(codes::EDIT_KEYS_UNAVAILABLE),
+            );
         }
     };
     let covered = |key: &[String]| {
@@ -166,25 +172,22 @@ pub(super) async fn editability(
         .find(|k| covered(k))
         .cloned();
     let Some(key) = key else {
-        return (keys, Editability::ReadOnly(Some(codes::EDIT_MISSING_KEY)));
+        return (keys, Editability::ReadOnly(codes::EDIT_MISSING_KEY));
     };
     if flavor == SqlFlavor::Postgres && !only {
         let check = introspector.has_inheritance_children(table);
         match tokio::time::timeout(METADATA_TIMEOUT, check).await {
             Ok(Ok(false)) => {}
             Ok(Ok(true)) => {
-                return (
-                    keys,
-                    Editability::ReadOnly(Some(codes::EDIT_INHERITED_TABLE)),
-                );
+                return (keys, Editability::ReadOnly(codes::EDIT_INHERITED_TABLE));
             }
             Ok(Err(e)) => {
                 tracing::warn!(code = %e.code, "cannot check table inheritance; read-only");
-                return (keys, Editability::ReadOnly(None));
+                return (keys, Editability::ReadOnly(codes::EDIT_KEYS_UNAVAILABLE));
             }
             Err(_) => {
                 tracing::warn!("checking table inheritance timed out; read-only");
-                return (keys, Editability::ReadOnly(None));
+                return (keys, Editability::ReadOnly(codes::EDIT_KEYS_UNAVAILABLE));
             }
         }
     }
@@ -197,26 +200,10 @@ fn session_database(table: &TableRef) -> Option<String> {
 }
 
 /// Every `UPDATE` / `DELETE` must name its row by exactly a key of the
-/// table (its primary key or a unique NOT NULL key): a key the grid made up
-/// could match many rows. Read from the server (`edit.missing_key` when not).
-async fn check_edit_keys(
-    introspector: &dyn SchemaIntrospector,
-    table: &TableRef,
-    edits: &[RowEdit],
-) -> NcResult<()> {
-    let row_keys: Vec<&[(String, Value)]> = edits
-        .iter()
-        .filter_map(|e| match e {
-            RowEdit::Update { key, .. } | RowEdit::Delete { key } => Some(key.as_slice()),
-            RowEdit::Insert { .. } => None,
-        })
-        .collect();
-    if row_keys.is_empty() {
-        return Ok(());
-    }
-    let keys = tokio::time::timeout(METADATA_TIMEOUT, introspector.table_keys(table))
-        .await
-        .map_err(|_| NcError::new(codes::DB_TIMEOUT))??;
+/// table (its primary key or a unique NOT NULL key, as read from the
+/// server): a key the grid made up could match many rows
+/// (`edit.missing_key`).
+fn check_edit_keys(keys: &TableKeys, edits: &[RowEdit]) -> NcResult<()> {
     let is_key = |given: &[(String, Value)]| {
         let names: HashSet<&str> = given.iter().map(|(c, _)| c.as_str()).collect();
         names.len() == given.len()
@@ -228,11 +215,36 @@ async fn check_edit_keys(
                         && k.iter().all(|c| names.contains(c.as_str()))
                 })
     };
-    if row_keys.into_iter().all(is_key) {
+    let ok = edits.iter().all(|e| match e {
+        RowEdit::Update { key, .. } | RowEdit::Delete { key } => is_key(key),
+        RowEdit::Insert { .. } => true,
+    });
+    if ok {
         Ok(())
     } else {
         Err(NcError::new(codes::EDIT_MISSING_KEY))
     }
+}
+
+/// The statements for `edits`, after the same checks that decide whether
+/// the grid may edit the table at all ([`editability`]: a key, no
+/// inheritance children unless `only`), refused with the same codes, and
+/// a check that every row is named by a real key.
+async fn plan_checked(
+    sql_conn: &dyn SqlConnection,
+    table: &TableRef,
+    edits: &[RowEdit],
+    only: bool,
+) -> NcResult<Vec<PlannedStatement>> {
+    let dialect = sql_conn.dialect();
+    let introspector = sql_conn.introspector();
+    let (keys, edit) =
+        editability(introspector.as_ref(), table, dialect.flavor(), only, None).await;
+    if let Editability::ReadOnly(code) = edit {
+        return Err(NcError::new(code));
+    }
+    check_edit_keys(&keys, edits)?;
+    plan_edits_only(dialect.as_ref(), table, edits, only)
 }
 
 /// Refuses a session whose client charset could hide a quote from the
@@ -287,9 +299,12 @@ impl Engine {
         let session = match sessions.entry(database.clone()) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
+                // Only reads run here: read-only on the server too, whatever
+                // the connection's setting, so nothing in a typed WHERE (a
+                // function that writes) can change data.
                 let opts = SessionOptions {
                     database: database.clone(),
-                    read_only: conn.config.read_only,
+                    read_only: true,
                 };
                 e.insert(sql_conn.open_session(opts).await?)
             }
@@ -392,12 +407,19 @@ impl Engine {
         req.limit = limit + 1;
         let sql = build_paged_select(dialect.as_ref(), table, &req);
         let mut result = self.data_read(&conn, session_database(table), &sql).await?;
-        let has_more = result.rows.len() > limit as usize;
+        // A page cut by the buffer's byte cap (huge cells) is short, not last.
+        let has_more = result.truncated || result.rows.len() > limit as usize;
         result.rows.truncate(limit as usize);
+        let unknown_source = result.columns.iter().any(|c| c.source_column.is_none());
         let (key_columns, read_only_reason) = match edit {
             _ if conn.config.read_only => (Vec::new(), Some(codes::SAFETY_READ_ONLY_BLOCKED)),
+            Editability::ReadOnly(reason) => (Vec::new(), Some(reason)),
+            // The grid writes columns by their table names: every column
+            // must say which one it is.
+            Editability::Editable(_) if unknown_source => {
+                (Vec::new(), Some(codes::EDIT_SOURCE_COLUMN_UNKNOWN))
+            }
             Editability::Editable(key) => (key, None),
-            Editability::ReadOnly(reason) => (Vec::new(), reason),
         };
         Ok(TablePage {
             rows: result
@@ -447,14 +469,14 @@ impl Engine {
         conn_id: ConnectionId,
         table: &TableRef,
         edits: &[RowEdit],
+        only: bool,
     ) -> NcResult<Vec<String>> {
         let conn = self.sql_conn(conn_id)?;
         let sql_conn = conn
             .conn
             .as_sql()
             .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
-        check_edit_keys(sql_conn.introspector().as_ref(), table, edits).await?;
-        let planned = plan_edits(sql_conn.dialect().as_ref(), table, edits)?;
+        let planned = plan_checked(sql_conn, table, edits, only).await?;
         Ok(planned.into_iter().map(|p| p.sql).collect())
     }
 
@@ -462,14 +484,20 @@ impl Engine {
     /// token of the [`ApplyOutcome::NeedsConfirmation`] the user just
     /// confirmed; any call takes the pending token, so it works once.
     ///
-    /// Errors: `edit.missing_key` / `edit.no_changes`, a session that cannot
-    /// be opened, `edit.affected_rows_mismatch` or a failed statement (both
-    /// rolled back, with `statement`: its 1-based number), `run.timeout`.
+    /// `only`: the rows came from Postgres `FROM ONLY t` (statements then
+    /// use `ONLY`; a table with inheritance children is refused without it).
+    ///
+    /// Errors: the table cannot be edited (`edit.missing_key`,
+    /// `edit.inherited_table`, `edit.keys_unavailable`, as for the grid),
+    /// `edit.no_changes`, a session that cannot be opened,
+    /// `edit.affected_rows_mismatch` or a failed statement (both rolled
+    /// back, with `statement`: its 1-based number), `run.timeout`.
     pub async fn apply_edits(
         &self,
         conn_id: ConnectionId,
         table: &TableRef,
         edits: &[RowEdit],
+        only: bool,
         confirm_token: Option<String>,
     ) -> NcResult<ApplyOutcome> {
         let conn = self.sql_conn(conn_id)?;
@@ -478,8 +506,7 @@ impl Engine {
             .conn
             .as_sql()
             .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
-        check_edit_keys(sql_conn.introspector().as_ref(), table, edits).await?;
-        let planned = plan_edits(sql_conn.dialect().as_ref(), table, edits)?;
+        let planned = plan_checked(sql_conn, table, edits, only).await?;
         if planned.is_empty() {
             return Err(NcError::new(codes::EDIT_NO_CHANGES));
         }

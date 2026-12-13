@@ -60,7 +60,7 @@ async fn apply_edits_commits_on_success() {
     h.fake.write_result(1, None);
     let out = h
         .engine
-        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .apply_edits(cfg.id, &users(), &three_edits(), false, None)
         .await
         .unwrap();
     assert_eq!(out, ApplyOutcome::Applied { statements: 3 });
@@ -81,7 +81,7 @@ async fn apply_edits_commits_on_success() {
     // The preview shows exactly what runs.
     let preview = h
         .engine
-        .preview_edits(cfg.id, &users(), &three_edits())
+        .preview_edits(cfg.id, &users(), &three_edits(), false)
         .await
         .unwrap();
     assert_eq!(preview, writes(&h));
@@ -95,7 +95,7 @@ async fn apply_edits_rolls_back_on_affected_mismatch() {
     h.fake.queue_affected(&[1, 0]);
     let err = h
         .engine
-        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .apply_edits(cfg.id, &users(), &three_edits(), false, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH);
@@ -115,7 +115,7 @@ async fn apply_edits_needs_confirmation_on_prod() {
     let edits = three_edits();
     let token = match h
         .engine
-        .apply_edits(cfg.id, &users(), &edits, None)
+        .apply_edits(cfg.id, &users(), &edits, false, None)
         .await
         .unwrap()
     {
@@ -143,7 +143,7 @@ async fn apply_edits_needs_confirmation_on_prod() {
     }];
     let out = h
         .engine
-        .apply_edits(cfg.id, &users(), &other, Some(token.clone()))
+        .apply_edits(cfg.id, &users(), &other, false, Some(token.clone()))
         .await
         .unwrap();
     assert!(matches!(out, ApplyOutcome::NeedsConfirmation { .. }));
@@ -152,7 +152,7 @@ async fn apply_edits_needs_confirmation_on_prod() {
     // The token is single-use: that call took it, so ask again.
     let token = match h
         .engine
-        .apply_edits(cfg.id, &users(), &edits, None)
+        .apply_edits(cfg.id, &users(), &edits, false, None)
         .await
         .unwrap()
     {
@@ -161,14 +161,14 @@ async fn apply_edits_needs_confirmation_on_prod() {
     };
     let out = h
         .engine
-        .apply_edits(cfg.id, &users(), &edits, Some(token.clone()))
+        .apply_edits(cfg.id, &users(), &edits, false, Some(token.clone()))
         .await
         .unwrap();
     assert_eq!(out, ApplyOutcome::Applied { statements: 3 });
     assert_eq!(writes(&h).len(), 3);
     let again = h
         .engine
-        .apply_edits(cfg.id, &users(), &edits, Some(token))
+        .apply_edits(cfg.id, &users(), &edits, false, Some(token))
         .await
         .unwrap();
     assert!(matches!(again, ApplyOutcome::NeedsConfirmation { .. }));
@@ -181,7 +181,7 @@ async fn apply_edits_blocked_when_read_only() {
     let cfg = open(&h, Environment::Dev, true).await;
     let out = h
         .engine
-        .apply_edits(cfg.id, &users(), &three_edits(), None)
+        .apply_edits(cfg.id, &users(), &three_edits(), false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -204,11 +204,11 @@ async fn apply_edits_refuses_a_key_that_is_not_the_tables() {
     }];
     for err in [
         h.engine
-            .apply_edits(cfg.id, &users(), &edits, None)
+            .apply_edits(cfg.id, &users(), &edits, false, None)
             .await
             .unwrap_err(),
         h.engine
-            .preview_edits(cfg.id, &users(), &edits)
+            .preview_edits(cfg.id, &users(), &edits, false)
             .await
             .unwrap_err(),
     ] {
@@ -260,10 +260,12 @@ async fn open_table_page_has_more_uses_limit_plus_one() {
     assert_eq!(exact.rows.len(), 2);
     assert!(!exact.has_more, "the extra row is only asked for");
 
-    // One data session, read-only as the connection, kept across pages.
+    // One data session, kept across pages, read-only on the server even
+    // though the connection is writable (it only ever runs reads).
     let opened = h.fake.sessions_opened();
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].database.as_deref(), Some("shop"));
+    assert!(opened[0].read_only);
 
     // A requested sort and filters replace the default order.
     let req = PageRequest {
@@ -370,7 +372,6 @@ async fn open_table_page_says_why_it_is_read_only() {
         ),
         (Some(codes::SAFETY_READ_ONLY_BLOCKED.to_owned()), vec![])
     );
-    assert!(h.fake.sessions_opened().iter().any(|o| o.read_only));
 
     // Postgres: a table with inheritance children is read-only.
     let parent = TableRef {
@@ -648,10 +649,152 @@ async fn editor_results_of_an_inherited_pg_table_are_read_only_unless_only() {
         edit_info(&view),
         (Some(parent), vec!["id".to_owned()], None)
     );
+    assert!(matches!(
+        view,
+        StatementResultView::Rows {
+            from_only: true,
+            ..
+        }
+    ));
     // No key among the columns: read-only, and said why.
     let view = completed(h.run(sid, "SELECT name FROM ONLY users").await).remove(0);
     assert_eq!(
         edit_info(&view),
         (None, vec![], Some(codes::EDIT_MISSING_KEY.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_page_cut_by_the_byte_cap_is_not_the_last() {
+    // 50 KB per row against a 120 KB buffer: the page stops after a few rows.
+    let rows: Vec<Vec<Value>> = (1..=10)
+        .map(|i| vec![Value::Int(i), Value::Text("x".repeat(50_000)), Value::Null])
+        .collect();
+    let h = harness_with(
+        FakeDriver::new().with_table(users(), user_cols(), rows),
+        Some((100_000, 120_000)),
+    );
+    let cfg = open(&h, Environment::Dev, false).await;
+    let first = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(0, 500))
+        .await
+        .unwrap();
+    assert!(first.rows.len() < 10, "{} rows", first.rows.len());
+    assert!(first.has_more, "a short page cut by the cap is not the end");
+    // The next page starts after the rows that arrived.
+    let next = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(first.rows.len() as u64, 500))
+        .await
+        .unwrap();
+    assert_eq!(next.rows[0][0], IpcValue::Int(first.rows.len() as i64 + 1));
+}
+
+#[tokio::test]
+async fn apply_edits_refuses_a_table_the_grid_may_not_edit() {
+    let notes = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "notes".into(),
+    };
+    let fake = FakeDriver::new().with_table(
+        notes.clone(),
+        vec![col("body", 1, false)],
+        vec![vec![Value::Text("x".into())]],
+    );
+    let h = harness_with(fake, None);
+    let cfg = open(&h, Environment::Dev, false).await;
+    let insert = [RowEdit::Insert {
+        values: vec![kv("body", Value::Text("y".into()))],
+    }];
+    for err in [
+        h.engine
+            .apply_edits(cfg.id, &notes, &insert, false, None)
+            .await
+            .unwrap_err(),
+        h.engine
+            .preview_edits(cfg.id, &notes, &insert, false)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, codes::EDIT_MISSING_KEY);
+    }
+    h.fake
+        .fail_next_metadata(NcError::new(codes::DB_SERVER_ERROR));
+    let err = h
+        .engine
+        .apply_edits(cfg.id, &notes, &insert, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EDIT_KEYS_UNAVAILABLE);
+    assert!(writes(&h).is_empty());
+
+    // Postgres: a parent with inheritance children only through `ONLY`.
+    let parent = TableRef {
+        database: "shop".into(),
+        schema: Some("public".into()),
+        name: "users".into(),
+    };
+    let fake = FakeDriver::new()
+        .with_kind(DataSourceKind::Postgres)
+        .with_table(parent.clone(), user_cols(), user_rows())
+        .with_inheritance_children(&parent);
+    let h = harness_with(fake, None);
+    let cfg = config(DataSourceKind::Postgres, Environment::Dev, false);
+    h.open(&cfg).await;
+    h.fake.write_result(1, None);
+    let update = [RowEdit::Update {
+        key: vec![kv("id", Value::Int(1))],
+        changes: vec![kv("name", Value::Text("x".into()))],
+    }];
+    let err = h
+        .engine
+        .apply_edits(cfg.id, &parent, &update, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EDIT_INHERITED_TABLE);
+    assert!(writes(&h).is_empty());
+    let out = h
+        .engine
+        .apply_edits(cfg.id, &parent, &update, true, None)
+        .await
+        .unwrap();
+    assert_eq!(out, ApplyOutcome::Applied { statements: 1 });
+    assert_eq!(
+        writes(&h),
+        ["UPDATE ONLY \"public\".\"users\" SET \"name\" = 'x' WHERE \"id\" = 1"]
+    );
+}
+
+#[tokio::test]
+async fn table_page_without_source_columns_or_keys_says_why() {
+    let fake = FakeDriver::new()
+        .with_table(users(), user_cols(), user_rows())
+        .with_unknown_source_columns(&users());
+    let h = harness_with(fake, None);
+    let cfg = open(&h, Environment::Dev, false).await;
+    let p = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(0, 5))
+        .await
+        .unwrap();
+    assert_eq!(
+        (p.read_only_reason.as_deref(), p.key_columns.len()),
+        (Some(codes::EDIT_SOURCE_COLUMN_UNKNOWN), 0)
+    );
+
+    let h = harness();
+    let cfg = open(&h, Environment::Dev, false).await;
+    h.fake
+        .fail_next_metadata(NcError::new(codes::DB_SERVER_ERROR));
+    let p = h
+        .engine
+        .open_table_page(cfg.id, &users(), page(0, 5))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.read_only_reason.as_deref(),
+        Some(codes::EDIT_KEYS_UNAVAILABLE)
     );
 }

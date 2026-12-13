@@ -123,7 +123,9 @@
       "no_changes": "Không có thay đổi nào để lưu.",
       "affected_rows_mismatch": "Câu {{statement}} làm thay đổi {{actual}} dòng thay vì {{expected}} (có thể dòng đã bị sửa hoặc xoá trong lúc đó). Toàn bộ đã được rollback.",
       "key_value_truncated": "Giá trị khoá của dòng này quá dài để xác định dòng (chỉ mới tải phần đầu). Không thể sửa dòng này ở đây.",
-      "inherited_table": "Có bảng khác kế thừa bảng này nên không sửa được dòng ở đây. Hãy query bằng FROM ONLY để sửa."
+      "inherited_table": "Có bảng khác kế thừa bảng này nên không sửa được dòng ở đây. Hãy query bằng FROM ONLY để sửa.",
+      "keys_unavailable": "Không đọc được khoá của bảng này nên không thể sửa dòng một cách an toàn.",
+      "source_column_unknown": "Có cột trong kết quả không cho biết là cột nào của bảng nên không sửa được dòng ở đây."
     },
     "tls": {
       "ca_unreadable": "Không đọc được file chứng chỉ {{path}}.",
@@ -524,7 +526,9 @@
     "why": {
       "safety_read_only_blocked": "kết nối đang ở chế độ chỉ đọc.",
       "edit_missing_key": "kết quả không chứa khoá chính hoặc khoá duy nhất NOT NULL của bảng, nên không phân biệt được các dòng một cách an toàn.",
-      "edit_inherited_table": "có bảng khác kế thừa bảng này và các dòng của bảng gồm cả dòng của chúng. Hãy query bằng FROM ONLY để sửa."
+      "edit_inherited_table": "có bảng khác kế thừa bảng này và các dòng của bảng gồm cả dòng của chúng. Hãy query bằng FROM ONLY để sửa.",
+      "edit_keys_unavailable": "không đọc được khoá của bảng (xem log) nên không phân biệt được các dòng một cách an toàn.",
+      "edit_source_column_unknown": "server không cho biết mỗi cột của kết quả là cột nào của bảng."
     },
     "add_row": "Thêm dòng",
     "discard": "Huỷ thay đổi",

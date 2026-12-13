@@ -55,10 +55,16 @@ export const commands = {
 	openTablePage: (connId: ConnectionId, table: TableRef_Deserialize, req: PageRequestInput_Deserialize, options?: InvokeOptions) => typedError<TablePage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("open_table_page", { connId, table, req }, options)),
 	/** The number of rows the filters select (only when the user asks). */
 	countRows: (connId: ConnectionId, table: TableRef_Deserialize, filters: ColumnFilterInput_Deserialize[], rawWhere: string | null, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("count_rows", { connId, table, filters, rawWhere }, options)),
-	/** The statements applying `edits` would run. */
-	previewEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("preview_edits", { connId, table, edits }, options)),
-	/** Applies `edits` in one transaction, through the safety gate. */
-	applyEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], confirmToken: string | null, options?: InvokeOptions) => typedError<ApplyOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("apply_edits", { connId, table, edits, confirmToken }, options)),
+	/**
+	 * The statements applying `edits` would run. `only`: the rows were read
+	 * with Postgres `FROM ONLY` (the result's `from_only`).
+	 */
+	previewEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], only: boolean, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("preview_edits", { connId, table, edits, only }, options)),
+	/**
+	 * Applies `edits` in one transaction, through the safety gate (`only` as
+	 * for [`preview_edits`]).
+	 */
+	applyEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], only: boolean, confirmToken: string | null, options?: InvokeOptions) => typedError<ApplyOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("apply_edits", { connId, table, edits, only, confirmToken }, options)),
 	/**
 	 * Writes every buffered row of the result (full values, not previews) as
 	 * CSV or JSON to `path`. The summary warns when the result had been cut at
@@ -1011,10 +1017,16 @@ editable_table?: TableRef_Deserialize | null;
 key_columns: string[]; 
 /**
  *  Why a result over one table is not editable (an error code:
- *  `edit.missing_key`, `edit.inherited_table`); `None` when it is
- *  editable or not a single-table query.
+ *  `edit.missing_key`, `edit.inherited_table`,
+ *  `edit.keys_unavailable`); `None` when it is editable or not a
+ *  single-table query.
  */
-read_only_reason?: string | null } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
+read_only_reason?: string | null; 
+/**
+ *  The statement read the table with Postgres `FROM ONLY`: pass it
+ *  to `preview_edits` / `apply_edits` (statements then use `ONLY`).
+ */
+from_only: boolean } | { kind: "affected"; rows: number; last_insert_id?: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Deserialize; elapsed_ms: number };
 
 /**  One result of a statement: a result set, a row count, or the error. */
 export type StatementResultView_Serialize = { kind: "rows"; 
@@ -1051,10 +1063,16 @@ editable_table: TableRef_Serialize | null;
 key_columns: string[]; 
 /**
  *  Why a result over one table is not editable (an error code:
- *  `edit.missing_key`, `edit.inherited_table`); `None` when it is
- *  editable or not a single-table query.
+ *  `edit.missing_key`, `edit.inherited_table`,
+ *  `edit.keys_unavailable`); `None` when it is editable or not a
+ *  single-table query.
  */
-read_only_reason: string | null } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
+read_only_reason: string | null; 
+/**
+ *  The statement read the table with Postgres `FROM ONLY`: pass it
+ *  to `preview_edits` / `apply_edits` (statements then use `ONLY`).
+ */
+from_only: boolean } | { kind: "affected"; rows: number; last_insert_id: number | null; elapsed_ms: number } | { kind: "error"; error: IpcError_Serialize; elapsed_ms: number };
 
 /**  What one statement of a run produced, in server order. */
 export type StatementResults = StatementResults_Serialize | StatementResults_Deserialize;

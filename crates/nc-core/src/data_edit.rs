@@ -43,8 +43,20 @@ fn where_clause(d: &dyn SqlDialect, key: &[(String, Value)]) -> NcResult<String>
     Ok(parts.join(" AND "))
 }
 
-fn plan_one(d: &dyn SqlDialect, t: &TableRef, edit: &RowEdit) -> NcResult<PlannedStatement> {
+fn plan_one(
+    d: &dyn SqlDialect,
+    t: &TableRef,
+    edit: &RowEdit,
+    only: bool,
+) -> NcResult<PlannedStatement> {
     let table = d.qualified(t);
+    // Postgres `UPDATE ONLY` / `DELETE FROM ONLY`: the table's own rows,
+    // never those of its inheritance children.
+    let target = if only && d.flavor() == SqlFlavor::Postgres {
+        format!("ONLY {table}")
+    } else {
+        table.clone()
+    };
     let (sql, expect_affected) = match edit {
         RowEdit::Update { key, changes } => {
             let wh = where_clause(d, key)?;
@@ -56,7 +68,7 @@ fn plan_one(d: &dyn SqlDialect, t: &TableRef, edit: &RowEdit) -> NcResult<Planne
                 .map(|(c, v)| format!("{} = {}", d.quote_ident(c), d.render_literal(v)))
                 .collect();
             (
-                format!("UPDATE {table} SET {} WHERE {wh}", set.join(", ")),
+                format!("UPDATE {target} SET {} WHERE {wh}", set.join(", ")),
                 Some(1),
             )
         }
@@ -80,7 +92,7 @@ fn plan_one(d: &dyn SqlDialect, t: &TableRef, edit: &RowEdit) -> NcResult<Planne
             )
         }
         RowEdit::Delete { key } => (
-            format!("DELETE FROM {table} WHERE {}", where_clause(d, key)?),
+            format!("DELETE FROM {target} WHERE {}", where_clause(d, key)?),
             Some(1),
         ),
     };
@@ -95,7 +107,19 @@ pub fn plan_edits(
     t: &TableRef,
     edits: &[RowEdit],
 ) -> NcResult<Vec<PlannedStatement>> {
-    edits.iter().map(|e| plan_one(d, t, e)).collect()
+    plan_edits_only(d, t, edits, false)
+}
+
+/// Like [`plan_edits`]; with `only`, Postgres `UPDATE` / `DELETE` touch
+/// only the table's own rows (`ONLY t`), as a result read `FROM ONLY t`
+/// shows them. No effect on MySQL.
+pub fn plan_edits_only(
+    d: &dyn SqlDialect,
+    t: &TableRef,
+    edits: &[RowEdit],
+    only: bool,
+) -> NcResult<Vec<PlannedStatement>> {
+    edits.iter().map(|e| plan_one(d, t, e, only)).collect()
 }
 
 #[cfg(test)]
@@ -267,6 +291,36 @@ mod tests {
         assert!(my[0].sql.contains(r"SET `name` = 'O\'Reilly\\' WHERE"));
         let pg = plan_edits(&TestDialect(SqlFlavor::Postgres), &table("t"), &edits).unwrap();
         assert!(pg[0].sql.contains(r#"SET "name" = 'O''Reilly\' WHERE"#));
+    }
+
+    #[test]
+    fn plan_edits_only_uses_only_on_postgres() {
+        let edits = [
+            RowEdit::Update {
+                key: vec![kv("id", Value::Int(1))],
+                changes: vec![kv("a", Value::Int(2))],
+            },
+            RowEdit::Delete {
+                key: vec![kv("id", Value::Int(1))],
+            },
+            RowEdit::Insert {
+                values: vec![kv("a", Value::Int(3))],
+            },
+        ];
+        let pg =
+            plan_edits_only(&TestDialect(SqlFlavor::Postgres), &table("t"), &edits, true).unwrap();
+        assert_eq!(
+            pg[0].sql,
+            "UPDATE ONLY \"public\".\"t\" SET \"a\" = 2 WHERE \"id\" = 1"
+        );
+        assert_eq!(
+            pg[1].sql,
+            "DELETE FROM ONLY \"public\".\"t\" WHERE \"id\" = 1"
+        );
+        assert_eq!(pg[2].sql, "INSERT INTO \"public\".\"t\" (\"a\") VALUES (3)");
+        let my =
+            plan_edits_only(&TestDialect(SqlFlavor::MySql), &table("t"), &edits, true).unwrap();
+        assert_eq!(my[1].sql, "DELETE FROM `shop`.`t` WHERE `id` = 1");
     }
 
     #[test]

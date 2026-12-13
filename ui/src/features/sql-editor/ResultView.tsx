@@ -36,7 +36,7 @@ export function ResultView({
   const table = view.editable_table;
   const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly;
   const edits = useGridEdits(
-    editable ? { connId, table } : null,
+    editable ? { connId, table, only: view.from_only } : null,
     { keyColumns: view.key_columns, sourceColumns: view.source_columns, original: rows.row },
     (n) => setNotice(t("edit.applied_rerun", { count: n })),
   );

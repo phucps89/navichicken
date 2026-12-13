@@ -63,6 +63,8 @@ struct FakeTable {
     columns: Vec<ColumnInfo>,
     rows: Vec<Vec<Value>>,
     unique_not_null: Vec<Vec<String>>,
+    /// Columns read from it do not report their source column.
+    unknown_sources: bool,
 }
 
 #[derive(Debug, Default)]
@@ -172,6 +174,7 @@ impl FakeDriver {
             columns,
             rows,
             unique_not_null: Vec::new(),
+            unknown_sources: false,
         });
         self
     }
@@ -194,6 +197,20 @@ impl FakeDriver {
     /// Writes report `affected` rows and `last_insert_id` (default 0 / none).
     pub fn write_result(&self, affected: u64, last_insert_id: Option<u64>) -> &Self {
         lock(&self.state).write_result = (affected, last_insert_id);
+        self
+    }
+
+    /// Reads of `table` report columns without a source column (as a driver
+    /// that cannot tell would).
+    #[must_use]
+    pub fn with_unknown_source_columns(self, table: &TableRef) -> Self {
+        if let Some(t) = lock(&self.state)
+            .tables
+            .iter_mut()
+            .find(|t| &t.table == table)
+        {
+            t.unknown_sources = true;
+        }
         self
     }
 
@@ -612,7 +629,7 @@ fn column_meta(table: &FakeTable, items: Option<&[Item]>) -> Vec<ColumnMeta> {
         nullable: Some(c.nullable),
         is_primary_key: c.is_primary_key,
         source_table: Some(table.table.clone()),
-        source_column: Some(c.name.clone()),
+        source_column: (!table.unknown_sources).then(|| c.name.clone()),
     };
     match items {
         None => table.columns.iter().map(|c| meta(c, &c.name)).collect(),

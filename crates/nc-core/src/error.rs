@@ -156,6 +156,11 @@ pub mod codes {
     /// The Postgres table has inheritance children: its rows include theirs,
     /// so the grid does not edit it (query it with `FROM ONLY` to edit).
     pub const EDIT_INHERITED_TABLE: &str = "edit.inherited_table";
+    /// The table's keys could not be read, so its rows are not edited.
+    pub const EDIT_KEYS_UNAVAILABLE: &str = "edit.keys_unavailable";
+    /// A column of the result does not say which table column it is, so
+    /// the grid cannot write it: read-only.
+    pub const EDIT_SOURCE_COLUMN_UNKNOWN: &str = "edit.source_column_unknown";
     /// A table data query (filters, `WHERE` typed by the user) is not one
     /// plain read; nothing was executed.
     pub const DATA_QUERY_NOT_READ: &str = "data.query_not_read";

@@ -14,6 +14,8 @@ export interface ApplyRequest {
   connId: string;
   table: TableRef_Serialize;
   edits: RowEditInput[];
+  /** The rows were read with Postgres `FROM ONLY`. */
+  only: boolean;
 }
 
 /**
@@ -58,7 +60,7 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
   const [typed, setTyped] = useState("");
   const preview = useQuery({
     queryKey: ["preview-edits", request.id],
-    queryFn: () => call(commands.previewEdits(request.connId, request.table, request.edits)),
+    queryFn: () => call(commands.previewEdits(request.connId, request.table, request.edits, request.only)),
     gcTime: 0,
     staleTime: Infinity,
     retry: false,
@@ -67,7 +69,7 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
   const apply = async (token: string | null) => {
     setPhase({ kind: "applying" });
     try {
-      const outcome = await call(commands.applyEdits(request.connId, request.table, request.edits, token));
+      const outcome = await call(commands.applyEdits(request.connId, request.table, request.edits, request.only, token));
       switch (outcome.kind) {
         case "applied":
           onApplied(outcome.statements);
