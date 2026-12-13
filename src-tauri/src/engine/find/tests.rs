@@ -145,6 +145,29 @@ async fn values_match_their_displayed_text() {
 }
 
 #[tokio::test]
+async fn floats_match_the_text_the_grid_shows() {
+    let (h, id) = result_of(vec![vec![
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Float(f64::NAN),
+        Value::Float(1e21),
+        Value::Float(1e-7),
+        Value::Float(-0.0),
+    ]])
+    .await;
+    let at = |found: Vec<(u64, u32)>| found.into_iter().map(|(_, c)| c).collect::<Vec<_>>();
+    assert_eq!(at(find(&h, id, query("infinity")).await), [0, 1]);
+    assert_eq!(at(find(&h, id, query("-Inf")).await), [1]);
+    assert_eq!(at(find(&h, id, query("nan")).await), [2]);
+    assert_eq!(at(find(&h, id, query("1e+21")).await), [3]);
+    assert_eq!(at(find(&h, id, query("e-7")).await), [4]);
+    // -0 shows as 0, not -0.
+    assert!(at(find(&h, id, query("-0")).await).is_empty());
+    assert_eq!(at(find(&h, id, query("0")).await), [5]);
+    assert_eq!(at(find(&h, id, query("inf")).await), [0, 1]);
+}
+
+#[tokio::test]
 async fn searches_full_values_beyond_the_grid_preview() {
     let long = format!("{}needle", "x".repeat(70_000));
     let (h, id) = result_of(vec![vec![Value::Int(1), Value::Text(long)]]).await;

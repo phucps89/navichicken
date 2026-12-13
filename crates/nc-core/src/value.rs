@@ -103,6 +103,81 @@ fn fmt_timestamp(ts: &DateTime<FixedOffset>) -> String {
     ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
 }
 
+/// A float as the grid shows it: JavaScript's `Number.prototype.toString`.
+/// The shortest digits that read back as the same value; positional from
+/// 1e-6 up to (not including) 1e21, else exponent notation (`1e+21`,
+/// `1.5e-7`); `NaN`, `Infinity`, `-Infinity`; `-0` is `0`.
+fn float_text(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    if f == 0.0 {
+        return "0".to_owned();
+    }
+    // Shortest round-trip digits and the exponent of the first one: `d.ddde±x`.
+    let sci = format!("{:e}", f.abs());
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp = exp.parse::<i32>().unwrap_or(0);
+    let digits = tie_to_even(
+        mantissa.chars().filter(|c| *c != '.').collect(),
+        exp,
+        f.abs(),
+    );
+    let k = digits.len() as i32;
+    // The value is 0.<digits> × 10^n.
+    let n = exp + 1;
+    let sign = if f < 0.0 { "-" } else { "" };
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        let (int, frac) = digits.split_at(n as usize);
+        format!("{int}.{frac}")
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let e = if e < 0 {
+            format!("-{}", -e)
+        } else {
+            format!("+{e}")
+        };
+        match digits.split_at(1) {
+            (first, "") => format!("{first}e{e}"),
+            (first, rest) => format!("{first}.{rest}e{e}"),
+        }
+    };
+    format!("{sign}{body}")
+}
+
+/// Rust's shortest digits break an exact tie between two candidates upward
+/// (`…754.25` gives `…754.3`); JavaScript takes the even one (`…754.2`).
+/// `digits` (first digit at 10^`exp`) are the shortest digits of `abs`.
+fn tie_to_even(digits: String, exp: i32, abs: f64) -> String {
+    let Some(last) = digits.bytes().last().filter(|d| (d - b'0') % 2 == 1) else {
+        return digits;
+    };
+    let mut down = digits[..digits.len() - 1].to_owned();
+    down.push(char::from(last - 1));
+    if down.starts_with('0') || format!("0.{down}e{}", exp + 1).parse::<f64>() != Ok(abs) {
+        return digits;
+    }
+    // Both read back as `abs`: a tie when `abs` is exactly halfway, which
+    // its exact expansion (at most 767 significant digits) tells.
+    let exact = format!("{abs:.800e}");
+    let Some((mantissa, e)) = exact.split_once('e') else {
+        return digits;
+    };
+    let exact: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if e.parse() == Ok(exp) && exact.trim_end_matches('0') == format!("{down}5") {
+        down
+    } else {
+        digits
+    }
+}
+
 /// Longest prefix of `s` that is at most `max` bytes and ends on a char boundary.
 fn truncate_at_boundary(s: &str, max: usize) -> &str {
     let mut end = max.min(s.len());
@@ -126,14 +201,7 @@ impl Value {
             // JSON has no NaN/Infinity (serde_json writes `null`): send them as text.
             Value::Float(f) => IpcValue::Other {
                 type_name: "float".to_owned(),
-                text: if f.is_nan() {
-                    "NaN"
-                } else if f.is_sign_positive() {
-                    "Infinity"
-                } else {
-                    "-Infinity"
-                }
-                .to_owned(),
+                text: float_text(*f),
             },
             Value::Decimal(d) => IpcValue::Decimal(d.clone()),
             Value::Text(t) if t.len() > TEXT_PREVIEW_LIMIT => IpcValue::TextPreview {
@@ -170,15 +238,17 @@ impl Value {
         }
     }
 
-    /// Full-fidelity text form, used for copy and CSV export. `Null` is `NULL`
-    /// and bytes are `0x`-prefixed hex.
+    /// Full-fidelity text form, used for copy, CSV export and find: what the
+    /// grid shows for the value. `Null` is `NULL`, bytes are `0x`-prefixed
+    /// hex, floats are written as the grid writes them (JavaScript's number
+    /// text: `1e+21`, `1e-7`, `Infinity`, `NaN`).
     pub fn to_display_string(&self) -> String {
         match self {
             Value::Null => "NULL".to_owned(),
             Value::Bool(b) => b.to_string(),
             Value::Int(i) => i.to_string(),
             Value::UInt(u) => u.to_string(),
-            Value::Float(f) => f.to_string(),
+            Value::Float(f) => float_text(*f),
             Value::Decimal(s) | Value::Text(s) => s.clone(),
             Value::Bytes(b) => format!("0x{}", hex(b)),
             Value::Date(d) => fmt_date(d),
@@ -426,6 +496,49 @@ mod tests {
             }
             .to_display_string(),
             "$1"
+        );
+    }
+
+    #[test]
+    fn floats_display_as_the_grid_shows_them() {
+        // JavaScript's String(n) for each value.
+        let cases: &[(f64, &str)] = &[
+            (1.5, "1.5"),
+            (-2.0, "-2"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            // Exactly halfway between two shortest candidates (…754.25,
+            // …774.25, …774.75, …311.5625): the even digit.
+            (f64::from_bits(0xc300_e1a6_975f_5312), "-593963155974754.2"),
+            (f64::from_bits(0x4304_4a7c_51d1_b172), "713924667913774.2"),
+            (f64::from_bits(0x4304_4a7c_51d1_b176), "713924667913774.8"),
+            (f64::from_bits(0xc2bd_3169_9b11_bf90), "-32098062373311.562"),
+            (123_456.789, "123456.789"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e21, "1.5e+21"),
+            (-1.25e300, "-1.25e+300"),
+            (1e-6, "0.000001"),
+            (1.5e-6, "0.0000015"),
+            (1e-7, "1e-7"),
+            (-1.5e-7, "-1.5e-7"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ];
+        for (f, text) in cases {
+            assert_eq!(Value::Float(*f).to_display_string(), *text, "{f:e}");
+        }
+        // The grid gets non-finite floats as the same text.
+        assert_eq!(
+            Value::Float(f64::NEG_INFINITY).to_ipc(),
+            IpcValue::Other {
+                type_name: "float".into(),
+                text: "-Infinity".into()
+            }
         );
     }
 

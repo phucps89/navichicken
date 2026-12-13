@@ -937,6 +937,45 @@ async fn copy_csv_quotes_commas_quotes_line_breaks_and_nulls() {
 }
 
 #[tokio::test]
+async fn copy_writes_floats_as_the_grid_shows_them() {
+    let (h, id) = result_of(
+        vec![
+            col("inf", 1, true),
+            col("neg_inf", 2, false),
+            col("nan", 3, false),
+            col("big", 4, false),
+            col("small", 5, false),
+            col("neg_zero", 6, false),
+        ],
+        vec![vec![
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(f64::NAN),
+            Value::Float(1e21),
+            Value::Float(1e-7),
+            Value::Float(-0.0),
+        ]],
+        None,
+    )
+    .await;
+    let tsv = h
+        .engine
+        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Tsv, false, None)
+        .await
+        .unwrap();
+    assert_eq!(tsv, "Infinity\t-Infinity\tNaN\t1e+21\t1e-7\t0");
+    let csv = h
+        .engine
+        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Csv, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        csv,
+        "inf,neg_inf,nan,big,small,neg_zero\r\nInfinity,-Infinity,NaN,1e+21,1e-7,0\r\n"
+    );
+}
+
+#[tokio::test]
 async fn copy_json_types_values_and_keys() {
     let (h, id) = result_of(
         vec![
