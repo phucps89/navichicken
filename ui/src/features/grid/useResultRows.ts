@@ -13,6 +13,8 @@ export function useResultRows(resultId: string, total: number, firstPage: IpcVal
   const [blocks, setBlocks] = useState<ReadonlyMap<number, IpcValue[][]>>(() => new Map([[0, firstPage]]));
   const [error, setError] = useState<unknown>(null);
   const inFlight = useRef(new Set<number>());
+  // Bumped by `reset`: blocks requested before it (old order) are dropped.
+  const generation = useRef(0);
 
   const row = useCallback(
     (index: number): IpcValue[] | undefined => blocks.get(Math.floor(index / BLOCK_ROWS))?.[index % BLOCK_ROWS],
@@ -25,14 +27,26 @@ export function useResultRows(resultId: string, total: number, firstPage: IpcVal
       for (let b = Math.floor(Math.max(0, start) / BLOCK_ROWS); b <= Math.floor(last / BLOCK_ROWS); b++) {
         if (blocks.has(b) || inFlight.current.has(b)) continue;
         inFlight.current.add(b);
+        const gen = generation.current;
         call(commands.fetchPage(resultId, b * BLOCK_ROWS, BLOCK_ROWS))
-          .then((rows) => setBlocks((m) => new Map(m).set(b, rows)))
+          .then((rows) => {
+            if (gen === generation.current) setBlocks((m) => new Map(m).set(b, rows));
+          })
           .catch(setError)
-          .finally(() => inFlight.current.delete(b));
+          .finally(() => {
+            if (gen === generation.current) inFlight.current.delete(b);
+          });
       }
     },
     [blocks, resultId, total],
   );
 
-  return { row, requestRows, error };
+  /** The rows were reordered (`sort_result`): start again from its first page. */
+  const reset = useCallback((first: IpcValue[][]) => {
+    generation.current += 1;
+    inFlight.current = new Set();
+    setBlocks(new Map([[0, first]]));
+  }, []);
+
+  return { row, requestRows, reset, error };
 }

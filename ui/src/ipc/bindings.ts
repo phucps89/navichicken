@@ -45,6 +45,11 @@ export const commands = {
 	 */
 	runScript: (sessionId: SessionId, script: string, mode: RunMode, confirmToken: string | null, onEvent: Channel<RunEvent_Serialize>, options?: InvokeOptions) => typedError<RunOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("run_script", { sessionId, script, mode, confirmToken, onEvent }, options)),
 	fetchPage: (resultId: ResultId, offset: number, limit: number, options?: InvokeOptions) => typedError<IpcValue[][], IpcError_Serialize>(__TAURI_INVOKE("fetch_page", { resultId, offset, limit }, options)),
+	/**
+	 * Sorts a buffered result (all its buffered rows) by `sorts`, by column
+	 * index; none restores the order the rows came in. Returns the first page.
+	 */
+	sortResult: (resultId: ResultId, sorts: ResultSort[], options?: InvokeOptions) => typedError<SortedResult, IpcError_Serialize>(__TAURI_INVOKE("sort_result", { resultId, sorts }, options)),
 	fetchCell: (resultId: ResultId, row: number, col: number, options?: InvokeOptions) => typedError<IpcFullValue, IpcError_Serialize>(__TAURI_INVOKE("fetch_cell", { resultId, row, col }, options)),
 	releaseResult: (resultId: ResultId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("release_result", { resultId }, options)),
 	cancelQuery: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("cancel_query", { sessionId }, options)),
@@ -978,6 +983,13 @@ export type ProtectionKind = "os_keychain" | "passphrase";
 
 export type ResultId = string;
 
+/**  One column to sort a buffered result by (`sort_result`). */
+export type ResultSort = {
+	/**  Index of the column in the result. */
+	column: number,
+	desc: boolean,
+};
+
 /**  One pending grid change. */
 export type RowEditInput = { kind: "update"; key: KeyValueInput[]; changes: CellChangeInput[] } | { kind: "insert"; values: CellChangeInput[] } | { kind: "delete"; key: KeyValueInput[] };
 
@@ -1141,6 +1153,15 @@ export type SessionStateView_Serialize = {
 export type SortSpec = {
 	column: string,
 	desc: boolean,
+};
+
+/**  A buffered result after `sort_result`: its first page in the new order. */
+export type SortedResult = {
+	/**  Up to [`FIRST_PAGE_ROWS`] rows. */
+	first_page: IpcValue[][],
+	total_buffered: number,
+	/**  The buffer's cap was hit: only the rows held were sorted. */
+	truncated: boolean,
 };
 
 export type SshAuth = "Password" | { PrivateKeyFile: {

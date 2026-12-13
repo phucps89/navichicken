@@ -490,6 +490,8 @@
     "save_hint": "Lưu query"
   },
   "results": {
+    "sorted_loaded_only_one": "Chỉ sắp xếp {{count}} dòng đã tải",
+    "sorted_loaded_only_other": "Chỉ sắp xếp {{count}} dòng đã tải",
     "result_n": "Kết quả {{n}}",
     "messages": "Thông báo",
     "running": "Đang chạy…",
@@ -511,6 +513,15 @@
     "confirm_expired": "Chưa chạy: session của tab đã thay đổi (kết nối bị đóng hoặc đã đổi database) nên yêu cầu xác nhận bị huỷ. Không câu nào được thực thi, hãy chạy lại."
   },
   "grid": {
+    "sort_asc": "Sắp xếp tăng dần",
+    "sort_desc": "Sắp xếp giảm dần",
+    "sort_clear": "Bỏ sắp xếp",
+    "sort_multi_hint": "Shift+nhấp để sắp xếp thêm cột",
+    "sort_columns": "Sắp xếp theo cột",
+    "sort_by": "Sắp xếp theo {{column}}",
+    "sort_by_state": "Sắp xếp theo {{column}}: {{state}}",
+    "sort_state_asc": "tăng dần",
+    "sort_state_desc": "giảm dần",
     "length_one": "{{count}} B",
     "length_other": "{{count}} B",
     "default": "DEFAULT",

@@ -48,6 +48,7 @@ use nc_core::sql::{
     changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, may_change_database,
     single_table_select, split_with, statement_at, utf16_to_byte,
 };
+use nc_core::value_order;
 use nc_core::{
     BufferedResult, ColumnMeta, ConfirmReason, ConnectionConfig, ConnectionId, Environment,
     ExecOptions, IpcValue, LexerMode, NcError, NcResult, QueryCanceller, ResultBuffer, ResultId,
@@ -229,6 +230,57 @@ pub struct SessionStateView {
 struct StoredResult {
     session_id: SessionId,
     result: Arc<BufferedResult>,
+    /// The rows' display order after a [`Engine::sort_result`] (indexes
+    /// into `result.rows`); `None`: as received.
+    order: Option<Arc<Vec<usize>>>,
+}
+
+/// A buffered result as currently shown: its rows in display order.
+#[derive(Clone)]
+pub struct ResultView {
+    pub result: Arc<BufferedResult>,
+    order: Option<Arc<Vec<usize>>>,
+}
+
+impl ResultView {
+    pub fn len(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.result.rows.is_empty()
+    }
+
+    /// Row `index` in display order.
+    pub fn row(&self, index: usize) -> Option<&Vec<Value>> {
+        match &self.order {
+            Some(order) => order.get(index).and_then(|&i| self.result.rows.get(i)),
+            None => self.result.rows.get(index),
+        }
+    }
+
+    /// The rows in display order.
+    pub fn rows(&self) -> impl Iterator<Item = &Vec<Value>> {
+        (0..self.len()).filter_map(|i| self.row(i))
+    }
+}
+
+/// One column to sort a buffered result by (`sort_result`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+pub struct ResultSort {
+    /// Index of the column in the result.
+    pub column: u32,
+    pub desc: bool,
+}
+
+/// A buffered result after `sort_result`: its first page in the new order.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct SortedResult {
+    /// Up to [`FIRST_PAGE_ROWS`] rows.
+    pub first_page: Vec<Vec<IpcValue>>,
+    pub total_buffered: u64,
+    /// The buffer's cap was hit: only the rows held were sorted.
+    pub truncated: bool,
 }
 
 /// Buffered results by id, until released or their session closes.
@@ -249,16 +301,30 @@ impl ResultStore {
             StoredResult {
                 session_id,
                 result: Arc::new(result),
+                order: None,
             },
         );
         id
     }
 
-    pub(super) fn get(&self, id: ResultId) -> NcResult<Arc<BufferedResult>> {
+    pub(super) fn get(&self, id: ResultId) -> NcResult<ResultView> {
         self.map()
             .get(&id)
-            .map(|r| r.result.clone())
+            .map(|r| ResultView {
+                result: r.result.clone(),
+                order: r.order.clone(),
+            })
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
+    }
+
+    /// Sets the display order of a result (`None`: as received).
+    fn set_order(&self, id: ResultId, order: Option<Vec<usize>>) -> NcResult<()> {
+        let mut map = self.map();
+        let stored = map
+            .get_mut(&id)
+            .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))?;
+        stored.order = order.map(Arc::new);
+        Ok(())
     }
 
     /// Drops one result; releasing an unknown id does nothing.
@@ -605,25 +671,49 @@ impl Engine {
         offset: u64,
         limit: u32,
     ) -> NcResult<Vec<Vec<IpcValue>>> {
-        let result = self.results.get(result_id)?;
+        let view = self.results.get(result_id)?;
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
-            .min(result.rows.len());
+            .min(view.len());
         let limit = limit.min(MAX_PAGE_ROWS) as usize;
-        Ok(result.rows[start..]
-            .iter()
-            .take(limit)
-            .map(|row| row.iter().map(Value::to_ipc).collect())
-            .collect())
+        Ok(page_of(&view, start, limit))
+    }
+
+    /// Sorts a buffered result by `sorts` (none: back to the order the rows
+    /// came in) and returns its first page; later `fetch_page` /
+    /// `fetch_cell` / exports follow the new order. Values compare by type
+    /// ([`nc_core::value_order`]): previews by their full values. Only the
+    /// buffered rows are sorted (`truncated` says the server had more).
+    pub async fn sort_result(
+        &self,
+        result_id: ResultId,
+        sorts: Vec<ResultSort>,
+    ) -> NcResult<SortedResult> {
+        let view = self.results.get(result_id)?;
+        let result = view.result.clone();
+        let order = if sorts.is_empty() {
+            None
+        } else {
+            let sorts: Vec<(usize, bool)> =
+                sorts.iter().map(|s| (s.column as usize, s.desc)).collect();
+            Some(blocking(move || Ok(value_order::sort_order(&result.rows, &sorts))).await?)
+        };
+        self.results.set_order(result_id, order)?;
+        let view = self.results.get(result_id)?;
+        Ok(SortedResult {
+            first_page: page_of(&view, 0, FIRST_PAGE_ROWS),
+            total_buffered: view.len() as u64,
+            truncated: view.result.truncated,
+        })
     }
 
     /// One cell in full (up to [`MAX_FULL_CELL_BYTES`], else
     /// `run.cell_too_large`).
     pub fn fetch_cell(&self, result_id: ResultId, row: u64, col: u32) -> NcResult<IpcFullValue> {
-        let result = self.results.get(result_id)?;
+        let view = self.results.get(result_id)?;
         let value = usize::try_from(row)
             .ok()
-            .and_then(|r| result.rows.get(r))
+            .and_then(|r| view.row(r))
             .and_then(|r| r.get(col as usize))
             .ok_or_else(|| {
                 NcError::new(codes::RUN_CELL_NOT_FOUND)
@@ -693,6 +783,14 @@ impl Engine {
             database: session.database().map(str::to_owned),
         })
     }
+}
+
+/// `limit` rows of `view` from `start`, in display order.
+fn page_of(view: &ResultView, start: usize, limit: usize) -> Vec<Vec<IpcValue>> {
+    (start..view.len().min(start.saturating_add(limit)))
+        .filter_map(|i| view.row(i))
+        .map(|row| row.iter().map(Value::to_ipc).collect())
+        .collect()
 }
 
 /// Characters of the offending statement quoted in

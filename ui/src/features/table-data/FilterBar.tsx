@@ -18,6 +18,8 @@ export interface TableQuery {
   rawWhere: string;
 }
 
+const NO_SORT: SortSpec[] = [];
+
 export const EMPTY_QUERY: TableQuery = { filters: [], sort: [], rawWhere: "" };
 
 const OPS: FilterOp[] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "Like", "In", "NotIn", "IsNull", "IsNotNull"];
@@ -31,7 +33,14 @@ interface DraftFilter {
   value: string;
 }
 
-function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawWhere: string): TableQuery {
+function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawWhere: string, applied: SortSpec[]): TableQuery {
+  // The controls show the first sort column; untouched, the others (header Shift+click) are kept.
+  const first = applied[0];
+  const sort: SortSpec[] = !sortColumn
+    ? []
+    : first?.column === sortColumn && first.desc === desc
+      ? applied
+      : [{ column: sortColumn, desc }];
   return {
     filters: filters
       .filter((f) => f.column !== "")
@@ -41,7 +50,7 @@ function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawW
         value: NO_VALUE.includes(f.op) || LIST.includes(f.op) ? null : { t: "text", v: f.value },
         values: LIST.includes(f.op) ? parseValueList(f.value).map((v) => ({ t: "text", v })) : [],
       })),
-    sort: sortColumn ? [{ column: sortColumn, desc }] : [],
+    sort,
     rawWhere,
   };
 }
@@ -60,6 +69,7 @@ export function FilterBar({
   disabledHint,
   onApply,
   kind = "MySql",
+  sort: appliedSort = NO_SORT,
 }: {
   /** The table's columns with their types (date / time columns get a picker). */
   columns: { name: string; dbType: string }[];
@@ -68,17 +78,26 @@ export function FilterBar({
   onApply: (q: TableQuery) => void;
   /** The connection's dialect (WHERE highlighting and identifier quoting). */
   kind?: DataSourceKind;
+  /** The sort in effect (also set by clicking column headers): the sort controls follow it. */
+  sort?: SortSpec[];
 }) {
   const { t } = useTranslation();
   const id = useId();
   const columns = columnInfo.map((c) => c.name);
   const temporalOf = (column: string) => temporalKind(columnInfo.find((c) => c.name === column)?.dbType ?? "");
   const [filters, setFilters] = useState<DraftFilter[]>([]);
-  const [sortColumn, setSortColumn] = useState("");
-  const [desc, setDesc] = useState(false);
+  const [sortColumn, setSortColumn] = useState(appliedSort[0]?.column ?? "");
+  const [desc, setDesc] = useState(appliedSort[0]?.desc ?? false);
+  // A sort applied elsewhere (a header click) shows in the controls.
+  const [shownSort, setShownSort] = useState(appliedSort);
+  if (shownSort !== appliedSort) {
+    setShownSort(appliedSort);
+    setSortColumn(appliedSort[0]?.column ?? "");
+    setDesc(appliedSort[0]?.desc ?? false);
+  }
   const [rawWhere, setRawWhere] = useState("");
   const update = (i: number, patch: Partial<DraftFilter>) => setFilters((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
-  const apply = (where = rawWhere) => onApply(toQuery(filters, sortColumn, desc, where));
+  const apply = (where = rawWhere) => onApply(toQuery(filters, sortColumn, desc, where, appliedSort));
 
   return (
     <form

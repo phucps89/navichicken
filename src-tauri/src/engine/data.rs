@@ -18,7 +18,8 @@
 
 use super::Engine;
 use super::run::{
-    ConfirmItem, Gate, MAX_PAGE_ROWS, TokenHasher, bounded, confirmed, query_timeout, safety_gate,
+    ConfirmItem, Gate, MAX_PAGE_ROWS, ResultView, TokenHasher, bounded, confirmed, query_timeout,
+    safety_gate,
 };
 use super::sessions::{OpenConnection, blocking, ends_session};
 use crate::ipc::error::IpcError;
@@ -614,16 +615,17 @@ impl Engine {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(NcError::new(codes::EXPORT_INVALID_PATH));
         }
-        let rows = blocking(move || write_export(&result, format, &path).map(|()| result)).await?;
-        let warnings = if rows.truncated {
+        // In the order the grid shows (after a `sort_result`).
+        let view = blocking(move || write_export(&result, format, &path).map(|()| result)).await?;
+        let warnings = if view.result.truncated {
             vec![IpcError::from(
-                NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", rows.rows.len()),
+                NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", view.len()),
             )]
         } else {
             Vec::new()
         };
         Ok(ExportSummary {
-            rows: rows.rows.len() as u64,
+            rows: view.len() as u64,
             warnings,
         })
     }
@@ -663,7 +665,7 @@ fn io_error(e: &std::io::Error) -> NcError {
 
 /// Writes the export to a temporary file next to `path`, then renames it
 /// over `path`; the temporary file is removed on failure.
-fn write_export(result: &BufferedResult, format: ExportFormat, path: &Path) -> NcResult<()> {
+fn write_export(result: &ResultView, format: ExportFormat, path: &Path) -> NcResult<()> {
     let name = path
         .file_name()
         .ok_or_else(|| NcError::new(codes::EXPORT_INVALID_PATH))?
@@ -712,10 +714,13 @@ fn csv_record<'a>(
 
 /// UTF-8 BOM (so Excel reads Vietnamese right), a header, then one record
 /// per row; NULL is an empty field, other values their display text.
-fn write_csv(out: &mut impl Write, result: &BufferedResult) -> std::io::Result<()> {
+fn write_csv(out: &mut impl Write, result: &ResultView) -> std::io::Result<()> {
     out.write_all("\u{FEFF}".as_bytes())?;
-    csv_record(out, result.columns.iter().map(|c| c.name.as_str().into()))?;
-    for row in &result.rows {
+    csv_record(
+        out,
+        result.result.columns.iter().map(|c| c.name.as_str().into()),
+    )?;
+    for row in result.rows() {
         csv_record(
             out,
             row.iter().map(|v| match v {
@@ -764,10 +769,10 @@ fn json_value(v: &Value) -> serde_json::Value {
     }
 }
 
-fn write_json(out: &mut impl Write, result: &BufferedResult) -> std::io::Result<()> {
-    let keys = json_keys(&result.columns);
+fn write_json(out: &mut impl Write, result: &ResultView) -> std::io::Result<()> {
+    let keys = json_keys(&result.result.columns);
     out.write_all(b"[")?;
-    for (i, row) in result.rows.iter().enumerate() {
+    for (i, row) in result.rows().enumerate() {
         if i > 0 {
             out.write_all(b",")?;
         }

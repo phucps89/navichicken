@@ -22,8 +22,8 @@ pub use host_keys::{
     HostKeyPrompts, PromptSink,
 };
 pub use run::{
-    ConfirmItem, ConfirmReasonView, IpcFullValue, ResultStore, RunEvent, RunMode, RunOutcome,
-    SessionStateView, StatementResultView, StatementResults,
+    ConfirmItem, ConfirmReasonView, IpcFullValue, ResultSort, ResultStore, RunEvent, RunMode,
+    RunOutcome, SessionStateView, SortedResult, StatementResultView, StatementResults,
 };
 pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection, ShutdownDone};
 

@@ -5,13 +5,14 @@ import {
   DataEditor,
   type GridSelection,
   type DrawCellCallback,
+  type DrawHeaderCallback,
   type GridCell,
   GridCellKind,
   type GridColumn,
   type Item,
   type Theme,
 } from "@glideapps/glide-data-grid";
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import {
   DropdownMenu,
@@ -24,6 +25,7 @@ import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, Ipc
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
+import { drawSortIndicator, type GridSort, nextSort, nextSortAction, SORT_INDICATOR_WIDTH } from "./sorting";
 import { temporalKind } from "./temporal";
 import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
 
@@ -40,6 +42,14 @@ export interface GridSource {
   requestRows: (start: number, end: number) => void;
   /** The whole value of a cell (`fetch_cell`). */
   fetchFull: (index: number, col: number) => Promise<IpcFullValue>;
+}
+
+/** Sorting by clicking column headers (the owner sorts and passes `by` back). */
+export interface GridSorting {
+  by: GridSort[];
+  onChange: (next: GridSort[]) => void;
+  /** Why headers cannot sort right now (e.g. pending edits); `null` when they can. */
+  disabledHint: string | null;
 }
 
 /** Editing, when the result can be edited. */
@@ -140,6 +150,7 @@ export function ResultGrid({
   tableName,
   editing,
   label,
+  sorting = null,
 }: {
   source: GridSource;
   kind: DataSourceKind;
@@ -147,6 +158,8 @@ export function ResultGrid({
   tableName: string;
   editing: GridEditing | null;
   label: string;
+  /** Header clicks sort (asc → desc → none; Shift adds a column). */
+  sorting?: GridSorting | null;
 }) {
   const { t } = useTranslation();
   const dark = useDark();
@@ -166,10 +179,40 @@ export function ResultGrid({
       source.columns.map((c, i) => ({
         id: String(i),
         title: c.name,
-        width: widths[i] ?? Math.min(320, Math.max(80, c.name.length * 9 + 32)),
+        width: widths[i] ?? Math.min(320, Math.max(80, c.name.length * 9 + 32)) + (sorting ? SORT_INDICATOR_WIDTH : 0),
       })),
-    [source.columns, widths],
+    [source.columns, widths, sorting],
   );
+
+  const [hoveredHeader, setHoveredHeader] = useState<number | null>(null);
+  const sortBy = sorting?.by;
+  const sortOf = useCallback(
+    (col: number) => {
+      const i = sortBy?.findIndex((s) => s.col === col) ?? -1;
+      return i < 0 || !sortBy ? null : { desc: sortBy[i]!.desc, position: sortBy.length > 1 ? i + 1 : null };
+    },
+    [sortBy],
+  );
+  const drawHeader: DrawHeaderCallback = useCallback(
+    (args, drawContent) => {
+      drawContent();
+      if (!sorting) return;
+      drawSortIndicator(args.ctx, args.rect, sortOf(args.columnIndex), args.isHovered && !sorting.disabledHint, args.theme.textHeader);
+    },
+    [sorting, sortOf],
+  );
+  /** A header click (or Enter / Space on its sort button): sorts, unless disabled. */
+  const sortColumn = (col: number, multi: boolean) => {
+    if (!sorting || sorting.disabledHint) return;
+    sorting.onChange(nextSort(sorting.by, col, multi));
+  };
+  const sortTooltip = (col: number): string => {
+    if (!sorting) return "";
+    if (sorting.disabledHint) return sorting.disabledHint;
+    const action = nextSortAction(sorting.by, col);
+    const label = action === "asc" ? t("grid.sort_asc") : action === "desc" ? t("grid.sort_desc") : t("grid.sort_clear");
+    return `${label} · ${t("grid.sort_multi_hint")}`;
+  };
 
   const refOf = useCallback(
     (row: number): RowRef =>
@@ -295,6 +338,7 @@ export function ResultGrid({
       className="relative h-full"
       aria-label={label}
       role="region"
+      title={sorting && hoveredHeader !== null ? sortTooltip(hoveredHeader) : undefined}
       onKeyDownCapture={(e) => {
         if (isTextTarget(e.target)) return;
         handleShortcuts(e, {
@@ -322,6 +366,14 @@ export function ResultGrid({
         onVisibleRegionChanged={(range) => source.requestRows(range.y, range.y + range.height)}
         onColumnResize={(_column, width, index) => setWidths((w) => ({ ...w, [index]: width }))}
         drawCell={drawCell}
+        drawHeader={sorting ? drawHeader : undefined}
+        onHeaderClicked={(col, event) => {
+          if (!sorting || sorting.disabledHint) return;
+          // Sorting instead of selecting the column.
+          event.preventDefault();
+          sortColumn(col, event.shiftKey);
+        }}
+        onItemHovered={(args) => setHoveredHeader(args.kind === "header" ? args.location[0] : null)}
         rowMarkers="number"
         smoothScrollX
         smoothScrollY
@@ -329,6 +381,7 @@ export function ResultGrid({
         height="100%"
         theme={dark ? DARK_THEME : undefined}
       />
+      {sorting ? <SortButtons columns={source.columns.map((c) => c.name)} sortOf={sortOf} tooltip={sortTooltip} onSort={sortColumn} disabled={sorting.disabledHint !== null} /> : null}
       <DropdownMenu open={menu !== null} onOpenChange={(open) => (open ? undefined : setMenu(null))}>
         <DropdownMenuTrigger asChild>
           <span aria-hidden className="pointer-events-none fixed size-0" style={{ left: menu?.x ?? 0, top: menu?.y ?? 0 }} />
@@ -392,6 +445,65 @@ export function ResultGrid({
           editing.dispatch({ type: "edit", row: viewer.row, col: viewer.col, value, original: viewer.original, explicit: true });
         }}
       />
+    </div>
+  );
+}
+
+/**
+ * The headers' sort actions for the keyboard: one hidden toolbar (shown
+ * while focused) with a button per column, moved through with the arrow
+ * keys; Enter / Space sorts like a click, with Shift like Shift+click.
+ */
+function SortButtons(props: {
+  columns: string[];
+  sortOf: (col: number) => { desc: boolean; position: number | null } | null;
+  tooltip: (col: number) => string;
+  onSort: (col: number, multi: boolean) => void;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  const [focused, setFocused] = useState(0);
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, col: number) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      props.onSort(col, e.shiftKey);
+    } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      const next = Math.max(0, Math.min(props.columns.length - 1, col + (e.key === "ArrowRight" ? 1 : -1)));
+      setFocused(next);
+      (e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+    }
+  };
+  return (
+    <div
+      role="toolbar"
+      aria-label={t("grid.sort_columns")}
+      className="sr-only flex gap-1 focus-within:not-sr-only focus-within:absolute focus-within:top-0 focus-within:left-0 focus-within:z-10 focus-within:max-w-full focus-within:overflow-x-auto focus-within:rounded focus-within:border focus-within:bg-popover focus-within:p-1 focus-within:text-xs"
+    >
+      {props.columns.map((name, col) => {
+        const sort = props.sortOf(col);
+        const state = sort
+          ? `${sort.desc ? t("grid.sort_state_desc") : t("grid.sort_state_asc")}${sort.position ? ` (${sort.position})` : ""}`
+          : null;
+        return (
+          <button
+            key={col}
+            type="button"
+            tabIndex={col === focused ? 0 : -1}
+            aria-disabled={props.disabled || undefined}
+            aria-label={state ? t("grid.sort_by_state", { column: name, state }) : t("grid.sort_by", { column: name })}
+            title={props.tooltip(col)}
+            className="shrink-0 rounded px-1.5 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+            onFocus={() => setFocused(col)}
+            onKeyDown={(e) => onKeyDown(e, col)}
+            onClick={(e) => props.onSort(col, e.shiftKey)}
+          >
+            {name}
+            {sort ? (sort.desc ? " ↓" : " ↑") : ""}
+            {sort?.position ? sort.position : ""}
+          </button>
+        );
+      })}
     </div>
   );
 }

@@ -2,7 +2,9 @@
 //! transactions. Thin wrappers over [`crate::engine::run`]; the safety gate
 //! lives there, so no command can send SQL around it.
 
-use crate::engine::{IpcFullValue, RunEvent, RunMode, RunOutcome, SessionStateView};
+use crate::engine::{
+    IpcFullValue, ResultSort, RunEvent, RunMode, RunOutcome, SessionStateView, SortedResult,
+};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
 use nc_core::{IpcValue, ResultId, SessionId};
@@ -41,6 +43,17 @@ pub async fn fetch_page(
     limit: u32,
 ) -> Result<Vec<Vec<IpcValue>>, IpcError> {
     Ok(state.engine.fetch_page(result_id, offset, limit)?)
+}
+
+/// Sorts a buffered result (all its buffered rows) by `sorts`, by column
+/// index; none restores the order the rows came in. Returns the first page.
+#[tauri::command]
+pub async fn sort_result(
+    state: State<'_, AppState>,
+    result_id: ResultId,
+    sorts: Vec<ResultSort>,
+) -> Result<SortedResult, IpcError> {
+    Ok(state.engine.sort_result(result_id, sorts).await?)
 }
 
 #[tauri::command]

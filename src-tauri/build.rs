@@ -37,6 +37,7 @@ const COMMANDS: &[&str] = &[
     "import_known_hosts",
     "run_script",
     "fetch_page",
+    "sort_result",
     "fetch_cell",
     "release_result",
     "cancel_query",

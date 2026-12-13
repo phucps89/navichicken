@@ -1566,3 +1566,98 @@ fn ipc_shapes() {
         serde_json::json!({"kind": "dangerous", "reason": {"t": "truncate", "v": {"name": "t"}}})
     );
 }
+
+#[tokio::test]
+async fn sort_result_sorts_every_buffered_row_and_pages_follow() {
+    let big = TableRef {
+        database: "shop".into(),
+        schema: None,
+        name: "big".into(),
+    };
+    // n descending by id: 0..1200 stored as n = 1199 - i; name has NULLs and mixed case.
+    let rows: Vec<Vec<Value>> = (0..1200)
+        .map(|i| {
+            let name = match i % 4 {
+                0 => Value::Null,
+                1 => Value::Text("Bình".into()),
+                2 => Value::Text("an".into()),
+                _ => Value::Text("Đà".into()),
+            };
+            vec![Value::Int(i), Value::Int(1199 - i), name]
+        })
+        .collect();
+    let fake = FakeDriver::new().with_table(
+        big,
+        vec![
+            col("id", 1, true),
+            col("n", 2, false),
+            col("name", 3, false),
+        ],
+        rows,
+    );
+    let h = harness_with(fake, Some((1000, usize::MAX)));
+    let sid = h.session(Environment::Dev, false).await;
+    let results = completed(h.run(sid, "SELECT * FROM big").await);
+    let (id, _, _, _, truncated) = rows_view(&results[0]);
+    assert!(truncated);
+
+    // Ascending by n: the smallest held value first, over all 1000 rows (not just the first page).
+    let sorted = h
+        .engine
+        .sort_result(
+            id,
+            vec![ResultSort {
+                column: 1,
+                desc: false,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!((sorted.total_buffered, sorted.truncated), (1000, true));
+    assert_eq!(sorted.first_page.len(), FIRST_PAGE_ROWS);
+    assert_eq!(sorted.first_page[0][1], IpcValue::Int(200));
+    assert_eq!(
+        h.engine.fetch_page(id, 999, 1).unwrap()[0][1],
+        IpcValue::Int(1199)
+    );
+    // fetch_cell follows the display order too.
+    assert_eq!(
+        h.engine.fetch_cell(id, 0, 1).unwrap(),
+        IpcFullValue::Value(IpcValue::Int(200))
+    );
+
+    // Two columns: name (NULLs last), then id descending.
+    let sorted = h
+        .engine
+        .sort_result(
+            id,
+            vec![
+                ResultSort {
+                    column: 2,
+                    desc: false,
+                },
+                ResultSort {
+                    column: 0,
+                    desc: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sorted.first_page[0][2], IpcValue::Text("an".into()));
+    assert_eq!(sorted.first_page[0][0], IpcValue::Int(998));
+    let last = h.engine.fetch_page(id, 999, 1).unwrap();
+    assert_eq!(last[0][2], IpcValue::Null);
+
+    // No sort: back to the order the rows came in.
+    let restored = h.engine.sort_result(id, vec![]).await.unwrap();
+    assert_eq!(restored.first_page[0][0], IpcValue::Int(0));
+    assert_eq!(restored.first_page[1][0], IpcValue::Int(1));
+
+    let err = h
+        .engine
+        .sort_result(ResultId::new(), vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_RESULT_NOT_FOUND);
+}

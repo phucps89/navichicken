@@ -8,6 +8,7 @@ const MAX_ROWS = 50;
  * stand-in: a plain table built from the same `columns` / `getCellContent`,
  * so what the grid would show (and how cells are built) is still checked.
  * Double-clicking a cell activates it, right-clicking opens its context menu.
+ * Clicking a header calls `onHeaderClicked` (with the modifier keys).
  * Clicking a cell selects it; ⌘/Ctrl-clicking adds its whole row to the
  * selected rows (like the row markers).
  */
@@ -18,7 +19,18 @@ export function MockDataEditor(props: DataEditorProps) {
       <thead>
         <tr>
           {props.columns.map((c, i) => (
-            <th key={i} scope="col">
+            <th
+              key={i}
+              scope="col"
+              onClick={(e) =>
+                props.onHeaderClicked?.(i, {
+                  shiftKey: e.shiftKey,
+                  ctrlKey: e.ctrlKey,
+                  metaKey: e.metaKey,
+                  preventDefault: () => undefined,
+                } as never)
+              }
+            >
               {c.title}
             </th>
           ))}

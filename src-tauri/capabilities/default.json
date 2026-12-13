@@ -37,6 +37,7 @@
     "allow-import-known-hosts",
     "allow-run-script",
     "allow-fetch-page",
+    "allow-sort-result",
     "allow-fetch-cell",
     "allow-release-result",
     "allow-cancel-query",

@@ -71,6 +71,8 @@ let released: string[];
 /** The filters of the last `open_table_page` / `count_rows` call. */
 let pageFilters: unknown;
 let countFilters: unknown;
+/** The sort of the last `open_table_page` call. */
+let pageSort: unknown;
 
 function tab(): Tab {
   return { id: "t1", kind: "table", title: "users", connId: "c1", table };
@@ -97,6 +99,7 @@ beforeEach(async () => {
       case "open_table_page":
         pages += 1;
         pageFilters = (a.req as { filters: unknown }).filters;
+        pageSort = (a.req as { sort: unknown }).sort;
         return page(readOnlyReason);
       case "release_result":
         released.push(a.resultId as string);
@@ -310,6 +313,90 @@ describe("TableDataTab", () => {
       // Backspace is the macOS key: not on this platform.
       press(grid, { key: "Backspace", ctrlKey: true });
       expect(applyButton(2)).toBeEnabled();
+    });
+  });
+
+  describe("sorting by column headers", () => {
+    const header = (name: string) => screen.findByRole("columnheader", { name });
+    const sortSelect = () => screen.getByRole("combobox", { name: t("table_data.sort_column") }) as HTMLSelectElement;
+    const directionSelect = () => screen.getByRole("combobox", { name: t("table_data.sort_direction") }) as HTMLSelectElement;
+
+    it("a click sorts on the server: ascending, descending, none; the Sort by controls follow", async () => {
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      fireEvent.click(await header("tên"));
+      await waitFor(() => expect(pageSort).toEqual([{ column: "tên", desc: false }]));
+      // The page is read again (from the first row): the controls follow once it is in.
+      await waitFor(() => expect(sortSelect().value).toBe("tên"));
+      expect(directionSelect().value).toBe("asc");
+      fireEvent.click(await header("tên"));
+      await waitFor(() => expect(pageSort).toEqual([{ column: "tên", desc: true }]));
+      await waitFor(() => expect(directionSelect().value).toBe("desc"));
+      fireEvent.click(await header("tên"));
+      await waitFor(() => expect(pageSort).toEqual([]));
+      await waitFor(() => expect(sortSelect().value).toBe(""));
+    });
+
+    it("Shift+click adds a column; the keyboard buttons name the order", async () => {
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      fireEvent.click(await header("id"));
+      await waitFor(() => expect(pageSort).toEqual([{ column: "id", desc: false }]));
+      fireEvent.click(await header("tên"), { shiftKey: true });
+      await waitFor(() =>
+        expect(pageSort).toEqual([
+          { column: "id", desc: false },
+          { column: "tên", desc: false },
+        ]),
+      );
+      const toolbar = await screen.findByRole("toolbar", { name: t("grid.sort_columns") });
+      expect(
+        within(toolbar).getByRole("button", { name: t("grid.sort_by_state", { column: "id", state: `${t("grid.sort_state_asc")} (1)` }) }),
+      ).toBeInTheDocument();
+      // Keyboard: Enter on a column's button is a click, Shift+Enter a Shift+click.
+      const tenButton = async () =>
+        within(await screen.findByRole("toolbar", { name: t("grid.sort_columns") })).getByRole("button", {
+          name: new RegExp(t("grid.sort_by", { column: "tên" })),
+        });
+      fireEvent.keyDown(await tenButton(), { key: "Enter", shiftKey: true });
+      await waitFor(() =>
+        expect(pageSort).toEqual([
+          { column: "id", desc: false },
+          { column: "tên", desc: true },
+        ]),
+      );
+      // A plain Space on id (ascending): id descending, alone.
+      const idButton = within(await screen.findByRole("toolbar", { name: t("grid.sort_columns") })).getByRole("button", {
+        name: new RegExp(t("grid.sort_by", { column: "id" })),
+      });
+      fireEvent.keyDown(idButton, { key: " " });
+      await waitFor(() => expect(pageSort).toEqual([{ column: "id", desc: true }]));
+    });
+
+    it("the Sort by controls set what the headers show", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      await header("id");
+      await user.selectOptions(sortSelect(), "id");
+      await user.selectOptions(directionSelect(), "desc");
+      await user.click(screen.getByRole("button", { name: t("table_data.apply_filters") }));
+      await waitFor(() => expect(pageSort).toEqual([{ column: "id", desc: true }]));
+      const toolbar = await screen.findByRole("toolbar", { name: t("grid.sort_columns") });
+      expect(
+        within(toolbar).getByRole("button", { name: t("grid.sort_by_state", { column: "id", state: t("grid.sort_state_desc") }) }),
+      ).toBeInTheDocument();
+    });
+
+    it("does not sort while edits are pending (the hint says why)", async () => {
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      const grid = await screen.findByRole("region", { name: t("table_data.grid_label", { name: "users" }) });
+      fireEvent.keyDown(grid, { key: "i", ctrlKey: true });
+      await screen.findByRole("button", { name: t("edit.apply_n", { count: 1 }) });
+      const before = pages;
+      fireEvent.click(await header("tên"));
+      fireEvent.keyDown(within(screen.getByRole("toolbar", { name: t("grid.sort_columns") })).getAllByRole("button")[0]!, { key: "Enter" });
+      expect(pages).toBe(before);
+      const button = within(screen.getByRole("toolbar", { name: t("grid.sort_columns") })).getAllByRole("button")[0]!;
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button).toHaveAttribute("title", t("table_data.pending_first"));
     });
   });
 });

@@ -18,6 +18,7 @@ pub mod sql;
 pub(crate) mod testutil;
 pub mod tls;
 pub mod value;
+pub mod value_order;
 
 pub use config::*;
 pub use data_edit::{PlannedStatement, RowEdit, plan_edits, plan_edits_only};

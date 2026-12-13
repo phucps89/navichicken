@@ -490,6 +490,8 @@
     "save_hint": "Save query"
   },
   "results": {
+    "sorted_loaded_only_one": "Only the {{count}} loaded row is sorted",
+    "sorted_loaded_only_other": "Only the {{count}} loaded rows are sorted",
     "result_n": "Result {{n}}",
     "messages": "Messages",
     "running": "Running…",
@@ -511,6 +513,15 @@
     "confirm_expired": "Not run: the tab's session changed (the connection was closed or the database switched), so the confirmation was dropped. Nothing was executed; run it again."
   },
   "grid": {
+    "sort_asc": "Sort ascending",
+    "sort_desc": "Sort descending",
+    "sort_clear": "Remove sort",
+    "sort_multi_hint": "Shift+click adds a column",
+    "sort_columns": "Sort by column",
+    "sort_by": "Sort by {{column}}",
+    "sort_by_state": "Sort by {{column}}: {{state}}",
+    "sort_state_asc": "ascending",
+    "sort_state_desc": "descending",
     "length_one": "{{count}} B",
     "length_other": "{{count}} B",
     "default": "DEFAULT",

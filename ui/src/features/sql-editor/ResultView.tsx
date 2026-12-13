@@ -2,7 +2,8 @@ import { type KeyboardEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { qualifiedName, quoteIdent } from "@/features/grid/cellContent";
 import { ExportMenu } from "@/features/grid/exportMenu";
-import { type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import type { GridSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
 import type { DataSourceKind } from "@/ipc/bindings";
@@ -17,7 +18,9 @@ import type { ResultSet } from "./runModel";
  * its key (`editable_table`) can be edited like the table data tab. Applied
  * changes do not change the buffered result, so after an apply the result
  * is read-only (its rows are no longer what the table holds): run the query
- * again to see them and keep editing.
+ * again to see them and keep editing. Header clicks sort the whole buffer
+ * on the backend (`sort_result`; not while changes are pending: they
+ * address rows by position until applied).
  */
 export function ResultView({
   result,
@@ -36,6 +39,8 @@ export function ResultView({
   const view = result.view;
   const rows = useResultRows(view.result_id, view.total_buffered, view.first_page);
   const [notice, setNotice] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<GridSort[]>([]);
+  const [sortError, setSortError] = useState<unknown>(null);
   // Set by an apply: the buffered rows are stale from then on.
   const [stale, setStale] = useState(false);
   const table = view.editable_table;
@@ -59,6 +64,21 @@ export function ResultView({
     }),
     [view, rows.row, rows.requestRows],
   );
+  const resetRows = rows.reset;
+  const sorting: GridSorting = {
+    by: sortBy,
+    disabledHint: edits.pending > 0 ? t("table_data.pending_first") : null,
+    onChange: (next) => {
+      setSortError(null);
+      call(commands.sortResult(view.result_id, next.map((s) => ({ column: s.col, desc: s.desc })))).then(
+        (sorted) => {
+          resetRows(sorted.first_page);
+          setSortBy(next);
+        },
+        setSortError,
+      );
+    },
+  };
   const sourceTable = table ?? view.columns[0]?.source_table ?? null;
   const tableName = sourceTable ? qualifiedName(sourceTable, kind) : quoteIdent("result", kind);
   const readOnlyReason = table && readOnly ? "safety.read_only_blocked" : view.read_only_reason;
@@ -83,13 +103,20 @@ export function ResultView({
           tableName={tableName}
           editing={edits.editing}
           label={t("results.result_n", { n: result.n })}
+          sorting={sorting}
         />
       </div>
       <div className="flex items-center gap-2 border-t px-2 py-0.5 text-xs text-muted-foreground">
         <span>
           {t("results.footer", { statement: result.statement, count: view.total_buffered, ms: view.elapsed_ms })}
           {view.truncated ? ` · ${t("results.truncated")}` : null}
+          {view.truncated && sortBy.length > 0 ? ` · ${t("results.sorted_loaded_only", { count: view.total_buffered })}` : null}
         </span>
+        {sortError ? (
+          <span role="alert" className="text-destructive">
+            {errorText(sortError)}
+          </span>
+        ) : null}
         {rows.error ? (
           <span role="alert" className="text-destructive">
             {errorText(rows.error)}

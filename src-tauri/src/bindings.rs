@@ -54,6 +54,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             known_hosts::import_known_hosts,
             query::run_script,
             query::fetch_page,
+            query::sort_result,
             query::fetch_cell,
             query::release_result,
             query::cancel_query,

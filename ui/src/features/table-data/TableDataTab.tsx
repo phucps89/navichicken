@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
 import { useSessions } from "@/features/connections/sessionStore";
 import { qualifiedName } from "@/features/grid/cellContent";
-import { type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { commands, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
@@ -130,6 +130,19 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const kind = connection?.config.kind ?? "MySql";
   const env = connection ? envStyles(connection.config.environment) : null;
   const busy = edits.pending > 0;
+  // Header clicks sort on the server, like the sort controls (page 1 again;
+  // the backend still breaks ties by the key). Not while changes are pending.
+  const sorting: GridSorting = {
+    by: query.sort
+      .map((s) => ({ col: columns.findIndex((c) => c.name === s.column), desc: s.desc }))
+      .filter((s) => s.col >= 0),
+    disabledHint: busy ? t("table_data.pending_first") : null,
+    onChange: (next) => {
+      setNotice(null);
+      setCount(null);
+      setQuery((q) => ({ ...q, sort: next.map((s) => ({ column: columns[s.col]?.name ?? "", desc: s.desc })) }));
+    },
+  };
 
   const refresh = () => {
     setNotice(null);
@@ -211,6 +224,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
             disabled={busy}
             disabledHint={t("table_data.pending_first")}
             kind={kind}
+            sort={query.sort}
             onApply={(q) => {
               setNotice(null);
               setCount(null);
@@ -231,6 +245,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
                 tableName={qualifiedName(table, kind)}
                 editing={edits.editing}
                 label={t("table_data.grid_label", { name: table.name })}
+                sorting={sorting}
               />
             ) : pages.isFetching ? (
               <p className="flex items-center justify-center gap-2 p-6 text-sm text-muted-foreground">
