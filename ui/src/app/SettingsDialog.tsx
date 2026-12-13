@@ -1,3 +1,4 @@
+import { Keyboard } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -7,6 +8,7 @@ import { KnownHostsSection } from "@/features/known-hosts/KnownHostsSection";
 import { BackupSection } from "@/features/profile-transfer/BackupSection";
 import type { Theme } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { shortcutLabel } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
 import { useAppSettings, useSaveAppSettings } from "./queries";
 
@@ -60,6 +62,20 @@ export function SettingsDialog() {
             {errorText(loadError ?? save.error)}
           </p>
         ) : null}
+        <div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setOpen(false);
+              useUiStore.getState().setShortcutsOpen(true);
+            }}
+          >
+            <Keyboard />
+            {t("shortcuts.hint", { label: t("shortcuts.open"), keys: shortcutLabel("global.shortcuts") })}
+          </Button>
+        </div>
         <HistorySettings />
         <KnownHostsSection />
         <BackupSection />

@@ -30,6 +30,7 @@ import {
 import { ResultPanel } from "./ResultPanel";
 import { useEditorSession } from "./useEditorSession";
 import { useRunner } from "./useRunner";
+import { shortcutLabel } from "@/lib/shortcuts";
 
 /**
  * A SQL editor tab: the bar (environment, connection, database, run/stop,
@@ -294,7 +295,7 @@ function EditorBar(props: {
           </Button>
         )}
         <span className="mx-1 h-5 w-px bg-border" aria-hidden />
-        <Button size="xs" disabled={!props.ready} onClick={() => props.onRun("statement")} title={t("editor.run_hint")}>
+        <Button size="xs" disabled={!props.ready} onClick={() => props.onRun("statement")} title={t("shortcuts.hint", { label: t("editor.run_hint"), keys: shortcutLabel("editor.run_statement") })}>
           <Play />
           {t("editor.run")}
         </Button>
@@ -303,7 +304,7 @@ function EditorBar(props: {
           variant="outline"
           disabled={!props.ready}
           onClick={() => props.onRun("all")}
-          title={t("editor.run_all_hint")}
+          title={t("shortcuts.hint", { label: t("editor.run_all_hint"), keys: shortcutLabel("editor.run_all") })}
         >
           <PlayCircle />
           {t("editor.run_all")}
@@ -344,10 +345,10 @@ function EditorBar(props: {
           {tx.in_transaction ? t("editor.tx.in_transaction") : t("editor.tx.autocommit")}
         </span>
         <span className="ml-auto flex items-center gap-1">
-          <Button size="icon-xs" variant="ghost" onClick={props.onSave} aria-label={t("editor.save")} title={t("editor.save_hint")}>
+          <Button size="icon-xs" variant="ghost" onClick={props.onSave} aria-label={t("editor.save")} title={t("shortcuts.hint", { label: t("editor.save_hint"), keys: shortcutLabel("editor.save") })}>
             <Save />
           </Button>
-          <Button size="icon-xs" variant="ghost" onClick={props.onFormat} aria-label={t("editor.format")} title={t("editor.format_hint")}>
+          <Button size="icon-xs" variant="ghost" onClick={props.onFormat} aria-label={t("editor.format")} title={t("shortcuts.hint", { label: t("editor.format_hint"), keys: shortcutLabel("editor.format") })}>
             <WandSparkles />
           </Button>
           <Button

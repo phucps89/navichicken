@@ -130,6 +130,18 @@ describe("ConnectionTree", () => {
     expect(useConnectionsUi.getState().form).toBeNull();
   });
 
+  it("F5 on an open connection reads its databases again", async () => {
+    renderWithProviders(<ConnectionTree />);
+    const row = await screen.findByRole("treeitem", { name: /orders/ });
+    fireEvent.doubleClick(row);
+    const listed = () => calls.filter((c) => c.cmd === "list_databases").length;
+    await waitFor(() => expect(listed()).toBe(1));
+    fireEvent.keyDown(row, { key: "F5" });
+    await waitFor(() => expect(listed()).toBe(2));
+    fireEvent.keyDown(row, { key: "r", ctrlKey: true });
+    await waitFor(() => expect(listed()).toBe(3));
+  });
+
   it("double-click on a connection whose tunnel is down opens it again", async () => {
     renderWithProviders(<ConnectionTree />);
     const row = await screen.findByRole("treeitem", { name: /orders/ });

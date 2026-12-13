@@ -1,7 +1,7 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Tab } from "@/app/tabsStore";
 import { useSessions } from "@/features/connections/sessionStore";
 import { i18n } from "@/i18n";
@@ -236,5 +236,80 @@ describe("TableDataTab", () => {
     fireEvent.doubleClick(screen.getByRole("cell", { name: "Bình…… (70000 B)" }));
     const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "tên" }) });
     expect(await within(viewer).findByDisplayValue("Bình đầy đủ")).toBeInTheDocument();
+  });
+
+  describe("keyboard shortcuts (Ctrl on this platform)", () => {
+    const gridLabel = () => t("table_data.grid_label", { name: "users" });
+    const press = (el: Element, init: KeyboardEventInit) => fireEvent.keyDown(el, init);
+    const applyButton = (count: number, hidden = false) =>
+      screen.getByRole("button", { name: t("edit.apply_n", { count }), hidden });
+
+    it("Ctrl+I adds a row, Ctrl+S applies (or hints), Ctrl+Shift+Z asks then discards, nothing under a dialog", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      const grid = await screen.findByRole("region", { name: gridLabel() });
+
+      press(grid, { key: "s", ctrlKey: true });
+      expect(await screen.findByText(t("edit.nothing_to_apply"))).toBeInTheDocument();
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      press(grid, { key: "i", ctrlKey: true });
+      expect(applyButton(1)).toBeEnabled();
+
+      press(grid, { key: "Z", ctrlKey: true, shiftKey: true });
+      const confirm = await screen.findByRole("dialog", { name: t("edit.discard_confirm_title") });
+      await user.click(within(confirm).getByRole("button", { name: t("edit.discard") }));
+      await waitFor(() => expect(applyButton(0)).toBeDisabled());
+
+      press(grid, { key: "i", ctrlKey: true });
+      press(grid, { key: "s", ctrlKey: true });
+      await screen.findByRole("dialog", { name: t("edit.apply_title") });
+      // Under the dialog the shortcuts do nothing.
+      press(grid, { key: "i", ctrlKey: true });
+      expect(applyButton(1, true)).toBeInTheDocument();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    });
+
+    it("Ctrl+R and F5 refresh the page, but not over pending edits", async () => {
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      // The grid is drawn again for every page read: look it up each time.
+      const grid = () => screen.findByRole("region", { name: gridLabel() });
+      const reload = new KeyboardEvent("keydown", { key: "r", ctrlKey: true, bubbles: true, cancelable: true });
+      const first = await grid();
+      expect(pages).toBe(1);
+      act(() => void first.dispatchEvent(reload));
+      expect(reload.defaultPrevented).toBe(true);
+      await waitFor(() => expect(pages).toBe(2));
+      press(await grid(), { key: "F5" });
+      await waitFor(() => expect(pages).toBe(3));
+
+      press(await grid(), { key: "i", ctrlKey: true });
+      press(await grid(), { key: "F5" });
+      expect(await screen.findByText(t("table_data.pending_first"))).toBeInTheDocument();
+      press(await grid(), { key: "r", ctrlKey: true });
+      expect(pages).toBe(3);
+    });
+
+    it("Ctrl+Delete marks the selected rows deleted and Ctrl+Shift+C copies them as INSERT", async () => {
+      const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      renderWithProviders(<TableDataTab tab={tab()} active />);
+      const grid = await screen.findByRole("region", { name: gridLabel() });
+      fireEvent.click(within(grid).getByRole("cell", { name: "An" }), { ctrlKey: true });
+      fireEvent.click(within(grid).getByRole("cell", { name: "Bình…… (70000 B)" }), { ctrlKey: true });
+
+      press(grid, { key: "C", ctrlKey: true, shiftKey: true });
+      expect(writeText).toHaveBeenCalledOnce();
+      const sql = writeText.mock.calls[0]![0] as string;
+      expect(sql).toContain("INSERT INTO `shop`.`users`");
+      expect(sql).toContain("'An'");
+
+      press(grid, { key: "Delete", ctrlKey: true });
+      expect(applyButton(2)).toBeEnabled();
+      // Backspace is the macOS key: not on this platform.
+      press(grid, { key: "Backspace", ctrlKey: true });
+      expect(applyButton(2)).toBeEnabled();
+    });
   });
 });

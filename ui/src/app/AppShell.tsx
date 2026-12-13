@@ -13,7 +13,9 @@ import { ProfileSwitcher } from "@/features/profile/ProfileSwitcher";
 import { useActiveProfileId } from "@/features/profile/queries";
 import { useAutosaveTabs } from "@/features/sql-editor/useAutosaveTabs";
 import type { ConnectionView_Serialize } from "@/ipc/bindings";
+import { handleShortcuts, isWebviewKey, shortcutLabel } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
+import { ShortcutsDialog } from "./ShortcutsDialog";
 import { StatusBar } from "./StatusBar";
 import { openQueryTab } from "./tabActions";
 import { TabsHost } from "./TabsHost";
@@ -37,6 +39,7 @@ export function AppShell() {
       </Group>
       <StatusBar />
       <QuickOpen />
+      <ShortcutsDialog />
     </div>
   );
 }
@@ -63,34 +66,44 @@ function newQuery(t: TFunction, connections: ConnectionView_Serialize[] | undefi
   if (target) openQueryTab(t, target.connId, target.database);
 }
 
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-
-/** ⌘/Ctrl+T new query tab, ⌘/Ctrl+W close the tab, ⌘/Ctrl+P find an object. */
+/**
+ * App-wide shortcuts (see `SHORTCUTS`): new query tab, close the tab, find
+ * an object, the shortcuts dialog. Also keeps ⌘/Ctrl+R, F5 and ⌘/Ctrl+S
+ * from the webview (reload / save page) wherever focus is.
+ */
 function useGlobalShortcuts() {
   const { t } = useTranslation();
   const connections = useConnections().data;
   const profileOpen = useActiveProfileId() !== null;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-      if (!mod || e.altKey || e.shiftKey || !profileOpen) return;
-      // A dialog is open: the shortcuts would act on the tabs behind it.
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-      const key = e.key.toLowerCase();
-      if (key === "t") {
-        e.preventDefault();
-        newQuery(t, connections);
-      } else if (key === "w") {
-        e.preventDefault();
-        const { activeId, close } = useTabs.getState();
-        if (activeId) close(activeId);
-      } else if (key === "p") {
-        e.preventDefault();
-        useUiStore.getState().setQuickOpen(true);
-      }
+      // ⌘/ in the SQL editor toggles a comment (CodeMirror).
+      const inEditor = e.target instanceof Element && e.target.closest(".cm-editor") !== null;
+      handleShortcuts(e, {
+        "global.shortcuts": inEditor ? undefined : () => useUiStore.getState().setShortcutsOpen(true),
+        ...(profileOpen
+          ? {
+              "global.new_query": () => newQuery(t, connections),
+              "global.close_tab": () => {
+                const { activeId, close } = useTabs.getState();
+                if (activeId) close(activeId);
+              },
+              "global.quick_open": () => useUiStore.getState().setQuickOpen(true),
+            }
+          : {}),
+      });
+    };
+    // After every other handler (bubble phase): whatever was not handled
+    // must still not reload or save the webview.
+    const keepFromWebview = (e: KeyboardEvent) => {
+      if (isWebviewKey(e)) e.preventDefault();
     };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", keepFromWebview);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", keepFromWebview);
+    };
   }, [t, connections, profileOpen]);
 }
 
@@ -113,7 +126,7 @@ function Toolbar() {
         variant="ghost"
         size="sm"
         disabled={!profileOpen || !anyOpen}
-        title={t("toolbar.new_query_hint")}
+        title={t("shortcuts.hint", { label: t("toolbar.new_query_hint"), keys: shortcutLabel("global.new_query") })}
         onClick={() => newQuery(t, connections)}
       >
         <SquareTerminal />

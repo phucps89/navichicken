@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { qualifiedName, quoteIdent } from "@/features/grid/cellContent";
 import { ExportMenu } from "@/features/grid/exportMenu";
@@ -7,6 +7,7 @@ import { useResultRows } from "@/features/grid/useResultRows";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
 import type { DataSourceKind } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
+import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { commands } from "@/ipc/bindings";
 import type { ResultSet } from "./runModel";
 
@@ -62,8 +63,18 @@ export function ResultView({
   const tableName = sourceTable ? qualifiedName(sourceTable, kind) : quoteIdent("result", kind);
   const readOnlyReason = table && readOnly ? "safety.read_only_blocked" : view.read_only_reason;
 
+  // Grid shortcuts while focus is in this result (the editor keeps ⌘S for
+  // saving the query: its keys never reach here).
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!edits.editing || isTextTarget(e.target)) return;
+    handleShortcuts(e, {
+      "grid.apply": () => (edits.pending > 0 ? edits.start() : setNotice(t("edit.nothing_to_apply"))),
+      "grid.discard": edits.requestDiscard,
+    });
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col" onKeyDownCapture={onKeyDownCapture}>
       <EditBar edits={edits} readOnlyReason={readOnlyReason} notice={notice} />
       <div className="min-h-0 flex-1">
         <ResultGrid

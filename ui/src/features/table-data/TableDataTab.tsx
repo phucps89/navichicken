@@ -1,6 +1,6 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Hash, Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { commands, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
+import { handleShortcuts, isTextTarget, shortcutLabel } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { EMPTY_QUERY, FilterBar, type TableQuery } from "./FilterBar";
 import { EditBar, useGridEdits } from "./useGridEdits";
@@ -130,6 +131,24 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const env = connection ? envStyles(connection.config.environment) : null;
   const busy = edits.pending > 0;
 
+  const refresh = () => {
+    setNotice(null);
+    setCount(null);
+    setReload((r) => r + 1);
+  };
+  // Table shortcuts (`SHORTCUTS`, area "grid") while focus is in this tab,
+  // except in its text fields (filters, the WHERE box).
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!isOpen || isTextTarget(e.target)) return;
+    const editing = edits.editing !== null;
+    handleShortcuts(e, {
+      "grid.apply": editing ? () => (edits.pending > 0 ? edits.start() : setNotice(t("edit.nothing_to_apply"))) : undefined,
+      "grid.refresh": () => (busy ? setNotice(t("table_data.pending_first")) : refresh()),
+      "grid.discard": editing ? edits.requestDiscard : undefined,
+      "grid.add_row": editing ? edits.addRow : undefined,
+    });
+  };
+
   const countRows = () => {
     setCount({ loading: true });
     call(commands.countRows(connId, table, query.filters, query.rawWhere.trim() === "" ? null : query.rawWhere)).then(
@@ -139,7 +158,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col" onKeyDownCapture={onKeyDownCapture}>
       <div className={cn("flex flex-wrap items-center gap-2 border-b border-t-2 px-2 py-1 text-xs", env?.border)}>
         {connection ? <EnvBadge environment={connection.config.environment} /> : null}
         <span className="font-medium">{qualifiedName(table, kind)}</span>
@@ -150,12 +169,12 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
           size="sm"
           className="h-6 px-2 text-xs"
           disabled={!isOpen || busy}
-          title={busy ? t("table_data.pending_first") : undefined}
-          onClick={() => {
-            setNotice(null);
-            setCount(null);
-            setReload((r) => r + 1);
-          }}
+          title={
+            busy
+              ? t("table_data.pending_first")
+              : t("shortcuts.hint", { label: t("table_data.refresh"), keys: shortcutLabel("grid.refresh") })
+          }
+          onClick={refresh}
         >
           <RefreshCw className="size-3" aria-hidden />
           {t("table_data.refresh")}
@@ -197,7 +216,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
               setQuery(q);
             }}
           />
-          <EditBar edits={edits} readOnlyReason={first?.read_only_reason ?? null} notice={notice} />
+          <EditBar edits={edits} readOnlyReason={first?.read_only_reason ?? null} notice={notice} addRowShortcut />
           {pages.error ? (
             <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
               {errorText(pages.error)}

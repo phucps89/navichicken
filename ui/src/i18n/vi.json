@@ -19,7 +19,7 @@
     "compare": "So sánh",
     "clone": "Nhân bản",
     "settings": "Cài đặt",
-    "new_query_hint": "Query mới trên kết nối đang chọn (⌘/Ctrl+T)"
+    "new_query_hint": "Query mới trên kết nối đang chọn"
   },
   "tree": {
     "title": "Kết nối",
@@ -462,9 +462,9 @@
     "no_database": "(Chưa chọn database)",
     "open_connection": "Mở kết nối",
     "run": "Chạy",
-    "run_hint": "Chạy câu tại con trỏ, hoặc phần đang chọn (⌘/Ctrl+Enter)",
+    "run_hint": "Chạy câu tại con trỏ, hoặc phần đang chọn",
     "run_all": "Chạy tất cả",
-    "run_all_hint": "Chạy toàn bộ script (⌘/Ctrl+Shift+Enter)",
+    "run_all_hint": "Chạy toàn bộ script",
     "stop": "Dừng",
     "stop_hint": "Huỷ câu lệnh đang chạy (Esc)",
     "manual_tx": "Transaction thủ công",
@@ -475,11 +475,11 @@
       "autocommit": "auto-commit"
     },
     "format": "Định dạng SQL",
-    "format_hint": "Định dạng SQL (⌘/Ctrl+Shift+F)",
+    "format_hint": "Định dạng SQL",
     "refresh_completion": "Tải lại tên bảng và cột cho phần gợi ý",
     "connection_missing": "Kết nối của tab này không còn nữa. Hãy copy nội dung sang một tab của kết nối khác.",
     "save": "Lưu query",
-    "save_hint": "Lưu query (⌘/Ctrl+S)"
+    "save_hint": "Lưu query"
   },
   "results": {
     "result_n": "Kết quả {{n}}",
@@ -563,7 +563,11 @@
     "applied_one": "Đã áp dụng {{count}} câu lệnh.",
     "applied_other": "Đã áp dụng {{count}} câu lệnh.",
     "applied_rerun_one": "Đã áp dụng {{count}} câu lệnh. Kết quả này chưa có các thay đổi đó: chạy lại query để sửa tiếp.",
-    "applied_rerun_other": "Đã áp dụng {{count}} câu lệnh. Kết quả này chưa có các thay đổi đó: chạy lại query để sửa tiếp."
+    "applied_rerun_other": "Đã áp dụng {{count}} câu lệnh. Kết quả này chưa có các thay đổi đó: chạy lại query để sửa tiếp.",
+    "nothing_to_apply": "Không có thay đổi nào để áp dụng.",
+    "discard_confirm_title": "Huỷ mọi thay đổi?",
+    "discard_confirm_description_one": "{{count}} thay đổi đang chờ sẽ bị bỏ đi. Chưa có gì được gửi tới máy chủ.",
+    "discard_confirm_description_other": "{{count}} thay đổi đang chờ sẽ bị bỏ đi. Chưa có gì được gửi tới máy chủ."
   },
   "table_data": {
     "filters": "Bộ lọc",
@@ -734,5 +738,36 @@
       "copy_fix_hint": "Đã import dưới dạng bản sao: tìm nó trong danh sách kết nối."
     },
     "dialog_failed": "Không mở được hộp thoại chọn file."
+  },
+  "shortcuts": {
+    "hint": "{{label}} ({{keys}})",
+    "title": "Phím tắt",
+    "description": "Phím tắt không hoạt động khi đang mở một hộp thoại.",
+    "open": "Phím tắt…",
+    "area": {
+      "global": "Chung",
+      "grid": "Dữ liệu bảng và lưới kết quả",
+      "tree": "Cây kết nối",
+      "editor": "Trình soạn thảo SQL"
+    },
+    "action": {
+      "global_new_query": "Mở tab query mới",
+      "global_close_tab": "Đóng tab hiện tại",
+      "global_quick_open": "Tìm bảng hoặc đối tượng",
+      "global_shortcuts": "Xem danh sách phím tắt",
+      "grid_apply": "Áp dụng thay đổi",
+      "grid_refresh": "Tải lại dữ liệu bảng",
+      "grid_discard": "Huỷ mọi thay đổi đang chờ",
+      "grid_add_row": "Thêm dòng (tab dữ liệu bảng)",
+      "grid_delete_rows": "Đánh dấu xoá các dòng đang chọn",
+      "grid_copy_insert": "Sao chép các dòng đang chọn dưới dạng INSERT",
+      "tree_refresh": "Tải lại các mục con của mục đang chọn",
+      "tree_open": "Mở kết nối, hoặc mở dữ liệu của bảng",
+      "editor_run_statement": "Chạy câu tại con trỏ hoặc phần đang chọn",
+      "editor_run_all": "Chạy toàn bộ script",
+      "editor_format": "Định dạng SQL",
+      "editor_save": "Lưu query",
+      "editor_toggle_comment": "Bật/tắt comment dòng"
+    }
   }
 }

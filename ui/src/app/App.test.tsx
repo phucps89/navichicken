@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { i18n } from "@/i18n";
+import { setMacForTests } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
 import { useConnectionsUi } from "@/features/connections/connectionsStore";
 import { useSessions } from "@/features/connections/sessionStore";
@@ -110,7 +111,7 @@ beforeEach(async () => {
   profiles = { profiles: [], active: null, os_keychain_available: true };
   connections = [];
   calls = [];
-  useUiStore.setState({ settingsOpen: false, quickOpen: false });
+  useUiStore.setState({ settingsOpen: false, quickOpen: false, shortcutsOpen: false });
   useSessions.getState().reset();
   useProfileUi.setState({ dialog: null, openError: null });
   useConnectionsUi.setState({ filter: "", collapsed: {}, form: null, dialog: null });
@@ -257,5 +258,34 @@ describe("Profiles in the shell", () => {
     expect(await screen.findByText(vi("tree.no_profile"))).toBeInTheDocument();
     expect(screen.getByRole("button", { name: vi("toolbar.new_connection") })).toBeDisabled();
     expect(calls.some((c) => c.cmd === "list_connections")).toBe(false);
+  });
+
+  it("Ctrl+/ opens the keyboard shortcuts with this platform's modifier; also from settings; not under a dialog", async () => {
+    const user = userEvent.setup();
+    renderApp();
+    await screen.findByRole("button", { name: vi("toolbar.settings") });
+    setMacForTests(false);
+    fireEvent.keyDown(window, { key: "/", ctrlKey: true });
+    let dialog = await screen.findByRole("dialog", { name: vi("shortcuts.title") });
+    expect(within(dialog).getByRole("heading", { name: vi("shortcuts.area.grid") })).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(vi("shortcuts.action.grid_apply"));
+    expect(dialog).toHaveTextContent("Ctrl+S");
+    expect(dialog).toHaveTextContent("Ctrl+R / F5");
+    expect(dialog).not.toHaveTextContent("⌘");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // macOS shows ⌘; reached from the settings dialog.
+    setMacForTests(true);
+    await user.click(screen.getByRole("button", { name: vi("toolbar.settings") }));
+    const settings = await screen.findByRole("dialog");
+    // Under a dialog the shortcut does nothing.
+    fireEvent.keyDown(window, { key: "/", metaKey: true });
+    expect(screen.queryByRole("dialog", { name: vi("shortcuts.title") })).toBeNull();
+    await user.click(within(settings).getByRole("button", { name: new RegExp(vi("shortcuts.open")) }));
+    dialog = await screen.findByRole("dialog", { name: vi("shortcuts.title") });
+    expect(dialog).toHaveTextContent("⌘S");
+    expect(dialog).toHaveTextContent("⌘⇧Z");
+    setMacForTests(null);
   });
 });

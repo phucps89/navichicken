@@ -19,7 +19,7 @@
     "compare": "Compare",
     "clone": "Clone",
     "settings": "Settings",
-    "new_query_hint": "New query on the selected connection (⌘/Ctrl+T)"
+    "new_query_hint": "New query on the selected connection"
   },
   "tree": {
     "title": "Connections",
@@ -462,9 +462,9 @@
     "no_database": "(No database)",
     "open_connection": "Open connection",
     "run": "Run",
-    "run_hint": "Run the statement at the cursor, or the selection (⌘/Ctrl+Enter)",
+    "run_hint": "Run the statement at the cursor, or the selection",
     "run_all": "Run all",
-    "run_all_hint": "Run the whole script (⌘/Ctrl+Shift+Enter)",
+    "run_all_hint": "Run the whole script",
     "stop": "Stop",
     "stop_hint": "Cancel the running statement (Esc)",
     "manual_tx": "Manual transaction",
@@ -475,11 +475,11 @@
       "autocommit": "auto-commit"
     },
     "format": "Format SQL",
-    "format_hint": "Format SQL (⌘/Ctrl+Shift+F)",
+    "format_hint": "Format SQL",
     "refresh_completion": "Reload table and column names for autocompletion",
     "connection_missing": "The connection of this tab no longer exists. Copy the text into a tab on another connection.",
     "save": "Save query",
-    "save_hint": "Save query (⌘/Ctrl+S)"
+    "save_hint": "Save query"
   },
   "results": {
     "result_n": "Result {{n}}",
@@ -563,7 +563,11 @@
     "applied_one": "{{count}} statement applied.",
     "applied_other": "{{count}} statements applied.",
     "applied_rerun_one": "{{count}} statement applied. This result does not show the change: run the query again to keep editing.",
-    "applied_rerun_other": "{{count}} statements applied. This result does not show the changes: run the query again to keep editing."
+    "applied_rerun_other": "{{count}} statements applied. This result does not show the changes: run the query again to keep editing.",
+    "nothing_to_apply": "There are no changes to apply.",
+    "discard_confirm_title": "Discard all changes?",
+    "discard_confirm_description_one": "{{count}} pending change will be dropped. Nothing was sent to the server.",
+    "discard_confirm_description_other": "{{count}} pending changes will be dropped. Nothing was sent to the server."
   },
   "table_data": {
     "filters": "Filters",
@@ -734,5 +738,36 @@
       "copy_fix_hint": "Imported as a copy: find it in the connection list."
     },
     "dialog_failed": "The file dialog could not be opened."
+  },
+  "shortcuts": {
+    "hint": "{{label}} ({{keys}})",
+    "title": "Keyboard shortcuts",
+    "description": "Shortcuts do nothing while a dialog is open.",
+    "open": "Keyboard shortcuts…",
+    "area": {
+      "global": "General",
+      "grid": "Table data and result grids",
+      "tree": "Connection tree",
+      "editor": "SQL editor"
+    },
+    "action": {
+      "global_new_query": "New query tab",
+      "global_close_tab": "Close the current tab",
+      "global_quick_open": "Find a table or object",
+      "global_shortcuts": "Show keyboard shortcuts",
+      "grid_apply": "Apply changes",
+      "grid_refresh": "Refresh the table data",
+      "grid_discard": "Discard all pending changes",
+      "grid_add_row": "Add a row (table data tab)",
+      "grid_delete_rows": "Mark the selected rows for deletion",
+      "grid_copy_insert": "Copy the selected rows as INSERT",
+      "tree_refresh": "Refresh the selected item's children",
+      "tree_open": "Open a connection, or a table's data",
+      "editor_run_statement": "Run the statement at the cursor or the selection",
+      "editor_run_all": "Run the whole script",
+      "editor_format": "Format SQL",
+      "editor_save": "Save query",
+      "editor_toggle_comment": "Toggle line comment"
+    }
   }
 }

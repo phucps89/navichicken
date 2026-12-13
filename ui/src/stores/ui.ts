@@ -7,6 +7,9 @@ interface UiState {
   /** The ⌘/Ctrl+P object finder. */
   quickOpen: boolean;
   setQuickOpen: (open: boolean) => void;
+  /** The ⌘/Ctrl+/ "Keyboard shortcuts" dialog. */
+  shortcutsOpen: boolean;
+  setShortcutsOpen: (open: boolean) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -14,4 +17,6 @@ export const useUiStore = create<UiState>((set) => ({
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   quickOpen: false,
   setQuickOpen: (quickOpen) => set({ quickOpen }),
+  shortcutsOpen: false,
+  setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
 }));

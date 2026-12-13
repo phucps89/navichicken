@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Database, Folder, Lock, Search } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -12,10 +13,12 @@ import {
 import { Input } from "@/components/ui/input";
 import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { openQueryTab } from "@/app/tabActions";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { ObjectTree } from "@/features/explorer/ObjectTree";
+import { explorerKeys } from "@/features/explorer/queries";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
 import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
@@ -255,6 +258,7 @@ function ConnectionRow({
   const opening = useSessions((s) => s.opening[config.id] === true);
   const openConnection = useOpenConnection();
   const closeConnection = useCloseConnection();
+  const queryClient = useQueryClient();
   // An open connection expands into its objects.
   const expanded = useExplorerUi((s) => s.expanded[config.id] === true) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
@@ -287,7 +291,17 @@ function ConnectionRow({
             style={{ paddingLeft: `${depth * 12 + 4}px` }}
             onDoubleClick={activate}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              // F5 / ⌘/Ctrl+R: the connection's objects are read again.
+              if (
+                handleShortcuts(e, {
+                  "tree.refresh": link
+                    ? () => void queryClient.invalidateQueries({ queryKey: explorerKeys.connection(config.id) })
+                    : undefined,
+                })
+              ) {
+                return;
+              }
+              if (matches("tree.open", e)) {
                 e.preventDefault();
                 activate();
               } else if (link && (e.key === "ArrowRight" || e.key === "ArrowLeft") && expanded !== (e.key === "ArrowRight")) {

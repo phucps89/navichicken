@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/context-menu";
 import type { ConnectionView_Serialize, ObjectKind, ObjectRef_Serialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
+import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
 
@@ -103,6 +104,8 @@ function Node(props: {
   /** Leaf nodes cannot expand. */
   leaf?: boolean;
   onOpen?: () => void;
+  /** F5 / ⌘/Ctrl+R: reads the node's children again. */
+  onRefresh?: () => void;
 }) {
   const expanded = useExplorerUi((s) => s.expanded[props.nodeKey] === true);
   const toggle = useExplorerUi((s) => s.toggle);
@@ -110,7 +113,8 @@ function Node(props: {
   const Icon = props.icon;
   const activate = () => (props.leaf ? props.onOpen?.() : toggle(props.nodeKey));
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Enter" || (!props.leaf && e.key === " ")) {
+    if (handleShortcuts(e, { "tree.refresh": props.onRefresh })) return;
+    if (matches("tree.open", e) || (!props.leaf && e.key === " ")) {
       e.preventDefault();
       activate();
     } else if (!props.leaf && e.key === "ArrowRight" && !expanded) {
@@ -182,12 +186,17 @@ function DatabaseNode({ connection, db, depth }: { connection: ConnectionView_Se
   const key = `${connId}/${db}`;
   const obj: ObjectRef_Serialize = { kind: "Database", database: db, schema: null, name: db, parent: null };
   const pg = connection.config.kind === "Postgres";
+  const client = useQueryClient();
   return (
     <Node
       nodeKey={key}
       depth={depth}
       icon={Database}
       label={db}
+      onRefresh={() => {
+        void client.invalidateQueries({ queryKey: ["explorer", connId, "schemas", db] });
+        void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db] });
+      }}
       menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={db} />}
     >
       {pg ? (
@@ -201,6 +210,7 @@ function DatabaseNode({ connection, db, depth }: { connection: ConnectionView_Se
 
 function SchemaList({ connId, db, depth }: { connId: string; db: string; depth: number }) {
   const errorText = useErrorText();
+  const client = useQueryClient();
   const schemas = useSchemas(connId, db, true);
   return (
     <>
@@ -215,6 +225,7 @@ function SchemaList({ connId, db, depth }: { connId: string; db: string; depth: 
             depth={depth}
             icon={Layers}
             label={schema}
+            onRefresh={() => void client.invalidateQueries({ queryKey: ["explorer", connId, "objects", db, schema] })}
             menu={<NodeMenu connId={connId} db={db} obj={obj} copyName={schema} />}
           >
             <KindGroups connId={connId} db={db} schema={schema} kinds={PG_KINDS} depth={depth + 1} parentKey={key} />
@@ -251,6 +262,9 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
   const key = `${props.parentKey}/${kind}`;
   const expanded = useExplorerUi((s) => s.expanded[key] === true);
   const objects = useObjects(connId, { database: db, schema, kind }, expanded);
+  const client = useQueryClient();
+  const refresh = () =>
+    void client.invalidateQueries({ queryKey: explorerKeys.objects(connId, { database: db, schema, kind }) });
   const label = objects.data
     ? t("explorer.kind_count", { kind: t(`explorer.kind.${kind}`), count: objects.data.length })
     : t(`explorer.kind.${kind}`);
@@ -260,18 +274,30 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
       depth={depth}
       icon={FolderTree}
       label={label}
+      onRefresh={refresh}
       menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} />}
     >
       <Status depth={depth} loading={objects.isPending} error={objects.error ? errorText(objects.error) : null} />
       {objects.data?.map((obj) => (
-        <ObjectNode key={`${obj.parent ?? ""}/${obj.name}`} connId={connId} obj={obj} depth={depth + 1} />
+        <ObjectNode key={`${obj.parent ?? ""}/${obj.name}`} connId={connId} obj={obj} depth={depth + 1} onRefresh={refresh} />
       ))}
       {objects.data?.length === 0 ? <Empty depth={depth} /> : null}
     </Node>
   );
 }
 
-function ObjectNode({ connId, obj, depth }: { connId: string; obj: ObjectRef_Serialize; depth: number }) {
+/** An object; F5 / ⌘/Ctrl+R on it reads its kind's list again (`onRefresh`). */
+function ObjectNode({
+  connId,
+  obj,
+  depth,
+  onRefresh,
+}: {
+  connId: string;
+  obj: ObjectRef_Serialize;
+  depth: number;
+  onRefresh: () => void;
+}) {
   const icon = KIND_ICON[obj.kind] ?? Table2;
   const label = obj.parent ? (
     <>
@@ -290,6 +316,7 @@ function ObjectNode({ connId, obj, depth }: { connId: string; obj: ObjectRef_Ser
       title={obj.schema ? `${obj.schema}.${obj.name}` : obj.name}
       leaf
       onOpen={open}
+      onRefresh={onRefresh}
       menu={<NodeMenu connId={connId} db={obj.database} obj={obj} copyName={obj.name} />}
     />
   );

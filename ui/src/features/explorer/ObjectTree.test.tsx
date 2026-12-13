@@ -99,4 +99,30 @@ describe("ObjectTree", () => {
     expect(await screen.findByRole("treeitem", { name: "users" })).toBeInTheDocument();
     expect(screen.getByRole("treeitem", { name: t("explorer.kind.Sequence") })).toBeInTheDocument();
   });
+
+  it("F5 / Ctrl+R refresh the focused node's children, Enter opens a table's data", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    const db = await screen.findByRole("treeitem", { name: "shop" });
+    await user.click(db);
+    const tables = await screen.findByRole("treeitem", { name: t("explorer.kind.Table") });
+    await user.click(tables);
+    const users = await screen.findByRole("treeitem", { name: "users" });
+    const listed = () => calls.filter((c) => c.cmd === "list_objects").length;
+    expect(listed()).toBe(1);
+
+    fireEvent.keyDown(screen.getByRole("treeitem", { name: /Tables/ }), { key: "F5" });
+    await waitFor(() => expect(listed()).toBe(2));
+    // On an object: its kind's list is read again.
+    fireEvent.keyDown(users, { key: "r", ctrlKey: true });
+    await waitFor(() => expect(listed()).toBe(3));
+    // On the database: everything under it.
+    fireEvent.keyDown(db, { key: "F5" });
+    await waitFor(() => expect(listed()).toBe(4));
+
+    fireEvent.keyDown(screen.getByRole("treeitem", { name: "users" }), { key: "Enter" });
+    expect(useTabs.getState().tabs).toEqual([
+      expect.objectContaining({ kind: "table", connId: "c1", table: { database: "shop", schema: null, name: "users" } }),
+    ]);
+  });
 });

@@ -4,7 +4,9 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import type { GridEditing } from "@/features/grid/ResultGrid";
 import type { TableRef_Serialize } from "@/ipc/bindings";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useErrorText } from "@/ipc/client";
+import { shortcutLabel } from "@/lib/shortcuts";
 import { ApplyEditsDialog, type ApplyRequest } from "./ApplyEditsDialog";
 import type { IpcValue } from "@/ipc/bindings";
 import { EMPTY_EDITS, type EditAction, editReducer, pendingCount, rowKeyValues, toRowEdits } from "./editState";
@@ -33,6 +35,7 @@ export function useGridEdits(
   ctx: RowEditContext,
   onApplied: (statements: number) => void,
 ) {
+  const { t } = useTranslation();
   const [state, rawDispatch] = useReducer(editReducer, EMPTY_EDITS);
   const dispatch = (action: EditAction) => {
     if ((action.type === "edit" || action.type === "deleteRow") && action.row.kind === "existing" && !action.key) {
@@ -44,6 +47,8 @@ export function useGridEdits(
   };
   const [request, setRequest] = useState<ApplyRequest | null>(null);
   const [error, setError] = useState<unknown>(null);
+  /** The discard-all shortcut asks first (pending count when asked). */
+  const [confirmDiscard, setConfirmDiscard] = useState<number | null>(null);
   const next = useRef(0);
 
   const start = () => {
@@ -59,8 +64,23 @@ export function useGridEdits(
   };
 
   const editing: GridEditing | null = target ? { state, dispatch } : null;
+  const pending = pendingCount(state);
   const dialog = (
-    <ApplyEditsDialog
+    <>
+      <ConfirmDialog
+        open={confirmDiscard !== null}
+        title={t("edit.discard_confirm_title")}
+        description={t("edit.discard_confirm_description", { count: confirmDiscard ?? 0 })}
+        confirmLabel={t("edit.discard")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          setConfirmDiscard(null);
+          rawDispatch({ type: "clear" });
+        }}
+        onOpenChange={(open) => (open ? undefined : setConfirmDiscard(null))}
+      />
+      <ApplyEditsDialog
       request={request}
       onClose={() => setRequest(null)}
       onApplied={(n) => {
@@ -69,12 +89,17 @@ export function useGridEdits(
         onApplied(n);
       }}
     />
+    </>
   );
   return {
     editing,
-    pending: pendingCount(state),
+    pending,
     start,
     discard: () => dispatch({ type: "clear" }),
+    /** Discard all, after a confirmation when there is anything to drop. */
+    requestDiscard: () => {
+      if (pending > 0) setConfirmDiscard(pending);
+    },
     addRow: () => dispatch({ type: "insertRow" }),
     error,
     dialog,
@@ -86,12 +111,15 @@ export function EditBar({
   edits,
   readOnlyReason,
   notice,
+  addRowShortcut = false,
 }: {
   edits: ReturnType<typeof useGridEdits>;
   /** An error code saying why editing is off, or `null` when editable. */
   readOnlyReason: string | null;
   /** A message after the last apply. */
   notice?: string | null;
+  /** ⌘/Ctrl+I adds a row here (the table data tab). */
+  addRowShortcut?: boolean;
 }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -118,7 +146,14 @@ export function EditBar({
   }
   return (
     <div className="flex flex-wrap items-center gap-1 border-b px-2 py-1 text-xs">
-      <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={edits.addRow}>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-6 px-2 text-xs"
+        title={addRowShortcut ? t("shortcuts.hint", { label: t("edit.add_row"), keys: shortcutLabel("grid.add_row") }) : undefined}
+        onClick={edits.addRow}
+      >
         <Plus className="size-3" aria-hidden />
         {t("edit.add_row")}
       </Button>
@@ -128,12 +163,20 @@ export function EditBar({
         size="sm"
         className="h-6 px-2 text-xs"
         disabled={edits.pending === 0}
+        title={t("shortcuts.hint", { label: t("edit.discard"), keys: shortcutLabel("grid.discard") })}
         onClick={edits.discard}
       >
         <Undo2 className="size-3" aria-hidden />
         {t("edit.discard")}
       </Button>
-      <Button type="button" size="sm" className="h-6 px-2 text-xs" disabled={edits.pending === 0} onClick={edits.start}>
+      <Button
+        type="button"
+        size="sm"
+        className="h-6 px-2 text-xs"
+        disabled={edits.pending === 0}
+        title={t("shortcuts.hint", { label: t("edit.apply_title"), keys: shortcutLabel("grid.apply") })}
+        onClick={edits.start}
+      >
         <Check className="size-3" aria-hidden />
         {t("edit.apply_n", { count: edits.pending })}
       </Button>

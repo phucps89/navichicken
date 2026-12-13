@@ -1,7 +1,9 @@
 import "@glideapps/glide-data-grid/dist/index.css";
 import {
+  CompactSelection,
   type DataEditorProps,
   DataEditor,
+  type GridSelection,
   type DrawCellCallback,
   type GridCell,
   GridCellKind,
@@ -20,6 +22,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, IpcValue } from "@/ipc/bindings";
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
+import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
 import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
 
@@ -42,6 +45,18 @@ export interface GridSource {
 export interface GridEditing {
   state: PendingEdits;
   dispatch: (action: EditAction) => void;
+}
+
+const NO_SELECTION: GridSelection = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
+
+/** Rows covered by the selection (whole rows and cell ranges), ascending. */
+export function selectedRows(selection: GridSelection, total: number): number[] {
+  const rows = new Set<number>(selection.rows.toArray());
+  const ranges = selection.current ? [selection.current.range, ...selection.current.rangeStack] : [];
+  for (const r of ranges) {
+    for (let y = r.y; y < r.y + r.height; y++) rows.add(y);
+  }
+  return [...rows].filter((r) => r >= 0 && r < total).sort((a, b) => a - b);
 }
 
 interface Menu {
@@ -110,7 +125,9 @@ function inputCell(value: CellInput | undefined, defaultLabel: string): GridCell
  * rows). Rows load in blocks as the grid scrolls. Cells copy with ⌘/Ctrl+C
  * (tab-separated); the context menu copies a cell, rows as TSV or as
  * `INSERT` statements (clipboard only, never run), and opens the full value
- * of a preview (also on double-click / Enter).
+ * of a preview (also on double-click / Enter). The selected rows can be
+ * copied as `INSERT` and (when editing) marked deleted with shortcuts
+ * (`SHORTCUTS`).
  *
  * With `editing`, cells are edited in place (pending changes have a light
  * yellow background), rows can be added (green) or deleted (struck through)
@@ -136,6 +153,7 @@ export function ResultGrid({
   const [menu, setMenu] = useState<Menu | null>(null);
   const [viewer, setViewer] = useState<{ target: ViewerTarget; row: RowRef; col: number; original?: IpcValue } | null>(null);
   const [widths, setWidths] = useState<Record<number, number>>({});
+  const [selection, setSelection] = useState<GridSelection>(NO_SELECTION);
   const edits = editing?.state;
   const inserted = edits?.inserts.length ?? 0;
   const total = source.rowCount + inserted;
@@ -240,9 +258,37 @@ export function ResultGrid({
   const menuRef = menu ? refOf(menu.row) : null;
   const menuDeleted = menuRef?.kind === "existing" && edits?.deletes.has(menuRef.index);
 
+  /** ⌘/Ctrl+Backspace (Ctrl+Delete): marks the selected rows deleted (added rows go away). */
+  const deleteSelected = () => {
+    if (!editing) return;
+    const refs = selectedRows(selection, total).map(refOf);
+    const existing = refs.filter((r) => r.kind === "existing" && !edits?.deletes.has(r.index));
+    // Added rows from the last, so the indexes of the others stay valid.
+    const added = refs.filter((r) => r.kind === "new").reverse();
+    for (const row of [...existing, ...added]) editing.dispatch({ type: "deleteRow", row });
+  };
+  /** ⌘/Ctrl+Shift+C: the selected rows of the result as INSERT statements (clipboard only). */
+  const copySelectedAsInsert = () => {
+    const rows = rowsFor(selectedRows(selection, source.rowCount));
+    if (rows.length > 0) copy(rowsToInsert(tableName, source.columns.map((c) => c.name), rows, kind));
+  };
+
   return (
-    <div className="relative h-full" aria-label={label} role="region">
+    <div
+      className="relative h-full"
+      aria-label={label}
+      role="region"
+      onKeyDownCapture={(e) => {
+        if (isTextTarget(e.target)) return;
+        handleShortcuts(e, {
+          "grid.delete_rows": editing ? deleteSelected : undefined,
+          "grid.copy_insert": copySelectedAsInsert,
+        });
+      }}
+    >
       <DataEditor
+        gridSelection={selection}
+        onGridSelectionChange={setSelection}
         columns={columns}
         rows={total}
         getCellContent={getCellContent}

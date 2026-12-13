@@ -419,6 +419,54 @@ describe("SqlEditorTab", () => {
     expect(within(dialog).getByText(t("env.prod"))).toBeInTheDocument();
   });
 
+  it("Ctrl+S saves the query in the editor but applies grid edits in an editable result", async () => {
+    const users = { database: "shop", schema: null, name: "users" };
+    outcome = {
+      kind: "completed",
+      statements: [
+        {
+          index: 0,
+          results: [
+            {
+              kind: "rows",
+              result_id: "r-users",
+              columns: [
+                { name: "id", db_type: "INT", nullable: false, is_primary_key: true, source_table: users, source_column: "id" },
+              ],
+              source_columns: ["id"],
+              first_page: [[{ t: "int", v: 7 }]],
+              total_buffered: 1,
+              has_more: false,
+              truncated: false,
+              elapsed_ms: 1,
+              editable_table: users,
+              key_columns: ["id"],
+              read_only_reason: null,
+              from_only: false,
+            },
+          ],
+        },
+      ],
+      in_transaction: false,
+      warnings: [],
+    };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    const grid = await screen.findByRole("region", { name: t("results.result_n", { n: 1 }) });
+
+    // In the grid: the apply shortcut (nothing pending: a hint), no save prompt.
+    fireEvent.keyDown(grid, { key: "s", ctrlKey: true });
+    expect(await screen.findByText(t("edit.nothing_to_apply"))).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: t("saved.save_title") })).toBeNull();
+    fireEvent.click(within(grid).getByRole("cell", { name: "7" }), { ctrlKey: true });
+    fireEvent.keyDown(grid, { key: "Delete", ctrlKey: true });
+    expect(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) })).toBeEnabled();
+
+    // In the editor: save query.
+    press(view, { key: "s", ctrlKey: true });
+    expect(await screen.findByRole("dialog", { name: t("saved.save_title") })).toBeInTheDocument();
+  });
+
   it("a blocked statement is reported by number with the read-only reason", async () => {
     outcome = { kind: "blocked", statement_index: 2, code: "safety.read_only_blocked" };
     const view = await editor();
