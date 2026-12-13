@@ -31,7 +31,7 @@ export function TabsHost() {
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">
-      <div role="tablist" aria-label={t("tabs.title")} className="flex h-9 shrink-0 items-end gap-px overflow-x-auto border-b px-1">
+      <div role="tablist" aria-label={t("tabs.title")} className="flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b bg-muted/40 px-1">
         {tabs.map((tab) => (
           <TabButton key={tab.id} tab={tab} active={tab.id === activeId} />
         ))}
@@ -81,10 +81,17 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
   const label = connection ? t("tabs.label", { title: tab.title, connection: connection.config.name }) : tab.title;
   return (
     <div
+      // The environment colour is only the top bar: strong on the active tab,
+      // faded on the others. The active tab is also the only white one, with
+      // bold text, so it stands out from the grey inactive tabs.
       className={cn(
-        "group flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 border-t-2 pr-1 pl-2 text-xs",
-        env?.border ?? "border-t-transparent",
-        active ? "bg-background" : "bg-muted/50 text-muted-foreground",
+        "group flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 pr-1 pl-2 text-xs transition-colors",
+        active
+          ? cn("border-x-border border-t-[3px] bg-background font-semibold text-foreground shadow-sm", env?.tabTop ?? "border-t-primary")
+          : cn(
+              "border-x-transparent border-t-2 bg-muted text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              env?.tabTopMuted ?? "border-t-transparent",
+            ),
       )}
       onAuxClick={(e) => {
         if (e.button === 1) close();

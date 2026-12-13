@@ -78,7 +78,7 @@ describe("TabsHost", () => {
     expect(bar.parentElement).toHaveClass("border-red-600");
     // The tab strip: a red top border on the Prod tab.
     const prodTab = screen.getByRole("tab", { name: t("tabs.label", { title: "Query 1", connection: "shop-prod" }) });
-    expect(prodTab.parentElement).toHaveClass("border-red-600");
+    expect(prodTab.parentElement).toHaveClass("border-t-red-600");
 
     // The window title says PROD while the Prod tab is active, and no longer after.
     await waitFor(() => expect(titles.at(-1)).toBe(`[PROD] ${t("app.name")}`));
@@ -89,6 +89,25 @@ describe("TabsHost", () => {
     // Closing the last Prod tab restores the plain title.
     act(() => useTabs.getState().close("t-prod"));
     await waitFor(() => expect(titles.at(-1)).toBe(t("app.name")));
+  });
+
+  it("the active tab looks different from inactive ones; the environment colour is only the top bar", async () => {
+    renderWithProviders(<TabsHost />);
+    const prodTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 1", connection: "shop-prod" }) }))
+      .parentElement!;
+    const devTab = screen.getByRole("tab", { name: t("tabs.label", { title: "Query 2", connection: "shop-dev" }) }).parentElement!;
+    await waitFor(() => expect(devTab).toHaveClass("border-t-green-600/35"));
+
+    // Active (Prod): white, bold, full-strength top bar; no coloured side borders.
+    expect(prodTab).toHaveClass("bg-background", "font-semibold", "border-t-red-600");
+    expect(prodTab).not.toHaveClass("border-red-600");
+    // Inactive (Dev): grey, muted text, faded top bar.
+    expect(devTab).toHaveClass("bg-muted", "text-muted-foreground");
+    expect(devTab).not.toHaveClass("bg-background", "font-semibold", "border-green-600", "border-t-green-600");
+
+    act(() => useTabs.getState().activate("t-dev"));
+    expect(devTab).toHaveClass("bg-background", "font-semibold", "border-t-green-600");
+    expect(prodTab).toHaveClass("bg-muted", "border-t-red-600/35");
   });
 });
 
