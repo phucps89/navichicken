@@ -55,6 +55,14 @@ fn hist(sql: &str) -> HistoryEntry {
         duration_ms: 3,
         ok: true,
         rows: Some(1),
+        language: HistoryLanguage::Sql,
+    }
+}
+
+fn hist_in(language: HistoryLanguage, text: &str) -> HistoryEntry {
+    HistoryEntry {
+        language,
+        ..hist(text)
     }
 }
 
@@ -304,11 +312,15 @@ fn saved_queries_crud_and_filter() {
 fn history_redacts_passwords() {
     let (_d, db) = db();
     HistoryRepo::record(&db, hist("CREATE USER x IDENTIFIED BY 'pw123'")).unwrap();
-    let found = HistoryRepo::search(&db, "create user", 10).unwrap();
+    let found = HistoryRepo::search(&db, "create user", 10, None).unwrap();
     assert_eq!(found.len(), 1);
     assert!(!found[0].sql.contains("pw123"));
     assert!(found[0].id.is_some());
-    assert!(HistoryRepo::search(&db, "pw123", 10).unwrap().is_empty());
+    assert!(
+        HistoryRepo::search(&db, "pw123", 10, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -317,13 +329,13 @@ fn history_search_escapes_wildcards_and_orders_newest_first() {
     HistoryRepo::record(&db, hist("select 100%")).unwrap();
     HistoryRepo::record(&db, hist("select 1000")).unwrap();
     HistoryRepo::record(&db, hist("SELECT 2")).unwrap();
-    assert_eq!(HistoryRepo::search(&db, "100%", 10).unwrap().len(), 1);
-    assert_eq!(HistoryRepo::search(&db, "_", 10).unwrap().len(), 0);
-    let all = HistoryRepo::search(&db, "select", 2).unwrap();
+    assert_eq!(HistoryRepo::search(&db, "100%", 10, None).unwrap().len(), 1);
+    assert_eq!(HistoryRepo::search(&db, "_", 10, None).unwrap().len(), 0);
+    let all = HistoryRepo::search(&db, "select", 2, None).unwrap();
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].sql, "SELECT 2");
     HistoryRepo::clear(&db).unwrap();
-    assert!(HistoryRepo::search(&db, "", 10).unwrap().is_empty());
+    assert!(HistoryRepo::search(&db, "", 10, None).unwrap().is_empty());
 }
 
 #[test]
@@ -332,9 +344,92 @@ fn history_search_folds_vietnamese_case() {
     HistoryRepo::record(&db, hist("SELECT * FROM khach WHERE ten = 'Đức Ánh'")).unwrap();
     HistoryRepo::record(&db, hist("SELECT 'ĐƯỜNG'")).unwrap();
     for q in ["đức", "ĐỨC", "đức ánh", "Ánh", "đường"] {
-        assert_eq!(HistoryRepo::search(&db, q, 10).unwrap().len(), 1, "{q}");
+        assert_eq!(
+            HistoryRepo::search(&db, q, 10, None).unwrap().len(),
+            1,
+            "{q}"
+        );
     }
-    assert!(HistoryRepo::search(&db, "duc", 10).unwrap().is_empty());
+    assert!(
+        HistoryRepo::search(&db, "duc", 10, None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn history_search_filters_by_language() {
+    let (_d, db) = db();
+    HistoryRepo::record(&db, hist_in(HistoryLanguage::Sql, "SELECT 'get'")).unwrap();
+    HistoryRepo::record(&db, hist_in(HistoryLanguage::Redis, "GET user:1")).unwrap();
+    HistoryRepo::record(
+        &db,
+        hist_in(
+            HistoryLanguage::Mongo,
+            r#"{"find":"users","filter":{"get":1}}"#,
+        ),
+    )
+    .unwrap();
+    let langs = |language: Option<HistoryLanguage>| -> Vec<HistoryLanguage> {
+        HistoryRepo::search(&db, "get", 10, language)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.language)
+            .collect()
+    };
+    // `None` is every language, newest first; each language stored as given.
+    assert_eq!(
+        langs(None),
+        vec![
+            HistoryLanguage::Mongo,
+            HistoryLanguage::Redis,
+            HistoryLanguage::Sql
+        ]
+    );
+    for l in [
+        HistoryLanguage::Sql,
+        HistoryLanguage::Redis,
+        HistoryLanguage::Mongo,
+    ] {
+        assert_eq!(langs(Some(l)), vec![l]);
+    }
+    // The text filter still applies within a language.
+    assert!(
+        HistoryRepo::search(&db, "user:1", 10, Some(HistoryLanguage::Sql))
+            .unwrap()
+            .is_empty()
+    );
+    let stored: Vec<String> = db
+        .conn()
+        .prepare("SELECT language FROM query_history ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, ["sql", "redis", "mongo"]);
+}
+
+#[test]
+fn history_redis_line_is_redacted() {
+    let (_d, db) = db();
+    HistoryRepo::record(
+        &db,
+        hist_in(
+            HistoryLanguage::Redis,
+            "CONFIG SET maxmemory 1gb requirepass s3cr3t",
+        ),
+    )
+    .unwrap();
+    let found = HistoryRepo::search(&db, "config set", 10, Some(HistoryLanguage::Redis)).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].sql.contains("s3cr3t"), "{}", found[0].sql);
+    assert!(found[0].sql.contains("maxmemory 1gb"), "{}", found[0].sql);
+    assert!(
+        HistoryRepo::search(&db, "s3cr3t", 10, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -344,10 +439,10 @@ fn history_disabled_records_nothing() {
     ProfileSettingsRepo::set_history_enabled(&db, false).unwrap();
     assert!(!ProfileSettingsRepo::history_enabled(&db).unwrap());
     HistoryRepo::record(&db, hist("select 1")).unwrap();
-    assert!(HistoryRepo::search(&db, "", 10).unwrap().is_empty());
+    assert!(HistoryRepo::search(&db, "", 10, None).unwrap().is_empty());
     ProfileSettingsRepo::set_history_enabled(&db, true).unwrap();
     HistoryRepo::record(&db, hist("select 1")).unwrap();
-    assert_eq!(HistoryRepo::search(&db, "", 10).unwrap().len(), 1);
+    assert_eq!(HistoryRepo::search(&db, "", 10, None).unwrap().len(), 1);
 }
 
 #[test]
@@ -379,6 +474,7 @@ fn tabs_save_all_replaces_previous() {
         saved_query_id: (id == "c").then(|| "q-1".to_owned()),
         missing_database: (id == "c").then(|| "gone".to_owned()),
         missing_dismissed: id == "c",
+        kind: EditorTabKind::Sql,
     };
     TabRepo::save_all(&db, &[tab("a", 1), tab("b", 0)]).unwrap();
     let ids: Vec<_> = TabRepo::load_all(&db)
@@ -392,6 +488,94 @@ fn tabs_save_all_replaces_previous() {
     assert_eq!(loaded, vec![tab("c", 0)]);
     TabRepo::save_all(&db, &[]).unwrap();
     assert!(TabRepo::load_all(&db).unwrap().is_empty());
+}
+
+#[test]
+fn tabs_roundtrip_mongo_query_and_collection_kinds() {
+    let (_d, db) = db();
+    let tab = |id: &str, position: i32, kind: EditorTabKind, content: &str| EditorTab {
+        id: id.into(),
+        position,
+        title: format!("t{id}"),
+        connection_id: Some(ConnectionId::new()),
+        database: Some("shop".into()),
+        content: content.into(),
+        cursor: 0,
+        saved_query_id: None,
+        missing_database: None,
+        missing_dismissed: false,
+        kind,
+    };
+    let tabs = vec![
+        tab("a", 0, EditorTabKind::Sql, "SELECT 1"),
+        tab(
+            "b",
+            1,
+            EditorTabKind::MongoQuery,
+            r#"{"op":"find","collection":"users","filter":"{}"}"#,
+        ),
+        tab(
+            "c",
+            2,
+            EditorTabKind::MongoCollection,
+            r#"{"collection":"orders","filter":"{\"total\":{\"$gt\":10}}","projection":"","sort":"{\"_id\":-1}","skip":0,"limit":500}"#,
+        ),
+    ];
+    TabRepo::save_all(&db, &tabs).unwrap();
+    assert_eq!(TabRepo::load_all(&db).unwrap(), tabs);
+    let stored: Vec<String> = db
+        .conn()
+        .prepare("SELECT kind FROM editor_tabs ORDER BY position")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, ["sql", "mongo_query", "mongo_collection"]);
+    // The IPC/bundle spelling matches the stored one, and a tab without a
+    // kind (written before Phase 2) is a SQL tab.
+    assert_eq!(
+        serde_json::to_value(EditorTabKind::MongoCollection).unwrap(),
+        "mongo_collection"
+    );
+    let mut old = serde_json::to_value(&tabs[0]).unwrap();
+    old.as_object_mut().unwrap().remove("kind");
+    let old: EditorTab = serde_json::from_value(old).unwrap();
+    assert_eq!(old.kind, EditorTabKind::Sql);
+}
+
+#[test]
+fn unknown_stored_language_or_kind_is_a_db_error() {
+    let (_d, db) = db();
+    HistoryRepo::record(&db, hist("SELECT 1")).unwrap();
+    TabRepo::save_all(
+        &db,
+        &[EditorTab {
+            id: "a".into(),
+            position: 0,
+            title: "t".into(),
+            connection_id: None,
+            database: None,
+            content: String::new(),
+            cursor: 0,
+            saved_query_id: None,
+            missing_database: None,
+            missing_dismissed: false,
+            kind: EditorTabKind::Sql,
+        }],
+    )
+    .unwrap();
+    db.conn()
+        .execute_batch(
+            "UPDATE query_history SET language = 'cql'; UPDATE editor_tabs SET kind = 'cql';",
+        )
+        .unwrap();
+    let e = HistoryRepo::search(&db, "", 10, None).unwrap_err();
+    assert_eq!(e.code, nc_core::codes::PROFILE_DB);
+    assert_eq!(
+        TabRepo::load_all(&db).unwrap_err().code,
+        nc_core::codes::PROFILE_DB
+    );
 }
 
 #[test]

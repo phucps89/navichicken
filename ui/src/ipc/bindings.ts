@@ -114,8 +114,11 @@ export const commands = {
 	listSavedQueries: (connId: ConnectionId | null, options?: InvokeOptions) => typedError<SavedQuery_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_saved_queries", { connId }, options)),
 	saveQuery: (query: SavedQuery_Deserialize, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_query", { query }, options)),
 	deleteSavedQuery: (id: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_saved_query", { id }, options)),
-	/** History entries whose SQL contains `text` (empty: all), newest first. */
-	searchHistory: (text: string, limit: number, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit }, options)),
+	/**
+	 * History entries whose text contains `text` (empty: all), newest first,
+	 * of one `language` (`None`: every language).
+	 */
+	searchHistory: (text: string, limit: number, language: HistoryLanguage | null, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit, language }, options)),
 	clearHistory: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("clear_history", undefined, options)),
 	getHistoryEnabled: (options?: InvokeOptions) => typedError<boolean, IpcError_Serialize>(__TAURI_INVOKE("get_history_enabled", undefined, options)),
 	setHistoryEnabled: (enabled: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_history_enabled", { enabled }, options)),
@@ -635,6 +638,18 @@ export type DriverInfoView = {
 
 export type EditorTab = EditorTab_Serialize | EditorTab_Deserialize;
 
+/**  What an editor tab edits, which decides how `content` is read. */
+export type EditorTabKind = 
+/**  A SQL editor: `content` is the SQL text. Every tab before Phase 2. */
+"sql" | 
+/**  A MongoDB query editor: `content` is its editor state as JSON. */
+"mongo_query" | 
+/**
+ *  A MongoDB collection view: `content` is its query bar state (filter,
+ *  projection, sort, skip, limit) as JSON.
+ */
+"mongo_collection";
+
 export type EditorTab_Deserialize = {
 	id: string,
 	position: number,
@@ -653,6 +668,8 @@ export type EditorTab_Deserialize = {
 	missing_database?: string | null,
 	/**  The warning about `missing_database` was dismissed. */
 	missing_dismissed: boolean,
+	/**  What the tab edits; SQL when absent (tabs sent before Phase 2). */
+	kind?: EditorTabKind,
 };
 
 export type EditorTab_Serialize = {
@@ -673,6 +690,8 @@ export type EditorTab_Serialize = {
 	missing_database: string | null,
 	/**  The warning about `missing_database` was dismissed. */
 	missing_dismissed: boolean,
+	/**  What the tab edits; SQL when absent (tabs sent before Phase 2). */
+	kind: EditorTabKind,
 };
 
 export type Endpoint = ({ Tcp: {
@@ -823,6 +842,11 @@ export type HistoryEntry_Deserialize = {
 	duration_ms: number,
 	ok: boolean,
 	rows?: number | null,
+	/**
+	 *  What the entry was run as; SQL when absent (`.ncprofile` files
+	 *  written before Phase 2).
+	 */
+	language?: HistoryLanguage,
 };
 
 export type HistoryEntry_Serialize = {
@@ -834,7 +858,21 @@ export type HistoryEntry_Serialize = {
 	duration_ms: number,
 	ok: boolean,
 	rows: number | null,
+	/**
+	 *  What the entry was run as; SQL when absent (`.ncprofile` files
+	 *  written before Phase 2).
+	 */
+	language: HistoryLanguage,
 };
+
+/**  The language of a history entry: what the line was run as. */
+export type HistoryLanguage = 
+/**  A SQL statement (MySQL, PostgreSQL, SQLite); every entry before Phase 2. */
+"sql" | 
+/**  A Redis console line. */
+"redis" | 
+/**  A MongoDB operation (its structured JSON form). */
+"mongo";
 
 /**  Asks the user whether to trust a host key seen for the first time. */
 export type HostKeyPrompt = {

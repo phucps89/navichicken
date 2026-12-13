@@ -54,7 +54,7 @@ use nc_core::{
     ExecOptions, IpcValue, LexerMode, NcError, NcResult, QueryCanceller, ResultBuffer, ResultId,
     SafetyDecision, SchemaIntrospector, SessionId, SqlFlavor, TableRef, Value, codes, evaluate,
 };
-use nc_profile::{HistoryEntry, HistoryRepo, ProfileSettingsRepo};
+use nc_profile::{HistoryEntry, HistoryLanguage, HistoryRepo, ProfileSettingsRepo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use specta::Type;
@@ -692,6 +692,7 @@ impl Engine {
             duration_ms,
             ok,
             rows,
+            language: HistoryLanguage::Sql,
         };
         let db = ctx.profile.db.clone();
         if let Err(e) = blocking(move || HistoryRepo::record(&db, entry)).await {

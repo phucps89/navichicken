@@ -11,12 +11,12 @@ export const historyKeys = {
   enabled: (profile: string | null) => ["history-enabled", profile] as const,
 };
 
-/** History entries whose SQL contains `text`, newest first. */
+/** SQL history entries whose SQL contains `text`, newest first. */
 export function useHistory(text: string) {
   const profile = useActiveProfileId();
   return useQuery({
     queryKey: historyKeys.search(profile, text),
-    queryFn: () => call(commands.searchHistory(text, HISTORY_LIMIT)),
+    queryFn: () => call(commands.searchHistory(text, HISTORY_LIMIT, "sql")),
     enabled: profile !== null,
     // A new entry may have been recorded since: always show the latest.
     staleTime: 0,

@@ -68,8 +68,15 @@ const V2: &str = "ALTER TABLE editor_tabs ADD COLUMN saved_query_id TEXT;";
 const V3: &str = "ALTER TABLE editor_tabs ADD COLUMN missing_database TEXT;
 ALTER TABLE editor_tabs ADD COLUMN missing_dismissed INTEGER NOT NULL DEFAULT 0;";
 
+/// History entries and editor tabs carry what they are (Phase 2 adds Redis
+/// and MongoDB): a history entry's language (`sql` / `redis` / `mongo`) and
+/// a tab's kind (`sql` / `mongo_query` / `mongo_collection`). Rows stored
+/// before are SQL.
+const V4: &str = "ALTER TABLE query_history ADD COLUMN language TEXT NOT NULL DEFAULT 'sql';
+ALTER TABLE editor_tabs ADD COLUMN kind TEXT NOT NULL DEFAULT 'sql';";
+
 pub(crate) fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(V1), M::up(V2), M::up(V3)])
+    Migrations::new(vec![M::up(V1), M::up(V2), M::up(V3), M::up(V4)])
 }
 
 #[cfg(test)]
@@ -118,5 +125,84 @@ mod tests {
             )
             .unwrap();
         assert_eq!((missing, dismissed), (None, false));
+    }
+
+    /// A real (SQLCipher-encrypted) V3 profile database, opened by this
+    /// build: every row and column survives, and existing history entries
+    /// and tabs become SQL ones.
+    #[test]
+    fn v4_defaults_existing_rows_to_sql() {
+        use crate::{EditorTab, EditorTabKind, HistoryLanguage, HistoryRepo, ProfileDb, TabRepo};
+        use nc_secrets::ProfileKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let key = ProfileKey::generate();
+        let cid = nc_core::ConnectionId::new();
+        {
+            let mut conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"{}\";", *key.sqlcipher_pragma()))
+                .unwrap();
+            super::migrations().to_version(&mut conn, 3).unwrap();
+            conn.execute(
+                "INSERT INTO query_history
+                   (connection_id, database, sql, executed_at, duration_ms, ok, rows)
+                 VALUES (?1, 'shop', 'SELECT 1', '2026-12-12T10:00:00.000000Z', 12, 1, 3)",
+                [cid.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO editor_tabs
+                   (id, position, title, connection_id, database, content, cursor,
+                    saved_query_id, missing_database, missing_dismissed)
+                 VALUES ('a', 0, 'Query 1', ?1, 'shop', 'SELECT ''phở''', 7, 'q-1', 'gone', 1)",
+                [cid.to_string()],
+            )
+            .unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 3);
+        }
+
+        let db = ProfileDb::open(&path, &key).unwrap();
+        let v: i64 = db
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 4);
+
+        let history = HistoryRepo::search(&db, "", 10, None).unwrap();
+        assert_eq!(history.len(), 1);
+        let h = &history[0];
+        assert_eq!(h.connection_id, Some(cid));
+        assert_eq!(h.database.as_deref(), Some("shop"));
+        assert_eq!(h.sql, "SELECT 1");
+        assert_eq!(h.executed_at.to_rfc3339(), "2026-12-12T10:00:00+00:00");
+        assert_eq!((h.duration_ms, h.ok, h.rows), (12, true, Some(3)));
+        assert_eq!(h.language, HistoryLanguage::Sql);
+        assert_eq!(
+            HistoryRepo::search(&db, "", 10, Some(HistoryLanguage::Sql))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert_eq!(
+            TabRepo::load_all(&db).unwrap(),
+            vec![EditorTab {
+                id: "a".into(),
+                position: 0,
+                title: "Query 1".into(),
+                connection_id: Some(cid),
+                database: Some("shop".into()),
+                content: "SELECT 'phở'".into(),
+                cursor: 7,
+                saved_query_id: Some("q-1".into()),
+                missing_database: Some("gone".into()),
+                missing_dismissed: true,
+                kind: EditorTabKind::Sql,
+            }]
+        );
     }
 }

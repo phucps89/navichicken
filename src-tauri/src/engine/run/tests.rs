@@ -181,7 +181,7 @@ impl H {
     }
 
     fn history(&self) -> Vec<nc_profile::HistoryEntry> {
-        let mut h = HistoryRepo::search(&self.ctx.profile.db, "", 100).unwrap();
+        let mut h = HistoryRepo::search(&self.ctx.profile.db, "", 100, None).unwrap();
         h.reverse();
         h
     }

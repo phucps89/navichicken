@@ -44,6 +44,17 @@ const stored: EditorTab_Deserialize = {
   saved_query_id: null,
   missing_database: null,
   missing_dismissed: false,
+  kind: "sql",
+};
+
+/** A stored Mongo tab: not restored until Mongo editors exist. */
+const storedMongo: EditorTab_Deserialize = {
+  ...stored,
+  id: "t2",
+  position: 1,
+  title: "orders",
+  content: "{}",
+  kind: "mongo_collection",
 };
 
 let saves: EditorTab_Deserialize[][];
@@ -69,7 +80,7 @@ beforeEach(() => {
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "load_tabs":
         if (loadFails) throw { code: "profile.db", params: {}, detail: null };
-        return [stored];
+        return [stored, storedMongo];
       case "exit_ready":
         return null;
       case "save_tabs":
@@ -89,7 +100,8 @@ describe("useAutosaveTabs", () => {
   it("autosave_debounces_3s_and_flushes_on_close", async () => {
     renderHook(() => useAutosaveTabs(), { wrapper });
 
-    // Restored from the profile at start, without saving them back.
+    // Restored from the profile at start, without saving them back; only
+    // the SQL tab (the stored Mongo tab waits for the Mongo editors).
     await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
     expect(useTabs.getState()).toMatchObject({ profileId: "p1", activeId: "t1" });
     expect(useTabs.getState().tabs[0]).toMatchObject({

@@ -5,7 +5,7 @@ import { useActiveProfileId } from "@/features/profile/queries";
 import { commands } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
 import { useTauriEvent } from "@/ipc/events";
-import { cancelSave, flushTabs, fromEditorTab, scheduleSave, useAutosaveError } from "./autosave";
+import { cancelSave, flushTabs, fromEditorTabs, scheduleSave, useAutosaveError } from "./autosave";
 
 export { AUTOSAVE_MAX_WAIT_MS, AUTOSAVE_MS, flushTabs, toEditorTabs, useAutosaveError } from "./autosave";
 
@@ -38,7 +38,7 @@ export function useAutosaveTabs() {
     let current = true;
     call(commands.loadTabs()).then(
       (tabs) => {
-        if (current) useTabs.getState().restore(profile, tabs.map(fromEditorTab));
+        if (current) useTabs.getState().restore(profile, fromEditorTabs(tabs));
       },
       (error: unknown) => {
         if (current) useAutosaveError.setState({ error, phase: "load" });

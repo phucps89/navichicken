@@ -113,7 +113,8 @@ fn collect(p: &OpenProfile, opts: &ExportOptions) -> NcResult<ProfileBundle> {
         Vec::new()
     };
     let query_history = if opts.include_history {
-        HistoryRepo::search_on(&conn, "", u32::MAX)?
+        // Every language: the bundle carries SQL, Redis and Mongo history.
+        HistoryRepo::search_on(&conn, "", u32::MAX, None)?
             .into_iter()
             .filter(|h| selected(h.connection_id))
             .collect()

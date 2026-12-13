@@ -28,9 +28,16 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
       saved_query_id: t.savedQueryId ?? null,
       missing_database: t.missingDatabase ?? null,
       missing_dismissed: t.missingDismissed ?? false,
+      kind: "sql",
     }));
 }
 
+/** The stored tabs this build restores, in order: SQL tabs only for now (Mongo tab kinds come with their editors). */
+export function fromEditorTabs(tabs: EditorTab_Serialize[]): Tab[] {
+  return tabs.filter((t) => t.kind === "sql").map(fromEditorTab);
+}
+
+/** A stored SQL tab as an open tab. */
 export function fromEditorTab(t: EditorTab_Serialize): Tab {
   return {
     id: t.id,

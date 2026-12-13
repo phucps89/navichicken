@@ -19,11 +19,12 @@ function entry(id: number, sql: string, ok = true): HistoryEntry_Serialize {
     duration_ms: 12,
     ok,
     rows: ok ? 3 : null,
+    language: "sql",
   };
 }
 
 let entries: HistoryEntry_Serialize[];
-let searches: { text: string; limit: number }[];
+let searches: { text: string; limit: number; language: unknown }[];
 let cleared: number;
 
 beforeEach(async () => {
@@ -40,7 +41,7 @@ beforeEach(async () => {
         return [];
       case "search_history": {
         const text = a.text as string;
-        searches.push({ text, limit: a.limit as number });
+        searches.push({ text, limit: a.limit as number, language: a.language });
         return entries.filter((e) => e.sql.toLowerCase().includes(text.toLowerCase()));
       }
       case "clear_history":
@@ -61,11 +62,12 @@ describe("HistoryPanel", () => {
 
     expect(await screen.findByText(/FROM orders/)).toBeInTheDocument();
     expect(screen.getByText(/DELETE FROM users/)).toBeInTheDocument();
-    expect(searches[0]).toMatchObject({ text: "" });
+    // The SQL editor's panel lists SQL history only (not Redis or Mongo lines).
+    expect(searches[0]).toMatchObject({ text: "", language: "sql" });
 
     await user.type(screen.getByRole("searchbox", { name: t("history.search") }), "ORDERS");
     await waitFor(() => expect(screen.queryByText(/DELETE FROM users/)).toBeNull());
-    expect(searches.at(-1)).toMatchObject({ text: "ORDERS" });
+    expect(searches.at(-1)).toMatchObject({ text: "ORDERS", language: "sql" });
 
     // Clicking an entry hands its SQL over to be inserted; it never runs anything.
     await user.click(screen.getByRole("button", { name: /FROM orders/ }));
