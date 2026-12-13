@@ -126,7 +126,7 @@
       "not_implemented": "This is not supported yet."
     },
     "session": {
-      "connection_lost": "The connection to the server was lost. The statement was not run again.",
+      "connection_lost": "The connection to the server was lost. The statement was not run again, so whether it took effect is unknown.",
       "in_transaction": "Commit or roll back the open transaction first.",
       "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
       "not_found": "This editor session is closed.",

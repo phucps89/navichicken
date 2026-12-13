@@ -17,9 +17,10 @@ use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use nc_core::kv::{Classified, classify_command};
 use nc_core::{
-    AuthMethod, ConnectParams, Connection, NcError, NcResult, ServerInfo, TlsMaterial, TlsMode,
-    codes,
+    AuthMethod, ConnectParams, Connection, NcError, NcResult, ServerInfo, StatementKind,
+    TlsMaterial, TlsMode, codes,
 };
 use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClientBuilder;
@@ -27,7 +28,7 @@ use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::io::tcp::TcpSettings;
 use redis::{
-    ClientTlsConfig, ConnectionAddr, ConnectionInfo, FromRedisValue, ProtocolVersion,
+    AsyncConnectionConfig, ClientTlsConfig, ConnectionAddr, FromRedisValue, ProtocolVersion,
     RedisConnectionInfo, TlsCertificates,
 };
 use rustls::pki_types::ServerName;
@@ -38,7 +39,7 @@ use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsConnector;
 
-use crate::errors::{connect_err, dial_err, map_err};
+use crate::errors::{connect_err, dial_err, map_err, not_run};
 use crate::{RedisMode, Resolved};
 
 /// How long a `Prefer` connection waits for the server's answer to its TLS
@@ -48,6 +49,44 @@ use crate::{RedisMode, Resolved};
 const PREFER_TLS_WAIT: Duration = Duration::from_secs(3);
 /// TCP keepalive probe interval after the idle time.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Attempts of one cluster call that the server refused without running it
+/// (`MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`, no connection to the slot's
+/// node yet), and of a lost read.
+const CLUSTER_ATTEMPTS: u32 = 5;
+/// Pause before the n-th cluster retry: n × this.
+const CLUSTER_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether `cmd` may be sent again after its connection was lost: only
+/// commands nc-core classifies as reads. A write the server may already have
+/// run is never repeated (it would push, increment or move twice); anything
+/// that cannot be classified counts as a write.
+pub(crate) fn may_resend(cmd: &redis::Cmd, db: u32) -> bool {
+    let argv: Vec<Vec<u8>> = cmd
+        .args_iter()
+        .filter_map(|a| match a {
+            redis::Arg::Simple(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        })
+        .collect();
+    // Commands that change the connection's own state mean nothing on a new
+    // connection (and a lone MULTI there would queue every later call).
+    let connection_state = argv.first().is_some_and(|name| {
+        ["MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT"]
+            .iter()
+            .any(|c| name.eq_ignore_ascii_case(c.as_bytes()))
+    });
+    !connection_state
+        && matches!(
+            classify_command(&argv, db, ""),
+            Classified::Kind(StatementKind::Read)
+        )
+}
+
+/// A lost connection after a command that is not resent: the server may or
+/// may not have run it.
+fn outcome_unknown(err: NcError) -> NcError {
+    err.with_param("outcome", "unknown")
+}
 
 fn timeout_error(limit: Duration) -> NcError {
     NcError::new(codes::DB_TIMEOUT).with_param("secs", limit.as_secs())
@@ -55,6 +94,22 @@ fn timeout_error(limit: Duration) -> NcError {
 
 fn closed_error() -> NcError {
     NcError::new(codes::DB_CONNECT_FAILED).with_param("reason", "closed")
+}
+
+/// redis-rs handshake settings: database, ACL user and password, RESP2, and
+/// no `CLIENT SETINFO` (unknown before Redis 7.2).
+fn connection_info(db: u32, username: Option<&str>, password: Option<&str>) -> RedisConnectionInfo {
+    let mut info = RedisConnectionInfo::default()
+        .set_db(i64::from(db))
+        .set_protocol(ProtocolVersion::RESP2)
+        .set_skip_set_lib_name();
+    if let Some(user) = username {
+        info = info.set_username(user);
+    }
+    if let Some(password) = password {
+        info = info.set_password(password);
+    }
+    info
 }
 
 /// Connection-wide settings read from the configuration.
@@ -154,8 +209,8 @@ impl fmt::Debug for Target {
                     .as_ref()
                     .map(|t| t.server_name.to_str().into_owned()),
             )
-            .field("db", &self.info.db)
-            .field("username", &self.info.username)
+            .field("db", &self.info.db())
+            .field("username", &self.info.username())
             .field("connect_timeout", &self.connect_timeout)
             .finish_non_exhaustive()
     }
@@ -196,12 +251,11 @@ impl Target {
                 None => Dial::Host(resolved.host.clone(), resolved.port),
             },
             tls,
-            info: RedisConnectionInfo {
-                db: i64::from(db),
-                username: settings.username.clone(),
-                password: settings.password.clone(),
-                protocol: ProtocolVersion::RESP2,
-            },
+            info: connection_info(
+                db,
+                settings.username.as_deref(),
+                settings.password.as_deref(),
+            ),
             connect_timeout: settings.connect_timeout,
             response_timeout: settings.response_timeout,
             keepalive: settings.keepalive(),
@@ -291,13 +345,10 @@ impl Target {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut conn, driver) = MultiplexedConnection::new_with_response_timeout(
-            &self.info,
-            stream,
-            self.response_timeout,
-        )
-        .await
-        .map_err(|e| connect_err(&e))?;
+        let config = AsyncConnectionConfig::new().set_response_timeout(self.response_timeout);
+        let (mut conn, driver) = MultiplexedConnection::new_with_config(&self.info, stream, config)
+            .await
+            .map_err(|e| connect_err(&e))?;
         let task = tokio::spawn(driver).abort_handle();
         if let Err(e) = redis::cmd("PING")
             .query_async::<redis::Value>(&mut conn)
@@ -369,21 +420,28 @@ impl Browser {
         Ok(st.live.as_ref().map(|l| l.conn.clone()).expect("set above"))
     }
 
-    async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd) -> NcResult<T> {
+    /// Runs `cmd`. When its connection turns out lost, the connection is
+    /// re-dialled so the next call works; `cmd` itself is sent again only
+    /// when `resend` (a read). Otherwise the call fails with
+    /// `session.connection_lost` and `outcome = unknown`.
+    async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd, resend: bool) -> NcResult<T> {
         let (mut conn, generation) = self.current().await?;
-        match cmd.query_async::<T>(&mut conn).await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                let err = map_err(&e);
-                if err.code != codes::SESSION_CONNECTION_LOST {
-                    return Err(err);
-                }
-                let mut conn = self.redial(generation).await?;
-                cmd.query_async::<T>(&mut conn)
-                    .await
-                    .map_err(|e| map_err(&e))
-            }
+        let err = match cmd.query_async::<T>(&mut conn).await {
+            Ok(v) => return Ok(v),
+            Err(e) => map_err(&e),
+        };
+        if err.code != codes::SESSION_CONNECTION_LOST {
+            return Err(err);
         }
+        if !resend {
+            // Best effort: a failed re-dial is tried again by the next call.
+            let _ = self.redial(generation).await;
+            return Err(outcome_unknown(err));
+        }
+        let mut conn = self.redial(generation).await?;
+        cmd.query_async::<T>(&mut conn)
+            .await
+            .map_err(|e| map_err(&e))
     }
 
     async fn close(&self) {
@@ -395,8 +453,10 @@ impl Browser {
     }
 }
 
-/// A Redis Cluster connection (redis-rs routes by key and follows
-/// redirections itself).
+/// A Redis Cluster connection. redis-rs routes by key and reconnects lost
+/// nodes, but its own retries are off (`retries(0)`): it would send a write
+/// again after an I/O error. [`ClusterLink::query`] retries instead, and only
+/// what is safe.
 struct ClusterLink {
     conn: StdMutex<Option<ClusterConnection>>,
 }
@@ -408,6 +468,33 @@ impl ClusterLink {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or_else(closed_error)
+    }
+
+    /// Runs `cmd`, retrying (up to [`CLUSTER_ATTEMPTS`]) when the server
+    /// refused it without running it (redirection, cluster down, no node
+    /// connection yet; redis-rs refreshes its slot map meanwhile), and when
+    /// the connection was lost under a `resend` command (a read). A lost
+    /// write fails with `session.connection_lost`, `outcome = unknown`.
+    async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd, resend: bool) -> NcResult<T> {
+        let mut conn = self.conn()?;
+        let mut attempt = 1;
+        loop {
+            let e = match cmd.query_async::<T>(&mut conn).await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let err = map_err(&e);
+            let lost = err.code == codes::SESSION_CONNECTION_LOST;
+            if attempt >= CLUSTER_ATTEMPTS || !(not_run(&e) || (lost && resend)) {
+                return Err(if lost && !resend {
+                    outcome_unknown(err)
+                } else {
+                    err
+                });
+            }
+            tokio::time::sleep(CLUSTER_RETRY_PAUSE * attempt).await;
+            attempt += 1;
+        }
     }
 }
 
@@ -498,15 +585,15 @@ impl RedisConnection {
         &self.key_separator
     }
 
-    /// Runs one command: on the browser connection (re-dialled once when
-    /// found lost) or routed by the cluster client.
+    /// Runs one command: on the browser connection or routed by the cluster
+    /// client. After a lost connection only a read is sent again
+    /// ([`may_resend`]); a write fails with `session.connection_lost` and
+    /// `params.outcome = unknown`, and the next call gets a new connection.
     pub(crate) async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd) -> NcResult<T> {
+        let resend = may_resend(cmd, self.db);
         match &self.link {
-            Link::Standalone(b) => b.query(cmd).await,
-            Link::Cluster(c) => cmd
-                .query_async::<T>(&mut c.conn()?)
-                .await
-                .map_err(|e| map_err(&e)),
+            Link::Standalone(b) => b.query(cmd, resend).await,
+            Link::Cluster(c) => c.query(cmd, resend).await,
         }
     }
 
@@ -550,18 +637,18 @@ async fn connect_cluster(
     if let Some(keepalive) = settings.keepalive() {
         tcp = tcp.set_keepalive(keepalive);
     }
-    let seed_info = ConnectionInfo {
-        addr,
-        redis: RedisConnectionInfo::default(),
-    };
-    let mut builder = ClusterClientBuilder::new(vec![seed_info])
+    let mut builder = ClusterClientBuilder::new(vec![addr])
         .connection_timeout(settings.connect_timeout)
-        .tcp_settings(tcp);
+        .tcp_settings(tcp)
+        // No resend inside redis-rs (it would repeat a write after an I/O
+        // error); `ClusterLink::query` retries what is safe.
+        .retries(0)
+        .use_protocol(ProtocolVersion::RESP2);
     if let Some(user) = &settings.username {
-        builder = builder.username(user.clone());
+        builder = builder.username(user);
     }
     if let Some(password) = &settings.password {
-        builder = builder.password(password.clone());
+        builder = builder.password(password);
     }
     if let Some(limit) = settings.response_timeout {
         builder = builder.response_timeout(limit);
@@ -651,14 +738,14 @@ impl Connection for RedisConnection {
                 let reply = self
                     .bounded(async {
                         conn.route_command(
-                            &cmd,
+                            cmd,
                             RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
                         )
                         .await
                         .map_err(|e| map_err(&e))
                     })
                     .await?;
-                String::from_redis_value(&reply).map_err(|e| map_err(&e))?
+                String::from_redis_value(reply).map_err(|e| map_err(&e.into()))?
             }
         };
         Ok(parse_server_info(&text))
@@ -678,9 +765,50 @@ impl Connection for RedisConnection {
     }
 }
 
+#[cfg(all(test, feature = "integration"))]
+#[path = "connect_lost_reply_tests.rs"]
+mod lost_reply;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cmd(args: &[&str]) -> redis::Cmd {
+        let mut c = redis::cmd(args[0]);
+        for a in &args[1..] {
+            c.arg(*a);
+        }
+        c
+    }
+
+    #[test]
+    fn only_reads_may_be_sent_again() {
+        for read in [
+            &["PING"][..],
+            &["GET", "k"],
+            &["get", "k"],
+            &["INFO", "server"],
+            &["HGET", "h", "f"],
+            &["SCAN", "0", "COUNT", "10"],
+        ] {
+            assert!(may_resend(&cmd(read), 0), "{read:?}");
+        }
+        for write in [
+            &["INCR", "k"][..],
+            &["RPUSH", "l", "a"],
+            &["SET", "k", "v"],
+            &["EVAL", "return 1", "0"],
+            &["LMOVE", "a", "b", "LEFT", "RIGHT"],
+            &["SORT", "k", "STORE", "d"],
+            &["NOSUCHCOMMAND", "x"],
+            &["MULTI"],
+            &["watch", "k"],
+            &["SELECT", "1"],
+            &["FLUSHDB"],
+        ] {
+            assert!(!may_resend(&cmd(write), 0), "{write:?}");
+        }
+    }
 
     #[test]
     fn server_info_redis_and_valkey() {
@@ -714,12 +842,7 @@ mod tests {
         let target = Target {
             dial: Dial::Host("cache".into(), 6379),
             tls: None,
-            info: RedisConnectionInfo {
-                db: 2,
-                username: Some("alice".into()),
-                password: Some("hunter2-secret".into()),
-                protocol: ProtocolVersion::RESP2,
-            },
+            info: connection_info(2, Some("alice"), Some("hunter2-secret")),
             connect_timeout: Duration::from_secs(10),
             response_timeout: None,
             keepalive: None,

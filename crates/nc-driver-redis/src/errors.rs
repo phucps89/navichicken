@@ -1,14 +1,17 @@
 //! `redis::RedisError` → `NcError`.
 //!
 //! `detail` keeps the server's own text (`ERR DB index is out of range`).
-//! Neither redis-rs nor the server ever echo command arguments or passwords
-//! in these messages.
+//! The connection setup and the commands this crate sends itself never put a
+//! secret there. But Redis does quote the arguments of a command it does not
+//! know (`ERR unknown command 'AUHT', with args beginning with: 's3cret'`),
+//! so a console that sends user lines must redact such details (Task 10).
 
 use std::error::Error as StdError;
 use std::io;
+use std::sync::Arc;
 
 use nc_core::{NcError, codes};
-use redis::{ErrorKind, RedisError};
+use redis::{ErrorKind, RedisError, ServerErrorKind};
 
 /// Maps an error from a call (or from setting a connection up).
 pub(crate) fn map_err(e: &RedisError) -> NcError {
@@ -20,13 +23,15 @@ pub(crate) fn map_err(e: &RedisError) -> NcError {
     let mapped = match e.kind() {
         ErrorKind::AuthenticationFailed => NcError::new(codes::DB_AUTH_FAILED),
         _ if matches!(code, "WRONGPASS" | "NOAUTH") => NcError::new(codes::DB_AUTH_FAILED),
-        ErrorKind::ResponseError if detail.contains("DB index is out of range") => {
+        ErrorKind::Server(ServerErrorKind::ResponseError)
+            if detail.contains("DB index is out of range") =>
+        {
             NcError::new(codes::DB_UNKNOWN_DATABASE)
         }
-        ErrorKind::CrossSlot => NcError::new(codes::REDIS_CROSSSLOT),
+        ErrorKind::Server(ServerErrorKind::CrossSlot) => NcError::new(codes::REDIS_CROSSSLOT),
         _ if code == "WRONGTYPE" => NcError::new(codes::REDIS_WRONG_TYPE),
         _ if code == "NOPERM" => NcError::new(codes::REDIS_NOPERM),
-        ErrorKind::IoError => io_error(e),
+        ErrorKind::Io => io_error(e),
         ErrorKind::ClusterConnectionNotFound => NcError::new(codes::DB_CONNECT_FAILED),
         _ => {
             // A server error reply carries its prefix (`ERR`, `BUSY`,
@@ -36,6 +41,23 @@ pub(crate) fn map_err(e: &RedisError) -> NcError {
         }
     };
     mapped.with_detail(detail)
+}
+
+/// Whether the server (or redis-rs, before sending) refused the call without
+/// running it, so sending it again is safe whatever it is: a cluster
+/// redirection or a cluster that is briefly unavailable, or no connection to
+/// the node that owns the slot yet.
+pub(crate) fn not_run(e: &RedisError) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::Server(
+            ServerErrorKind::Moved
+                | ServerErrorKind::Ask
+                | ServerErrorKind::TryAgain
+                | ServerErrorKind::ClusterDown
+                | ServerErrorKind::MasterDown
+        ) | ErrorKind::ClusterConnectionNotFound
+    )
 }
 
 /// Like [`map_err`], for an error while connecting: a connection the server
@@ -62,7 +84,10 @@ pub(crate) fn dial_err(e: &io::Error) -> NcError {
 /// `db.timeout`, anything else (reset, broken pipe, the connection task
 /// gone) → `session.connection_lost`.
 fn io_error(e: &RedisError) -> NcError {
-    let Some(io) = e.source().and_then(|s| s.downcast_ref::<io::Error>()) else {
+    let Some(io) = e
+        .source()
+        .and_then(|s| unwrap_arc(s).downcast_ref::<io::Error>())
+    else {
         // redis-rs reports a terminated connection task as an I/O kind
         // without an underlying `io::Error`.
         return NcError::new(codes::SESSION_CONNECTION_LOST);
@@ -82,7 +107,7 @@ fn io_error(e: &RedisError) -> NcError {
 /// otherwise redis-rs's description.
 fn detail(e: &RedisError) -> String {
     match (e.kind(), e.code(), e.detail()) {
-        (ErrorKind::IoError, _, _) => e.to_string(),
+        (ErrorKind::Io, _, _) => e.to_string(),
         (_, Some(code), Some(text)) => format!("{code} {text}"),
         _ => e.to_string(),
     }
@@ -92,7 +117,7 @@ fn detail(e: &RedisError) -> String {
 /// somewhere in the source chain, also inside an `io::Error`.
 pub(crate) fn has_rustls_error(e: &(dyn StdError + 'static)) -> bool {
     let mut cur: Option<&(dyn StdError + 'static)> = Some(e);
-    while let Some(err) = cur {
+    while let Some(err) = cur.map(unwrap_arc) {
         if err.is::<rustls::Error>() {
             return true;
         }
@@ -104,6 +129,15 @@ pub(crate) fn has_rustls_error(e: &(dyn StdError + 'static)) -> bool {
         cur = err.source();
     }
     false
+}
+
+/// redis-rs keeps an underlying error as `Arc<dyn Error>` and hands the
+/// `Arc` itself out as the source; look through it.
+fn unwrap_arc<'a>(err: &'a (dyn StdError + 'static)) -> &'a (dyn StdError + 'static) {
+    match err.downcast_ref::<Arc<dyn StdError + Send + Sync>>() {
+        Some(inner) => &**inner,
+        None => err,
+    }
 }
 
 #[cfg(test)]
@@ -149,7 +183,7 @@ mod tests {
     fn unknown_database() {
         // As redis-rs reports a refused SELECT while setting a connection up.
         let e = map_err(&server(
-            ErrorKind::ResponseError,
+            ErrorKind::Server(ServerErrorKind::ResponseError),
             "DB index is out of range",
         ));
         assert_eq!(e.code, codes::DB_UNKNOWN_DATABASE);
@@ -177,7 +211,7 @@ mod tests {
         );
         assert_eq!(
             map_err(&server(
-                ErrorKind::CrossSlot,
+                ErrorKind::Server(ServerErrorKind::CrossSlot),
                 "Keys in request don't hash to the same slot"
             ))
             .code,
@@ -187,7 +221,10 @@ mod tests {
 
     #[test]
     fn other_server_errors_keep_prefix_and_text() {
-        let e = map_err(&server(ErrorKind::ResponseError, "value is not an integer"));
+        let e = map_err(&server(
+            ErrorKind::Server(ServerErrorKind::ResponseError),
+            "value is not an integer",
+        ));
         assert_eq!(e.code, codes::DB_SERVER_ERROR);
         assert_eq!(e.params["prefix"], "ERR");
         assert_eq!(e.detail.as_deref(), Some("ERR value is not an integer"));
@@ -195,7 +232,7 @@ mod tests {
         assert_eq!(e.code, codes::DB_SERVER_ERROR);
         assert_eq!(e.params["prefix"], "BUSY");
         let e = map_err(&server(
-            ErrorKind::ReadOnly,
+            ErrorKind::Server(ServerErrorKind::ReadOnly),
             "You can't write against a read only replica.",
         ));
         assert_eq!(e.params["prefix"], "READONLY");
@@ -230,7 +267,7 @@ mod tests {
         }
         // The connection task is gone: redis-rs has no io::Error to show.
         let gone = RedisError::from((
-            ErrorKind::IoError,
+            ErrorKind::Io,
             "Multiplexed connection driver unexpectedly terminated",
         ));
         assert_eq!(map_err(&gone).code, codes::SESSION_CONNECTION_LOST);
@@ -258,9 +295,34 @@ mod tests {
     }
 
     #[test]
+    fn not_run_covers_redirections_and_missing_node_connections() {
+        for kind in [
+            ServerErrorKind::Moved,
+            ServerErrorKind::Ask,
+            ServerErrorKind::TryAgain,
+            ServerErrorKind::ClusterDown,
+            ServerErrorKind::MasterDown,
+        ] {
+            assert!(not_run(&server(ErrorKind::Server(kind), "x")), "{kind:?}");
+        }
+        assert!(not_run(&RedisError::from((
+            ErrorKind::ClusterConnectionNotFound,
+            "no connection"
+        ))));
+        // A reply that ran the command, or a lost connection, is not "not run".
+        assert!(!not_run(&server(
+            ErrorKind::Server(ServerErrorKind::ResponseError),
+            "x"
+        )));
+        assert!(!not_run(&RedisError::from(io::Error::from(
+            io::ErrorKind::ConnectionReset
+        ))));
+    }
+
+    #[test]
     fn client_side_errors_are_server_errors_with_category() {
         let e = map_err(&RedisError::from((
-            ErrorKind::TypeError,
+            ErrorKind::UnexpectedReturnType,
             "Response was of incompatible type",
         )));
         assert_eq!(e.code, codes::DB_SERVER_ERROR);
