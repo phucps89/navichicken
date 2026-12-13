@@ -57,6 +57,19 @@ describe("TemporalInput", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: /February 15th/ })).toBeNull());
   });
 
+  it("the picker is placed on screen next to its button (no dialog around it, as in the filter bar)", async () => {
+    const user = userEvent.setup();
+    renderField({ kind: "datetime", initial: "2026-11-28T02:16:50.5+07:00" });
+    await openPicker(user);
+    const content = await screen.findByRole("dialog", { name: t("temporal.pick") });
+    const wrapper = content.closest("[data-radix-popper-content-wrapper]") as HTMLElement;
+    // Unanchored Radix content stays at translate(0, -200%), above the window.
+    await waitFor(() => expect(wrapper.style.transform).not.toContain("-200%"));
+    expect(screen.getByRole("button", { name: /November 28th, 2026/ }).closest("td")).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("button", { name: t("temporal.use") }));
+    expect(textbox()).toHaveValue("2026-11-28 02:16:50.5");
+  });
+
   it("date and time: day, time fields and Use; the fraction is kept", async () => {
     const user = userEvent.setup();
     renderField({ kind: "datetime", initial: "2024-02-29 13:14:15.123456" });

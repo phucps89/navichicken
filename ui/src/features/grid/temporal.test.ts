@@ -31,6 +31,9 @@ describe("parse and format", () => {
   it("reads what the server sends and writes each type's format", () => {
     const dt = parseTemporal("2024-02-29T13:14:15.123456", "datetime")!;
     expect(formatTemporal(dt, "datetime")).toBe("2024-02-29 13:14:15.123456");
+    expect(formatTemporal(parseTemporal("2026-11-28T02:16:50", "datetime")!, "datetime")).toBe("2026-11-28 02:16:50");
+    expect(formatTemporal(parseTemporal("2026-11-28T02:16:50.5+07:00", "datetime")!, "datetime")).toBe("2026-11-28 02:16:50.5");
+    expect(formatTemporal(parseTemporal("2026-11-28T02:16:50Z", "date")!, "date")).toBe("2026-11-28");
     const plain = parseTemporal("2024-02-29 13:14:15", "datetime")!;
     expect(formatTemporal(plain, "datetime")).toBe("2024-02-29 13:14:15");
     expect(formatTemporal(parseTemporal("2024-02-29", "date")!, "date")).toBe("2024-02-29");
