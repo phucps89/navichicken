@@ -103,7 +103,13 @@
       "group_cycle": "A group cannot be moved into itself or one of its subgroups.",
       "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead.",
       "ssh_needs_tcp": "An SSH tunnel needs a host and port (or a URI with a single host). Unix sockets cannot be tunnelled.",
-      "connection_not_found": "The connection no longer exists in this profile."
+      "connection_not_found": "The connection no longer exists in this profile.",
+      "invalid_option": "The connection option {{key}} = {{value}} is unknown or not valid.",
+      "tls_mode_unsupported": "This TLS mode cannot be used for this connection. Choose another TLS mode.",
+      "redis_cluster_via_ssh_unsupported": "A Redis Cluster cannot be reached through an SSH tunnel. Connect to it directly.",
+      "redis_cluster_single_db": "A Redis Cluster only has database 0.",
+      "mongo_client_cert_unsupported": "MongoDB connections cannot use a TLS client certificate. Remove the client certificate.",
+      "mongo_ssh_needs_direct_connection": "Through an SSH tunnel MongoDB reaches one server only: turn on directConnection."
     },
     "driver": {
       "not_registered": "No driver is available for {{kind}}."
@@ -125,7 +131,8 @@
       "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
       "not_found": "This editor session is closed.",
       "connection_not_open": "The connection is not open.",
-      "closed": "The connection was closed while it was opening."
+      "closed": "The connection was closed while it was opening.",
+      "wrong_paradigm": "This action is not available for this kind of connection."
     },
     "safety": {
       "read_only_blocked": "Blocked: this connection is read-only and the statement may change data."
@@ -225,6 +232,27 @@
       "filter_value_required": "The filter on column {{column}} needs at least one value.",
       "not_in_null": "The NOT IN filter on column {{column}} lists NULL, so it would match no row. Remove NULL from the list.",
       "filter_too_many_values": "The filter on column {{column}} lists too many values (at most {{max}})."
+    },
+    "ipc": {
+      "invalid_bytes": "The binary value sent by the app is not valid."
+    },
+    "redis": {
+      "parse_error": "The command cannot be read. Check its quotes.",
+      "command_refused": "The console does not run {{command}}. Use the key browser to find keys.",
+      "wrong_type": "The key holds another type of value than this operation needs.",
+      "key_exists": "A key with this name already exists. Nothing was changed.",
+      "key_not_found": "The key (or field) no longer exists.",
+      "list_changed": "The list changed since it was read. Reload it and try again.",
+      "crossslot": "The keys of this command are in different cluster slots.",
+      "noperm": "The Redis user is not allowed to run this command or access this key."
+    },
+    "mongo": {
+      "srv_lookup_failed": "The mongodb+srv:// address could not be resolved. Enter a mongodb:// URI with the list of hosts instead.",
+      "json_invalid": "The JSON text is not valid (line {{line}}, column {{column}}).",
+      "id_changed": "The document's _id cannot be changed. Nothing was saved.",
+      "cannot_drop_id_index": "The _id index cannot be dropped.",
+      "documents_missing": "{{actual}} of {{expected}} documents were deleted; the others no longer existed.",
+      "view_read_only": "Documents of a view cannot be edited."
     }
   },
   "env": {
@@ -247,7 +275,13 @@
         "drop_other": "drops {{kind}} {{name}}",
         "truncate": "empties the table {{name}} (TRUNCATE)",
         "delete_without_where": "deletes every row of {{table}} (DELETE without WHERE)",
-        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)"
+        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)",
+        "flush_db": "deletes every key of database {{db}} (FLUSHDB)",
+        "flush_all": "deletes every key of every database on {{name}} (FLUSHALL)",
+        "delete_keys_one": "deletes {{count}} key",
+        "delete_keys_other": "deletes {{count}} keys",
+        "delete_documents_one": "deletes {{count}} document from {{collection}}",
+        "delete_documents_other": "deletes {{count}} documents from {{collection}}"
       },
       "type_name": "Type {{name}} to confirm",
       "confirm": "Confirm and run"

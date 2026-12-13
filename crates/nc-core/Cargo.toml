@@ -22,6 +22,8 @@ percent-encoding.workspace = true
 regex.workspace = true
 async-trait.workspace = true
 bitflags.workspace = true
+# Binary-safe Redis keys and values cross IPC as base64 (`IpcBytes`).
+base64 = "0.22"
 # Text collation for sorting results (value_order); already in the tree via url/idna.
 unicode-normalization = "0.1.26"
 specta = { workspace = true, optional = true, features = ["derive"] }

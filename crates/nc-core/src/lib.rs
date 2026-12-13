@@ -2,10 +2,12 @@
 
 pub mod config;
 pub mod data_edit;
+pub mod document;
 pub mod driver;
 pub mod error;
 pub mod exec;
 pub mod ids;
+pub mod kv;
 pub mod paging;
 pub mod redact;
 pub mod registry;
@@ -36,6 +38,6 @@ pub use result_buffer::{BufferedResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, Res
 pub use safety::{ConfirmReason, SafetyDecision, evaluate};
 pub use schema::*;
 pub use secret::*;
-pub use sql::{LexerMode, SqlFlavor};
+pub use sql::{DangerReason, LexerMode, SqlFlavor, StatementKind};
 pub use tls::TlsMaterial;
-pub use value::{IpcValue, Value};
+pub use value::{IpcBytes, IpcValue, Value};

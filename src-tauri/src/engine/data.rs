@@ -924,11 +924,15 @@ struct CopyOptions {
 }
 
 /// The SQL dialect of a connection kind (stateless: literals read the same
-/// under any `sql_mode` / `standard_conforming_strings`).
-fn dialect_of(kind: DataSourceKind) -> Box<dyn SqlDialect> {
+/// under any `sql_mode` / `standard_conforming_strings`);
+/// `session.wrong_paradigm` for kinds that do not speak SQL.
+fn dialect_of(kind: DataSourceKind) -> NcResult<Box<dyn SqlDialect>> {
     match kind {
-        DataSourceKind::MySql => Box::new(nc_driver_mysql::MySqlDialect),
-        DataSourceKind::Postgres => Box::new(nc_driver_postgres::PgDialect),
+        DataSourceKind::MySql => Ok(Box::new(nc_driver_mysql::MySqlDialect)),
+        DataSourceKind::Postgres => Ok(Box::new(nc_driver_postgres::PgDialect)),
+        DataSourceKind::Redis | DataSourceKind::Mongo => {
+            Err(NcError::new(codes::SESSION_WRONG_PARADIGM).with_param("expected", "sql"))
+        }
     }
 }
 
@@ -939,7 +943,7 @@ fn copy_text(parts: &[(ResultView, Vec<u64>)], options: &CopyOptions) -> NcResul
         return Ok(String::new());
     };
     let insert = match (format, &options.target) {
-        (CopyFormat::Insert, Some(target)) => Some(target),
+        (CopyFormat::Insert, Some(target)) => Some((target, dialect_of(target.kind)?)),
         (CopyFormat::Insert, None) => {
             return Err(NcError::new(codes::APP_INTERNAL).with_detail("INSERT needs a target"));
         }
@@ -1006,10 +1010,9 @@ fn copy_text(parts: &[(ResultView, Vec<u64>)], options: &CopyOptions) -> NcResul
                 Ok(())
             }
             CopyFormat::Insert => {
-                let Some(target) = insert else {
+                let Some((target, dialect)) = &insert else {
                     return Ok(());
                 };
-                let dialect = dialect_of(target.kind);
                 let table = target.table.as_ref().map_or_else(
                     || INSERT_TABLE_PLACEHOLDER.to_owned(),
                     |t| dialect.qualified(t),

@@ -1,5 +1,8 @@
 //! Driver-neutral cell values and their IPC encoding.
 
+use crate::error::{NcError, NcResult, codes};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -77,6 +80,38 @@ pub enum IpcValue {
         type_name: String,
         text: String,
     },
+}
+
+/// Binary-safe bytes across IPC (Redis keys, fields, members and values):
+/// text when the bytes are valid UTF-8, base64 otherwise, so nothing is ever
+/// decoded lossily.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum IpcBytes {
+    Utf8(String),
+    /// Standard base64 with padding.
+    Base64(String),
+}
+
+impl IpcBytes {
+    /// `Utf8` only when `bytes` are valid UTF-8, `Base64` otherwise.
+    pub fn from_bytes(bytes: &[u8]) -> IpcBytes {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => IpcBytes::Utf8(text.to_owned()),
+            Err(_) => IpcBytes::Base64(BASE64.encode(bytes)),
+        }
+    }
+
+    /// The exact bytes; invalid base64 fails with `ipc.invalid_bytes`.
+    pub fn to_bytes(&self) -> NcResult<Vec<u8>> {
+        match self {
+            IpcBytes::Utf8(text) => Ok(text.as_bytes().to_vec()),
+            IpcBytes::Base64(b64) => BASE64
+                .decode(b64)
+                .map_err(|e| NcError::new(codes::IPC_INVALID_BYTES).with_detail(e.to_string())),
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -539,6 +574,30 @@ mod tests {
                 type_name: "float".into(),
                 text: "-Infinity".into()
             }
+        );
+    }
+
+    #[test]
+    fn ipc_bytes_roundtrip_non_utf8() {
+        let raw = b"\xff\xfe:\x00k".to_vec();
+        let ipc = IpcBytes::from_bytes(&raw);
+        assert!(matches!(ipc, IpcBytes::Base64(_)));
+        assert_eq!(ipc.to_bytes().unwrap(), raw);
+        assert_eq!(
+            IpcBytes::from_bytes(b"user:1"),
+            IpcBytes::Utf8("user:1".into())
+        );
+        assert_eq!(
+            IpcBytes::Base64("!!".into()).to_bytes().unwrap_err().code,
+            "ipc.invalid_bytes"
+        );
+        assert_eq!(
+            IpcBytes::Utf8("é".into()).to_bytes().unwrap(),
+            "é".as_bytes()
+        );
+        assert_eq!(
+            serde_json::to_value(IpcBytes::from_bytes(&raw)).unwrap(),
+            serde_json::json!({"t": "base64", "v": "//46AGs="})
         );
     }
 

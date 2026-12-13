@@ -596,9 +596,30 @@ export type DangerReason = { t: "drop_database"; v: {
 	table: string,
 } } | { t: "update_without_where"; v: {
 	table: string,
+} } | 
+/**  Redis `FLUSHDB` on database `db`. */
+{ t: "flush_db"; v: {
+	db: number,
+} } | 
+/**
+ *  Redis `FLUSHALL`. `name` is the connection's name, filled in by the
+ *  classifier's caller: the whole server is the object, so on Prod the
+ *  user types the connection name back.
+ */
+{ t: "flush_all"; v: {
+	name: string,
+} } | 
+/**  Deleting keys from the Redis key browser. */
+{ t: "delete_keys"; v: {
+	count: number,
+} } | 
+/**  Deleting documents from a Mongo collection. */
+{ t: "delete_documents"; v: {
+	collection: string,
+	count: number,
 } };
 
-export type DataSourceKind = "MySql" | "Postgres";
+export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
 
 /**
  *  A registered driver as the UI sees it. Capabilities are lower-case names

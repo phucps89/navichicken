@@ -103,7 +103,13 @@
       "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó.",
       "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS.",
       "ssh_needs_tcp": "SSH tunnel cần host và port (hoặc URI chỉ có một host). Không thể đi qua tunnel bằng Unix socket.",
-      "connection_not_found": "Kết nối này không còn trong profile."
+      "connection_not_found": "Kết nối này không còn trong profile.",
+      "invalid_option": "Tuỳ chọn kết nối {{key}} = {{value}} không được hỗ trợ hoặc không hợp lệ.",
+      "tls_mode_unsupported": "Không dùng được chế độ TLS này cho kết nối này. Hãy chọn chế độ TLS khác.",
+      "redis_cluster_via_ssh_unsupported": "Không thể kết nối Redis Cluster qua SSH tunnel. Hãy kết nối trực tiếp.",
+      "redis_cluster_single_db": "Redis Cluster chỉ có database 0.",
+      "mongo_client_cert_unsupported": "Kết nối MongoDB không dùng được chứng chỉ TLS phía client. Hãy bỏ chứng chỉ client.",
+      "mongo_ssh_needs_direct_connection": "Qua SSH tunnel, MongoDB chỉ tới được một máy chủ: hãy bật directConnection."
     },
     "driver": {
       "not_registered": "Không có driver cho {{kind}}."
@@ -125,7 +131,8 @@
       "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
       "not_found": "Session của editor này đã đóng.",
       "connection_not_open": "Kết nối chưa được mở.",
-      "closed": "Kết nối đã bị đóng trong lúc đang mở."
+      "closed": "Kết nối đã bị đóng trong lúc đang mở.",
+      "wrong_paradigm": "Thao tác này không dùng được với loại kết nối này."
     },
     "safety": {
       "read_only_blocked": "Đã chặn: kết nối này ở chế độ chỉ đọc mà câu lệnh có thể làm thay đổi dữ liệu."
@@ -225,6 +232,27 @@
       "filter_value_required": "Bộ lọc trên cột {{column}} cần ít nhất một giá trị.",
       "not_in_null": "Bộ lọc NOT IN trên cột {{column}} có NULL trong danh sách nên sẽ không khớp dòng nào. Hãy bỏ NULL khỏi danh sách.",
       "filter_too_many_values": "Bộ lọc trên cột {{column}} có quá nhiều giá trị (tối đa {{max}})."
+    },
+    "ipc": {
+      "invalid_bytes": "Giá trị nhị phân do ứng dụng gửi không hợp lệ."
+    },
+    "redis": {
+      "parse_error": "Không đọc được lệnh. Hãy kiểm tra các dấu nháy.",
+      "command_refused": "Console không chạy lệnh {{command}}. Hãy dùng trình duyệt key để tìm key.",
+      "wrong_type": "Key này chứa kiểu giá trị khác với kiểu thao tác cần.",
+      "key_exists": "Đã có key trùng tên. Chưa có gì bị thay đổi.",
+      "key_not_found": "Key (hoặc field) này không còn tồn tại.",
+      "list_changed": "List đã thay đổi kể từ lúc đọc. Hãy tải lại rồi thử lại.",
+      "crossslot": "Các key của lệnh này nằm ở các slot khác nhau trong cluster.",
+      "noperm": "User Redis không có quyền chạy lệnh này hoặc truy cập key này."
+    },
+    "mongo": {
+      "srv_lookup_failed": "Không phân giải được địa chỉ mongodb+srv://. Hãy nhập URI mongodb:// kèm danh sách host.",
+      "json_invalid": "Đoạn JSON không hợp lệ (dòng {{line}}, cột {{column}}).",
+      "id_changed": "Không được đổi _id của document. Chưa có gì được lưu.",
+      "cannot_drop_id_index": "Không thể xoá index _id.",
+      "documents_missing": "Đã xoá {{actual}} trên {{expected}} document; số còn lại không còn tồn tại.",
+      "view_read_only": "Không sửa được document của view."
     }
   },
   "env": {
@@ -247,7 +275,13 @@
         "drop_other": "xoá {{kind}} {{name}}",
         "truncate": "xoá sạch dữ liệu bảng {{name}} (TRUNCATE)",
         "delete_without_where": "xoá mọi dòng của bảng {{table}} (DELETE không có WHERE)",
-        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)"
+        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)",
+        "flush_db": "xoá mọi key của database {{db}} (FLUSHDB)",
+        "flush_all": "xoá mọi key của mọi database trên {{name}} (FLUSHALL)",
+        "delete_keys_one": "xoá {{count}} key",
+        "delete_keys_other": "xoá {{count}} key",
+        "delete_documents_one": "xoá {{count}} document khỏi {{collection}}",
+        "delete_documents_other": "xoá {{count}} document khỏi {{collection}}"
       },
       "type_name": "Gõ {{name}} để xác nhận",
       "confirm": "Xác nhận và chạy"

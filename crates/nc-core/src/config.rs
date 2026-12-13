@@ -13,6 +13,8 @@ use std::path::PathBuf;
 pub enum DataSourceKind {
     MySql,
     Postgres,
+    Redis,
+    Mongo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +271,19 @@ mod tests {
         let back: ConnectionConfig =
             serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn data_source_kind_serde_includes_redis_mongo() {
+        for (kind, text) in [
+            (DataSourceKind::MySql, "\"MySql\""),
+            (DataSourceKind::Postgres, "\"Postgres\""),
+            (DataSourceKind::Redis, "\"Redis\""),
+            (DataSourceKind::Mongo, "\"Mongo\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+            assert_eq!(serde_json::from_str::<DataSourceKind>(text).unwrap(), kind);
+        }
     }
 
     #[test]

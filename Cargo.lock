@@ -3837,6 +3837,7 @@ name = "nc-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bitflags",
  "chrono",
  "insta",
@@ -3940,6 +3941,7 @@ dependencies = [
  "async-trait",
  "mysql_async",
  "nc-core",
+ "serde_json",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

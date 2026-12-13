@@ -31,7 +31,7 @@ pub enum SafetyDecision {
 /// 1. read-only connection and a write (including [`StatementKind::Unknown`]
 ///    and every danger): [`SafetyDecision::Block`];
 /// 2. on Prod, a danger with a [`DangerReason::confirm_name`] (`DROP
-///    DATABASE`, `DROP TABLE`, Postgres `DROP SCHEMA`):
+///    DATABASE`, `DROP TABLE`, Postgres `DROP SCHEMA`, Redis `FLUSHALL`):
 ///    [`SafetyDecision::ConfirmTypeName`] with that name;
 /// 3. any other danger, in every environment: [`SafetyDecision::Confirm`];
 /// 4. write, DDL or unknown on Prod: confirm with [`ConfirmReason::ProdWrite`];
@@ -250,6 +250,67 @@ mod tests {
                 }),
                 name: "tmp_x, shop".into(),
             }
+        );
+    }
+
+    #[test]
+    fn evaluate_flush_rules() {
+        let all = StatementKind::Dangerous(DangerReason::FlushAll {
+            name: "prod-redis".into(),
+        });
+        assert!(
+            matches!(evaluate(&all, Environment::Prod, false), SafetyDecision::ConfirmTypeName { name, .. } if name == "prod-redis")
+        );
+        let db = StatementKind::Dangerous(DangerReason::FlushDb { db: 3 });
+        assert!(matches!(
+            evaluate(&db, Environment::Dev, false),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert!(matches!(
+            evaluate(&all, Environment::Dev, true),
+            SafetyDecision::Block { .. }
+        ));
+        // Off Prod, FLUSHALL needs a plain confirmation; FLUSHDB never a typed name.
+        assert!(matches!(
+            evaluate(&all, Environment::Staging, false),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert!(matches!(
+            evaluate(&db, Environment::Prod, false),
+            SafetyDecision::Confirm { .. }
+        ));
+    }
+
+    #[test]
+    fn browser_deletes_confirm_in_every_environment() {
+        for reason in [
+            DangerReason::DeleteKeys { count: 1 },
+            DangerReason::DeleteDocuments {
+                collection: "orders".into(),
+                count: 2,
+            },
+        ] {
+            assert_eq!(reason.confirm_name(), None);
+            for env in [Dev, Staging, Prod, Other] {
+                assert_eq!(
+                    evaluate(&StatementKind::Dangerous(reason.clone()), env, false),
+                    SafetyDecision::Confirm {
+                        reason: ConfirmReason::Dangerous(reason.clone()),
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(DangerReason::DeleteDocuments {
+                collection: "orders".into(),
+                count: 2
+            })
+            .unwrap(),
+            serde_json::json!({"t": "delete_documents", "v": {"collection": "orders", "count": 2}})
+        );
+        assert_eq!(
+            serde_json::to_value(DangerReason::FlushDb { db: 3 }).unwrap(),
+            serde_json::json!({"t": "flush_db", "v": {"db": 3}})
         );
     }
 

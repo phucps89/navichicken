@@ -71,6 +71,8 @@ fn scheme_matches(kind: DataSourceKind, scheme: &str) -> bool {
     match kind {
         DataSourceKind::MySql => scheme == "mysql",
         DataSourceKind::Postgres => matches!(scheme, "postgres" | "postgresql"),
+        // Their URIs are not parsed yet: the caller reports `config.invalid_uri`.
+        DataSourceKind::Redis | DataSourceKind::Mongo => false,
     }
 }
 
@@ -305,6 +307,17 @@ mod tests {
         ] {
             let e = parse(DataSourceKind::Postgres, 5432, bad).err().unwrap();
             assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{bad}");
+        }
+    }
+
+    #[test]
+    fn redis_and_mongo_uris_are_not_parsed_yet() {
+        for (kind, port, uri) in [
+            (DataSourceKind::Redis, 6379, "redis://h:6379/0"),
+            (DataSourceKind::Mongo, 27017, "mongodb://h:27017/db"),
+        ] {
+            let e = parse(kind, port, uri).err().unwrap();
+            assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
         }
     }
 }

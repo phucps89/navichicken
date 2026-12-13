@@ -1226,3 +1226,23 @@ async fn copy_insert_one_statement_per_row_with_picked_columns() {
             .all(|l| l.starts_with("INSERT INTO `shop`.`users` (") && l.ends_with(");"))
     );
 }
+
+#[tokio::test]
+async fn copy_insert_for_a_non_sql_kind_is_wrong_paradigm() {
+    let (h, id) = result_of(user_cols(), user_rows(), None).await;
+    for kind in [DataSourceKind::Redis, DataSourceKind::Mongo] {
+        let err = h
+            .engine
+            .copy_rows(
+                vec![part(id, &[0])],
+                None,
+                CopyFormat::Insert,
+                false,
+                Some(CopyTarget { kind, table: None }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::SESSION_WRONG_PARADIGM);
+        assert_eq!(err.params["expected"], "sql");
+    }
+}

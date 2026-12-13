@@ -33,6 +33,17 @@ export function confirmReasonText(t: TFunction, reason: ConfirmReasonView): stri
       return t("safety.confirm.reason.delete_without_where", { table: danger.v.table });
     case "update_without_where":
       return t("safety.confirm.reason.update_without_where", { table: danger.v.table });
+    case "flush_db":
+      return t("safety.confirm.reason.flush_db", { db: danger.v.db });
+    case "flush_all":
+      return t("safety.confirm.reason.flush_all", { name: danger.v.name });
+    case "delete_keys":
+      return t("safety.confirm.reason.delete_keys", { count: danger.v.count });
+    case "delete_documents":
+      return t("safety.confirm.reason.delete_documents", {
+        count: danger.v.count,
+        collection: danger.v.collection,
+      });
   }
 }
 

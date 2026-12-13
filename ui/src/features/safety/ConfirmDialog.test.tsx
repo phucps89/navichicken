@@ -144,4 +144,29 @@ describe("ConfirmDialog", () => {
       expect(confirmReasonText(tl, { kind: "prod_write" })).not.toContain("safety.");
     }
   });
+
+  it("confirmReasonText_covers_flush_and_delete_reasons", () => {
+    const dangers: DangerReason[] = [
+      { t: "flush_db", v: { db: 3 } },
+      { t: "flush_all", v: { name: "prod-redis" } },
+      { t: "delete_keys", v: { count: 2 } },
+      { t: "delete_documents", v: { collection: "orders", count: 5 } },
+    ];
+    for (const lang of ["en", "vi"]) {
+      const tl = i18n.getFixedT(lang);
+      const [flushDb, flushAll, keys, docs] = dangers.map((reason) => confirmReasonText(tl, { kind: "dangerous", reason }));
+      for (const text of [flushDb, flushAll, keys, docs]) expect(text).not.toContain("safety.");
+      expect(flushDb).toContain("3");
+      expect(flushDb).toContain("FLUSHDB");
+      expect(flushAll).toContain("prod-redis");
+      expect(flushAll).toContain("FLUSHALL");
+      expect(keys).toContain("2");
+      expect(docs).toContain("5");
+      expect(docs).toContain("orders");
+    }
+    // English picks the singular for one item.
+    expect(confirmReasonText(t, { kind: "dangerous", reason: { t: "delete_keys", v: { count: 1 } } })).toBe(
+      "deletes 1 key",
+    );
+  });
 });
