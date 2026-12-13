@@ -22,7 +22,7 @@ import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { FilteredObjectTree, ObjectTree } from "@/features/explorer/ObjectTree";
 import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 import { explorerKeys } from "@/features/explorer/queries";
-import { type DatabaseHit, useExplorerSearch } from "@/features/explorer/search";
+import { type ConnectionHits, useExplorerSearch } from "@/features/explorer/search";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
 import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
@@ -44,7 +44,7 @@ import { buildTree, type TreeNode } from "./tree";
 const DRAG_TYPE = "application/x-navichicken-connection";
 
 /** Filter matches in open connections' objects, by connection id. */
-type ObjectHits = Map<string, DatabaseHit[]>;
+type ObjectHits = Map<string, ConnectionHits>;
 
 /** How long the filter waits for typing to pause before it is applied. */
 const FILTER_DEBOUNCE_MS = 200;
@@ -272,7 +272,7 @@ function ConnectionRow({
   depth: number;
   actions: RowActions;
   /** While filtering: what matched in its objects (shown expanded, in place of its tree). */
-  hits?: DatabaseHit[];
+  hits?: ConnectionHits;
 }) {
   const { t } = useTranslation();
   const openForm = useConnectionsUi((s) => s.openForm);

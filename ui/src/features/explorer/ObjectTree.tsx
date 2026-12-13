@@ -16,7 +16,7 @@ import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectKindIcon } from "./objectKindIcon";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
-import type { DatabaseHit } from "./search";
+import { type ConnectionHits, type DatabaseHit, MAX_DATABASES } from "./search";
 
 const MYSQL_KINDS: ObjectKind[] = ["Table", "View", "Procedure", "Function", "Trigger"];
 const PG_KINDS: ObjectKind[] = ["Table", "View", "Sequence", "Function", "Procedure", "Trigger"];
@@ -53,12 +53,13 @@ export function ObjectTree({ connection, depth }: { connection: ConnectionView_S
  * cleared). A matching database or schema with nothing matching inside is
  * shown as usual.
  */
-export function FilteredObjectTree(props: { connection: ConnectionView_Serialize; hits: DatabaseHit[]; depth: number }) {
+export function FilteredObjectTree(props: { connection: ConnectionView_Serialize; hits: ConnectionHits; depth: number }) {
   const { t } = useTranslation();
   const { connection, depth } = props;
   return (
     <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
-      {props.hits.map((hit) =>
+      {props.hits.capped ? <Note depth={depth}>{t("explorer.filter_capped", { max: MAX_DATABASES })}</Note> : null}
+      {props.hits.databases.map((hit) =>
         hit.objects.length === 0 ? (
           <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth} />
         ) : (
@@ -71,13 +72,27 @@ export function FilteredObjectTree(props: { connection: ConnectionView_Serialize
   );
 }
 
+/** At most this many matches of a database are shown (the rest are counted). */
+export const MAX_SHOWN_PER_DATABASE = 200;
+
+function Note({ depth, children }: { depth: number; children: ReactNode }) {
+  return (
+    <p className="py-0.5 pr-1 text-xs text-muted-foreground" style={indent(depth + 1)}>
+      {children}
+    </p>
+  );
+}
+
 function FilteredObjects({ connId, hit, depth }: { connId: string; hit: DatabaseHit; depth: number }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const { db } = hit;
   const refreshOf = (obj: ObjectRef_Serialize) => () =>
     void client.invalidateQueries({ queryKey: explorerKeys.objects(connId, { database: db, schema: obj.schema, kind: obj.kind }) });
-  const objects = hit.objects.filter((o) => o.kind !== "Schema");
-  const schemas = [...new Set([...hit.objects.map((o) => o.schema).filter((s): s is string => s !== null)])].sort((a, b) =>
+  const shown = hit.objects.slice(0, MAX_SHOWN_PER_DATABASE);
+  const more = hit.objects.length - shown.length;
+  const objects = shown.filter((o) => o.kind !== "Schema");
+  const schemas = [...new Set([...shown.map((o) => o.schema).filter((s): s is string => s !== null)])].sort((a, b) =>
     a.localeCompare(b),
   );
   const node = (obj: ObjectRef_Serialize, d: number) => (
@@ -96,6 +111,7 @@ function FilteredObjects({ connId, hit, depth }: { connId: string; hit: Database
           </SchemaNode>
         );
       })}
+      {more > 0 ? <Note depth={depth - 1}>{t("explorer.filter_more", { count: more })}</Note> : null}
     </>
   );
 }

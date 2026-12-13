@@ -316,3 +316,59 @@ describe("the quick filter", () => {
     expect(connectionRow("orders")).toBeNull();
   });
 });
+
+describe("the quick filter on large schemas", () => {
+  const filterBox = () => screen.getByLabelText(t("tree.filter_placeholder"));
+  const tableRows = () => screen.queryAllByRole("treeitem").filter((el) => el.textContent?.startsWith("tbl_"));
+
+  function mockLarge(databases: string[]) {
+    mockIPC((cmd, args) => {
+      const a = args as Record<string, unknown>;
+      calls.push({ cmd, args: a });
+      switch (cmd) {
+        case "list_profiles":
+          return { profiles: [], active: "p1", os_keychain_available: true };
+        case "list_connections":
+          return [conn];
+        case "list_groups":
+          return [];
+        case "list_databases":
+          return databases;
+        case "completion_schema":
+          return a.db === "shop" ? Array.from({ length: 5000 }, (_, i) => ({ schema: null, name: `tbl_${i}`, columns: [] })) : [];
+        default:
+          throw { code: "test.unknown_command", params: {}, detail: cmd };
+      }
+    });
+    act(() => {
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "PostgreSQL", version: "16.4" }, via_tunnel: false, warnings: [] });
+    });
+  }
+
+  it("shows at most 200 matches per database, then counts the rest", async () => {
+    mockLarge(["shop"]);
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    // One character: connections only, no object search.
+    await user.type(filterBox(), "t");
+    await waitFor(() => expect(screen.queryByText(t("tree.no_match"))).toBeInTheDocument());
+    expect(tableRows()).toHaveLength(0);
+    expect(calls.filter((c) => c.cmd === "completion_schema")).toHaveLength(0);
+
+    await user.type(filterBox(), "bl");
+    expect(await screen.findByText(t("explorer.filter_more", { count: 4800 }))).toBeInTheDocument();
+    expect(tableRows()).toHaveLength(200);
+    expect(screen.queryByText(t("explorer.filter_capped", { max: 20 }))).not.toBeInTheDocument();
+  });
+
+  it("says when only the first 20 databases are searched", async () => {
+    mockLarge(["shop", ...Array.from({ length: 24 }, (_, i) => `db_${i}`)]);
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    await screen.findByRole("treeitem", { name: /orders/ });
+    await user.type(filterBox(), "tbl_42");
+    expect(await screen.findByText(t("explorer.filter_capped", { max: 20 }))).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "completion_schema")).toHaveLength(20);
+  });
+});

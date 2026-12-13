@@ -6,7 +6,7 @@
 export function fold(text: string): string {
   return text
     .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
+    .replace(/\p{M}/gu, "")
     .replace(/[đĐ]/g, "d")
     .toLowerCase();
 }

@@ -408,6 +408,9 @@
     "delete": "Delete host key of {{host}}"
   },
   "explorer": {
+    "filter_more_one": "… {{count}} more match",
+    "filter_more_other": "… {{count}} more matches",
+    "filter_capped": "Searching the first {{max}} databases only",
     "objects_of": "Objects of {{name}}",
     "loading": "Loading…",
     "empty": "Nothing here.",

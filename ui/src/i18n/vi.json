@@ -408,6 +408,9 @@
     "delete": "Xoá host key của {{host}}"
   },
   "explorer": {
+    "filter_more_one": "… còn {{count}} kết quả",
+    "filter_more_other": "… còn {{count}} kết quả",
+    "filter_capped": "Chỉ tìm trong {{max}} database đầu",
     "objects_of": "Đối tượng của {{name}}",
     "loading": "Đang tải…",
     "empty": "Không có gì.",

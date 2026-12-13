@@ -104,13 +104,19 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
   // The shown tab's editor takes the focus: a new tab (its cursor is at the
   // end of its text), a switch to the tab, the active tab after a restore.
   // Never from an open dialog; after a menu's close when opened from a menu.
+  const activeRef = useRef(active);
+  useEffect(() => {
+    activeRef.current = active;
+  }, [active]);
   useEffect(() => {
     const view = viewRef.current;
     if (!active || !view) return;
     focusOrWhenMenuCloses(() => {
-      if (viewRef.current !== view || dialogOpen()) return;
+      // Taken later (after a menu): only if this is still the shown, mounted editor.
+      if (!activeRef.current || viewRef.current !== view || !view.dom.isConnected || dialogOpen()) return false;
       view.focus();
       view.dispatch({ scrollIntoView: true });
+      return true;
     });
   }, [active]);
 

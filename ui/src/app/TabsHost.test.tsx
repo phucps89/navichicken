@@ -9,6 +9,7 @@ import type { ConnectionView_Serialize, Environment } from "@/ipc/bindings";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { renderWithProviders } from "@/test/render";
+import { takePendingFocus } from "@/lib/menuFocus";
 import { openQueryTab } from "./tabActions";
 import { TabsHost } from "./TabsHost";
 import { useTabs } from "./tabsStore";
@@ -164,5 +165,32 @@ describe("editor focus", () => {
     // The menu's close does not hand the focus back to the tree afterwards.
     await new Promise((r) => setTimeout(r, 300));
     expect(view.hasFocus).toBe(true);
+  });
+
+  it("a focus request left by a menu is dropped once its tab is no longer shown", async () => {
+    renderWithProviders(<TabsHost />);
+    await waitFor(() => expect(editorOf("t-prod").hasFocus).toBe(true));
+    (document.activeElement as HTMLElement).blur();
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    document.body.append(menu);
+    try {
+      let id = "";
+      act(() => {
+        id = openQueryTab(t, "c-dev", "shop");
+      });
+      const view = editorOf(id);
+      expect(view.hasFocus).toBe(false);
+      // The tab is hidden before the menu closes (nothing else asks for the focus).
+      act(() => useTabs.setState({ activeId: null }));
+      menu.remove();
+      const event = new Event("focusScope.autoFocusOnUnmount", { cancelable: true });
+      act(() => takePendingFocus(event));
+      expect(view.hasFocus).toBe(false);
+      // The menu returns the focus to its trigger as usual.
+      expect(event.defaultPrevented).toBe(false);
+    } finally {
+      menu.remove();
+    }
   });
 });
