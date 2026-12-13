@@ -132,6 +132,7 @@ On macOS the modifier is `⌘`; on Windows and Linux it is `Ctrl`. Open the chea
 | Grid | Add row | `⌘I` | `Ctrl+I` |
 | Grid | Delete rows | `⌘⌫` | `Ctrl+Delete` |
 | Grid | Copy as INSERT | `⌘⇧C` | `Ctrl+Shift+C` |
+| Grid | Find in data | `⌘F` | `Ctrl+F` |
 | Tree | Refresh | `F5` / `⌘R` | `F5` / `Ctrl+R` |
 | Tree | Open | `Enter` | `Enter` |
 | Editor | Run statement / selection | `⌘↵` | `Ctrl+Enter` |

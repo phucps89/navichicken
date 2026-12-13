@@ -3,6 +3,7 @@ import {
   CompactSelection,
   type DataEditorProps,
   DataEditor,
+  type DataEditorRef,
   type GridSelection,
   type DrawCellCallback,
   type DrawHeaderCallback,
@@ -35,6 +36,8 @@ import {
   type CopyPart,
   commands,
   type DataSourceKind,
+  type FindMatch,
+  type FindPart,
   type IpcFullValue,
   type IpcValue,
   type TableRef_Serialize,
@@ -42,12 +45,14 @@ import {
 import { call, useErrorText } from "@/ipc/client";
 import { writeClipboardLater } from "@/lib/clipboard";
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
-import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
+import { dialogOpen, handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
+import { FindBar } from "./FindBar";
 import { DARK_THEME, markerTheme, markerWidth } from "./gridTheme";
 import { drawSortIndicator, type GridSort, nextSort, nextSortAction, SORT_INDICATOR_WIDTH } from "./sorting";
 import { temporalKind } from "./temporal";
 import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
+import { useGridFind } from "./useGridFind";
 
 /** Where the grid's rows come from. Rows of the result are indexed from 0. */
 export interface GridSource {
@@ -75,6 +80,11 @@ export interface GridSource {
    * INSERT copies use the full values too.
    */
   insertTable?: TableRef_Serialize | null;
+  /**
+   * The backend's buffered results holding the rows, in the order the grid
+   * shows (`find_in_results`): with it, ⌘/Ctrl+F opens the find bar.
+   */
+  findParts?: FindPart[];
 }
 
 /** Sorting by clicking column headers (the owner sorts and passes `by` back). */
@@ -116,8 +126,8 @@ interface Menu {
 }
 
 const COLORS = {
-  light: { edited: "#fef9c3", inserted: "#dcfce7", deleted: "#9ca3af" },
-  dark: { edited: "#422006", inserted: "#052e16", deleted: "#6b7280" },
+  light: { edited: "#fef9c3", inserted: "#dcfce7", deleted: "#9ca3af", match: "#fde68a", currentMatch: "#fb923c" },
+  dark: { edited: "#422006", inserted: "#052e16", deleted: "#6b7280", match: "#713f12", currentMatch: "#c2410c" },
 };
 
 
@@ -165,6 +175,11 @@ function inputCell(value: CellInput | undefined, defaultLabel: string): GridCell
  * With `editing`, cells are edited in place (pending changes have a light
  * yellow background), rows can be added (green) or deleted (struck through)
  * and changes reverted; nothing is sent until the owner applies them.
+ *
+ * With `source.findParts`, ⌘/Ctrl+F opens the find bar above the grid: it
+ * searches every buffered row on the backend (`useGridFind`), highlights
+ * the matching cells on screen (the current one stronger) and scrolls to
+ * and selects the current match. Pending changes are not searched.
  */
 export function ResultGrid({
   source,
@@ -198,6 +213,27 @@ export function ResultGrid({
   const inserted = edits?.inserts.length ?? 0;
   const total = source.rowCount + inserted;
   const lengthLabel = useCallback((n: number) => t("grid.length", { count: n }), [t]);
+  const gridRef = useRef<DataEditorRef>(null);
+  const revealMatch = useCallback((m: FindMatch) => {
+    setSelection({
+      columns: CompactSelection.empty(),
+      rows: CompactSelection.empty(),
+      current: { cell: [m.col, m.row], range: { x: m.col, y: m.row, width: 1, height: 1 }, rangeStack: [] },
+    });
+    gridRef.current?.scrollTo(m.col, m.row, "both", 0, 0, { hAlign: "center", vAlign: "center" });
+  }, []);
+  const find = useGridFind(source.findParts, source.columns.length, revealMatch);
+  // Bumped by every ⌘/Ctrl+F: the find bar focuses its text again.
+  const [findFocus, setFindFocus] = useState(0);
+  const openFind = () => {
+    find.show();
+    setFindFocus((n) => n + 1);
+  };
+  const closeFind = () => {
+    find.close();
+    gridRef.current?.focus();
+  };
+  const markOf = find.markOf;
   const defaultLabel = t("grid.default");
 
   const columns: GridColumn[] = useMemo(
@@ -277,11 +313,14 @@ export function ResultGrid({
 
   const getCellContent = useCallback(
     (item: Item): GridCell => {
-      const cell = cellContent(item);
+      let cell = cellContent(item);
       // No in-place text editor for date / time cells: activating one opens the picker.
-      return temporalOf(item[0]) && cell.kind === GridCellKind.Text ? { ...cell, allowOverlay: false, cursor: "pointer" } : cell;
+      if (temporalOf(item[0]) && cell.kind === GridCellKind.Text) cell = { ...cell, allowOverlay: false, cursor: "pointer" };
+      const mark = markOf(item[0], item[1]);
+      if (!mark) return cell;
+      return { ...cell, themeOverride: { ...cell.themeOverride, bgCell: mark === "current" ? colors.currentMatch : colors.match } } as GridCell;
     },
-    [cellContent, temporalOf],
+    [cellContent, temporalOf, markOf, colors],
   );
 
   const drawCell: DrawCellCallback = useCallback(
@@ -479,13 +518,16 @@ export function ResultGrid({
 
   return (
     <div
-      className="relative h-full"
+      className="relative flex h-full flex-col"
       aria-label={label}
       role="region"
       title={sorting && hoveredHeader !== null ? sortTooltip(hoveredHeader) : undefined}
       onKeyDownCapture={(e) => {
         if (isTextTarget(e.target)) return;
+        // Escape in the grid closes the find bar (not from a menu or dialog rendered elsewhere).
+        if (e.key === "Escape" && find.open && e.currentTarget.contains(e.target as Node) && !dialogOpen()) closeFind();
         handleShortcuts(e, {
+          "grid.find": source.findParts ? openFind : undefined,
           "grid.delete_rows": editing ? deleteSelected : undefined,
           "grid.copy_insert": copySelectedAsInsert,
           // Whole rows, else the cell range: full values as TSV.
@@ -497,58 +539,71 @@ export function ResultGrid({
         pressed.current = true;
       }}
     >
-      <DataEditor
-        gridSelection={selection}
-        onGridSelectionChange={onSelectionChange}
-        rowSelect="multi"
-        rowSelectionMode="auto"
-        // ⌘/Ctrl+A selects rows (handled above), not a cell range.
-        keybindings={{ selectAll: false }}
-        onMouseMove={(args) => {
-          const anchor = dragAnchor.current;
-          if (anchor === null || (args.buttons & 1) === 0 || args.kind !== "cell") return;
-          const row = args.location[1];
-          setSelection({
-            columns: CompactSelection.empty(),
-            rows: CompactSelection.fromSingleSelection([Math.min(anchor, row), Math.max(anchor, row) + 1]),
-            current: undefined,
-          });
-        }}
-        columns={columns}
-        rows={total}
-        getCellContent={getCellContent}
-        getCellsForSelection
-        onCellEdited={onCellEdited}
-        onCellActivated={([col, row]) => {
-          const value = original(row, col);
-          if ((value && opensInViewer(value)) || temporalOf(col)) openViewer(col, row, true);
-        }}
-        onCellContextMenu={([col, row], event) => {
-          event.preventDefault();
-          // On the margin: the row is selected first (its menu acts on the selection).
-          if (col < 0 && !selection.rows.hasIndex(row)) {
-            setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(row), current: undefined });
-          }
-          setMenu({ x: event.bounds.x + event.localEventX, y: event.bounds.y + event.localEventY, col: Math.max(0, col), row });
-        }}
-        onVisibleRegionChanged={(range) => source.requestRows(range.y, range.y + range.height)}
-        onColumnResize={(_column, width, index) => setWidths((w) => ({ ...w, [index]: width }))}
-        drawCell={drawCell}
-        drawHeader={sorting ? drawHeader : undefined}
-        onHeaderClicked={(col, event) => {
-          if (!sorting || sorting.disabledHint) return;
-          // Sorting instead of selecting the column.
-          event.preventDefault();
-          sortColumn(col, event.shiftKey);
-        }}
-        onItemHovered={(args) => setHoveredHeader(args.kind === "header" ? args.location[0] : null)}
-        rowMarkers={{ kind: "clickable-number", width: markerWidth(total), theme: markerTheme(dark) }}
-        smoothScrollX
-        smoothScrollY
-        width="100%"
-        height="100%"
-        theme={dark ? DARK_THEME : undefined}
-      />
+      {find.open ? (
+        <FindBar
+          find={find}
+          columns={source.columns.map((c) => c.name)}
+          focusToken={findFocus}
+          partial={source.partial === true}
+          pendingEdits={edits !== undefined && (edits.updates.size > 0 || edits.inserts.length > 0 || edits.deletes.size > 0)}
+          onClose={closeFind}
+        />
+      ) : null}
+      <div className="relative min-h-0 flex-1">
+        <DataEditor
+          ref={gridRef}
+          gridSelection={selection}
+          onGridSelectionChange={onSelectionChange}
+          rowSelect="multi"
+          rowSelectionMode="auto"
+          // ⌘/Ctrl+A selects rows (handled above), not a cell range.
+          keybindings={{ selectAll: false }}
+          onMouseMove={(args) => {
+            const anchor = dragAnchor.current;
+            if (anchor === null || (args.buttons & 1) === 0 || args.kind !== "cell") return;
+            const row = args.location[1];
+            setSelection({
+              columns: CompactSelection.empty(),
+              rows: CompactSelection.fromSingleSelection([Math.min(anchor, row), Math.max(anchor, row) + 1]),
+              current: undefined,
+            });
+          }}
+          columns={columns}
+          rows={total}
+          getCellContent={getCellContent}
+          getCellsForSelection
+          onCellEdited={onCellEdited}
+          onCellActivated={([col, row]) => {
+            const value = original(row, col);
+            if ((value && opensInViewer(value)) || temporalOf(col)) openViewer(col, row, true);
+          }}
+          onCellContextMenu={([col, row], event) => {
+            event.preventDefault();
+            // On the margin: the row is selected first (its menu acts on the selection).
+            if (col < 0 && !selection.rows.hasIndex(row)) {
+              setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(row), current: undefined });
+            }
+            setMenu({ x: event.bounds.x + event.localEventX, y: event.bounds.y + event.localEventY, col: Math.max(0, col), row });
+          }}
+          onVisibleRegionChanged={(range) => source.requestRows(range.y, range.y + range.height)}
+          onColumnResize={(_column, width, index) => setWidths((w) => ({ ...w, [index]: width }))}
+          drawCell={drawCell}
+          drawHeader={sorting ? drawHeader : undefined}
+          onHeaderClicked={(col, event) => {
+            if (!sorting || sorting.disabledHint) return;
+            // Sorting instead of selecting the column.
+            event.preventDefault();
+            sortColumn(col, event.shiftKey);
+          }}
+          onItemHovered={(args) => setHoveredHeader(args.kind === "header" ? args.location[0] : null)}
+          rowMarkers={{ kind: "clickable-number", width: markerWidth(total), theme: markerTheme(dark) }}
+          smoothScrollX
+          smoothScrollY
+          width="100%"
+          height="100%"
+          theme={dark ? DARK_THEME : undefined}
+        />
+      </div>
       {copyError ? (
         <p
           role="alert"

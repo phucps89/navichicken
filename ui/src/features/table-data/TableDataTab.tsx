@@ -132,6 +132,8 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
         }
         return parts;
       },
+      // The loaded pages, in order (each its own buffered result, never re-sorted: order 0).
+      findParts: loaded.map((page) => ({ result_id: page.result_id, generation: 0 })),
       fetchFull: (i, col) => {
         let offset = i;
         for (const page of loaded) {

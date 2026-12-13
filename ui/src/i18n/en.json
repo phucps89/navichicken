@@ -580,6 +580,23 @@
       "done_other": "Exported {{count}} rows",
       "truncated": "only the buffered rows: the result was cut off at the buffer limit",
       "default_name": "result-{{n}}"
+    },
+    "find": {
+      "label": "Find in data",
+      "text": "Text to find",
+      "placeholder": "Find…",
+      "scope_hint": "Searches every row the result holds (full values, as shown), not only the rows on screen. Enter: next, Shift+Enter: previous, Esc: close.",
+      "counter": "{{current}}/{{total}}",
+      "no_results": "0 results",
+      "previous": "Previous match (Shift+Enter)",
+      "next": "Next match (Enter)",
+      "match_case": "Match case",
+      "column": "Column to search",
+      "all_columns": "All columns",
+      "loaded_rows_only": "only the loaded rows",
+      "pending_short": "pending changes not searched",
+      "pending_hint": "Find searches the values read from the server: pending (unapplied) changes and added rows are not searched.",
+      "close": "Close (Esc)"
     }
   },
   "edit": {
@@ -810,7 +827,8 @@
       "editor_run_all": "Run the whole script",
       "editor_format": "Format SQL",
       "editor_save": "Save query",
-      "editor_toggle_comment": "Toggle line comment"
+      "editor_toggle_comment": "Toggle line comment",
+      "grid_find": "Find in the grid data"
     }
   },
   "temporal": {

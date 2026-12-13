@@ -580,6 +580,23 @@
       "done_other": "Đã xuất {{count}} dòng",
       "truncated": "chỉ gồm các dòng trong bộ đệm: kết quả đã bị cắt vì vượt giới hạn bộ đệm",
       "default_name": "ket-qua-{{n}}"
+    },
+    "find": {
+      "label": "Tìm trong dữ liệu",
+      "text": "Nội dung cần tìm",
+      "placeholder": "Tìm…",
+      "scope_hint": "Tìm trong mọi dòng kết quả đang giữ (giá trị đầy đủ, như đang hiển thị), không chỉ các dòng trên màn hình. Enter: kết quả sau, Shift+Enter: kết quả trước, Esc: đóng.",
+      "counter": "{{current}}/{{total}}",
+      "no_results": "0 kết quả",
+      "previous": "Kết quả trước (Shift+Enter)",
+      "next": "Kết quả sau (Enter)",
+      "match_case": "Phân biệt hoa thường",
+      "column": "Cột cần tìm",
+      "all_columns": "Tất cả các cột",
+      "loaded_rows_only": "chỉ các dòng đã tải",
+      "pending_short": "không tìm trong thay đổi chưa áp dụng",
+      "pending_hint": "Tìm kiếm dùng giá trị đọc từ máy chủ: các thay đổi chưa áp dụng và dòng mới thêm không được tìm.",
+      "close": "Đóng (Esc)"
     }
   },
   "edit": {
@@ -810,7 +827,8 @@
       "editor_run_all": "Chạy toàn bộ script",
       "editor_format": "Định dạng SQL",
       "editor_save": "Lưu query",
-      "editor_toggle_comment": "Bật/tắt comment dòng"
+      "editor_toggle_comment": "Bật/tắt comment dòng",
+      "grid_find": "Tìm trong dữ liệu của lưới"
     }
   },
   "temporal": {

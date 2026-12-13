@@ -128,6 +128,7 @@ export function ResultView({
       requestRows: rows.requestRows,
       fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col, generation)),
       copyParts: (rowIndexes) => [{ result_id: view.result_id, rows: rowIndexes, generation }],
+      findParts: [{ result_id: view.result_id, generation }],
       // The editable table, else the one table every column comes from; else unknown (a placeholder).
       insertTable: table ?? commonSourceTable(view.columns),
     }),

@@ -132,6 +132,7 @@ Trên macOS phím bổ trợ là `⌘`; trên Windows và Linux là `Ctrl`. Mở
 | Grid | Thêm dòng | `⌘I` | `Ctrl+I` |
 | Grid | Xoá dòng | `⌘⌫` | `Ctrl+Delete` |
 | Grid | Copy dạng INSERT | `⌘⇧C` | `Ctrl+Shift+C` |
+| Grid | Tìm trong dữ liệu | `⌘F` | `Ctrl+F` |
 | Cây | Làm mới | `F5` / `⌘R` | `F5` / `Ctrl+R` |
 | Cây | Mở | `Enter` | `Enter` |
 | Editor | Chạy câu / phần bôi đen | `⌘↵` | `Ctrl+Enter` |
