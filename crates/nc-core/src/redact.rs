@@ -87,11 +87,12 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A Redis command line whose credentials sit at token positions a regex cannot
 /// track (several per line, quoted keywords, or after a keyword that may also be
-/// a key name): `ACL SETUSER`, `MIGRATE` and `HELLO` at the start of a line,
-/// `CONFIG SET` anywhere.
+/// a key name): `ACL SETUSER`, `MIGRATE`, `HELLO` and `CONFIG SET`, each only at
+/// the start of a line so SQL such as `UPDATE config SET …` is left alone (the
+/// Phase 1 single-pair `CONFIG SET requirepass x` rule still applies mid-line).
 static REDIS_CREDENTIAL_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)(?:^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE)|(?P<hello>HELLO))|\bCONFIG\s+SET)\b(?P<args>[^\r\n]*)",
+        r"(?im)^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE)|(?P<hello>HELLO)|CONFIG[ \t]+SET)\b(?P<args>[^\r\n]*)",
     )
     .expect("static redaction pattern")
 });
@@ -705,6 +706,22 @@ mod tests {
     }
 
     #[test]
+    fn redact_redis_config_set_mid_line_single_pair() {
+        // The token walk is anchored at line start; the Phase 1 single-pair rule
+        // still masks a CONFIG SET credential further along a line.
+        assert_redacted(&[
+            (
+                "redis> CONFIG SET requirepass s3cr3t",
+                "redis> CONFIG SET requirepass '***'",
+            ),
+            (
+                "  CONFIG SET maxmemory 1gb requirepass s3cr3t",
+                "  CONFIG SET maxmemory 1gb requirepass '***'",
+            ),
+        ]);
+    }
+
+    #[test]
     fn redact_redis_config_set_tls_passphrases() {
         assert_redacted(&[
             (
@@ -771,6 +788,11 @@ mod tests {
             "SELECT migrate, auth FROM t",
             "SET k \"ACL SETUSER bob >x\"",
             "GET hello",
+            // A SQL table named `config` is not a Redis CONFIG SET.
+            "UPDATE config SET value = 'on', updated_at = now() WHERE key = 'k'",
+            "UPDATE config SET value = 'it''s' WHERE id = 1",
+            "UPDATE config SET data = '{\"a\":1}'::jsonb WHERE id = 1",
+            "INSERT INTO docs(body) VALUES ('Use CONFIG SET to change it')",
         ] {
             assert!(
                 matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql),
