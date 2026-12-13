@@ -73,6 +73,8 @@ let pageFilters: unknown;
 let countFilters: unknown;
 /** The sort of the last `open_table_page` call. */
 let pageSort: unknown;
+/** Arguments of `copy_rows` calls. */
+let copies: Record<string, unknown>[];
 
 function tab(): Tab {
   return { id: "t1", kind: "table", title: "users", connId: "c1", table };
@@ -85,6 +87,7 @@ beforeEach(async () => {
   env = "Prod";
   applied = [];
   released = [];
+  copies = [];
   useSessions.getState().reset();
   useSessions.getState().opened({ conn_id: "c1", server: { product: "MySQL", version: "8.0.36" }, via_tunnel: false, warnings: [] });
   mockIPC((cmd, args) => {
@@ -107,6 +110,9 @@ beforeEach(async () => {
       case "count_rows":
         countFilters = a.filters;
         return 1000000;
+      case "copy_rows":
+        copies.push(a);
+        return "INSERT INTO `shop`.`users` (`id`, `tên`) VALUES (1, 'An');";
       case "fetch_cell":
         return { t: "text", v: "Bình đầy đủ" };
       case "preview_edits":
@@ -303,7 +309,17 @@ describe("TableDataTab", () => {
       fireEvent.click(within(grid).getByRole("cell", { name: "Bình…… (70000 B)" }), { ctrlKey: true });
 
       press(grid, { key: "C", ctrlKey: true, shiftKey: true });
-      expect(writeText).toHaveBeenCalledOnce();
+      // Rendered by the backend from the page's full values, for this table.
+      await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+      expect(copies).toEqual([
+        {
+          parts: [{ result_id: "page-1", rows: [0, 1] }],
+          columns: null,
+          format: "Insert",
+          header: false,
+          target: { kind: "MySql", table },
+        },
+      ]);
       const sql = writeText.mock.calls[0]![0] as string;
       expect(sql).toContain("INSERT INTO `shop`.`users`");
       expect(sql).toContain("'An'");

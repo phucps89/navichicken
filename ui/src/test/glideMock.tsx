@@ -15,7 +15,7 @@ const MAX_ROWS = 50;
  * last clicked row), moving over it with the button down reports
  * `onMouseMove`, right-clicking opens the context menu at column -1; the
  * corner selects (or clears) all rows; Escape clears the selection.
- * Clicking a cell selects it; ⌘/Ctrl-clicking adds its whole row to the
+ * Clicking a cell selects it, Shift+clicking another extends the range; ⌘/Ctrl-clicking adds its whole row to the
  * selected rows (like the row markers).
  */
 export function MockDataEditor(props: DataEditorProps) {
@@ -114,8 +114,24 @@ export function MockDataEditor(props: DataEditorProps) {
                   onClick={(e) => {
                     const current = props.gridSelection;
                     const rowsSel = current?.rows ?? CompactSelection.empty();
+                    const from = current?.current?.cell;
                     props.onGridSelectionChange?.(
-                      e.metaKey || e.ctrlKey
+                      e.shiftKey && from
+                        ? {
+                            columns: CompactSelection.empty(),
+                            rows: CompactSelection.empty(),
+                            current: {
+                              cell: from,
+                              range: {
+                                x: Math.min(from[0], col),
+                                y: Math.min(from[1], row),
+                                width: Math.abs(from[0] - col) + 1,
+                                height: Math.abs(from[1] - row) + 1,
+                              },
+                              rangeStack: [],
+                            },
+                          }
+                        : e.metaKey || e.ctrlKey
                         ? { columns: CompactSelection.empty(), rows: rowsSel.add(row), current: undefined }
                         : {
                             columns: CompactSelection.empty(),

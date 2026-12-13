@@ -81,11 +81,12 @@ export const commands = {
 	 */
 	exportResult: (resultId: ResultId, format: ExportFormat, path: string, options?: InvokeOptions) => typedError<ExportSummary_Serialize, IpcError_Serialize>(__TAURI_INVOKE("export_result", { resultId, format, path }, options)),
 	/**
-	 * Rows of buffered results as text for the clipboard (TSV, CSV or JSON),
-	 * from their full values, formatted like the file export. Over 50 MB:
-	 * `copy.too_large`.
+	 * Rows of buffered results as text for the clipboard (TSV, CSV, JSON or
+	 * `INSERT` statements, never run; `target` names their table and
+	 * dialect), from their full values, formatted like the file export. Over
+	 * 50 MB: `copy.too_large`.
 	 */
-	copyRows: (parts: CopyPart[], columns: number[] | null, format: CopyFormat, header: boolean, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("copy_rows", { parts, columns, format, header }, options)),
+	copyRows: (parts: CopyPart[], columns: number[] | null, format: CopyFormat, header: boolean, target: CopyTarget_Deserialize | null, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("copy_rows", { parts, columns, format, header, target }, options)),
 	listDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_databases", { connId }, options)),
 	listSchemas: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_schemas", { connId, db }, options)),
 	listObjects: (connId: ConnectionId, scope: ObjectScope_Deserialize, options?: InvokeOptions) => typedError<ObjectRef_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_objects", { connId, scope }, options)),
@@ -525,12 +526,40 @@ export type CopyFormat =
 /**  RFC 4180 with a header row and CRLF line ends (no BOM). */
 "Csv" | 
 /**  An array of objects keyed by column name, pretty-printed. */
-"Json";
+"Json" | 
+/**
+ *  One `INSERT` per row, in the dialect of [`CopyTarget::kind`]
+ *  (clipboard only, never run).
+ */
+"Insert";
 
 /**  Rows of one buffered result to copy (indexes in display order). */
 export type CopyPart = {
 	result_id: ResultId,
 	rows: number[],
+};
+
+/**  The table `CopyFormat::Insert` statements name, and their dialect. */
+export type CopyTarget = CopyTarget_Serialize | CopyTarget_Deserialize;
+
+/**  The table `CopyFormat::Insert` statements name, and their dialect. */
+export type CopyTarget_Deserialize = {
+	kind: DataSourceKind,
+	/**
+	 *  The table the rows come from; `None`: the placeholder
+	 *  [`INSERT_TABLE_PLACEHOLDER`] (to be replaced by the user).
+	 */
+	table?: TableRef_Deserialize | null,
+};
+
+/**  The table `CopyFormat::Insert` statements name, and their dialect. */
+export type CopyTarget_Serialize = {
+	kind: DataSourceKind,
+	/**
+	 *  The table the rows come from; `None`: the placeholder
+	 *  [`INSERT_TABLE_PLACEHOLDER`] (to be replaced by the user).
+	 */
+	table: TableRef_Serialize | null,
 };
 
 /**  Why a statement is dangerous. */

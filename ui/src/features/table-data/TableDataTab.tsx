@@ -110,6 +110,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       rowCount: rows.length,
       row: (i) => rows[i],
       partial: hasNextPage,
+      insertTable: table,
       requestRows: (_start, end) => {
         if (end >= rows.length - PREFETCH_ROWS && hasNextPage && !isFetchingNextPage) void fetchNextPage();
       },
@@ -139,7 +140,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
         return Promise.reject(new Error(`row ${i} is not loaded`));
       },
     };
-  }, [loaded, first, columns, rows, hasNextPage, isFetchingNextPage, fetchNextPage]);
+  }, [loaded, first, columns, rows, hasNextPage, isFetchingNextPage, fetchNextPage, table]);
 
   if (!tab.table) return null;
   if (connections.data && !connection) {

@@ -516,6 +516,7 @@
     "confirm_expired": "Not run: the tab's session changed (the connection was closed or the database switched), so the confirmation was dropped. Nothing was executed; run it again."
   },
   "grid": {
+    "insert_placeholder": "Copied with the placeholder table_name (the table is not known): replace it before running.",
     "copy_rows_csv_one": "Copy row as CSV",
     "copy_rows_csv_other": "Copy {{count}} rows as CSV",
     "copy_rows_json_one": "Copy row as JSON",

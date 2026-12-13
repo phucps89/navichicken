@@ -25,10 +25,11 @@ use super::sessions::{OpenConnection, blocking, ends_session};
 use crate::ipc::error::IpcError;
 use nc_core::sql::{StatementKind, classify_with, client_charset_is_ascii_safe, split_with};
 use nc_core::{
-    BufferedResult, ColumnFilter, ColumnMeta, ConnectionId, ExecOptions, IpcValue, LexerMode,
-    NcError, NcResult, PageRequest, PlannedStatement, ResultBuffer, ResultId, RowEdit,
-    SchemaIntrospector, SessionId, SessionOptions, SortSpec, SqlConnection, SqlFlavor, SqlSession,
-    TableKeys, TableRef, Value, build_count_select, build_paged_select, codes, plan_edits_only,
+    BufferedResult, ColumnFilter, ColumnMeta, ConnectionId, DataSourceKind, ExecOptions, IpcValue,
+    LexerMode, NcError, NcResult, PageRequest, PlannedStatement, ResultBuffer, ResultId, RowEdit,
+    SchemaIntrospector, SessionId, SessionOptions, SortSpec, SqlConnection, SqlDialect, SqlFlavor,
+    SqlSession, TableKeys, TableRef, Value, build_count_select, build_paged_select, codes,
+    plan_edits_only,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -813,7 +814,22 @@ pub enum CopyFormat {
     Csv,
     /// An array of objects keyed by column name, pretty-printed.
     Json,
+    /// One `INSERT` per row, in the dialect of [`CopyTarget::kind`]
+    /// (clipboard only, never run).
+    Insert,
 }
+
+/// The table `CopyFormat::Insert` statements name, and their dialect.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Type)]
+pub struct CopyTarget {
+    pub kind: DataSourceKind,
+    /// The table the rows come from; `None`: the placeholder
+    /// [`INSERT_TABLE_PLACEHOLDER`] (to be replaced by the user).
+    pub table: Option<TableRef>,
+}
+
+/// The table name of copied `INSERT` statements when the rows' table is unknown.
+pub const INSERT_TABLE_PLACEHOLDER: &str = "table_name";
 
 /// Rows of one buffered result to copy (indexes in display order).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Type)]
@@ -830,20 +846,28 @@ impl Engine {
     /// their full values (never the grid's previews), formatted like the
     /// file export. `columns` picks and orders columns by index (default:
     /// all, as in the first part's result); `header` adds a header row to
-    /// TSV (CSV always has one). Over [`MAX_COPY_BYTES`]: `copy.too_large`.
+    /// TSV (CSV always has one); `target` names the table and dialect of
+    /// `Insert` (required there). Over [`MAX_COPY_BYTES`]: `copy.too_large`.
     pub async fn copy_rows(
         &self,
         parts: Vec<CopyPart>,
         columns: Option<Vec<u32>>,
         format: CopyFormat,
         header: bool,
+        target: Option<CopyTarget>,
     ) -> NcResult<String> {
         let parts = parts
             .into_iter()
             .map(|p| Ok((self.results.get(p.result_id)?, p.rows)))
             .collect::<NcResult<Vec<_>>>()?;
-        blocking(move || copy_text(&parts, columns.as_deref(), format, header, MAX_COPY_BYTES))
-            .await
+        let options = CopyOptions {
+            columns,
+            format,
+            header,
+            target,
+            cap: MAX_COPY_BYTES,
+        };
+        blocking(move || copy_text(&parts, &options)).await
     }
 }
 
@@ -883,15 +907,36 @@ fn tsv_field(v: &Value) -> std::borrow::Cow<'static, str> {
     }
 }
 
-fn copy_text(
-    parts: &[(ResultView, Vec<u64>)],
-    columns: Option<&[u32]>,
+/// How [`copy_text`] formats.
+struct CopyOptions {
+    columns: Option<Vec<u32>>,
     format: CopyFormat,
     header: bool,
+    target: Option<CopyTarget>,
     cap: usize,
-) -> NcResult<String> {
+}
+
+/// The SQL dialect of a connection kind (stateless: literals read the same
+/// under any `sql_mode` / `standard_conforming_strings`).
+fn dialect_of(kind: DataSourceKind) -> Box<dyn SqlDialect> {
+    match kind {
+        DataSourceKind::MySql => Box::new(nc_driver_mysql::MySqlDialect),
+        DataSourceKind::Postgres => Box::new(nc_driver_postgres::PgDialect),
+    }
+}
+
+fn copy_text(parts: &[(ResultView, Vec<u64>)], options: &CopyOptions) -> NcResult<String> {
+    let (format, header, cap) = (options.format, options.header, options.cap);
+    let columns = options.columns.as_deref();
     let Some((first, _)) = parts.first() else {
         return Ok(String::new());
+    };
+    let insert = match (format, &options.target) {
+        (CopyFormat::Insert, Some(target)) => Some(target),
+        (CopyFormat::Insert, None) => {
+            return Err(NcError::new(codes::APP_INTERNAL).with_detail("INSERT needs a target"));
+        }
+        _ => None,
     };
     let all = &first.result.columns;
     let picked: Vec<usize> = match columns {
@@ -950,6 +995,37 @@ fn copy_text(
                             v => v.to_display_string().into(),
                         }),
                     )?;
+                }
+                Ok(())
+            }
+            CopyFormat::Insert => {
+                let Some(target) = insert else {
+                    return Ok(());
+                };
+                let dialect = dialect_of(target.kind);
+                let table = target.table.as_ref().map_or_else(
+                    || INSERT_TABLE_PLACEHOLDER.to_owned(),
+                    |t| dialect.qualified(t),
+                );
+                // The table's own column names when it is known (aliases resolved).
+                let names = metas
+                    .iter()
+                    .map(|m| match (&target.table, &m.source_column) {
+                        (Some(_), Some(source)) => dialect.quote_ident(source),
+                        _ => dialect.quote_ident(&m.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for (i, row) in rows.enumerate() {
+                    if i > 0 {
+                        out.write_all(b"\n")?;
+                    }
+                    let values = picked
+                        .iter()
+                        .map(|&c| dialect.render_literal(&cell(row, c)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(out, "INSERT INTO {table} ({names}) VALUES ({values});")?;
                 }
                 Ok(())
             }

@@ -6,7 +6,7 @@ import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/R
 import type { GridSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
-import type { DataSourceKind } from "@/ipc/bindings";
+import type { ColumnMeta_Serialize, DataSourceKind, TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { commands } from "@/ipc/bindings";
@@ -62,8 +62,10 @@ export function ResultView({
       requestRows: rows.requestRows,
       fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col)),
       copyParts: (rowIndexes) => [{ result_id: view.result_id, rows: rowIndexes }],
+      // The editable table, else the one table every column comes from; else unknown (a placeholder).
+      insertTable: table ?? commonSourceTable(view.columns),
     }),
-    [view, rows.row, rows.requestRows],
+    [view, rows.row, rows.requestRows, table],
   );
   const resetRows = rows.reset;
   const sorting: GridSorting = {
@@ -129,4 +131,13 @@ export function ResultView({
       </div>
     </div>
   );
+}
+
+/** The table all `columns` were read from, or `null` (expressions, joins). */
+function commonSourceTable(columns: ColumnMeta_Serialize[]): TableRef_Serialize | null {
+  const first = columns[0]?.source_table ?? null;
+  if (!first) return null;
+  const same = (t: TableRef_Serialize | null) =>
+    t !== null && t.database === first.database && (t.schema ?? null) === (first.schema ?? null) && t.name === first.name;
+  return columns.every((c) => same(c.source_table)) ? first : null;
 }

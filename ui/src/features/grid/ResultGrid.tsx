@@ -37,6 +37,7 @@ import {
   type DataSourceKind,
   type IpcFullValue,
   type IpcValue,
+  type TableRef_Serialize,
 } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
 import { writeClipboardLater } from "@/lib/clipboard";
@@ -68,6 +69,12 @@ export interface GridSource {
    * full values (`copy_rows`); without it, copies use the loaded values.
    */
   copyParts?: (rows: number[]) => CopyPart[];
+  /**
+   * The table copied `INSERT` statements name (in the grid's dialect);
+   * `null` writes the placeholder `table_name`. Set (with `copyParts`):
+   * INSERT copies use the full values too.
+   */
+  insertTable?: TableRef_Serialize | null;
 }
 
 /** Sorting by clicking column headers (the owner sorts and passes `by` back). */
@@ -179,6 +186,8 @@ export function ResultGrid({
   const [widths, setWidths] = useState<Record<number, number>>({});
   const [selection, setSelection] = useState<GridSelection>(NO_SELECTION);
   const [copyError, setCopyError] = useState<unknown>(null);
+  // The last INSERT copy named the placeholder table.
+  const [insertNote, setInsertNote] = useState(false);
   const errorText = useErrorText();
   const edits = editing?.state;
   const inserted = edits?.inserts.length ?? 0;
@@ -339,10 +348,29 @@ export function ResultGrid({
     const added = refs.filter((r) => r.kind === "new").reverse();
     for (const row of [...existing, ...added]) editing.dispatch({ type: "deleteRow", row });
   };
-  /** ⌘/Ctrl+Shift+C: the selected rows of the result as INSERT statements (clipboard only). */
-  const copySelectedAsInsert = () => {
-    const rows = rowsFor(selectedRows(selection, source.rowCount));
+  /** Rows as INSERT statements (clipboard only, never run): full values from the backend when it has them. */
+  const copyRowsAsInsert = (indexes: number[]) => {
+    if (source.copyParts && source.insertTable !== undefined) {
+      copyAs("Insert", indexes, null);
+      return;
+    }
+    const rows = rowsFor(indexes);
     if (rows.length > 0) copy(rowsToInsert(tableName, source.columns.map((c) => c.name), rows, kind));
+  };
+  /** ⌘/Ctrl+Shift+C: the selected rows of the result as INSERT statements. */
+  const copySelectedAsInsert = () => copyRowsAsInsert(selectedRows(selection, source.rowCount));
+  /**
+   * ⌘/Ctrl+C on a cell range (or one cell): its full values as TSV through
+   * the backend. A range touching added rows or pending changes keeps the
+   * grid's own copy (the backend has only the original values).
+   */
+  const rangeCopy = (): (() => void) | undefined => {
+    const r = selection.current?.range;
+    if (!r || !source.copyParts) return undefined;
+    const rows = Array.from({ length: r.height }, (_, i) => r.y + i);
+    const cols = Array.from({ length: r.width }, (_, i) => r.x + i);
+    const pending = rows.some((row) => row >= source.rowCount || cols.some((c) => edits?.updates.get(row)?.cells.has(c)));
+    return pending ? undefined : () => copyAs("Tsv", rows, cols);
   };
   /**
    * Rows (and optionally only some columns) as TSV / CSV / JSON, from the
@@ -353,8 +381,13 @@ export function ResultGrid({
     const existing = rows.filter((r) => r < source.rowCount);
     if (existing.length === 0) return;
     setCopyError(null);
+    setInsertNote(false);
     if (source.copyParts) {
-      writeClipboardLater(call(commands.copyRows(source.copyParts(existing), cols, format, header))).catch(setCopyError);
+      const target = format === "Insert" ? { kind, table: source.insertTable ?? null } : null;
+      writeClipboardLater(call(commands.copyRows(source.copyParts(existing), cols, format, header, target))).then(
+        () => setInsertNote(format === "Insert" && target?.table == null),
+        setCopyError,
+      );
       return;
     }
     const pick = (row: IpcValue[]) => (cols ? cols.map((c) => row[c] ?? { t: "null" as const }) : row);
@@ -410,8 +443,8 @@ export function ResultGrid({
         handleShortcuts(e, {
           "grid.delete_rows": editing ? deleteSelected : undefined,
           "grid.copy_insert": copySelectedAsInsert,
-          // Whole rows: our TSV; a cell range keeps the grid's own copy.
-          "grid.copy_rows": rowsSelected > 0 ? () => copySelectedRows() : undefined,
+          // Whole rows, else the cell range: full values as TSV.
+          "grid.copy_rows": rowsSelected > 0 ? () => copySelectedRows() : rangeCopy(),
           "grid.select_all": selectAllRows,
         });
       }}
@@ -480,6 +513,15 @@ export function ResultGrid({
           {errorText(copyError)}
         </p>
       ) : null}
+      {insertNote ? (
+        <p
+          role="note"
+          className="absolute right-1 bottom-1 max-w-[60%] rounded border bg-popover px-1.5 py-0.5 text-xs text-popover-foreground shadow-sm"
+          onClick={() => setInsertNote(false)}
+        >
+          {t("grid.insert_placeholder")}
+        </p>
+      ) : null}
       {rowsSelected > 0 ? (
         <p
           role="status"
@@ -530,10 +572,7 @@ export function ResultGrid({
               <DropdownMenuItem disabled={!menuValue} onSelect={() => copy(rowsToTsv(rowsFor([menu.row])))}>
                 {t("grid.copy_row_tsv")}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={!menuValue}
-                onSelect={() => copy(rowsToInsert(tableName, source.columns.map((c) => c.name), rowsFor([menu.row]), kind))}
-              >
+              <DropdownMenuItem disabled={!menuValue} onSelect={() => copyRowsAsInsert([menu.row])}>
                 {t("grid.copy_row_insert")}
               </DropdownMenuItem>
               {source.copyParts && menuValue ? (

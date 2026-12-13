@@ -912,7 +912,7 @@ async fn copy_csv_quotes_commas_quotes_line_breaks_and_nulls() {
     .await;
     let csv = h
         .engine
-        .copy_rows(vec![part(id, &[0, 1])], None, CopyFormat::Csv, false)
+        .copy_rows(vec![part(id, &[0, 1])], None, CopyFormat::Csv, false, None)
         .await
         .unwrap();
     // Header always, CRLF, no BOM; NULL is an empty field.
@@ -928,6 +928,7 @@ async fn copy_csv_quotes_commas_quotes_line_breaks_and_nulls() {
             Some(vec![2, 0]),
             CopyFormat::Tsv,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -973,7 +974,7 @@ async fn copy_json_types_values_and_keys() {
     .await;
     let text = h
         .engine
-        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Json, false)
+        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Json, false, None)
         .await
         .unwrap();
     assert!(
@@ -1016,7 +1017,13 @@ async fn copy_uses_full_values_not_previews_and_follows_parts() {
     assert!(matches!(page[0][1], IpcValue::TextPreview { .. }));
     let tsv = h
         .engine
-        .copy_rows(vec![part(id, &[0])], Some(vec![1]), CopyFormat::Tsv, false)
+        .copy_rows(
+            vec![part(id, &[0])],
+            Some(vec![1]),
+            CopyFormat::Tsv,
+            false,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(tsv, long);
@@ -1028,6 +1035,7 @@ async fn copy_uses_full_values_not_previews_and_follows_parts() {
             Some(vec![0]),
             CopyFormat::Tsv,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1039,6 +1047,7 @@ async fn copy_uses_full_values_not_previews_and_follows_parts() {
             None,
             CopyFormat::Csv,
             false,
+            None,
         )
         .await
         .unwrap_err();
@@ -1054,7 +1063,122 @@ async fn copy_refuses_more_than_the_cap() {
     )
     .await;
     let view = h.engine.results.get(id).unwrap();
-    let err = copy_text(&[(view, vec![0])], None, CopyFormat::Json, false, 1_000).unwrap_err();
+    let options = CopyOptions {
+        columns: None,
+        format: CopyFormat::Json,
+        header: false,
+        target: None,
+        cap: 1_000,
+    };
+    let err = copy_text(&[(view, vec![0])], &options).unwrap_err();
     assert_eq!(err.code, codes::COPY_TOO_LARGE);
     assert_eq!(MAX_COPY_BYTES, 50 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn copy_insert_renders_full_values_in_each_dialect() {
+    let (h, id) = result_of(
+        vec![
+            col("weird `name\"", 1, true),
+            col("who", 2, false),
+            col("note", 3, false),
+            col("raw", 4, false),
+            col("big", 5, false),
+            col("dec", 6, false),
+            col("f", 7, false),
+        ],
+        vec![vec![
+            Value::Int(1),
+            Value::Text("O'Reilly\\".into()),
+            Value::Null,
+            Value::Bytes(vec![0xde, 0xad]),
+            Value::UInt(u64::MAX),
+            Value::Decimal("12.3400".into()),
+            Value::Float(f64::NAN),
+        ]],
+        None,
+    )
+    .await;
+    let table = TableRef {
+        database: "shop".into(),
+        schema: Some("public".into()),
+        name: "my table".into(),
+    };
+    let insert = |kind, table: Option<TableRef>| {
+        let engine = &h.engine;
+        async move {
+            engine
+                .copy_rows(
+                    vec![part(id, &[0])],
+                    None,
+                    CopyFormat::Insert,
+                    false,
+                    Some(CopyTarget { kind, table }),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    // MySQL: backticks; a string with a backslash as a hex literal (same
+    // under any sql_mode); bytes as X''; NaN (MySQL has none) as a string.
+    let mysql = insert(DataSourceKind::MySql, Some(table.clone())).await;
+    assert_eq!(
+        mysql,
+        "INSERT INTO `shop`.`my table` (`weird ``name\"`, `who`, `note`, `raw`, `big`, `dec`, `f`) \
+         VALUES (1, _utf8mb4 X'4F275265696C6C795C', NULL, X'DEAD', 18446744073709551615, 12.3400, 'NaN');"
+    );
+    // Postgres: double quotes, schema-qualified (no database), escape-safe literals.
+    let pg = insert(DataSourceKind::Postgres, Some(table)).await;
+    assert!(
+        pg.starts_with(
+            "INSERT INTO \"public\".\"my table\" (\"weird `name\"\"\", \"who\", \"note\", \"raw\", \"big\", \"dec\", \"f\") VALUES (1, "
+        ),
+        "{pg}"
+    );
+    assert!(
+        pg.contains(", NULL, E'\\\\xdead'::bytea, 18446744073709551615, 12.3400, "),
+        "{pg}"
+    );
+    assert!(pg.ends_with(");"), "{pg}");
+    // Unknown table: the placeholder, to be replaced before running.
+    let unknown = insert(DataSourceKind::MySql, None).await;
+    assert!(
+        unknown.starts_with(&format!(
+            "INSERT INTO {INSERT_TABLE_PLACEHOLDER} (`weird ``name\"`"
+        )),
+        "{unknown}"
+    );
+    // INSERT without a target is refused.
+    let err = h
+        .engine
+        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Insert, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::APP_INTERNAL);
+}
+
+#[tokio::test]
+async fn copy_insert_one_statement_per_row_with_picked_columns() {
+    let (h, id) = result_of(user_cols(), user_rows(), None).await;
+    let text = h
+        .engine
+        .copy_rows(
+            vec![part(id, &[1, 0])],
+            Some(vec![0]),
+            CopyFormat::Insert,
+            false,
+            Some(CopyTarget {
+                kind: DataSourceKind::MySql,
+                table: Some(users()),
+            }),
+        )
+        .await
+        .unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with("INSERT INTO `shop`.`users` (") && l.ends_with(");"))
+    );
 }

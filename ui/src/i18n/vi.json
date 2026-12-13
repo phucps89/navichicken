@@ -516,6 +516,7 @@
     "confirm_expired": "Chưa chạy: session của tab đã thay đổi (kết nối bị đóng hoặc đã đổi database) nên yêu cầu xác nhận bị huỷ. Không câu nào được thực thi, hãy chạy lại."
   },
   "grid": {
+    "insert_placeholder": "Đã sao chép với tên bảng tạm table_name (không rõ bảng): hãy thay trước khi chạy.",
     "copy_rows_csv_one": "Sao chép dòng dạng CSV",
     "copy_rows_csv_other": "Sao chép {{count}} dòng dạng CSV",
     "copy_rows_json_one": "Sao chép dòng dạng JSON",
