@@ -136,7 +136,7 @@ impl MySqlSession {
         if e.is_fatal() || disconnected || is_disconnect_error(e) {
             self.conn = None;
             self.in_tx = false;
-            return lost().with_detail(e.to_string());
+            return broken_connection_error(e);
         }
         exec_error(e)
     }
@@ -163,6 +163,19 @@ const LEXING_SETTINGS_QUERY: &str = "SELECT @@SESSION.sql_mode, @@SESSION.charac
 
 fn lost() -> NcError {
     NcError::new(codes::SESSION_CONNECTION_LOST)
+}
+
+/// The error for a failure that left the connection unusable. A `LOAD DATA
+/// LOCAL INFILE` the client cannot serve (no file handler: the app never
+/// sends local files) also leaves the connection mid-protocol, but gets its
+/// own code: the network is fine, the statement is what is unsupported.
+fn broken_connection_error(e: &mysql_async::Error) -> NcError {
+    match e {
+        mysql_async::Error::Driver(mysql_async::DriverError::LocalInfile(_)) => {
+            NcError::new(codes::RUN_LOCAL_INFILE_UNSUPPORTED).with_detail(e.to_string())
+        }
+        _ => lost().with_detail(e.to_string()),
+    }
 }
 
 /// The lexer mode a `sql_mode` value implies. The server lists combination
@@ -528,6 +541,23 @@ mod tests {
         assert_eq!(e.params["server_code"], "1146");
         assert_eq!(e.params["sqlstate"], "HY000");
         assert_eq!(e.detail.as_deref(), Some("message 1146"));
+    }
+
+    #[test]
+    fn local_infile_request_is_unsupported_not_connection_lost() {
+        let infile = mysql_async::Error::Driver(mysql_async::DriverError::LocalInfile(
+            mysql_async::LocalInfileError::NoHandler,
+        ));
+        assert!(infile.is_fatal(), "the session must still be dropped");
+        let e = broken_connection_error(&infile);
+        assert_eq!(e.code, codes::RUN_LOCAL_INFILE_UNSUPPORTED);
+        assert!(e.detail.unwrap().contains("LOCAL INFILE"));
+
+        let io = mysql_async::Error::Io(mysql_async::IoError::Io(std::io::Error::other("reset")));
+        assert_eq!(
+            broken_connection_error(&io).code,
+            codes::SESSION_CONNECTION_LOST
+        );
     }
 
     #[test]

@@ -468,6 +468,24 @@ async fn lost_session_reports_and_does_not_rerun() {
 }
 
 #[tokio::test]
+async fn refused_local_infile_ends_the_session_like_a_lost_connection() {
+    let h = harness();
+    let cfg = config();
+    h.open_saved(&cfg).await;
+    let sid = h.engine.open_editor_session(cfg.id, None).await.unwrap();
+    h.fake
+        .fail_next_execute(NcError::new(codes::RUN_LOCAL_INFILE_UNSUPPORTED));
+    let e = run(&h, sid, "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::RUN_LOCAL_INFILE_UNSUPPORTED);
+    assert_eq!(h.fake.sessions_opened().len(), 1);
+    // The driver left that session mid-protocol: the next run uses a new one.
+    run(&h, sid, "SELECT 1").await.unwrap();
+    assert_eq!(h.fake.sessions_opened().len(), 2);
+}
+
+#[tokio::test]
 async fn reopened_session_warns_when_transaction_was_lost() {
     let h = harness();
     let cfg = config();

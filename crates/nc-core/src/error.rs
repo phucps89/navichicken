@@ -182,6 +182,10 @@ pub mod codes {
     /// A `<`, `<=`, `>`, `>=` or `LIKE` table filter has no value (or NULL), which
     /// never matches a row; `params.column` names its column.
     pub const PAGING_FILTER_VALUE_REQUIRED: &str = "paging.filter_value_required";
+    /// The server asked for a client file (MySQL `LOAD DATA LOCAL INFILE`),
+    /// which the app never sends. The session is closed like a lost one (the
+    /// next run opens a new session).
+    pub const RUN_LOCAL_INFILE_UNSUPPORTED: &str = "run.local_infile_unsupported";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -183,7 +183,8 @@
       "cell_not_found": "Ô này nằm ngoài kết quả.",
       "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB).",
       "unsafe_client_charset": "Bảng mã ký tự phía client của session là {{charset}}, trong đó một ký tự có thể che dấu nháy hoặc dấu gạch chéo ngược khỏi bước kiểm tra an toàn. Hãy chạy riêng SET NAMES utf8mb4 (MySQL) hoặc SET client_encoding = 'UTF8' (PostgreSQL), hoặc kết nối lại. Chưa có gì được thực thi.",
-      "timeout_outcome_unknown": "Câu lệnh chạy quá {{secs}} giây và không dừng kịp. Có thể nó đã chạy xong: hãy kiểm tra dữ liệu trước khi chạy lại."
+      "timeout_outcome_unknown": "Câu lệnh chạy quá {{secs}} giây và không dừng kịp. Có thể nó đã chạy xong: hãy kiểm tra dữ liệu trước khi chạy lại.",
+      "local_infile_unsupported": "Ứng dụng không hỗ trợ LOAD DATA LOCAL INFILE (gửi file từ máy này lên máy chủ). Session của tab đã đóng; lần chạy sau sẽ mở session mới."
     },
     "settings": {
       "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."

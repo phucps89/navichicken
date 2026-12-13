@@ -169,6 +169,13 @@ pub struct EditorSession {
     pub(super) pending_warnings: Vec<NcError>,
 }
 
+/// Whether a driver error means the server-side session is gone: the
+/// connection was lost, or a refused `LOAD DATA LOCAL INFILE` left it
+/// mid-protocol. Either way the next run opens a new session.
+pub(super) fn ends_session(e: &NcError) -> bool {
+    e.code == codes::SESSION_CONNECTION_LOST || e.code == codes::RUN_LOCAL_INFILE_UNSUPPORTED
+}
+
 fn connection_lost(transaction_lost: bool) -> NcError {
     NcError::new(codes::SESSION_CONNECTION_LOST).with_param("transaction_lost", transaction_lost)
 }
@@ -272,10 +279,11 @@ impl EditorSession {
         }
     }
 
-    /// Marks the session dead when `res` says the connection is gone.
+    /// Marks the session dead when `res` says the server-side session is
+    /// gone ([`ends_session`]).
     fn note<T>(&mut self, had_transaction: bool, res: NcResult<T>) -> NcResult<T> {
         match res {
-            Err(e) if e.code == codes::SESSION_CONNECTION_LOST => {
+            Err(e) if ends_session(&e) => {
                 self.health = Health::Dead {
                     transaction_lost: had_transaction,
                 };

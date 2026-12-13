@@ -20,7 +20,7 @@ use super::Engine;
 use super::run::{
     ConfirmItem, Gate, MAX_PAGE_ROWS, TokenHasher, bounded, confirmed, query_timeout, safety_gate,
 };
-use super::sessions::{OpenConnection, blocking};
+use super::sessions::{OpenConnection, blocking, ends_session};
 use crate::ipc::error::IpcError;
 use nc_core::sql::{StatementKind, classify_with, client_charset_is_ascii_safe, split_with};
 use nc_core::{
@@ -352,7 +352,7 @@ impl Engine {
         timeout: Option<Duration>,
     ) -> ReadEnd {
         let failed = |error: NcError| ReadEnd::Failed {
-            drop: error.code == codes::SESSION_CONNECTION_LOST,
+            drop: ends_session(&error),
             error,
         };
         let flavor = session.flavor();

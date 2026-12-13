@@ -39,7 +39,7 @@
 //! the mode re-read from the server), never send a pre-split tail.
 
 use super::data::{Editability, editability};
-use super::sessions::{CANCEL_GRACE, EditorSession, blocking};
+use super::sessions::{CANCEL_GRACE, EditorSession, blocking, ends_session};
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
 use base64::Engine as _;
@@ -438,7 +438,7 @@ impl Engine {
                 results: views,
             });
             if let Some(e) = failure
-                && (!continue_on_error || e.code == codes::SESSION_CONNECTION_LOST)
+                && (!continue_on_error || ends_session(&e))
             {
                 break;
             }
