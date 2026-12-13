@@ -1,5 +1,6 @@
 //! Keeps passwords out of logs and query history.
 
+use crate::kv::parse_command_line;
 use regex::Regex;
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -120,68 +121,16 @@ const CONFIG_SECRET_PARAM_NAMES: [&str; 4] = [
     "tls-client-key-file-pass",
 ];
 
-/// A console argument as redis-cli reads it: quotes removed, `\xHH` and `\c`
-/// escapes decoded inside double quotes, `\'` inside single quotes. `None` when
-/// redis-cli could not parse it either: a quote left open, or a closing quote
-/// followed by more text.
+/// A console argument as redis-cli reads it ([`parse_command_line`]: quotes
+/// removed, escapes decoded), lossily as text since only keywords and the
+/// first character are compared. `None` when redis-cli could not parse it
+/// either: a quote left open, or a closing quote followed by more text.
 fn decode_token(token: &str) -> Option<String> {
-    let mut out = String::with_capacity(token.len());
-    let mut chars = token.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            'n' => out.push('\n'),
-                            'r' => out.push('\r'),
-                            't' => out.push('\t'),
-                            'b' => out.push('\u{8}'),
-                            'a' => out.push('\u{7}'),
-                            'x' => {
-                                let mut look = chars.clone();
-                                let hex = look.next().zip(look.next()).and_then(|(h, l)| {
-                                    Some((h.to_digit(16)? * 16 + l.to_digit(16)?) as u8)
-                                });
-                                match hex {
-                                    Some(byte) => {
-                                        out.push(char::from(byte));
-                                        chars = look;
-                                    }
-                                    None => out.push('x'),
-                                }
-                            }
-                            other => out.push(other),
-                        },
-                        c => out.push(c),
-                    }
-                }
-                if chars.as_str().is_empty() {
-                    break;
-                }
-                return None;
-            }
-            '\'' => {
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        '\\' if chars.as_str().starts_with('\'') => {
-                            chars.next();
-                            out.push('\'');
-                        }
-                        c => out.push(c),
-                    }
-                }
-                if chars.as_str().is_empty() {
-                    break;
-                }
-                return None;
-            }
-            c => out.push(c),
-        }
+    // A token has no bare whitespace, so it is at most one argument.
+    match parse_command_line(token).ok()?.as_slice() {
+        [arg] => Some(String::from_utf8_lossy(arg).into_owned()),
+        _ => None,
     }
-    Some(out)
 }
 
 /// Masks the credentials in the arguments of one command, keeping the text

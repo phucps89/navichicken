@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+pub mod cmdline;
+pub mod commands;
+
+pub use cmdline::parse_command_line;
+pub use commands::{Classified, classify_command, kind_from_flags};
+
 /// A text item longer than this (in bytes) reaches the UI as a preview.
 pub const KV_TEXT_PREVIEW: usize = TEXT_PREVIEW_LIMIT;
 /// A binary item longer than this (in bytes) reaches the UI as a preview.

@@ -16,9 +16,12 @@
 //!   (`redis.key_exists`), `ListSet` / `ListRemoveAt` check the element is
 //!   still `expected` (`redis.list_changed`). Every op that gets past the
 //!   read-only check is recorded ([`FakeKv::ops`]).
-//! - `classify` returns `Write` for every command (until the core command
-//!   table exists); the console refuses what it classifies as a write on a
-//!   read-only connection.
+//! - `classify` uses the core command table
+//!   ([`nc_core::kv::classify_command`]): a refused command fails with
+//!   `redis.command_refused`, a command outside the table is a `Write`,
+//!   `FLUSHALL` names the connection (`"fake"` until `connect` gives it the
+//!   config's name). The console refuses refused commands, and on a
+//!   read-only connection whatever is not a read.
 //! - The console knows `PING`, `ECHO`, `SELECT`, `GET`, `SET`, `DEL`,
 //!   `UNLINK`, `EXISTS`, `DBSIZE`, `MULTI`, `EXEC`, `DISCARD` (others answer
 //!   an error reply) and records every line ([`FakeKv::console_lines`]).
@@ -29,10 +32,10 @@
 
 use async_trait::async_trait;
 use nc_core::kv::{
-    ClientEntry, InfoSection, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo, KeyType,
-    KeyValueConnection, KvBytes, KvConsole, KvDatabase, KvItem, KvMode, KvNode, KvOp, KvOverview,
-    KvReply, NewKeyValue, ScanPage, ScanRequest, SlowlogEntry, StreamEntry, ValuePage,
-    ValueRequest, ZItem,
+    Classified, ClientEntry, InfoSection, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo,
+    KeyType, KeyValueConnection, KvBytes, KvConsole, KvDatabase, KvItem, KvMode, KvNode, KvOp,
+    KvOverview, KvReply, NewKeyValue, ScanPage, ScanRequest, SlowlogEntry, StreamEntry, ValuePage,
+    ValueRequest, ZItem, classify_command,
 };
 use nc_core::{
     Capabilities, ConnectParams, Connection, ConnectionConfig, DataSourceKind, Driver, DriverInfo,
@@ -140,9 +143,16 @@ fn connection_lost() -> NcError {
     NcError::new(codes::SESSION_CONNECTION_LOST)
 }
 
-/// How the fake judges a command: every command is a write for now.
-fn classify_argv(_argv: &[Vec<u8>]) -> NcResult<StatementKind> {
-    Ok(StatementKind::Write)
+/// How the fake judges a command: the core table, with what it does not
+/// know counted as a write.
+fn classify_argv(argv: &[Vec<u8>], db: u32, connection_name: &str) -> NcResult<StatementKind> {
+    match classify_command(argv, db, connection_name) {
+        Classified::Kind(kind) => Ok(kind),
+        Classified::Refused { command } => {
+            Err(NcError::new(codes::REDIS_COMMAND_REFUSED).with_param("command", command))
+        }
+        Classified::NotInTable => Ok(StatementKind::Write),
+    }
 }
 
 fn parse_score(text: &str) -> NcResult<f64> {
@@ -808,6 +818,8 @@ pub struct FakeKv {
     info: DriverInfo,
     state: Shared,
     read_only: bool,
+    /// The connection's name (`FLUSHALL` confirmation).
+    name: String,
 }
 
 impl Default for FakeKv {
@@ -828,6 +840,7 @@ impl FakeKv {
             },
             state: Arc::default(),
             read_only: false,
+            name: "fake".into(),
         }
     }
 
@@ -888,6 +901,7 @@ impl Driver for FakeKv {
     async fn connect(&self, params: ConnectParams) -> NcResult<Box<dyn Connection>> {
         Ok(Box::new(Self {
             read_only: self.read_only || params.config.read_only,
+            name: params.config.name.clone(),
             ..self.clone()
         }))
     }
@@ -995,8 +1009,8 @@ impl KeyValueConnection for FakeKv {
         st.apply(db, op)
     }
 
-    async fn classify(&self, _db: u32, argv: &[Vec<u8>]) -> NcResult<StatementKind> {
-        classify_argv(argv)
+    async fn classify(&self, db: u32, argv: &[Vec<u8>]) -> NcResult<StatementKind> {
+        classify_argv(argv, db, &self.name)
     }
 
     async fn open_console(&self, db: u32) -> NcResult<Box<dyn KvConsole>> {
@@ -1004,6 +1018,7 @@ impl KeyValueConnection for FakeKv {
             state: Arc::clone(&self.state),
             db,
             read_only: self.read_only,
+            name: self.name.clone(),
             queued: None,
             link: Arc::default(),
         }))
@@ -1082,6 +1097,7 @@ struct FakeConsole {
     state: Shared,
     db: u32,
     read_only: bool,
+    name: String,
     /// Commands queued since `MULTI`.
     queued: Option<Vec<Vec<Vec<u8>>>>,
     link: Arc<ConsoleLink>,
@@ -1172,7 +1188,8 @@ impl KvConsole for FakeConsole {
         let delay = {
             let mut st = lock(&self.state);
             st.console_lines.push(argv.to_vec());
-            if self.read_only && classify_argv(argv)?.is_write() {
+            let kind = classify_argv(argv, self.db, &self.name)?;
+            if self.read_only && kind.is_write() {
                 return Err(read_only_blocked());
             }
             match st.drop_console_after {

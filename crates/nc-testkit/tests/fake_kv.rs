@@ -3,8 +3,9 @@ use nc_core::kv::{
     ValueRequest,
 };
 use nc_core::{
-    AuthConfig, AuthMethod, ConnectParams, ConnectionConfig, ConnectionId, DataSourceKind, Driver,
-    Endpoint, Environment, Paradigm, ResolvedSecrets, TlsConfig, codes,
+    AuthConfig, AuthMethod, ConnectParams, ConnectionConfig, ConnectionId, DangerReason,
+    DataSourceKind, Driver, Endpoint, Environment, Paradigm, ResolvedSecrets, StatementKind,
+    TlsConfig, codes,
 };
 use nc_testkit::FakeKv;
 use std::time::{Duration, Instant};
@@ -318,4 +319,73 @@ async fn fake_kv_console_stopper_ends_slow_run() {
     assert!(started.elapsed() < Duration::from_secs(5));
     stop.await.unwrap();
     assert!(!console.is_alive().await);
+}
+
+fn argv(line: &str) -> Vec<Vec<u8>> {
+    nc_core::kv::parse_command_line(line).unwrap()
+}
+
+#[tokio::test]
+async fn fake_kv_classify_uses_core_table() {
+    let kv = FakeKv::new();
+    assert_eq!(
+        kv.classify(0, &argv("GET k")).await.unwrap(),
+        StatementKind::Read
+    );
+    assert_eq!(
+        kv.classify(0, &argv("set k v")).await.unwrap(),
+        StatementKind::Write
+    );
+    let err = kv.classify(0, &argv("MONITOR")).await.unwrap_err();
+    assert_eq!(err.code, "redis.command_refused");
+    assert_eq!(err.params["command"], "MONITOR");
+    // Commands outside the table count as writes.
+    assert_eq!(
+        kv.classify(0, &argv("JSON.GET k")).await.unwrap(),
+        StatementKind::Write
+    );
+    assert_eq!(
+        kv.classify(4, &argv("flushdb")).await.unwrap(),
+        StatementKind::Dangerous(DangerReason::FlushDb { db: 4 })
+    );
+    // FLUSHALL names the connection it was opened as.
+    let conn = kv.connect(params(false)).await.unwrap();
+    let kvc = conn.as_key_value().unwrap();
+    assert_eq!(
+        kvc.classify(0, &argv("FLUSHALL")).await.unwrap(),
+        StatementKind::Dangerous(DangerReason::FlushAll {
+            name: "fake-redis".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn fake_kv_console_judges_commands_with_core_table() {
+    let kv = FakeKv::new().with_key(0, b"k", NewKeyValue::String(b(b"v")));
+    let conn = kv.connect(params(true)).await.unwrap();
+    let kvc = conn.as_key_value().unwrap();
+    let mut console = kvc.open_console(0).await.unwrap();
+    // Reads pass on a read-only console, writes (also queued ones) do not.
+    assert_eq!(
+        console.run(&argv("get k")).await.unwrap(),
+        KvReply::Bulk(nc_core::kv::KvItem::from_prefix(b"v".to_vec(), 1))
+    );
+    assert_eq!(
+        console.run(&argv("MULTI")).await.unwrap(),
+        KvReply::Simple("OK".into())
+    );
+    assert_eq!(
+        console.run(&argv("SeT k x")).await.unwrap_err().code,
+        codes::SAFETY_READ_ONLY_BLOCKED
+    );
+    assert_eq!(
+        console.run(&argv("EXEC")).await.unwrap(),
+        KvReply::Array(vec![])
+    );
+    // Refused commands are refused on a writable console too.
+    let conn = kv.connect(params(false)).await.unwrap();
+    let mut console = conn.as_key_value().unwrap().open_console(0).await.unwrap();
+    let err = console.run(&argv("keys *")).await.unwrap_err();
+    assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED);
+    assert_eq!(err.params["command"], "KEYS");
 }
