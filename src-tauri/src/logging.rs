@@ -4,6 +4,7 @@
 use nc_core::RedactingWriter;
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use tracing::Subscriber;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -80,6 +81,24 @@ pub fn subscriber(logs_dir: &Path) -> io::Result<(impl Subscriber + Send + Sync,
     Ok((subscriber, guard))
 }
 
+/// Holds the background writer's guard for the app's lifetime. Tauri never
+/// drops managed state on exit, so [`LogGuard::finish`] is called on
+/// `RunEvent::Exit` to flush the last lines.
+pub struct LogGuard(Mutex<Option<WorkerGuard>>);
+
+impl LogGuard {
+    pub fn new(guard: WorkerGuard) -> Self {
+        Self(Mutex::new(Some(guard)))
+    }
+
+    /// Flushes and stops the background writer (later events are dropped).
+    /// Does nothing the second time.
+    pub fn finish(&self) {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(guard);
+    }
+}
+
 /// Installs the global subscriber. Keep the guard alive for the whole process.
 pub fn init(logs_dir: &Path) -> io::Result<WorkerGuard> {
     let (subscriber, guard) = subscriber(logs_dir)?;
@@ -123,6 +142,21 @@ mod tests {
         assert!(text.contains("postgres://bob:***@db.local/app"), "{text}");
         assert!(!text.contains("below the default level"), "{text}");
         assert!(text.contains(" INFO "), "{text}");
+    }
+
+    #[test]
+    fn log_guard_finish_flushes_the_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (subscriber, guard) = subscriber(dir.path()).unwrap();
+        let guard = LogGuard::new(guard);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("last words before exit");
+        });
+        guard.finish();
+        guard.finish();
+        let files = log_files(dir.path());
+        let text = std::fs::read_to_string(dir.path().join(&files[0])).unwrap();
+        assert!(text.contains("last words before exit"), "{text}");
     }
 
     #[test]

@@ -387,6 +387,26 @@ pub struct Engine {
     pub(crate) close_all_calls: std::sync::atomic::AtomicUsize,
 }
 
+/// Completes when the background shutdown started by [`Engine::close_all`]
+/// has closed and dropped the connections it took, and with them their
+/// tunnels (whose host-key verifier holds a clone of the profile database).
+pub struct ShutdownDone(Option<std::sync::mpsc::Receiver<()>>);
+
+impl ShutdownDone {
+    /// Blocks the calling thread until then, at most `limit`; returns whether
+    /// the shutdown finished. Call it only off the async threads (the
+    /// shutdown runs on them).
+    pub fn wait(self, limit: Duration) -> bool {
+        match self.0 {
+            None => true,
+            Some(rx) => !matches!(
+                rx.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+        }
+    }
+}
+
 /// Runs `f` in the background on the current tokio runtime (Tauri's outside one).
 fn spawn_detached(f: impl Future<Output = ()> + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
@@ -643,8 +663,8 @@ impl Engine {
     /// Called while the `AppState::open_profile` write lock is held: it never
     /// touches `open_profile` and does not wait for servers. Connection
     /// attempts in progress are abandoned, and the actual closing runs in the
-    /// background.
-    pub fn close_all(&self) {
+    /// background; the returned [`ShutdownDone`] tells when it is over.
+    pub fn close_all(&self) -> ShutdownDone {
         #[cfg(test)]
         self.close_all_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -663,9 +683,15 @@ impl Engine {
         };
         self.results.clear();
         if connections.is_empty() && sessions.is_empty() {
-            return;
+            return ShutdownDone(None);
         }
-        spawn_detached(shutdown(connections, sessions, self.status_sink.clone()));
+        let (done, rx) = std::sync::mpsc::channel();
+        let sink = self.status_sink.clone();
+        spawn_detached(async move {
+            shutdown(connections, sessions, sink).await;
+            let _ = done.send(());
+        });
+        ShutdownDone(Some(rx))
     }
 
     /// Runs Test Connection on unsaved settings: each phase in order,

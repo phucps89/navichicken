@@ -19,9 +19,6 @@ pub const APP_DIR_NAME: &str = "navichicken";
 /// Bundled resource (see `tauri.conf.json` > `bundle.resources`).
 pub const RDS_CA_RESOURCE: &str = "resources/rds-ca-bundle.pem";
 
-/// Keeps the background log writer alive (and flushing) for the app's lifetime.
-struct LogGuard(#[allow(dead_code)] tracing_appender::non_blocking::WorkerGuard);
-
 /// The OS data dir, or `NC_DATA_DIR` when it holds an absolute path (logs go
 /// there too: they live under the data dir).
 fn app_paths(app: &tauri::App) -> tauri::Result<(AppPaths, DataDirSource)> {
@@ -150,7 +147,7 @@ pub fn run() {
             let (paths, source) = app_paths(app)?;
             match logging::init(&paths.logs_dir()) {
                 Ok(guard) => {
-                    app.manage(LogGuard(guard));
+                    app.manage(logging::LogGuard::new(guard));
                 }
                 // No subscriber yet, so stderr is the only place to say so.
                 Err(e) => eprintln!("navichicken: file logging disabled: {e}"),
@@ -167,15 +164,19 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building the Tauri application")
-        .run(|app, event| {
+        .run(|app, event| match event {
             // A user's exit request (not `AppHandle::exit`, which passes a code)
             // waits for the UI to save its tabs.
-            if let tauri::RunEvent::ExitRequested {
+            tauri::RunEvent::ExitRequested {
                 code: None, api, ..
-            } = event
-                && exit_gate::on_quit(app)
-            {
-                api.prevent_exit();
+            } if exit_gate::on_quit(app) => api.prevent_exit(),
+            // Managed state is never dropped: flush the log file now.
+            tauri::RunEvent::Exit => {
+                tracing::info!("exiting");
+                if let Some(guard) = app.try_state::<logging::LogGuard>() {
+                    guard.finish();
+                }
             }
+            _ => {}
         });
 }

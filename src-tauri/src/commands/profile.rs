@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::AppHandle;
 
 /// What the profile switcher shows.
@@ -104,19 +105,34 @@ pub fn rename(state: &AppState, id: ProfileId, name: &str) -> NcResult<()> {
     Ok(())
 }
 
-/// Deletes a profile. The open profile is closed first (its sessions too), so
-/// its database file is no longer in use when it is removed.
+/// How long deleting the open profile waits for its connections to shut
+/// down (each is bounded on its own; this only caps the total).
+const PROFILE_CLOSE_WAIT: Duration = Duration::from_secs(15);
+
+/// Deletes a profile. The open profile is closed first (its sessions too),
+/// and its connections are shut down before the directory is removed: a
+/// tunnel's host-key verifier holds the profile database open, which on
+/// Windows would keep the file from being deleted.
 pub fn remove(state: &AppState, id: ProfileId) -> NcResult<()> {
-    {
+    let shutdown = {
         let mut slot = state
             .open_profile
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|p| p.meta.id == id) {
-            state.engine.close_all();
+            let done = state.engine.close_all();
             state.import_sessions.clear();
             *slot = None;
+            Some(done)
+        } else {
+            None
         }
+    };
+    // Waited for without the lock, so other commands are not held up.
+    if let Some(done) = shutdown
+        && !done.wait(PROFILE_CLOSE_WAIT)
+    {
+        tracing::warn!(profile_id = %id, "connections still closing; deleting the profile anyway");
     }
     state.profiles.delete(id)?;
     refresh_settings_cache(state);
@@ -336,6 +352,58 @@ mod tests {
         assert_eq!(current(&st).err().unwrap().code, codes::PROFILE_NOT_OPEN);
         assert!(!AppPaths::new(dir.path()).profile_dir(a.id).exists());
         assert_eq!(st.settings.read().unwrap().last_profile, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_open_profile_waits_for_its_connections_to_close() {
+        use nc_core::{
+            AuthConfig, AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint,
+            Environment, Timeouts, TlsConfig,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let a = create(&st, "A", NewProtectionInput::Os).unwrap();
+        open(&st, a.id, None).unwrap();
+        let fake = nc_testkit::FakeDriver::new();
+        let mut registry = nc_core::DriverRegistry::new();
+        registry.register(Arc::new(fake.clone()));
+        let profile = current(&st).unwrap();
+        let cfg = ConnectionConfig {
+            id: ConnectionId::new(),
+            name: "fake".into(),
+            kind: DataSourceKind::MySql,
+            group_id: None,
+            environment: Environment::Dev,
+            read_only: false,
+            endpoint: Endpoint::Tcp {
+                host: "db.internal".into(),
+                port: 3306,
+            },
+            auth: AuthConfig {
+                username: Some("app".into()),
+                method: AuthMethod::None,
+            },
+            default_database: None,
+            tls: TlsConfig::default(),
+            ssh: None,
+            timeouts: Timeouts::default(),
+            options: Default::default(),
+        };
+        nc_profile::ConnectionRepo::upsert(&profile.db, &cfg).unwrap();
+        let ctx = st.engine.context(profile, registry, Arc::new(Vec::new()));
+        st.engine.open(&ctx, cfg.id).await.unwrap();
+        drop(ctx);
+
+        let (st, dir) = tokio::task::spawn_blocking(move || {
+            remove(&st, a.id).unwrap();
+            (st, dir)
+        })
+        .await
+        .unwrap();
+        // Shut down before the directory went, not later in the background.
+        assert_eq!(fake.closed_connections(), 1);
+        assert!(!AppPaths::new(dir.path()).profile_dir(a.id).exists());
+        assert!(view(&st).profiles.is_empty());
     }
 
     #[test]

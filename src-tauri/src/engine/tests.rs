@@ -599,6 +599,25 @@ async fn close_all_closes_everything_in_the_background() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn close_all_signals_when_the_connections_are_shut_down() {
+    let h = harness();
+    let cfg = config();
+    h.open_saved(&cfg).await;
+    let sid = h.engine.open_editor_session(cfg.id, None).await.unwrap();
+    let done = h.engine.close_all();
+    let finished = tokio::task::spawn_blocking(move || done.wait(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert!(finished);
+    // Everything was closed (and dropped) before the signal.
+    assert_eq!(h.fake.closed_connections(), 1);
+    assert_eq!(h.status.seen().len(), 1);
+    assert!(h.engine.editor_session(sid).is_err());
+    // Nothing open: done at once.
+    assert!(h.engine.close_all().wait(Duration::ZERO));
+}
+
 #[tokio::test(start_paused = true)]
 async fn close_all_abandons_a_connection_being_opened() {
     let h = Arc::new(harness());

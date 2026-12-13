@@ -25,7 +25,7 @@ pub use run::{
     ConfirmItem, ConfirmReasonView, IpcFullValue, ResultStore, RunEvent, RunMode, RunOutcome,
     SessionStateView, StatementResultView, StatementResults,
 };
-pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection};
+pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection, ShutdownDone};
 
 use crate::ipc::error::IpcError;
 use nc_core::{ConnectionId, DriverRegistry};
