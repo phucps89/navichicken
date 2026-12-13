@@ -231,7 +231,7 @@ describe("find in grid data", () => {
     expect(cell(0, 1).dataset.bg).toBeUndefined();
   });
 
-  it("searched again for more pages, keeps the current match; after a sort, shows no stale positions", async () => {
+  it("searched again for more pages, keeps the current match; after a sort, starts again at the first match", async () => {
     let held: ((v: unknown) => void) | null = null;
     answer = (c) => {
       if (c.parts.some((p) => p.generation > 0)) return new Promise((resolve) => (held = resolve));
@@ -255,9 +255,57 @@ describe("find in grid data", () => {
     expect(cell(2, 1).dataset.bg).toBeUndefined();
     expect(counter()).toBeEmptyDOMElement();
     await waitFor(() => expect(held).not.toBeNull());
-    await act(async () => held!({ matches: [{ row: 1, col: 1 }], capped: false }));
+    // A match sits where the current one was (row 2, column 1), but that is
+    // another row now: the current match is the first in the new order, shown.
+    await act(async () =>
+      held!({
+        matches: [
+          { row: 1, col: 0 },
+          { row: 2, col: 1 },
+        ],
+        capped: false,
+      }),
+    );
+    expect(counter()).toHaveTextContent("1/2");
+    expect(scrolledTo.at(-1)).toEqual([0, 1]);
+    expect(cell(1, 0).dataset.bg).not.toBe(cell(2, 1).dataset.bg);
+    fireEvent.keyDown(textField(), { key: "Enter" });
+    expect(counter()).toHaveTextContent("2/2");
+    expect(scrolledTo.at(-1)).toEqual([1, 2]);
+  });
+
+  it("never shows or moves through an older text's matches while a newer search runs", async () => {
+    const pending: Record<string, (v: unknown) => void> = {};
+    answer = (c) => (c.query.text === "x" ? { matches: MATCHES, capped: false } : new Promise((r) => (pending[c.query.text] = r)));
+    renderWithProviders(<Harness />);
+    openAndType("x");
+    await waitFor(() => expect(counter()).toHaveTextContent("1/3"));
+    const reveals = scrolledTo.length;
+    fireEvent.change(textField(), { target: { value: "xy" } });
+    expect(counter()).toBeEmptyDOMElement();
+    expect(cell(0, 1).dataset.bg).toBeUndefined();
+    fireEvent.keyDown(textField(), { key: "Enter" });
+    expect(screen.getByRole("button", { name: t("grid.find.next") })).toBeDisabled();
+    expect(scrolledTo).toHaveLength(reveals);
+    await waitFor(() => expect(pending.xy).toBeDefined());
+    await act(async () => pending.xy!({ matches: [{ row: 3, col: 1 }], capped: false }));
     expect(counter()).toHaveTextContent("1/1");
-    expect(cell(1, 1).dataset.bg).toBeTruthy();
+    expect(scrolledTo.at(-1)).toEqual([1, 3]);
+  });
+
+  it("a failed search clears the matches shown before, next to its error", async () => {
+    answer = (c) => {
+      if (c.parts.length > 1) throw { code: "run.result_not_found", params: {}, detail: null };
+      return { matches: MATCHES, capped: false };
+    };
+    renderWithProviders(<Harness />);
+    openAndType("x");
+    await waitFor(() => expect(counter()).toHaveTextContent("1/3"));
+    // More pages: the same rows plus some, searched again, and that fails.
+    fireEvent.click(screen.getByRole("button", { name: "more" }));
+    expect(await within(bar()!).findByRole("alert")).toBeInTheDocument();
+    expect(counter()).toBeEmptyDOMElement();
+    expect(cell(0, 1).dataset.bg).toBeUndefined();
   });
 
   it("shows a search error, but not a reordered result (its new order is searched next)", async () => {

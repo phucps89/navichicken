@@ -594,6 +594,7 @@
       "placeholder": "Find…",
       "scope_hint": "Searches every row the result holds (full values, as shown), not only the rows on screen. Enter: next, Shift+Enter: previous, Esc: close.",
       "counter": "{{current}}/{{total}}",
+      "counter_capped": "{{current}}/{{total}}+",
       "no_results": "0 results",
       "previous": "Previous match (Shift+Enter)",
       "next": "Next match (Enter)",

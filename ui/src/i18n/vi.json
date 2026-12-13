@@ -594,6 +594,7 @@
       "placeholder": "Tìm…",
       "scope_hint": "Tìm trong mọi dòng kết quả đang giữ (giá trị đầy đủ, như đang hiển thị), không chỉ các dòng trên màn hình. Enter: kết quả sau, Shift+Enter: kết quả trước, Esc: đóng.",
       "counter": "{{current}}/{{total}}",
+      "counter_capped": "{{current}}/{{total}}+",
       "no_results": "0 kết quả",
       "previous": "Kết quả trước (Shift+Enter)",
       "next": "Kết quả sau (Enter)",

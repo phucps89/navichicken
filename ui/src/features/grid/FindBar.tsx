@@ -49,9 +49,9 @@ export function FindBar({
       ? null
       : total === 0
         ? t("grid.find.no_results")
-        : t("grid.find.counter", {
+        : t(found.capped ? "grid.find.counter_capped" : "grid.find.counter", {
             current: number(current + 1),
-            total: found.capped ? `${number(total)}+` : number(total),
+            total: number(total),
           });
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
