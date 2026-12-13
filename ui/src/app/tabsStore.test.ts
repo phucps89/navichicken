@@ -54,3 +54,61 @@ describe("tabsStore", () => {
     expect(useTabs.getState().tabs.map((t) => t.id)).toEqual(["x"]);
   });
 });
+
+describe("closing several tabs", () => {
+  const s = () => useTabs.getState();
+  const ids = () => s().tabs.map((t) => t.title);
+  beforeEach(() => {
+    for (const title of ["A", "B", "C", "D"]) s().open({ kind: "sql", title, connId: "c1" });
+  });
+  const idOf = (title: string) => s().tabs.find((t) => t.title === title)!.id;
+
+  it("close others keeps only that tab and activates it", () => {
+    s().activate(idOf("D"));
+    s().closeOthers(idOf("B"));
+    expect(ids()).toEqual(["B"]);
+    expect(s().activeId).toBe(idOf("B"));
+  });
+
+  it("close to the right keeps the active tab when it survives, else activates the clicked one", () => {
+    s().activate(idOf("A"));
+    s().closeToRight(idOf("B"));
+    expect(ids()).toEqual(["A", "B"]);
+    expect(s().activeId).toBe(idOf("A"));
+
+    s().open({ kind: "sql", title: "E", connId: "c1" }); // E is active
+    s().closeToRight(idOf("A"));
+    expect(ids()).toEqual(["A"]);
+    expect(s().activeId).toBe(idOf("A"));
+  });
+
+  it("close to the left keeps the clicked tab and those after it", () => {
+    s().activate(idOf("A"));
+    s().closeToLeft(idOf("C"));
+    expect(ids()).toEqual(["C", "D"]);
+    expect(s().activeId).toBe(idOf("C"));
+  });
+
+  it("move puts a tab at the given position, clamped; the active tab is unchanged", () => {
+    s().activate(idOf("B"));
+    s().move(idOf("A"), 2);
+    expect(ids()).toEqual(["B", "C", "A", "D"]);
+    s().move(idOf("D"), 0);
+    expect(ids()).toEqual(["D", "B", "C", "A"]);
+    s().move(idOf("B"), 99);
+    expect(ids()).toEqual(["D", "C", "A", "B"]);
+    s().move("nope", 0);
+    expect(ids()).toEqual(["D", "C", "A", "B"]);
+    expect(s().activeId).toBe(idOf("B"));
+  });
+
+  it("close all empties the strip; unknown ids change nothing", () => {
+    s().closeOthers("nope");
+    s().closeToRight("nope");
+    s().closeToLeft("nope");
+    expect(ids()).toEqual(["A", "B", "C", "D"]);
+    s().closeAll();
+    expect(s().tabs).toEqual([]);
+    expect(s().activeId).toBeNull();
+  });
+});

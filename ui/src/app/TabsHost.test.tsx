@@ -111,6 +111,82 @@ describe("TabsHost", () => {
   });
 });
 
+describe("tab context menu", () => {
+  it("right-click a tab offers close actions; Close others keeps only that tab", async () => {
+    renderWithProviders(<TabsHost />);
+    const devTab = await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 2", connection: "shop-dev" }) });
+    fireEvent.contextMenu(devTab);
+    const menu = await screen.findByRole("menu");
+    // Query 2 is the last tab: nothing to its right.
+    expect(within(menu).getByRole("menuitem", { name: t("tabs.menu.close_right") })).toHaveAttribute("data-disabled");
+    expect(within(menu).getByRole("menuitem", { name: t("tabs.menu.close_left") })).not.toHaveAttribute("data-disabled");
+    await userEvent.click(within(menu).getByRole("menuitem", { name: t("tabs.menu.close_others") }));
+    expect(useTabs.getState().tabs.map((tab) => tab.id)).toEqual(["t-dev"]);
+    expect(useTabs.getState().activeId).toBe("t-dev");
+  });
+
+  it("Close all closes every tab", async () => {
+    renderWithProviders(<TabsHost />);
+    const prodTab = await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 1", connection: "shop-prod" }) });
+    fireEvent.contextMenu(prodTab);
+    await userEvent.click(await screen.findByRole("menuitem", { name: t("tabs.menu.close_all") }));
+    expect(useTabs.getState().tabs).toEqual([]);
+    expect(await screen.findByText(t("tabs.empty"))).toBeInTheDocument();
+  });
+});
+
+describe("tab drag to reorder", () => {
+  // jsdom has no layout: give each tab a 100px-wide box, side by side.
+  function layOut() {
+    document.querySelectorAll<HTMLElement>("[data-tab-id]").forEach((el, i) => {
+      el.getBoundingClientRect = () => ({ left: i * 100, right: i * 100 + 100, width: 100, top: 0, bottom: 32, height: 32, x: i * 100, y: 0, toJSON: () => ({}) });
+    });
+  }
+  const order = () => useTabs.getState().tabs.map((tab) => tab.id);
+
+  beforeEach(() => {
+    useTabs.getState().open({ kind: "sql", title: "Query 3", connId: "c-dev", database: "shop", content: "" });
+  });
+
+  it("dragging a tab past another's middle moves it there, showing a drop marker meanwhile", async () => {
+    renderWithProviders(<TabsHost />);
+    const prodTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 1", connection: "shop-prod" }) })).parentElement!;
+    layOut();
+    const third = order()[2];
+    fireEvent.pointerDown(prodTab, { button: 0, clientX: 50 });
+    fireEvent.pointerMove(window, { clientX: 260 }); // past the middle of tab 3 (250)
+    expect(prodTab).toHaveClass("opacity-50");
+    expect(screen.getByTestId("tab-drop-marker")).toBeInTheDocument();
+    fireEvent.pointerUp(window, { clientX: 260 });
+    expect(order()).toEqual(["t-dev", third, "t-prod"]);
+    expect(screen.queryByTestId("tab-drop-marker")).not.toBeInTheDocument();
+  });
+
+  it("a small wiggle is a click, not a drag; Esc cancels a drag; the close button never starts one", async () => {
+    renderWithProviders(<TabsHost />);
+    const devTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "Query 2", connection: "shop-dev" }) })).parentElement!;
+    layOut();
+    const before = order();
+
+    fireEvent.pointerDown(devTab, { button: 0, clientX: 150 });
+    fireEvent.pointerMove(window, { clientX: 152 });
+    fireEvent.pointerUp(window, { clientX: 152 });
+    expect(order()).toEqual(before);
+
+    fireEvent.pointerDown(devTab, { button: 0, clientX: 150 });
+    fireEvent.pointerMove(window, { clientX: 10 });
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.pointerUp(window, { clientX: 10 });
+    expect(order()).toEqual(before);
+
+    const closeDev = within(devTab).getByRole("button", { name: t("tabs.close", { title: "Query 2" }) });
+    fireEvent.pointerDown(closeDev, { button: 0, clientX: 190 });
+    fireEvent.pointerMove(window, { clientX: 10 });
+    fireEvent.pointerUp(window, { clientX: 10 });
+    expect(order()).toEqual(before);
+  });
+});
+
 /** The editor (CodeMirror view) of a tab's panel. */
 function editorOf(tabId: string): EditorView {
   const panel = document.getElementById(`tabpanel-${tabId}`)!;

@@ -1,5 +1,13 @@
 import { X } from "lucide-react";
+import { type PointerEvent as ReactPointerEvent, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
 import { envStyles } from "@/features/safety/envStyles";
@@ -10,6 +18,7 @@ import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { type Tab, useTabs } from "./tabsStore";
+import { useTabDrag } from "./useTabDrag";
 import { ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 
 /**
@@ -28,12 +37,39 @@ export function TabsHost() {
   const activeConnId = tabs.find((tab) => tab.id === activeId)?.connId;
   const activeEnv = connections?.find((c) => c.config.id === activeConnId)?.config.environment ?? null;
   useWindowTitle(activeEnv);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const drag = useTabDrag(stripRef);
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">
-      <div role="tablist" aria-label={t("tabs.title")} className="flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b bg-muted/40 px-1">
-        {tabs.map((tab) => (
-          <TabButton key={tab.id} tab={tab} active={tab.id === activeId} />
+      <div
+        ref={stripRef}
+        role="tablist"
+        aria-label={t("tabs.title")}
+        className={cn(
+          "flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b bg-muted/40 px-1",
+          drag.draggingId && "cursor-grabbing select-none",
+        )}
+      >
+        {tabs.map((tab, index) => (
+          <TabButton
+            key={tab.id}
+            tab={tab}
+            active={tab.id === activeId}
+            index={index}
+            count={tabs.length}
+            dragging={drag.draggingId === tab.id}
+            dropMarker={
+              drag.draggingId === null || drag.dropIndex === null
+                ? null
+                : drag.dropIndex === index
+                  ? "before"
+                  : drag.dropIndex === tabs.length && index === tabs.length - 1
+                    ? "after"
+                    : null
+            }
+            onPointerDown={(e) => drag.onPointerDown(e, tab.id)}
+          />
         ))}
       </div>
       {autosave.error ? (
@@ -73,30 +109,57 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
   }
 }
 
-function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
+interface TabButtonProps {
+  tab: Tab;
+  active: boolean;
+  index: number;
+  count: number;
+  /** This tab is being dragged. */
+  dragging: boolean;
+  /** Draws the drop position of the dragged tab before or after this tab. */
+  dropMarker: "before" | "after" | null;
+  onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+}
+
+function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerDown }: TabButtonProps) {
   const { t } = useTranslation();
   const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
   const env = connection ? envStyles(connection.config.environment) : null;
   const close = () => useTabs.getState().close(tab.id);
   const label = connection ? t("tabs.label", { title: tab.title, connection: connection.config.name }) : tab.title;
   return (
-    <div
-      // The environment colour is only the top bar: strong on the active tab,
-      // faded on the others. The active tab is also the only white one, with
-      // bold text, so it stands out from the grey inactive tabs.
-      className={cn(
-        "group flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 pr-1 pl-2 text-xs transition-colors",
-        active
-          ? cn("border-x-border border-t-[3px] bg-background font-semibold text-foreground shadow-sm", env?.tabTop ?? "border-t-primary")
-          : cn(
-              "border-x-transparent border-t-2 bg-muted text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-              env?.tabTopMuted ?? "border-t-transparent",
-            ),
-      )}
-      onAuxClick={(e) => {
-        if (e.button === 1) close();
-      }}
-    >
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          data-tab-id={tab.id}
+          // The environment colour is only the top bar: strong on the active tab,
+          // faded on the others. The active tab is also the only white one, with
+          // bold text, so it stands out from the grey inactive tabs.
+          className={cn(
+            "group relative flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 pr-1 pl-2 text-xs transition-colors",
+            active
+              ? cn("border-x-border border-t-[3px] bg-background font-semibold text-foreground shadow-sm", env?.tabTop ?? "border-t-primary")
+              : cn(
+                  "border-x-transparent border-t-2 bg-muted text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  env?.tabTopMuted ?? "border-t-transparent",
+                ),
+            dragging && "opacity-50",
+          )}
+          onPointerDown={onPointerDown}
+          onAuxClick={(e) => {
+            if (e.button === 1) close();
+          }}
+        >
+          {dropMarker ? (
+            <span
+              aria-hidden
+              data-testid="tab-drop-marker"
+              className={cn(
+                "pointer-events-none absolute inset-y-0.5 w-0.5 rounded bg-blue-500",
+                dropMarker === "before" ? "-left-0.75" : "-right-0.75",
+              )}
+            />
+          ) : null}
       {tab.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
       {tab.kind === "ddl" && tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null}
       <button
@@ -113,6 +176,7 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
       </button>
       <button
         type="button"
+        data-no-drag
         aria-label={t("tabs.close", { title: tab.title })}
         title={t("tabs.close", { title: tab.title })}
         className="rounded-sm p-0.5 opacity-60 hover:bg-accent hover:opacity-100"
@@ -120,6 +184,22 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
       >
         <X className="size-3" />
       </button>
-    </div>
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuItem onSelect={close}>{t("tabs.menu.close")}</ContextMenuItem>
+        <ContextMenuItem disabled={count < 2} onSelect={() => useTabs.getState().closeOthers(tab.id)}>
+          {t("tabs.menu.close_others")}
+        </ContextMenuItem>
+        <ContextMenuItem disabled={index === count - 1} onSelect={() => useTabs.getState().closeToRight(tab.id)}>
+          {t("tabs.menu.close_right")}
+        </ContextMenuItem>
+        <ContextMenuItem disabled={index === 0} onSelect={() => useTabs.getState().closeToLeft(tab.id)}>
+          {t("tabs.menu.close_left")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={() => useTabs.getState().closeAll()}>{t("tabs.menu.close_all")}</ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

@@ -55,7 +55,14 @@
     "label": "{{title}} · {{connection}}",
     "close": "Close {{title}}",
     "save_failed": "Could not save the editor tabs: {{message}}",
-    "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again."
+    "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again.",
+    "menu": {
+      "close": "Close",
+      "close_others": "Close other tabs",
+      "close_right": "Close tabs to the right",
+      "close_left": "Close tabs to the left",
+      "close_all": "Close all tabs"
+    }
   },
   "status": {
     "not_connected": "Not connected",

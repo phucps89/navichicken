@@ -46,6 +46,15 @@ interface TabsState {
   /** Opens a tab and activates it; a table or object already open is activated instead. Returns its id. */
   open: (tab: NewTab) => string;
   close: (id: string) => void;
+  /** Closes every tab except `id`, and activates `id`. */
+  closeOthers: (id: string) => void;
+  /** Closes the tabs after `id` in the strip. */
+  closeToRight: (id: string) => void;
+  /** Closes the tabs before `id` in the strip. */
+  closeToLeft: (id: string) => void;
+  closeAll: () => void;
+  /** Moves tab `id` so that it ends up at position `toIndex` (clamped). */
+  move: (id: string, toIndex: number) => void;
   activate: (id: string) => void;
   update: (id: string, patch: Partial<Omit<Tab, "id" | "kind">>) => void;
   /** Replaces every tab (start-up, profile switch). */
@@ -65,6 +74,19 @@ function existing(tabs: Tab[], tab: NewTab): Tab | undefined {
       t.connId === tab.connId &&
       (tab.kind === "table" ? sameRef(t.table, tab.table) : sameRef(t.object, tab.object)),
   );
+}
+
+/**
+ * Keeps `id` and the tabs on one side of it ("left": `id` and those before it;
+ * "right": `id` and those after it). If the active tab is closed, `id` becomes
+ * active.
+ */
+function keepRange(s: TabsState, id: string, side: "left" | "right"): Partial<TabsState> {
+  const index = s.tabs.findIndex((t) => t.id === id);
+  if (index < 0) return {};
+  const tabs = side === "left" ? s.tabs.slice(0, index + 1) : s.tabs.slice(index);
+  const activeKept = tabs.some((t) => t.id === s.activeId);
+  return { tabs, activeId: activeKept ? s.activeId : id };
 }
 
 export const useTabs = create<TabsState>((set, get) => ({
@@ -89,6 +111,26 @@ export const useTabs = create<TabsState>((set, get) => ({
       if (s.activeId !== id) return { tabs };
       const next = tabs[index] ?? tabs[index - 1] ?? null;
       return { tabs, activeId: next?.id ?? null };
+    }),
+  closeOthers: (id) =>
+    set((s) => {
+      const keep = s.tabs.find((t) => t.id === id);
+      return keep ? { tabs: [keep], activeId: id } : {};
+    }),
+  closeToRight: (id) => set((s) => keepRange(s, id, "left")),
+  closeToLeft: (id) => set((s) => keepRange(s, id, "right")),
+  closeAll: () => set({ tabs: [], activeId: null }),
+  move: (id, toIndex) =>
+    set((s) => {
+      const from = s.tabs.findIndex((t) => t.id === id);
+      if (from < 0) return {};
+      const to = Math.max(0, Math.min(toIndex, s.tabs.length - 1));
+      if (to === from) return {};
+      const tabs = [...s.tabs];
+      const [tab] = tabs.splice(from, 1);
+      if (!tab) return {};
+      tabs.splice(to, 0, tab);
+      return { tabs };
     }),
   activate: (id) => set((s) => (s.tabs.some((t) => t.id === id) ? { activeId: id } : {})),
   update: (id, patch) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)) })),
