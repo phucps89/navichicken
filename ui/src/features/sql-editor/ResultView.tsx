@@ -5,7 +5,7 @@ import { ExportMenu } from "@/features/grid/exportMenu";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
 import { type GridSort, nextSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
-import type { PendingEdits } from "@/features/table-data/editState";
+import { EMPTY_EDITS, type PendingEdits } from "@/features/table-data/editState";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
 import type { ColumnMeta_Serialize, DataSourceKind, IpcValue, TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -27,7 +27,9 @@ import type { ResultSet } from "./runModel";
  * backend holds (`sorted`, kept by the owner from `onSorted`) is where it
  * starts again, so its rows, header and order generation match the backend;
  * so are its pending edits and whether an apply made it read-only (`edits`,
- * kept from `onEdits`).
+ * kept from `onEdits`). An apply still running when the view is unmounted
+ * reports its outcome to the owner too, and a view mounted meanwhile does
+ * not apply again.
  */
 export function ResultView({
   result,
@@ -48,16 +50,25 @@ export function ResultView({
   sorted?: ResultSortState;
   /** A sort was applied on the backend (also after this view was unmounted). */
   onSorted?: (state: ResultSortState) => void;
-  /** The result's edit state when this view was last unmounted (from `onEdits`). */
+  /** The result's edit state as the owner keeps it (from `onEdits`). */
   edits?: ResultEditState;
-  /** The edit state changed: kept for when the view is mounted again. */
-  onEdits?: (state: ResultEditState) => void;
+  /**
+   * Changes to the edit state, kept by the owner (also those of an apply
+   * ending after this view was unmounted). Without it the view keeps its own.
+   */
+  onEdits?: (change: Partial<ResultEditState>) => void;
 }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const view = result.view;
   const rows = useResultRows(view.result_id, view.total_buffered, sorted?.firstPage ?? view.first_page);
-  const [notice, setNotice] = useState<string | null>(kept?.notice ?? null);
+  // Read-only after an apply, the last message, a running apply and its
+  // failure: the owner's when it keeps them, else this view's.
+  const [ownFlow, setOwnFlow] = useState<ResultEditState>(NO_EDITS);
+  const flow = onEdits ? (kept ?? NO_EDITS) : ownFlow;
+  const updateFlow = (change: Partial<ResultEditState>) =>
+    onEdits ? onEdits(change) : setOwnFlow((f) => ({ ...f, ...change }));
+  const { stale, notice } = flow;
   // The order of the rows rendered: the backend's generation of it (0, then
   // each applied sort's) and the sort it is. Copies and cell opens name the
   // generation, so a sort landing before the grid shows it makes them fail
@@ -68,22 +79,46 @@ export function ResultView({
   }));
   const { generation, by: sortBy } = order;
   const [sortError, setSortError] = useState<unknown>(null);
-  // Set by an apply: the buffered rows are stale from then on.
-  const [stale, setStale] = useState(kept?.stale ?? false);
   const table = view.editable_table;
   const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly && !stale;
   const gridEdits = useGridEdits(
     editable ? { connId, table, only: view.from_only } : null,
     { keyColumns: view.key_columns, sourceColumns: view.source_columns, original: rows.row },
-    (n) => {
-      setStale(true);
-      setNotice(t("edit.applied_rerun", { count: n }));
+    // Set by an apply: the buffered rows are stale from then on.
+    (n) =>
+      updateFlow({
+        stale: true,
+        notice: { key: "edit.applied_rerun", count: n },
+        applying: false,
+        applyError: null,
+        pending: EMPTY_EDITS,
+      }),
+    {
+      initial: kept?.pending,
+      applying: flow.applying,
+      applyError: flow.applyError,
+      onProgress: (p) =>
+        updateFlow(
+          p.kind === "applying"
+            ? { applying: true, applyError: null }
+            : p.kind === "failed"
+              ? { applying: false, applyError: p.error }
+              : { applying: false },
+        ),
     },
-    kept?.pending,
   );
-  // Kept by the owner, for when this view is mounted again.
+  // Pending edits are kept by the owner, for when this view is mounted
+  // again; once applied (also by an earlier mount) there are none.
   const pendingEdits = gridEdits.state;
-  useEffect(() => onEdits?.({ pending: pendingEdits, stale, notice }), [onEdits, pendingEdits, stale, notice]);
+  const pendingCount = gridEdits.pending;
+  const discardEdits = gridEdits.discard;
+  useEffect(() => {
+    if (stale) {
+      if (pendingCount > 0) discardEdits();
+      return;
+    }
+    onEdits?.({ pending: pendingEdits });
+  }, [onEdits, pendingEdits, stale, pendingCount, discardEdits]);
   const source: GridSource = useMemo(
     () => ({
       key: view.result_id,
@@ -165,14 +200,14 @@ export function ResultView({
   const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!gridEdits.editing || isTextTarget(e.target)) return;
     handleShortcuts(e, {
-      "grid.apply": () => (gridEdits.pending > 0 ? gridEdits.start() : setNotice(t("edit.nothing_to_apply"))),
+      "grid.apply": () => (gridEdits.pending > 0 ? gridEdits.start() : updateFlow({ notice: { key: "edit.nothing_to_apply" } })),
       "grid.discard": gridEdits.requestDiscard,
     });
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col" onKeyDownCapture={onKeyDownCapture}>
-      <EditBar edits={gridEdits} readOnlyReason={readOnlyReason} notice={notice} />
+      <EditBar edits={gridEdits} readOnlyReason={readOnlyReason} notice={notice ? t(notice.key, { count: notice.count }) : null} />
       <div className="min-h-0 flex-1">
         <ResultGrid
           source={source}
@@ -225,11 +260,23 @@ export interface ResultSortState {
   firstPage: IpcValue[][];
 }
 
-/** A result's edit state: kept by the owner while the view is unmounted. */
+/** A message of the edit flow, translated when shown (it follows the language). */
+export interface EditNotice {
+  key: "edit.applied_rerun" | "edit.nothing_to_apply";
+  count?: number;
+}
+
+/** A result's edit state: kept by the owner, which outlives the view. */
 export interface ResultEditState {
   pending: PendingEdits;
   /** An apply made the buffered rows stale: read-only until run again. */
   stale: boolean;
   /** The message after the last apply (why it is read-only). */
-  notice: string | null;
+  notice: EditNotice | null;
+  /** An apply is running (maybe started by an earlier mount of the view). */
+  applying: boolean;
+  /** Why the last apply failed (nothing was applied). */
+  applyError: unknown;
 }
+
+export const NO_EDITS: ResultEditState = { pending: EMPTY_EDITS, stale: false, notice: null, applying: false, applyError: null };

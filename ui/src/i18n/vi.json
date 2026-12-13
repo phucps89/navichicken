@@ -586,6 +586,7 @@
     "apply_title": "Áp dụng thay đổi",
     "apply_description": "Các câu lệnh này chạy trong một transaction. Nếu có câu nào lỗi hoặc làm thay đổi số dòng khác với dự kiến thì toàn bộ sẽ được rollback.",
     "preparing": "Đang chuẩn bị câu lệnh…",
+    "applying": "Đang áp dụng các thay đổi…",
     "apply_one": "Áp dụng {{count}} câu lệnh",
     "apply_other": "Áp dụng {{count}} câu lệnh",
     "read_only": "Chỉ đọc: {{reason}}",

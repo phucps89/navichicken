@@ -238,6 +238,106 @@ describe("ResultView", () => {
       fireEvent.contextMenu(screen.getByRole("cell", { name: "2024-02-29T13:14:15" }));
       expect(screen.queryByRole("menuitem", { name: t("grid.delete_row") })).not.toBeInTheDocument();
     });
+
+    it("the message after an apply follows the language when shown again", async () => {
+      const user = userEvent.setup();
+      panel();
+      fireEvent.contextMenu(await screen.findByRole("cell", { name: "2024-03-01T00:00:00" }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+      await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+      const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+      await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 3 }) }));
+      expect(await screen.findByText(t("edit.applied_rerun", { count: 3 }))).toBeInTheDocument();
+      await user.click(screen.getByRole("tab", { name: t("results.messages") }));
+      await act(() => i18n.changeLanguage("vi"));
+      const vi = i18n.getFixedT("vi");
+      await user.click(screen.getByRole("tab", { name: vi("results.result_n", { n: 1 }) }));
+      expect(screen.getByText(vi("edit.applied_rerun", { count: 3 }))).toBeInTheDocument();
+    });
+
+    describe("an apply still running when the tab is left", () => {
+      let finish: ((outcome: unknown) => void) | null;
+      let fail: ((error: unknown) => void) | null;
+
+      beforeEach(() => {
+        finish = null;
+        fail = null;
+        mockIPC((cmd, args) => {
+          switch (cmd) {
+            case "list_connections":
+              return [];
+            case "preview_edits":
+              previewed.push((args as Record<string, unknown>).edits);
+              return ["-- 1"];
+            case "apply_edits":
+              applied += 1;
+              return new Promise((resolve, reject) => {
+                finish = resolve;
+                fail = reject;
+              });
+            default:
+              throw { code: "test.unknown_command", params: {}, detail: cmd };
+          }
+        });
+      });
+
+      // The apply dialog is modal: leave the tab the way a pointer cannot
+      // (Radix tabs switch on mouse down; this bypasses the dialog's overlay).
+      const showTab = (name: string) => fireEvent.mouseDown(screen.getByRole("tab", { name, hidden: true }), { button: 0 });
+      const startApply = async (user: ReturnType<typeof userEvent.setup>) => {
+        fireEvent.contextMenu(await screen.findByRole("cell", { name: "2024-03-01T00:00:00" }));
+        await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+        await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+        const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+        await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+        await waitFor(() => expect(finish).not.toBeNull());
+        showTab(t("results.messages"));
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      };
+
+      it("its success lands in the kept state: read-only with the message, no pending edits", async () => {
+        const user = userEvent.setup();
+        panel();
+        await startApply(user);
+        act(() => finish!({ kind: "applied", statements: 1 }));
+        showTab(t("results.result_n", { n: 1 }));
+        expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: t("edit.add_row") })).toBeNull();
+        expect(screen.queryByRole("button", { name: /Apply \(/ })).toBeNull();
+        expect(screen.getByRole("cell", { name: "2024-03-01T00:00:00" })).toBeInTheDocument();
+        expect(applied).toBe(1);
+      });
+
+      it("a view shown again while it runs cannot apply a second time, then shows its outcome", async () => {
+        const user = userEvent.setup();
+        panel();
+        await startApply(user);
+        showTab(t("results.result_n", { n: 1 }));
+        expect(await screen.findByText(t("edit.applying"))).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: t("edit.apply_n", { count: 1 }) })).toBeNull();
+        expect(screen.queryByRole("button", { name: t("edit.add_row") })).toBeNull();
+        // The apply shortcut does nothing either.
+        fireEvent.keyDown(screen.getByRole("region", { name: t("results.result_n", { n: 1 }) }), { key: "s", ctrlKey: true });
+        expect(screen.queryByRole("dialog")).toBeNull();
+
+        act(() => finish!({ kind: "applied", statements: 1 }));
+        expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: t("edit.add_row") })).toBeNull();
+        expect(applied).toBe(1);
+      });
+
+      it("its failure is shown on return, with the edits still pending", async () => {
+        const user = userEvent.setup();
+        panel();
+        await startApply(user);
+        act(() => fail!({ code: "edit.affected_rows_mismatch", params: { statement: 1, expected: 1, actual: 0 }, detail: null }));
+        showTab(t("results.result_n", { n: 1 }));
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          t("errors.edit.affected_rows_mismatch", { statement: 1, expected: 1, actual: 0 }),
+        );
+        expect(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) })).toBeEnabled();
+      });
+    });
   });
 
   describe("sorting by column headers", () => {

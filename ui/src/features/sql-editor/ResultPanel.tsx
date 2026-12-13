@@ -6,7 +6,7 @@ import type { DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
-import { type ResultEditState, type ResultSortState, ResultView } from "./ResultView";
+import { NO_EDITS, type ResultEditState, type ResultSortState, ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
 const MESSAGES = "messages";
@@ -66,12 +66,13 @@ export function ResultPanel({
   // Only the newest generation of a result's order is kept.
   const onSorted = (id: string) => (sorted: ResultSortState) =>
     keep(id, (k) => (k.sorted && k.sorted.generation >= sorted.generation ? k : { ...k, sorted }));
-  const onEdits = (id: string) => (edits: ResultEditState) =>
-    keep(id, (k) =>
-      k.edits && k.edits.pending === edits.pending && k.edits.stale === edits.stale && k.edits.notice === edits.notice
-        ? k
-        : { ...k, edits },
-    );
+  // Changes from the view, also from an apply that ends after it was unmounted.
+  const onEdits = (id: string) => (change: Partial<ResultEditState>) =>
+    keep(id, (k) => {
+      const edits = k.edits ?? NO_EDITS;
+      const same = (Object.keys(change) as (keyof ResultEditState)[]).every((f) => edits[f] === change[f]);
+      return same && k.edits ? k : { ...k, edits: { ...edits, ...change } };
+    });
   const exists = selected === MESSAGES || selected === HISTORY || state.results.some((r) => `result-${r.n}` === selected);
   const value = exists ? selected : MESSAGES;
 

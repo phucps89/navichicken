@@ -1,4 +1,4 @@
-import { Check, Lock, Plus, Undo2 } from "lucide-react";
+import { Check, Loader2, Lock, Plus, Undo2 } from "lucide-react";
 import { useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,7 @@ import type { TableRef_Serialize } from "@/ipc/bindings";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useErrorText } from "@/ipc/client";
 import { shortcutLabel } from "@/lib/shortcuts";
-import { ApplyEditsDialog, type ApplyRequest } from "./ApplyEditsDialog";
+import { ApplyEditsDialog, type ApplyProgress, type ApplyRequest } from "./ApplyEditsDialog";
 import type { IpcValue } from "@/ipc/bindings";
 import { EMPTY_EDITS, type EditAction, editReducer, type PendingEdits, pendingCount, rowKeyValues, toRowEdits } from "./editState";
 
@@ -30,17 +30,27 @@ export interface RowEditContext {
  * A change to an existing row records the row's key (its original key
  * values) when it is made, so later reloads cannot redirect it.
  *
- * `initial`: pending edits to start from (kept by an owner whose view was
- * unmounted; `state` is the current ones, to keep).
+ * `kept`: for an owner that outlives the view (its view can be unmounted
+ * while an apply runs): pending edits to start from (`state` is the current
+ * ones, to keep), whether an apply is still running (`applying`: no second
+ * apply, and no editing unless this view's dialog runs it) and how the last
+ * one failed, fed by `onProgress`. `onApplied` and `onProgress` are called
+ * even when the apply ends after the view was unmounted.
  */
 export function useGridEdits(
   target: { connId: string; table: TableRef_Serialize; only: boolean } | null,
   ctx: RowEditContext,
   onApplied: (statements: number) => void,
-  initial: PendingEdits = EMPTY_EDITS,
+  kept: {
+    initial?: PendingEdits;
+    applying?: boolean;
+    applyError?: unknown;
+    onProgress?: (progress: ApplyProgress) => void;
+  } = {},
 ) {
   const { t } = useTranslation();
-  const [state, rawDispatch] = useReducer(editReducer, initial);
+  const [state, rawDispatch] = useReducer(editReducer, kept.initial ?? EMPTY_EDITS);
+  const applying = kept.applying ?? false;
   const dispatch = (action: EditAction) => {
     if ((action.type === "edit" || action.type === "deleteRow") && action.row.kind === "existing" && !action.key) {
       const key = rowKeyValues(ctx.keyColumns, ctx.sourceColumns, ctx.original(action.row.index));
@@ -56,7 +66,7 @@ export function useGridEdits(
   const next = useRef(0);
 
   const start = () => {
-    if (!target) return;
+    if (!target || applying) return;
     try {
       const edits = toRowEdits(state, ctx.sourceColumns);
       next.current += 1;
@@ -67,7 +77,8 @@ export function useGridEdits(
     }
   };
 
-  const editing: GridEditing | null = target ? { state, dispatch } : null;
+  // An apply started by an earlier mount of the view still runs: read-only until it ends.
+  const editing: GridEditing | null = target && !(applying && request === null) ? { state, dispatch } : null;
   const pending = pendingCount(state);
   const dialog = (
     <>
@@ -86,6 +97,7 @@ export function useGridEdits(
       />
       <ApplyEditsDialog
       request={request}
+      onProgress={kept.onProgress}
       onClose={() => setRequest(null)}
       onApplied={(n) => {
         setRequest(null);
@@ -106,7 +118,8 @@ export function useGridEdits(
       if (pending > 0) setConfirmDiscard(pending);
     },
     addRow: () => dispatch({ type: "insertRow" }),
-    error,
+    applying,
+    error: error ?? kept.applyError ?? null,
     dialog,
   };
 }
@@ -129,6 +142,14 @@ export function EditBar({
   const { t } = useTranslation();
   const errorText = useErrorText();
   if (!edits.editing) {
+    if (edits.applying && !readOnlyReason) {
+      return (
+        <p role="status" className="flex items-center gap-1 border-b bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
+          <Loader2 className="size-3 animate-spin" aria-hidden />
+          {t("edit.applying")}
+        </p>
+      );
+    }
     if (readOnlyReason) {
       return (
         <p role="note" className="flex items-center gap-1 border-b bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
@@ -178,7 +199,7 @@ export function EditBar({
         type="button"
         size="sm"
         className="h-6 px-2 text-xs"
-        disabled={edits.pending === 0}
+        disabled={edits.pending === 0 || edits.applying}
         title={t("shortcuts.hint", { label: t("edit.apply_title"), keys: shortcutLabel("grid.apply") })}
         onClick={edits.start}
       >

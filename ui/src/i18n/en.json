@@ -586,6 +586,7 @@
     "apply_title": "Apply changes",
     "apply_description": "These statements run in one transaction. If any of them fails or changes another number of rows than expected, everything is rolled back.",
     "preparing": "Preparing the statements…",
+    "applying": "Applying the changes…",
     "apply_one": "Apply {{count}} statement",
     "apply_other": "Apply {{count}} statements",
     "read_only": "Read-only: {{reason}}",
