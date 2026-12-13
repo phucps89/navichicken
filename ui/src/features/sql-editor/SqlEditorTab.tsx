@@ -30,7 +30,8 @@ import {
 import { ResultPanel } from "./ResultPanel";
 import { useEditorSession } from "./useEditorSession";
 import { useRunner } from "./useRunner";
-import { shortcutLabel } from "@/lib/shortcuts";
+import { focusOrWhenMenuCloses } from "@/lib/menuFocus";
+import { dialogOpen, shortcutLabel } from "@/lib/shortcuts";
 
 /**
  * A SQL editor tab: the bar (environment, connection, database, run/stop,
@@ -99,6 +100,19 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
     // An expired completion schema is read again when the editor is used.
     if (completion.isStale && completion.isEnabled && !completion.isFetching) void completion.refetch();
   });
+
+  // The shown tab's editor takes the focus: a new tab (its cursor is at the
+  // end of its text), a switch to the tab, the active tab after a restore.
+  // Never from an open dialog; after a menu's close when opened from a menu.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!active || !view) return;
+    focusOrWhenMenuCloses(() => {
+      if (viewRef.current !== view || dialogOpen()) return;
+      view.focus();
+      view.dispatch({ scrollIntoView: true });
+    });
+  }, [active]);
 
   if (connections.data && !connection) {
     return <p className="p-6 text-center text-muted-foreground">{t("editor.connection_missing")}</p>;

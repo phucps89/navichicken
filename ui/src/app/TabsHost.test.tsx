@@ -1,10 +1,15 @@
+import { EditorView } from "@codemirror/view";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useSessions } from "@/features/connections/sessionStore";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, Environment } from "@/ipc/bindings";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { renderWithProviders } from "@/test/render";
+import { openQueryTab } from "./tabActions";
 import { TabsHost } from "./TabsHost";
 import { useTabs } from "./tabsStore";
 
@@ -50,6 +55,8 @@ beforeEach(async () => {
         return [connection("c-prod", "shop-prod", "Prod"), connection("c-dev", "shop-dev", "Dev")];
       case "list_groups":
         return [];
+      case "list_databases":
+        return ["shop"];
       case "plugin:window|set_title":
         titles.push((args as { value: string }).value);
         return null;
@@ -81,5 +88,81 @@ describe("TabsHost", () => {
     // Closing the last Prod tab restores the plain title.
     act(() => useTabs.getState().close("t-prod"));
     await waitFor(() => expect(titles.at(-1)).toBe(t("app.name")));
+  });
+});
+
+/** The editor (CodeMirror view) of a tab's panel. */
+function editorOf(tabId: string): EditorView {
+  const panel = document.getElementById(`tabpanel-${tabId}`)!;
+  return EditorView.findFromDOM(panel.querySelector(".cm-editor") as HTMLElement)!;
+}
+
+const activeTabId = () => useTabs.getState().activeId!;
+
+describe("editor focus", () => {
+  it("a new query tab's editor takes the focus, the cursor after its text", async () => {
+    renderWithProviders(<TabsHost />);
+    // Restored tabs: the active one is focused once shown.
+    await waitFor(() => expect(editorOf("t-prod").hasFocus).toBe(true));
+
+    act(() => {
+      openQueryTab(t, "c-dev", "shop", "SELECT * FROM users;");
+    });
+    const view = editorOf(activeTabId());
+    await waitFor(() => expect(view.hasFocus).toBe(true));
+    expect(view.state.selection.main.head).toBe("SELECT * FROM users;".length);
+    await userEvent.setup().keyboard(" -- more");
+    expect(view.state.doc.toString()).toBe("SELECT * FROM users; -- more");
+  });
+
+  it("switching to a tab focuses its editor", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<TabsHost />);
+    await waitFor(() => expect(editorOf("t-prod").hasFocus).toBe(true));
+    await user.click(screen.getByRole("tab", { name: /Query 2/ }));
+    await waitFor(() => expect(editorOf("t-dev").hasFocus).toBe(true));
+  });
+
+  it("never takes the focus from an open dialog (new tab or restore)", async () => {
+    renderWithProviders(
+      <>
+        <Dialog open>
+          <DialogContent>
+            <DialogTitle>Unrelated</DialogTitle>
+            <DialogDescription>Has the focus</DialogDescription>
+            <input aria-label="field" autoFocus />
+          </DialogContent>
+        </Dialog>
+        <TabsHost />
+      </>,
+    );
+    const field = screen.getByRole("textbox", { name: "field" });
+    await waitFor(() => expect(field).toHaveFocus());
+    act(() => {
+      openQueryTab(t, "c-dev", "shop");
+    });
+    await screen.findByRole("tab", { name: /Query 3/, hidden: true });
+    act(() => useTabs.getState().restore("p1", [{ id: "t-r", kind: "sql", title: "R", connId: "c-dev", content: "", cursor: 0 }]));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(field).toHaveFocus();
+  });
+
+  it("New query from the explorer's context menu leaves the focus in the editor", async () => {
+    const user = userEvent.setup();
+    useTabs.getState().restore("p1", []);
+    renderWithProviders(
+      <>
+        <ObjectTree connection={connection("c-dev", "shop-dev", "Dev")} depth={1} />
+        <TabsHost />
+      </>,
+    );
+    const db = await screen.findByRole("treeitem", { name: "shop" });
+    fireEvent.contextMenu(db);
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.new_query") }));
+    const view = editorOf(activeTabId());
+    await waitFor(() => expect(view.hasFocus).toBe(true));
+    // The menu's close does not hand the focus back to the tree afterwards.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(view.hasFocus).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
 import * as React from "react"
+import { takePendingFocus } from "@/lib/menuFocus"
 import { cn } from "@/lib/utils"
 import { ContextMenu as ContextMenuPrimitive } from "radix-ui"
 
@@ -20,6 +21,10 @@ function ContextMenuContent({ className, ...props }: React.ComponentProps<typeof
           className
         )}
         {...props}
+        onCloseAutoFocus={(event) => {
+          props.onCloseAutoFocus?.(event)
+          if (!event.defaultPrevented) takePendingFocus(event)
+        }}
       />
     </ContextMenuPrimitive.Portal>
   )

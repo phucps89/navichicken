@@ -1,4 +1,5 @@
 import * as React from "react"
+import { takePendingFocus } from "@/lib/menuFocus"
 import { cn } from "@/lib/utils"
 import { CheckIcon } from "lucide-react"
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
@@ -26,6 +27,10 @@ function DropdownMenuContent({
           className
         )}
         {...props}
+        onCloseAutoFocus={(event) => {
+          props.onCloseAutoFocus?.(event)
+          if (!event.defaultPrevented) takePendingFocus(event)
+        }}
       />
     </DropdownMenuPrimitive.Portal>
   )
