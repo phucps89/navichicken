@@ -110,4 +110,33 @@ describe("ResultView", () => {
     );
     expect(await screen.findByRole("button", { name: t("edit.add_row") })).toBeInTheDocument();
   });
+
+  it("a date/time cell opens the viewer with the date picker; the picked text becomes the change", async () => {
+    const user = userEvent.setup();
+    const dated: ResultSet = {
+      ...result,
+      view: {
+        ...result.view,
+        columns: [col("id"), { ...col("at"), db_type: "DATETIME" }],
+        source_columns: ["id", "at"],
+        first_page: [
+          [
+            { t: "int", v: 1 },
+            { t: "date_time", v: "2024-02-29T13:14:15.500" },
+          ],
+        ],
+      },
+    };
+    renderWithProviders(<ResultView result={dated} connId="c1" kind="MySql" readOnly={false} />);
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "2024-02-29T13:14:15.500" }));
+    const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "at" }) });
+    expect(within(viewer).getByRole("textbox", { name: t("grid.viewer.value") })).toHaveValue("2024-02-29T13:14:15.500");
+    await user.click(within(viewer).getByRole("button", { name: t("temporal.pick") }));
+    await user.click(await screen.findByRole("button", { name: /February 1st, 2024/ }));
+    await user.click(screen.getByRole("button", { name: t("temporal.use") }));
+    expect(within(viewer).getByRole("textbox", { name: t("grid.viewer.value") })).toHaveValue("2024-02-01 13:14:15.500");
+    await user.click(within(viewer).getByRole("button", { name: t("grid.viewer.apply") }));
+    expect(await screen.findByRole("button", { name: t("edit.apply_n", { count: 1 }) })).toBeEnabled();
+    expect(screen.getByRole("cell", { name: "2024-02-01 13:14:15.500" })).toBeInTheDocument();
+  });
 });

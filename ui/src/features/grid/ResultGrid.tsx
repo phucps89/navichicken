@@ -24,6 +24,7 @@ import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, Ipc
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
+import { temporalKind } from "./temporal";
 import { isPreview, NULL_TEXT_COLOR, opensInViewer, rowsToInsert, rowsToTsv, toGridCell } from "./cellContent";
 
 /** Where the grid's rows come from. Rows of the result are indexed from 0. */
@@ -176,7 +177,13 @@ export function ResultGrid({
     [source.rowCount],
   );
 
-  const getCellContent = useCallback(
+  /** Editable date / time columns are edited in the viewer, with the picker. */
+  const temporalOf = useCallback(
+    (col: number) => (editing ? temporalKind(source.columns[col]?.db_type ?? "") : null),
+    [editing, source.columns],
+  );
+
+  const cellContent = useCallback(
     ([col, row]: Item): GridCell => {
       if (row >= source.rowCount) {
         const cell = inputCell(edits?.inserts[row - source.rowCount]?.get(col), defaultLabel);
@@ -197,6 +204,15 @@ export function ResultGrid({
       return toGridCell(value, { editable: editing !== null, lengthLabel });
     },
     [source, edits, editing, colors, lengthLabel, defaultLabel],
+  );
+
+  const getCellContent = useCallback(
+    (item: Item): GridCell => {
+      const cell = cellContent(item);
+      // No in-place text editor for date / time cells: activating one opens the picker.
+      return temporalOf(item[0]) && cell.kind === GridCellKind.Text ? { ...cell, allowOverlay: false, cursor: "pointer" } : cell;
+    },
+    [cellContent, temporalOf],
   );
 
   const drawCell: DrawCellCallback = useCallback(
@@ -235,10 +251,11 @@ export function ResultGrid({
           pending,
           load: ref.kind === "existing" ? () => source.fetchFull(row, col) : undefined,
           editable: edit && editing !== null && !deleted,
+          temporal: temporalOf(col),
         },
       });
     },
-    [refOf, original, edits, source, editing],
+    [refOf, original, edits, source, editing, temporalOf],
   );
 
   const onCellEdited: DataEditorProps["onCellEdited"] = useCallback(
@@ -296,7 +313,7 @@ export function ResultGrid({
         onCellEdited={onCellEdited}
         onCellActivated={([col, row]) => {
           const value = original(row, col);
-          if (value && opensInViewer(value)) openViewer(col, row, true);
+          if ((value && opensInViewer(value)) || temporalOf(col)) openViewer(col, row, true);
         }}
         onCellContextMenu={([col, row], event) => {
           event.preventDefault();

@@ -8,6 +8,8 @@ import { Textarea } from "@/components/ui/textarea";
 import type { CellInput, IpcFullValue, IpcValue } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { editText, isPreview } from "./cellContent";
+import type { TemporalKind } from "./temporal";
+import { TemporalInput } from "./TemporalInput";
 
 /** Bytes of a binary value shown as hex (the rest is only counted). */
 const HEX_SHOWN = 64 * 1024;
@@ -25,6 +27,8 @@ export interface ViewerTarget {
   load?: () => Promise<IpcFullValue>;
   /** The user may change the value here. */
   editable: boolean;
+  /** A date / time column: edited with the picker (`TemporalInput`). */
+  temporal?: TemporalKind | null;
 }
 
 function base64ToHex(base64: string, maxBytes: number): string {
@@ -105,17 +109,31 @@ function ViewerBody({ target, onSave, onClose }: { target: ViewerTarget; onSave:
       </p>
     );
   }
-  return <ViewerEditor shown={shown} editable={target.editable} onSave={onSave} onClose={onClose} />;
+  return (
+    <ViewerEditor
+      shown={shown}
+      editable={target.editable}
+      temporal={target.temporal ?? null}
+      original={target.value.t === "null" || isPreview(target.value) ? undefined : editText(target.value)}
+      onSave={onSave}
+      onClose={onClose}
+    />
+  );
 }
 
 function ViewerEditor({
   shown,
   editable,
+  temporal,
+  original,
   onSave,
   onClose,
 }: {
   shown: Shown;
   editable: boolean;
+  temporal: TemporalKind | null;
+  /** The server's value as text (keeps its time zone offset for the picker). */
+  original?: string;
   onSave: (v: CellInput) => void;
   onClose: () => void;
 }) {
@@ -133,6 +151,14 @@ function ViewerEditor({
             {shown.len * 2 > shown.hex.length ? "…" : null}
           </pre>
         </div>
+      ) : temporal && textEditable ? (
+        <TemporalInput
+          kind={temporal}
+          label={t("grid.viewer.value")}
+          value={draft}
+          original={original}
+          onChange={setDraft}
+        />
       ) : (
         <Textarea
           aria-label={t("grid.viewer.value")}

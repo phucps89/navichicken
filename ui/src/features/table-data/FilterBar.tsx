@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { ColumnFilterInput_Deserialize, FilterOp, SortSpec } from "@/ipc/bindings";
+import { temporalKind } from "@/features/grid/temporal";
+import { TemporalInput } from "@/features/grid/TemporalInput";
 import { parseValueList } from "./valueList";
 
 /** What the table data tab asks the server for (besides paging). */
@@ -50,18 +52,21 @@ function toQuery(filters: DraftFilter[], sortColumn: string, desc: boolean, rawW
  * anything else).
  */
 export function FilterBar({
-  columns,
+  columns: columnInfo,
   disabled,
   disabledHint,
   onApply,
 }: {
-  columns: string[];
+  /** The table's columns with their types (date / time columns get a picker). */
+  columns: { name: string; dbType: string }[];
   disabled: boolean;
   disabledHint: string;
   onApply: (q: TableQuery) => void;
 }) {
   const { t } = useTranslation();
   const id = useId();
+  const columns = columnInfo.map((c) => c.name);
+  const temporalOf = (column: string) => temporalKind(columnInfo.find((c) => c.name === column)?.dbType ?? "");
   const [filters, setFilters] = useState<DraftFilter[]>([]);
   const [sortColumn, setSortColumn] = useState("");
   const [desc, setDesc] = useState(false);
@@ -118,6 +123,14 @@ export function FilterBar({
                 {t("table_data.list_hint")}
               </span>
             </span>
+          ) : temporalOf(f.column) ? (
+            <TemporalInput
+              kind={temporalOf(f.column)!}
+              label={t("table_data.filter_value")}
+              className="w-64"
+              value={f.value}
+              onChange={(value) => update(i, { value })}
+            />
           ) : (
             <Input
               aria-label={t("table_data.filter_value")}

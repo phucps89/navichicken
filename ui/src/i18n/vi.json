@@ -769,5 +769,18 @@
       "editor_save": "Lưu query",
       "editor_toggle_comment": "Bật/tắt comment dòng"
     }
+  },
+  "temporal": {
+    "pick": "Chọn ngày giờ",
+    "today": "Hôm nay",
+    "now": "Bây giờ",
+    "time": "Giờ",
+    "hour": "Giờ",
+    "minute": "Phút",
+    "second": "Giây",
+    "fraction": "Phần lẻ của giây",
+    "offset": "Lệch múi giờ",
+    "year": "Năm",
+    "use": "Chọn"
   }
 }

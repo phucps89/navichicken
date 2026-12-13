@@ -769,5 +769,18 @@
       "editor_save": "Save query",
       "editor_toggle_comment": "Toggle line comment"
     }
+  },
+  "temporal": {
+    "pick": "Pick a date and time",
+    "today": "Today",
+    "now": "Now",
+    "time": "Time",
+    "hour": "Hours",
+    "minute": "Minutes",
+    "second": "Seconds",
+    "fraction": "Fraction of a second",
+    "offset": "UTC offset",
+    "year": "Year",
+    "use": "Set"
   }
 }

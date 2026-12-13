@@ -207,7 +207,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       ) : (
         <>
           <FilterBar
-            columns={columns.map((c) => c.name)}
+            columns={columns.map((c) => ({ name: c.name, dbType: c.db_type }))}
             disabled={busy}
             disabledHint={t("table_data.pending_first")}
             onApply={(q) => {
