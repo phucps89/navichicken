@@ -649,7 +649,8 @@ async fn export_json_types() {
         json,
         serde_json::json!([{
             "int": -5,
-            "big": u64::MAX,
+            // Beyond 2^53: a string, so no digit is lost.
+            "big": u64::MAX.to_string(),
             "float": 1.5,
             "dec": "12.3400",
             "bool": true,
@@ -658,7 +659,7 @@ async fn export_json_types() {
             "json": {"a": [1, null]},
             "bytes": "0xdead",
             // A repeated column name keeps both values.
-            "text (2)": "second",
+            "text_2": "second",
         }])
     );
 }
@@ -881,4 +882,179 @@ async fn table_page_without_source_columns_or_keys_says_why() {
         p.read_only_reason.as_deref(),
         Some(codes::EDIT_KEYS_UNAVAILABLE)
     );
+}
+
+fn part(id: ResultId, rows: &[u64]) -> CopyPart {
+    CopyPart {
+        result_id: id,
+        rows: rows.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn copy_csv_quotes_commas_quotes_line_breaks_and_nulls() {
+    let (h, id) = result_of(
+        vec![
+            col("id", 1, true),
+            col("note", 2, false),
+            col("x", 3, false),
+        ],
+        vec![
+            vec![Value::Int(1), Value::Text("a, b".into()), Value::Null],
+            vec![
+                Value::Int(2),
+                Value::Text("say \"hi\"\nnext".into()),
+                Value::Text("plain".into()),
+            ],
+        ],
+        None,
+    )
+    .await;
+    let csv = h
+        .engine
+        .copy_rows(vec![part(id, &[0, 1])], None, CopyFormat::Csv, false)
+        .await
+        .unwrap();
+    // Header always, CRLF, no BOM; NULL is an empty field.
+    assert_eq!(
+        csv,
+        "id,note,x\r\n1,\"a, b\",\r\n2,\"say \"\"hi\"\"\nnext\",plain\r\n"
+    );
+    // Picked columns, in the given order; TSV with a header row on request.
+    let tsv = h
+        .engine
+        .copy_rows(
+            vec![part(id, &[1, 0])],
+            Some(vec![2, 0]),
+            CopyFormat::Tsv,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tsv, "x\tid\nplain\t2\n\t1");
+}
+
+#[tokio::test]
+async fn copy_json_types_values_and_keys() {
+    let (h, id) = result_of(
+        vec![
+            col("int", 1, true),
+            col("big", 2, false),
+            col("neg_big", 3, false),
+            col("dec", 4, false),
+            col("nan", 5, false),
+            col("inf", 6, false),
+            col("bytes", 7, false),
+            col("json", 8, false),
+            col("when", 9, false),
+            col("int", 10, false),
+            col("null", 11, false),
+        ],
+        vec![vec![
+            Value::Int(9_007_199_254_740_992),
+            Value::UInt(u64::MAX),
+            Value::Int(-9_007_199_254_740_993),
+            Value::Decimal("12.3400".into()),
+            Value::Float(f64::NAN),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Bytes(vec![0xde, 0xad, 0x01]),
+            Value::Json(serde_json::json!({"a": [1, null]})),
+            Value::DateTime(
+                chrono::NaiveDate::from_ymd_opt(2026, 11, 28)
+                    .unwrap()
+                    .and_hms_opt(2, 16, 50)
+                    .unwrap(),
+            ),
+            Value::Bool(true),
+            Value::Null,
+        ]],
+        None,
+    )
+    .await;
+    let text = h
+        .engine
+        .copy_rows(vec![part(id, &[0])], None, CopyFormat::Json, false)
+        .await
+        .unwrap();
+    assert!(
+        text.starts_with("[\n  {\n    \"int\": 9007199254740992,"),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([{
+            "int": 9_007_199_254_740_992_u64,
+            "big": "18446744073709551615",
+            "neg_big": "-9007199254740993",
+            "dec": "12.3400",
+            "nan": "NaN",
+            "inf": "-Infinity",
+            "bytes": "0xdead01",
+            "json": {"a": [1, null]},
+            "when": "2026-11-28T02:16:50",
+            "int_2": true,
+            "null": null,
+        }])
+    );
+}
+
+#[tokio::test]
+async fn copy_uses_full_values_not_previews_and_follows_parts() {
+    let long = "phở ".repeat(20_000);
+    let (h, id) = result_of(
+        vec![col("id", 1, true), col("body", 2, false)],
+        vec![
+            vec![Value::Int(1), Value::Text(long.clone())],
+            vec![Value::Int(2), Value::Text("short".into())],
+        ],
+        None,
+    )
+    .await;
+    // The grid only has a preview of the long text.
+    let page = h.engine.fetch_page(id, 0, 1).unwrap();
+    assert!(matches!(page[0][1], IpcValue::TextPreview { .. }));
+    let tsv = h
+        .engine
+        .copy_rows(vec![part(id, &[0])], Some(vec![1]), CopyFormat::Tsv, false)
+        .await
+        .unwrap();
+    assert_eq!(tsv, long);
+    // Several parts (pages) are copied in order; rows out of range are skipped.
+    let both = h
+        .engine
+        .copy_rows(
+            vec![part(id, &[1, 99]), part(id, &[1])],
+            Some(vec![0]),
+            CopyFormat::Tsv,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(both, "2\n2");
+    let err = h
+        .engine
+        .copy_rows(
+            vec![part(ResultId::new(), &[0])],
+            None,
+            CopyFormat::Csv,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::RUN_RESULT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn copy_refuses_more_than_the_cap() {
+    let (h, id) = result_of(
+        vec![col("id", 1, true), col("body", 2, false)],
+        vec![vec![Value::Int(1), Value::Text("x".repeat(2_000))]],
+        None,
+    )
+    .await;
+    let view = h.engine.results.get(id).unwrap();
+    let err = copy_text(&[(view, vec![0])], None, CopyFormat::Json, false, 1_000).unwrap_err();
+    assert_eq!(err.code, codes::COPY_TOO_LARGE);
+    assert_eq!(MAX_COPY_BYTES, 50 * 1024 * 1024);
 }

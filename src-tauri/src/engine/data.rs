@@ -732,41 +732,248 @@ fn write_csv(out: &mut impl Write, result: &ResultView) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Object keys for the columns: a repeated name gets ` (2)`, ` (3)`, ..
-/// so no value is lost.
-fn json_keys(columns: &[ColumnMeta]) -> Vec<String> {
+/// Object keys for the columns: a repeated name gets `_2`, `_3`, .. so no
+/// value is lost.
+fn json_keys<'a>(columns: impl IntoIterator<Item = &'a ColumnMeta>) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     columns
-        .iter()
+        .into_iter()
         .map(|c| {
             let mut key = c.name.clone();
             let mut n = 1;
             while !seen.insert(key.clone()) {
                 n += 1;
-                key = format!("{} ({n})", c.name);
+                key = format!("{}_{n}", c.name);
             }
             key
         })
         .collect()
 }
 
-/// A value as JSON: numbers and booleans as such (decimals as strings, to
-/// keep their digits), JSON columns embedded, everything else as its
-/// display text.
+/// Integers up to this size are exact as JSON numbers (2^53).
+const JSON_SAFE_INT: u64 = 1 << 53;
+
+/// A value as JSON (file export and clipboard alike): booleans; integers as
+/// numbers within ±2^53, beyond that (and decimals) as strings, to keep
+/// every digit; floats as numbers (`NaN`, `Infinity`, `-Infinity` as
+/// strings); JSON columns embedded; arrays as arrays; dates and times as
+/// ISO 8601 text, bytes as `0x…` hex, everything else as its display text.
 fn json_value(v: &Value) -> serde_json::Value {
     use serde_json::Value as J;
     match v {
         Value::Null => J::Null,
         Value::Bool(b) => J::Bool(*b),
-        Value::Int(i) => J::from(*i),
-        Value::UInt(u) => J::from(*u),
-        Value::Float(f) => {
-            serde_json::Number::from_f64(*f).map_or_else(|| J::String(f.to_string()), J::Number)
-        }
+        Value::Int(i) if i.unsigned_abs() <= JSON_SAFE_INT => J::from(*i),
+        Value::UInt(u) if *u <= JSON_SAFE_INT => J::from(*u),
+        Value::Float(f) => serde_json::Number::from_f64(*f).map_or_else(
+            || {
+                J::String(
+                    if f.is_nan() {
+                        "NaN"
+                    } else if *f > 0.0 {
+                        "Infinity"
+                    } else {
+                        "-Infinity"
+                    }
+                    .to_owned(),
+                )
+            },
+            J::Number,
+        ),
         Value::Json(j) => j.clone(),
         Value::Array(items) => J::Array(items.iter().map(json_value).collect()),
         other => J::String(other.to_display_string()),
     }
+}
+
+/// A row as a JSON object with its keys in column order (`serde_json::Map`
+/// would sort them).
+struct JsonRow<'a> {
+    keys: &'a [String],
+    values: Vec<serde_json::Value>,
+}
+
+impl serde::Serialize for JsonRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.keys.len()))?;
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// What `copy_rows` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+pub enum CopyFormat {
+    /// Tab-separated, as spreadsheets paste it; optional header row.
+    Tsv,
+    /// RFC 4180 with a header row and CRLF line ends (no BOM).
+    Csv,
+    /// An array of objects keyed by column name, pretty-printed.
+    Json,
+}
+
+/// Rows of one buffered result to copy (indexes in display order).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Type)]
+pub struct CopyPart {
+    pub result_id: ResultId,
+    pub rows: Vec<u64>,
+}
+
+/// The most text `copy_rows` returns (50 MB).
+pub const MAX_COPY_BYTES: usize = 50 * 1024 * 1024;
+
+impl Engine {
+    /// The given rows of buffered results as text for the clipboard, from
+    /// their full values (never the grid's previews), formatted like the
+    /// file export. `columns` picks and orders columns by index (default:
+    /// all, as in the first part's result); `header` adds a header row to
+    /// TSV (CSV always has one). Over [`MAX_COPY_BYTES`]: `copy.too_large`.
+    pub async fn copy_rows(
+        &self,
+        parts: Vec<CopyPart>,
+        columns: Option<Vec<u32>>,
+        format: CopyFormat,
+        header: bool,
+    ) -> NcResult<String> {
+        let parts = parts
+            .into_iter()
+            .map(|p| Ok((self.results.get(p.result_id)?, p.rows)))
+            .collect::<NcResult<Vec<_>>>()?;
+        blocking(move || copy_text(&parts, columns.as_deref(), format, header, MAX_COPY_BYTES))
+            .await
+    }
+}
+
+/// A buffer that refuses to grow past `cap` bytes.
+struct CappedBuffer {
+    buf: Vec<u8>,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl Write for CappedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::other("copy too large"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One TSV field: quoted (inner quotes doubled) when it holds a tab, a
+/// quote or a line break; NULL is empty.
+fn tsv_field(v: &Value) -> std::borrow::Cow<'static, str> {
+    let text = match v {
+        Value::Null => return "".into(),
+        v => v.to_display_string(),
+    };
+    if text.contains(['\t', '"', '\r', '\n']) {
+        format!("\"{}\"", text.replace('"', "\"\"")).into()
+    } else {
+        text.into()
+    }
+}
+
+fn copy_text(
+    parts: &[(ResultView, Vec<u64>)],
+    columns: Option<&[u32]>,
+    format: CopyFormat,
+    header: bool,
+    cap: usize,
+) -> NcResult<String> {
+    let Some((first, _)) = parts.first() else {
+        return Ok(String::new());
+    };
+    let all = &first.result.columns;
+    let picked: Vec<usize> = match columns {
+        Some(cols) => cols
+            .iter()
+            .map(|&c| c as usize)
+            .filter(|&c| c < all.len())
+            .collect(),
+        None => (0..all.len()).collect(),
+    };
+    let metas: Vec<&ColumnMeta> = picked.iter().map(|&c| &all[c]).collect();
+    let rows = parts.iter().flat_map(|(view, rows)| {
+        rows.iter()
+            .filter_map(move |&r| usize::try_from(r).ok().and_then(|r| view.row(r)))
+    });
+    let null = Value::Null;
+    let cell = |row: &'_ Vec<Value>, c: usize| -> Value { row.get(c).unwrap_or(&null).clone() };
+    let mut out = CappedBuffer {
+        buf: Vec::new(),
+        cap,
+        exceeded: false,
+    };
+    let written = (|| -> std::io::Result<()> {
+        match format {
+            CopyFormat::Tsv => {
+                let mut lines = 0usize;
+                let mut line = |out: &mut CappedBuffer, fields: Vec<std::borrow::Cow<'_, str>>| {
+                    if lines > 0 {
+                        out.write_all(b"\n")?;
+                    }
+                    lines += 1;
+                    out.write_all(fields.join("\t").as_bytes())
+                };
+                if header {
+                    let names = metas
+                        .iter()
+                        .map(|m| tsv_field(&Value::Text(m.name.clone())))
+                        .collect();
+                    line(&mut out, names)?;
+                }
+                for row in rows {
+                    line(
+                        &mut out,
+                        picked.iter().map(|&c| tsv_field(&cell(row, c))).collect(),
+                    )?;
+                }
+                Ok(())
+            }
+            CopyFormat::Csv => {
+                csv_record(&mut out, metas.iter().map(|m| m.name.as_str().into()))?;
+                for row in rows {
+                    csv_record(
+                        &mut out,
+                        picked.iter().map(|&c| match cell(row, c) {
+                            Value::Null => "".into(),
+                            v => v.to_display_string().into(),
+                        }),
+                    )?;
+                }
+                Ok(())
+            }
+            CopyFormat::Json => {
+                use serde::Serializer as _;
+                let keys = json_keys(metas.iter().copied());
+                let objects = rows.map(|row| JsonRow {
+                    keys: &keys,
+                    values: picked.iter().map(|&c| json_value(&cell(row, c))).collect(),
+                });
+                let mut ser = serde_json::Serializer::with_formatter(
+                    &mut out,
+                    serde_json::ser::PrettyFormatter::with_indent(b"  "),
+                );
+                ser.collect_seq(objects).map_err(std::io::Error::other)
+            }
+        }
+    })();
+    if out.exceeded {
+        return Err(NcError::new(codes::COPY_TOO_LARGE).with_param("mb", cap / (1024 * 1024)));
+    }
+    written.map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))?;
+    String::from_utf8(out.buf)
+        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))
 }
 
 fn write_json(out: &mut impl Write, result: &ResultView) -> std::io::Result<()> {
@@ -777,11 +984,10 @@ fn write_json(out: &mut impl Write, result: &ResultView) -> std::io::Result<()> 
             out.write_all(b",")?;
         }
         out.write_all(b"\n")?;
-        let object: serde_json::Map<String, serde_json::Value> = keys
-            .iter()
-            .cloned()
-            .zip(row.iter().map(json_value))
-            .collect();
+        let object = JsonRow {
+            keys: &keys,
+            values: row.iter().map(json_value).collect(),
+        };
         serde_json::to_writer(&mut *out, &object)?;
     }
     out.write_all(b"\n]\n")

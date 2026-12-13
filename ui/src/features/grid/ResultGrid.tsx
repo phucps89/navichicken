@@ -28,7 +28,18 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { CellInput, ColumnMeta_Serialize, DataSourceKind, IpcFullValue, IpcValue } from "@/ipc/bindings";
+import {
+  type CellInput,
+  type ColumnMeta_Serialize,
+  type CopyFormat,
+  type CopyPart,
+  commands,
+  type DataSourceKind,
+  type IpcFullValue,
+  type IpcValue,
+} from "@/ipc/bindings";
+import { call, useErrorText } from "@/ipc/client";
+import { writeClipboardLater } from "@/lib/clipboard";
 import type { EditAction, PendingEdits, RowRef } from "@/features/table-data/editState";
 import { handleShortcuts, isTextTarget } from "@/lib/shortcuts";
 import { CellViewer, type ViewerTarget } from "./CellViewer";
@@ -52,6 +63,11 @@ export interface GridSource {
   fetchFull: (index: number, col: number) => Promise<IpcFullValue>;
   /** More rows exist than are loaded (selecting all selects the loaded ones). */
   partial?: boolean;
+  /**
+   * Where rows live in the backend's buffered results, for copying their
+   * full values (`copy_rows`); without it, copies use the loaded values.
+   */
+  copyParts?: (rows: number[]) => CopyPart[];
 }
 
 /** Sorting by clicking column headers (the owner sorts and passes `by` back). */
@@ -162,6 +178,8 @@ export function ResultGrid({
   const [viewer, setViewer] = useState<{ target: ViewerTarget; row: RowRef; col: number; original?: IpcValue } | null>(null);
   const [widths, setWidths] = useState<Record<number, number>>({});
   const [selection, setSelection] = useState<GridSelection>(NO_SELECTION);
+  const [copyError, setCopyError] = useState<unknown>(null);
+  const errorText = useErrorText();
   const edits = editing?.state;
   const inserted = edits?.inserts.length ?? 0;
   const total = source.rowCount + inserted;
@@ -326,10 +344,35 @@ export function ResultGrid({
     const rows = rowsFor(selectedRows(selection, source.rowCount));
     if (rows.length > 0) copy(rowsToInsert(tableName, source.columns.map((c) => c.name), rows, kind));
   };
+  /**
+   * Rows (and optionally only some columns) as TSV / CSV / JSON, from the
+   * backend's full values (`copy_rows`) when the source has them, else (TSV
+   * only) from the loaded values.
+   */
+  const copyAs = (format: CopyFormat, rows: number[], cols: number[] | null, header = false) => {
+    const existing = rows.filter((r) => r < source.rowCount);
+    if (existing.length === 0) return;
+    setCopyError(null);
+    if (source.copyParts) {
+      writeClipboardLater(call(commands.copyRows(source.copyParts(existing), cols, format, header))).catch(setCopyError);
+      return;
+    }
+    const pick = (row: IpcValue[]) => (cols ? cols.map((c) => row[c] ?? { t: "null" as const }) : row);
+    const names = source.columns.map((c) => c.name);
+    copy(rowsToTsv(rowsFor(existing).map(pick), header ? (cols ? cols.map((c) => names[c] ?? "") : names) : undefined));
+  };
   /** ⌘/Ctrl+C with whole rows selected: those rows, tab-separated (optionally with the column names). */
-  const copySelectedRows = (withHeader = false) => {
-    const rows = rowsFor(selectedRows(selection, source.rowCount));
-    if (rows.length > 0) copy(rowsToTsv(rows, withHeader ? source.columns.map((c) => c.name) : undefined));
+  const copySelectedRows = (withHeader = false) => copyAs("Tsv", selectedRows(selection, source.rowCount), null, withHeader);
+  /** The cell range under the context menu (or just its cell): rows and columns. */
+  const menuRange = (): { rows: number[]; cols: number[] } | null => {
+    if (!menu) return null;
+    const r = selection.current?.range;
+    const inside = r && menu.col >= r.x && menu.col < r.x + r.width && menu.row >= r.y && menu.row < r.y + r.height;
+    if (!inside) return { rows: [menu.row], cols: [menu.col] };
+    return {
+      rows: Array.from({ length: r.height }, (_, i) => r.y + i),
+      cols: Array.from({ length: r.width }, (_, i) => r.x + i),
+    };
   };
   /** The corner or ⌘/Ctrl+A: every loaded row. */
   const selectAllRows = () =>
@@ -428,6 +471,15 @@ export function ResultGrid({
         height="100%"
         theme={dark ? DARK_THEME : undefined}
       />
+      {copyError ? (
+        <p
+          role="alert"
+          className="absolute right-1 bottom-1 max-w-[60%] rounded border border-destructive bg-popover px-1.5 py-0.5 text-xs text-destructive shadow-sm"
+          onClick={() => setCopyError(null)}
+        >
+          {errorText(copyError)}
+        </p>
+      ) : null}
       {rowsSelected > 0 ? (
         <p
           role="status"
@@ -448,6 +500,16 @@ export function ResultGrid({
               <DropdownMenuItem onSelect={() => copySelectedRows()}>{t("grid.copy_rows_tsv", { count: rowsSelected })}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => copySelectedRows(true)}>{t("grid.copy_rows_header")}</DropdownMenuItem>
               <DropdownMenuItem onSelect={copySelectedAsInsert}>{t("grid.copy_rows_insert", { count: rowsSelected })}</DropdownMenuItem>
+              {source.copyParts ? (
+                <>
+                  <DropdownMenuItem onSelect={() => copyAs("Csv", selectedRows(selection, source.rowCount), null)}>
+                    {t("grid.copy_rows_csv", { count: rowsSelected })}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => copyAs("Json", selectedRows(selection, source.rowCount), null)}>
+                    {t("grid.copy_rows_json", { count: rowsSelected })}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
               {editing ? (
                 <>
                   <DropdownMenuSeparator />
@@ -474,6 +536,26 @@ export function ResultGrid({
               >
                 {t("grid.copy_row_insert")}
               </DropdownMenuItem>
+              {source.copyParts && menuValue ? (
+                <>
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      const range = menuRange();
+                      if (range) copyAs("Csv", range.rows, range.cols);
+                    }}
+                  >
+                    {t("grid.copy_range_csv")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      const range = menuRange();
+                      if (range) copyAs("Json", range.rows, range.cols);
+                    }}
+                  >
+                    {t("grid.copy_range_json")}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
               {editing && menuRef ? (
                 <>
                   <DropdownMenuSeparator />

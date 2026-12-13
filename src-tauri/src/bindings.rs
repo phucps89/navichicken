@@ -67,6 +67,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             data::preview_edits,
             data::apply_edits,
             export::export_result,
+            export::copy_rows,
             explorer::list_databases,
             explorer::list_schemas,
             explorer::list_objects,

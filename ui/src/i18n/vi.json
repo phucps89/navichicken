@@ -207,6 +207,9 @@
       "invalid_path": "Hãy chọn nơi lưu tệp trong hộp thoại lưu.",
       "result_truncated": "Kết quả đã bị cắt vì vượt giới hạn bộ đệm: chỉ {{rows}} dòng đầu được xuất."
     },
+    "copy": {
+      "too_large": "Vùng chọn quá lớn để sao chép (tối đa {{mb}} MB). Hãy xuất ra tệp."
+    },
     "saved_query": {
       "invalid_id": "Mã query đã lưu không hợp lệ: {{id}}."
     },
@@ -513,6 +516,12 @@
     "confirm_expired": "Chưa chạy: session của tab đã thay đổi (kết nối bị đóng hoặc đã đổi database) nên yêu cầu xác nhận bị huỷ. Không câu nào được thực thi, hãy chạy lại."
   },
   "grid": {
+    "copy_rows_csv_one": "Sao chép dòng dạng CSV",
+    "copy_rows_csv_other": "Sao chép {{count}} dòng dạng CSV",
+    "copy_rows_json_one": "Sao chép dòng dạng JSON",
+    "copy_rows_json_other": "Sao chép {{count}} dòng dạng JSON",
+    "copy_range_csv": "Sao chép dạng CSV",
+    "copy_range_json": "Sao chép dạng JSON",
     "rows_selected_one": "{{count}} dòng đã chọn",
     "rows_selected_other": "{{count}} dòng đã chọn",
     "loaded_rows_only": "chỉ các dòng đã tải",

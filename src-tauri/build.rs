@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "preview_edits",
     "apply_edits",
     "export_result",
+    "copy_rows",
     "list_databases",
     "list_schemas",
     "list_objects",

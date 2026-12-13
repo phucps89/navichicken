@@ -179,6 +179,9 @@ pub mod codes {
     /// Warning: the exported result had been cut at the buffer cap, so the
     /// file holds only the buffered rows (`params.rows`).
     pub const EXPORT_RESULT_TRUNCATED: &str = "export.result_truncated";
+    /// The rows to copy make more text than the clipboard takes
+    /// (`params.mb`, the cap in MB).
+    pub const COPY_TOO_LARGE: &str = "copy.too_large";
     /// A `<`, `<=`, `>`, `>=` or `LIKE` table filter has no value (or NULL), or
     /// an `IN` / `NOT IN` filter an empty list, which never matches a row;
     /// `params.column` names its column.

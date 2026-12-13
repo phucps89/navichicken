@@ -80,6 +80,12 @@ export const commands = {
 	 * the buffer cap.
 	 */
 	exportResult: (resultId: ResultId, format: ExportFormat, path: string, options?: InvokeOptions) => typedError<ExportSummary_Serialize, IpcError_Serialize>(__TAURI_INVOKE("export_result", { resultId, format, path }, options)),
+	/**
+	 * Rows of buffered results as text for the clipboard (TSV, CSV or JSON),
+	 * from their full values, formatted like the file export. Over 50 MB:
+	 * `copy.too_large`.
+	 */
+	copyRows: (parts: CopyPart[], columns: number[] | null, format: CopyFormat, header: boolean, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("copy_rows", { parts, columns, format, header }, options)),
 	listDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_databases", { connId }, options)),
 	listSchemas: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_schemas", { connId, db }, options)),
 	listObjects: (connId: ConnectionId, scope: ObjectScope_Deserialize, options?: InvokeOptions) => typedError<ObjectRef_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_objects", { connId, scope }, options)),
@@ -510,6 +516,21 @@ export type ConnectionView_Deserialize = {
 export type ConnectionView_Serialize = {
 	config: ConnectionConfig_Serialize,
 	secrets: SecretFlags,
+};
+
+/**  What `copy_rows` writes. */
+export type CopyFormat = 
+/**  Tab-separated, as spreadsheets paste it; optional header row. */
+"Tsv" | 
+/**  RFC 4180 with a header row and CRLF line ends (no BOM). */
+"Csv" | 
+/**  An array of objects keyed by column name, pretty-printed. */
+"Json";
+
+/**  Rows of one buffered result to copy (indexes in display order). */
+export type CopyPart = {
+	result_id: ResultId,
+	rows: number[],
 };
 
 /**  Why a statement is dangerous. */

@@ -61,6 +61,7 @@ export function ResultView({
       row: rows.row,
       requestRows: rows.requestRows,
       fetchFull: (i, col) => call(commands.fetchCell(view.result_id, i, col)),
+      copyParts: (rowIndexes) => [{ result_id: view.result_id, rows: rowIndexes }],
     }),
     [view, rows.row, rows.requestRows],
   );

@@ -1,8 +1,9 @@
-//! Exporting a buffered result to a file. The path comes from the native save
-//! dialog (`tauri-plugin-dialog`): the webview has no general file-system
-//! access, and Rust writes the file.
+//! Exporting a buffered result to a file, and its rows as text for the
+//! clipboard. The path comes from the native save dialog
+//! (`tauri-plugin-dialog`): the webview has no general file-system access,
+//! and Rust writes the file.
 
-use crate::engine::{ExportFormat, ExportSummary};
+use crate::engine::{CopyFormat, CopyPart, ExportFormat, ExportSummary};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
 use nc_core::ResultId;
@@ -22,5 +23,22 @@ pub async fn export_result(
     Ok(state
         .engine
         .export_result(result_id, format, PathBuf::from(path))
+        .await?)
+}
+
+/// Rows of buffered results as text for the clipboard (TSV, CSV or JSON),
+/// from their full values, formatted like the file export. Over 50 MB:
+/// `copy.too_large`.
+#[tauri::command]
+pub async fn copy_rows(
+    state: State<'_, AppState>,
+    parts: Vec<CopyPart>,
+    columns: Option<Vec<u32>>,
+    format: CopyFormat,
+    header: bool,
+) -> Result<String, IpcError> {
+    Ok(state
+        .engine
+        .copy_rows(parts, columns, format, header)
         .await?)
 }

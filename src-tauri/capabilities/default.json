@@ -50,6 +50,7 @@
     "allow-preview-edits",
     "allow-apply-edits",
     "allow-export-result",
+    "allow-copy-rows",
     "allow-list-databases",
     "allow-list-schemas",
     "allow-list-objects",

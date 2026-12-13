@@ -16,7 +16,7 @@ pub mod run;
 pub mod sessions;
 
 pub use connect::{TestReport, TestStep, TestStepKind};
-pub use data::{ApplyOutcome, ExportFormat, ExportSummary, TablePage};
+pub use data::{ApplyOutcome, CopyFormat, CopyPart, ExportFormat, ExportSummary, TablePage};
 pub use host_keys::{
     AppHostKeyVerifier, HOST_KEY_PROMPT_EVENT, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompt,
     HostKeyPrompts, PromptSink,

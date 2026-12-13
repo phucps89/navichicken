@@ -207,6 +207,9 @@
       "invalid_path": "Choose where to save the file in the save dialog.",
       "result_truncated": "The result had been cut off at the buffer limit: only its first {{rows}} rows were exported."
     },
+    "copy": {
+      "too_large": "The selection is too large to copy (at most {{mb}} MB). Export it to a file instead."
+    },
     "saved_query": {
       "invalid_id": "The saved query id is not valid: {{id}}."
     },
@@ -513,6 +516,12 @@
     "confirm_expired": "Not run: the tab's session changed (the connection was closed or the database switched), so the confirmation was dropped. Nothing was executed; run it again."
   },
   "grid": {
+    "copy_rows_csv_one": "Copy row as CSV",
+    "copy_rows_csv_other": "Copy {{count}} rows as CSV",
+    "copy_rows_json_one": "Copy row as JSON",
+    "copy_rows_json_other": "Copy {{count}} rows as JSON",
+    "copy_range_csv": "Copy as CSV",
+    "copy_range_json": "Copy as JSON",
     "rows_selected_one": "{{count}} row selected",
     "rows_selected_other": "{{count}} rows selected",
     "loaded_rows_only": "only the loaded rows",

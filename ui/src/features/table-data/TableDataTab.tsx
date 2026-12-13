@@ -113,6 +113,23 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       requestRows: (_start, end) => {
         if (end >= rows.length - PREFETCH_ROWS && hasNextPage && !isFetchingNextPage) void fetchNextPage();
       },
+      copyParts: (indexes) => {
+        // Each loaded page is its own buffered result: rows by page, in order.
+        const parts: { result_id: string; rows: number[] }[] = [];
+        for (const i of indexes) {
+          let offset = i;
+          for (const page of loaded) {
+            if (offset < page.rows.length) {
+              const last = parts.at(-1);
+              if (last?.result_id === page.result_id) last.rows.push(offset);
+              else parts.push({ result_id: page.result_id, rows: [offset] });
+              break;
+            }
+            offset -= page.rows.length;
+          }
+        }
+        return parts;
+      },
       fetchFull: (i, col) => {
         let offset = i;
         for (const page of loaded) {

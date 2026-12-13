@@ -1,4 +1,5 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
@@ -23,7 +24,7 @@ const ROWS: IpcValue[][] = Array.from({ length: 5 }, (_, i) => [
   { t: "text", v: `tên ${i + 1}` },
 ]);
 
-function source(partial = false): GridSource {
+function source(partial = false, copyParts?: GridSource["copyParts"]): GridSource {
   return {
     key: "r1",
     columns: [col("id"), col("tên")],
@@ -32,6 +33,7 @@ function source(partial = false): GridSource {
     requestRows: () => undefined,
     fetchFull: () => Promise.reject(new Error("unused")),
     partial,
+    copyParts,
   };
 }
 
@@ -159,5 +161,77 @@ describe("selecting whole rows in the margin", () => {
     // Nothing to dispatch to: no error, the selection stays.
     fireEvent.keyDown(grid, { key: "Delete", ctrlKey: true });
     expect(selectedRowNumbers()).toEqual(["2"]);
+  });
+});
+
+describe("copying full values through the backend", () => {
+  let calls: { parts: unknown; columns: unknown; format: unknown; header: unknown }[];
+  let failWith: unknown;
+
+  beforeEach(() => {
+    calls = [];
+    failWith = null;
+    mockIPC((cmd, args) => {
+      if (cmd === "list_connections") return [];
+      if (cmd !== "copy_rows") throw { code: "test.unknown_command", params: {}, detail: cmd };
+      const a = args as Record<string, unknown>;
+      if (failWith) throw failWith;
+      calls.push({ parts: a.parts, columns: a.columns, format: a.format, header: a.header });
+      return `formatted ${String(a.format)}`;
+    });
+  });
+
+  function renderCopyGrid() {
+    const parts = (rows: number[]) => [{ result_id: "r1", rows }];
+    renderWithProviders(
+      <ResultGrid source={source(false, parts)} kind="MySql" tableName="`users`" editing={null} label="grid" />,
+    );
+    return screen.getByRole("region", { name: "grid" });
+  }
+
+  it("the selected rows' menu copies them as CSV or JSON; Ctrl+C as TSV, all from copy_rows", async () => {
+    const user = userEvent.setup();
+    mockClipboard();
+    const grid = renderCopyGrid();
+    fireEvent.click(marker(2));
+    fireEvent.click(marker(5), { ctrlKey: true });
+    fireEvent.contextMenu(marker(5));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_csv", { count: 2 }) }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("formatted Csv"));
+    expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4] }], columns: null, format: "Csv", header: false });
+
+    fireEvent.contextMenu(marker(2));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_json", { count: 2 }) }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("formatted Json"));
+
+    fireEvent.contextMenu(marker(2));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_header") }));
+    await waitFor(() => expect(calls.at(-1)).toMatchObject({ format: "Tsv", header: true }));
+
+    fireEvent.keyDown(grid, { key: "c", ctrlKey: true });
+    await waitFor(() => expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4] }], columns: null, format: "Tsv", header: false }));
+    expect(writeText).toHaveBeenLastCalledWith("formatted Tsv");
+  });
+
+  it("a cell's menu copies that cell (or its selected range) as CSV or JSON", async () => {
+    const user = userEvent.setup();
+    mockClipboard();
+    renderCopyGrid();
+    fireEvent.contextMenu(screen.getByRole("cell", { name: "tên 3" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_range_csv") }));
+    await waitFor(() => expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [2] }], columns: [1], format: "Csv", header: false }));
+    expect(writeText).toHaveBeenLastCalledWith("formatted Csv");
+  });
+
+  it("says why when the copy fails (e.g. too large)", async () => {
+    const user = userEvent.setup();
+    mockClipboard();
+    failWith = { code: "copy.too_large", params: { mb: 50 }, detail: null };
+    renderCopyGrid();
+    fireEvent.click(marker(1));
+    fireEvent.contextMenu(marker(1));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_json", { count: 1 }) }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.copy.too_large", { mb: 50 }));
+    expect(writeText).not.toHaveBeenCalled();
   });
 });
