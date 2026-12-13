@@ -5,6 +5,7 @@ import { ExportMenu } from "@/features/grid/exportMenu";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
 import { type GridSort, nextSort } from "@/features/grid/sorting";
 import { useResultRows } from "@/features/grid/useResultRows";
+import type { PendingEdits } from "@/features/table-data/editState";
 import { EditBar, useGridEdits } from "@/features/table-data/useGridEdits";
 import type { ColumnMeta_Serialize, DataSourceKind, IpcValue, TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -24,7 +25,9 @@ import type { ResultSet } from "./runModel";
  *
  * The view is unmounted while another result tab is shown: the sort the
  * backend holds (`sorted`, kept by the owner from `onSorted`) is where it
- * starts again, so its rows, header and order generation match the backend.
+ * starts again, so its rows, header and order generation match the backend;
+ * so are its pending edits and whether an apply made it read-only (`edits`,
+ * kept from `onEdits`).
  */
 export function ResultView({
   result,
@@ -33,6 +36,8 @@ export function ResultView({
   readOnly,
   sorted,
   onSorted,
+  edits: kept,
+  onEdits,
 }: {
   result: ResultSet;
   connId: string | null;
@@ -43,12 +48,16 @@ export function ResultView({
   sorted?: ResultSortState;
   /** A sort was applied on the backend (also after this view was unmounted). */
   onSorted?: (state: ResultSortState) => void;
+  /** The result's edit state when this view was last unmounted (from `onEdits`). */
+  edits?: ResultEditState;
+  /** The edit state changed: kept for when the view is mounted again. */
+  onEdits?: (state: ResultEditState) => void;
 }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const view = result.view;
   const rows = useResultRows(view.result_id, view.total_buffered, sorted?.firstPage ?? view.first_page);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(kept?.notice ?? null);
   // The order of the rows rendered: the backend's generation of it (0, then
   // each applied sort's) and the sort it is. Copies and cell opens name the
   // generation, so a sort landing before the grid shows it makes them fail
@@ -60,17 +69,21 @@ export function ResultView({
   const { generation, by: sortBy } = order;
   const [sortError, setSortError] = useState<unknown>(null);
   // Set by an apply: the buffered rows are stale from then on.
-  const [stale, setStale] = useState(false);
+  const [stale, setStale] = useState(kept?.stale ?? false);
   const table = view.editable_table;
   const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly && !stale;
-  const edits = useGridEdits(
+  const gridEdits = useGridEdits(
     editable ? { connId, table, only: view.from_only } : null,
     { keyColumns: view.key_columns, sourceColumns: view.source_columns, original: rows.row },
     (n) => {
       setStale(true);
       setNotice(t("edit.applied_rerun", { count: n }));
     },
+    kept?.pending,
   );
+  // Kept by the owner, for when this view is mounted again.
+  const pendingEdits = gridEdits.state;
+  useEffect(() => onEdits?.({ pending: pendingEdits, stale, notice }), [onEdits, pendingEdits, stale, notice]);
   const source: GridSource = useMemo(
     () => ({
       key: view.result_id,
@@ -133,7 +146,7 @@ export function ResultView({
   };
   const sorting: GridSorting = {
     by: sortBy,
-    disabledHint: edits.pending > 0 ? t("table_data.pending_first") : null,
+    disabledHint: gridEdits.pending > 0 ? t("table_data.pending_first") : null,
     onChange: (_next, { col, multi }) => {
       const run = sortRun.current;
       // From the latest requested sort (a double click: ascending, then descending).
@@ -150,22 +163,22 @@ export function ResultView({
   // Grid shortcuts while focus is in this result (the editor keeps ⌘S for
   // saving the query: its keys never reach here).
   const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!edits.editing || isTextTarget(e.target)) return;
+    if (!gridEdits.editing || isTextTarget(e.target)) return;
     handleShortcuts(e, {
-      "grid.apply": () => (edits.pending > 0 ? edits.start() : setNotice(t("edit.nothing_to_apply"))),
-      "grid.discard": edits.requestDiscard,
+      "grid.apply": () => (gridEdits.pending > 0 ? gridEdits.start() : setNotice(t("edit.nothing_to_apply"))),
+      "grid.discard": gridEdits.requestDiscard,
     });
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col" onKeyDownCapture={onKeyDownCapture}>
-      <EditBar edits={edits} readOnlyReason={readOnlyReason} notice={notice} />
+      <EditBar edits={gridEdits} readOnlyReason={readOnlyReason} notice={notice} />
       <div className="min-h-0 flex-1">
         <ResultGrid
           source={source}
           kind={kind}
           tableName={tableName}
-          editing={edits.editing}
+          editing={gridEdits.editing}
           label={t("results.result_n", { n: result.n })}
           sorting={sorting}
         />
@@ -210,4 +223,13 @@ export interface ResultSortState {
   by: GridSort[];
   /** The first page in that order. */
   firstPage: IpcValue[][];
+}
+
+/** A result's edit state: kept by the owner while the view is unmounted. */
+export interface ResultEditState {
+  pending: PendingEdits;
+  /** An apply made the buffered rows stale: read-only until run again. */
+  stale: boolean;
+  /** The message after the last apply (why it is read-only). */
+  notice: string | null;
 }

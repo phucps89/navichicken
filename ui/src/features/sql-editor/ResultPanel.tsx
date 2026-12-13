@@ -6,7 +6,7 @@ import type { DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
-import { type ResultSortState, ResultView } from "./ResultView";
+import { type ResultEditState, type ResultSortState, ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
 const MESSAGES = "messages";
@@ -47,21 +47,31 @@ export function ResultPanel({
     setWasRunning(state.running);
     if (!state.running) setSelected(defaultTab(state));
   }
-  // Sorts of the results by id: a result tab not shown is unmounted, and
-  // shows the backend's order again when it comes back. Only the newest
-  // generation of a result is kept; results of an earlier run are dropped.
-  const [sorts, setSorts] = useState<ReadonlyMap<string, ResultSortState>>(() => new Map());
-  const [sortsOf, setSortsOf] = useState(state.results);
-  if (sortsOf !== state.results) {
-    setSortsOf(state.results);
+  // What each result's view keeps, by result id: a result tab not shown is
+  // unmounted, and comes back as it was (the backend's sort, pending edits,
+  // read-only after an apply). Results of an earlier run are dropped.
+  const [kept, setKept] = useState<ReadonlyMap<string, KeptResult>>(() => new Map());
+  const [keptOf, setKeptOf] = useState(state.results);
+  if (keptOf !== state.results) {
+    setKeptOf(state.results);
     const ids = new Set(state.results.map((r) => r.view.result_id));
-    if ([...sorts.keys()].some((id) => !ids.has(id))) setSorts(new Map([...sorts].filter(([id]) => ids.has(id))));
+    if ([...kept.keys()].some((id) => !ids.has(id))) setKept(new Map([...kept].filter(([id]) => ids.has(id))));
   }
-  const onSorted = (id: string) => (sorted: ResultSortState) =>
-    setSorts((m) => {
-      const known = m.get(id);
-      return known && known.generation >= sorted.generation ? m : new Map(m).set(id, sorted);
+  const keep = (id: string, change: (k: KeptResult) => KeptResult) =>
+    setKept((m) => {
+      const known = m.get(id) ?? {};
+      const next = change(known);
+      return next === known ? m : new Map(m).set(id, next);
     });
+  // Only the newest generation of a result's order is kept.
+  const onSorted = (id: string) => (sorted: ResultSortState) =>
+    keep(id, (k) => (k.sorted && k.sorted.generation >= sorted.generation ? k : { ...k, sorted }));
+  const onEdits = (id: string) => (edits: ResultEditState) =>
+    keep(id, (k) =>
+      k.edits && k.edits.pending === edits.pending && k.edits.stale === edits.stale && k.edits.notice === edits.notice
+        ? k
+        : { ...k, edits },
+    );
   const exists = selected === MESSAGES || selected === HISTORY || state.results.some((r) => `result-${r.n}` === selected);
   const value = exists ? selected : MESSAGES;
 
@@ -97,8 +107,10 @@ export function ResultPanel({
             connId={connId}
             kind={kind}
             readOnly={readOnly}
-            sorted={sorts.get(r.view.result_id)}
+            sorted={kept.get(r.view.result_id)?.sorted}
             onSorted={onSorted(r.view.result_id)}
+            edits={kept.get(r.view.result_id)?.edits}
+            onEdits={onEdits(r.view.result_id)}
           />
         </TabsContent>
       ))}
@@ -118,6 +130,12 @@ export function ResultPanel({
       </TabsContent>
     </Tabs>
   );
+}
+
+/** What a result's view keeps while unmounted. */
+interface KeptResult {
+  sorted?: ResultSortState;
+  edits?: ResultEditState;
 }
 
 function MessageLine({ message: m }: { message: Message }) {

@@ -9,7 +9,7 @@ import { useErrorText } from "@/ipc/client";
 import { shortcutLabel } from "@/lib/shortcuts";
 import { ApplyEditsDialog, type ApplyRequest } from "./ApplyEditsDialog";
 import type { IpcValue } from "@/ipc/bindings";
-import { EMPTY_EDITS, type EditAction, editReducer, pendingCount, rowKeyValues, toRowEdits } from "./editState";
+import { EMPTY_EDITS, type EditAction, editReducer, type PendingEdits, pendingCount, rowKeyValues, toRowEdits } from "./editState";
 
 /** How rows of the result map to the table. */
 export interface RowEditContext {
@@ -29,14 +29,18 @@ export interface RowEditContext {
  *
  * A change to an existing row records the row's key (its original key
  * values) when it is made, so later reloads cannot redirect it.
+ *
+ * `initial`: pending edits to start from (kept by an owner whose view was
+ * unmounted; `state` is the current ones, to keep).
  */
 export function useGridEdits(
   target: { connId: string; table: TableRef_Serialize; only: boolean } | null,
   ctx: RowEditContext,
   onApplied: (statements: number) => void,
+  initial: PendingEdits = EMPTY_EDITS,
 ) {
   const { t } = useTranslation();
-  const [state, rawDispatch] = useReducer(editReducer, EMPTY_EDITS);
+  const [state, rawDispatch] = useReducer(editReducer, initial);
   const dispatch = (action: EditAction) => {
     if ((action.type === "edit" || action.type === "deleteRow") && action.row.kind === "existing" && !action.key) {
       const key = rowKeyValues(ctx.keyColumns, ctx.sourceColumns, ctx.original(action.row.index));
@@ -92,6 +96,7 @@ export function useGridEdits(
     </>
   );
   return {
+    state,
     editing,
     pending,
     start,

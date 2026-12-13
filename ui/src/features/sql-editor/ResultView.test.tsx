@@ -142,6 +142,104 @@ describe("ResultView", () => {
     expect(screen.getByRole("cell", { name: "2024-02-01 13:14:15.500" })).toBeInTheDocument();
   });
 
+  describe("pending edits and read-only after an apply survive switching result tabs", () => {
+    const rowsOf: ResultSet = {
+      ...result,
+      view: {
+        ...result.view,
+        result_id: "r-edit",
+        columns: [col("id"), { ...col("at"), db_type: "DATETIME" }],
+        source_columns: ["id", "at"],
+        first_page: [
+          [
+            { t: "int", v: 1 },
+            { t: "date_time", v: "2024-02-29T13:14:15" },
+          ],
+          [
+            { t: "int", v: 2 },
+            { t: "date_time", v: "2024-03-01T00:00:00" },
+          ],
+        ],
+        total_buffered: 2,
+      },
+    };
+    const state: RunState = { running: false, results: [rowsOf], messages: [], confirm: null };
+    let previewed: unknown[];
+
+    beforeEach(() => {
+      previewed = [];
+      mockIPC((cmd, args) => {
+        switch (cmd) {
+          case "list_connections":
+            return [];
+          case "preview_edits":
+            previewed.push((args as Record<string, unknown>).edits);
+            return ["-- 1", "-- 2", "-- 3"];
+          case "apply_edits":
+            applied += 1;
+            return { kind: "applied", statements: 3 };
+          default:
+            throw { code: "test.unknown_command", params: {}, detail: cmd };
+        }
+      });
+    });
+
+    const panel = () => renderWithProviders(<ResultPanel state={state} connId="c1" kind="MySql" readOnly={false} onInsert={() => undefined} />);
+    const switchAwayAndBack = async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(screen.getByRole("tab", { name: t("results.messages") }));
+      expect(screen.queryByRole("region", { name: t("results.result_n", { n: 1 }) })).toBeNull();
+      await user.click(screen.getByRole("tab", { name: t("results.result_n", { n: 1 }) }));
+    };
+
+    it("edited cells, added and deleted rows are kept and can still be applied", async () => {
+      const user = userEvent.setup();
+      panel();
+      // Edit id 1's time (in the viewer), delete id 2, add a row.
+      fireEvent.doubleClick(await screen.findByRole("cell", { name: "2024-02-29T13:14:15" }));
+      const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "at" }) });
+      const box = within(viewer).getByRole("textbox", { name: t("grid.viewer.value") });
+      await user.clear(box);
+      await user.type(box, "2025-01-02 03:04:05");
+      await user.click(within(viewer).getByRole("button", { name: t("grid.viewer.apply") }));
+      fireEvent.contextMenu(screen.getByRole("cell", { name: "2024-03-01T00:00:00" }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+      await user.click(screen.getByRole("button", { name: t("edit.add_row") }));
+      expect(screen.getByRole("button", { name: t("edit.apply_n", { count: 3 }) })).toBeEnabled();
+
+      await switchAwayAndBack(user);
+      expect(screen.getByRole("button", { name: t("edit.apply_n", { count: 3 }) })).toBeEnabled();
+      expect(screen.getByRole("cell", { name: "2025-01-02 03:04:05" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 3 }) }));
+      const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+      await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 3 }) }));
+      await waitFor(() => expect(applied).toBe(1));
+      const sent = JSON.stringify(previewed[0]);
+      expect(sent).toContain('"kind":"delete","key":[{"column":"id","value":{"t":"int","v":2}}]');
+      expect(sent).toContain('"kind":"update","key":[{"column":"id","value":{"t":"int","v":1}}]');
+      expect(sent).toContain("2025-01-02 03:04:05");
+      expect(sent).toContain('"kind":"insert"');
+    });
+
+    it("after an apply the result stays read-only, with its message, when shown again", async () => {
+      const user = userEvent.setup();
+      panel();
+      fireEvent.contextMenu(await screen.findByRole("cell", { name: "2024-03-01T00:00:00" }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+      await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+      const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+      await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 3 }) }));
+      expect(await screen.findByText(t("edit.applied_rerun", { count: 3 }))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: t("edit.add_row") })).toBeNull();
+
+      await switchAwayAndBack(user);
+      expect(screen.getByText(t("edit.applied_rerun", { count: 3 }))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: t("edit.add_row") })).toBeNull();
+      fireEvent.contextMenu(screen.getByRole("cell", { name: "2024-02-29T13:14:15" }));
+      expect(screen.queryByRole("menuitem", { name: t("grid.delete_row") })).not.toBeInTheDocument();
+    });
+  });
+
   describe("sorting by column headers", () => {
     const two: ResultSet = {
       ...result,
