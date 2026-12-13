@@ -19,25 +19,12 @@ Navichicken là một ứng dụng desktop quản lý database nhanh và an toà
 - **Export / import profile có mã hoá** (`.ncprofile`, age + passphrase).
 - **Phím tắt** có hộp thoại tra cứu (`⌘/` trên macOS, `Ctrl+/` ở nơi khác), theme sáng / tối, giao diện tiếng Việt và English.
 
-## Ảnh chụp màn hình
+## Ảnh demo
 
 Ảnh được chụp từ app đang chạy (macOS, bản dev, thư mục dữ liệu cô lập, không có dữ liệu thật).
 
 ![Hộp thoại tạo profile: chọn keychain hệ thống hoặc master password](docs/screenshots/new-profile.png)
 *Tạo profile: bảo vệ khoá profile bằng keychain của hệ thống hoặc bằng master password.*
-
-TODO: các ảnh còn lại chưa chụp được trong phiên tự động và sẽ được bổ sung vào `docs/screenshots/`:
-
-| Ảnh dự kiến | Nội dung |
-|---|---|
-| `main-window.png` | Cây kết nối với icon theo loại, SQL editor và grid kết quả |
-| `table-data-filter.png` | Tab dữ liệu bảng với filter `IN` và các thay đổi chờ áp dụng được tô sáng |
-| `prod-confirm.png` | Hộp thoại xác nhận trên Prod, yêu cầu gõ lại tên |
-| `connection-form.png` | Form kết nối, tab TLS / SSH |
-| `shortcuts.png` | Hộp thoại phím tắt |
-| `export-profile.png` | Hộp thoại export profile |
-
-Lý do: công cụ tự động hoá UI không gõ được chữ vào ô nhập của WebView, và agent tự động không được phép tạo dữ liệu demo trên MySQL local dùng chung. Các ảnh này cần chụp thủ công.
 
 ## Cài đặt
 

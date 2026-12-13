@@ -19,25 +19,12 @@ Navichicken is a fast, safe desktop database client for **MySQL** and **PostgreS
 - **Encrypted profile export / import** (`.ncprofile`, age + passphrase).
 - **Keyboard shortcuts** with a cheat-sheet dialog (`⌘/` on macOS, `Ctrl+/` elsewhere), light / dark theme, Vietnamese and English UI.
 
-## Screenshots
+## Screenshot
 
-Screenshots are captured from the running app (macOS, dev build, isolated data directory, no real data).
+The screenshot is captured from the running app (macOS, dev build, isolated data directory, no real data).
 
 ![New profile dialog: choose the system keychain or a master password](docs/screenshots/new-profile.png)
 *Creating a profile: protect the profile key with the system keychain or with a master password.*
-
-TODO: the remaining screenshots could not be captured in the automated session and will be added to `docs/screenshots/`:
-
-| Planned image | What it shows |
-|---|---|
-| `main-window.png` | Connection tree with per-kind icons, SQL editor and result grid |
-| `table-data-filter.png` | Table tab with an `IN` filter and highlighted pending edits |
-| `prod-confirm.png` | Production confirmation dialog with type-the-name |
-| `connection-form.png` | Connection form, TLS / SSH tabs |
-| `shortcuts.png` | Keyboard shortcuts dialog |
-| `export-profile.png` | Export profile dialog |
-
-Why: the UI automation tool could not type into the WebView text fields, and creating demo data on the shared local MySQL server was not permitted for the automated agent. These shots need to be taken by hand.
 
 ## Install
 
