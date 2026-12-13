@@ -7,6 +7,7 @@ members = [
     "crates/nc-tunnel",
     "crates/nc-driver-mysql",
     "crates/nc-driver-postgres",
+    "crates/nc-driver-redis",
     "crates/nc-testkit",
     "src-tauri",
 ]
