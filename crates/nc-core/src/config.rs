@@ -321,7 +321,7 @@ fn valid_mongo_host(host: &str, srv: bool) -> bool {
 /// and used when the user info has none. A secret parameter the app has no
 /// place for is refused with `config.uri_secret_param_unsupported`; bad syntax
 /// (no host, an empty or malformed host, a port on or several hosts in a `+srv`
-/// URI, a query segment without `=`, an `@` after the hosts) with
+/// URI, a query segment without `=`, a raw `@` after the hosts) with
 /// `config.invalid_uri`. Error details never quote the URI.
 pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
     let invalid = |why: &str| NcError::new(codes::CONFIG_INVALID_URI).with_detail(why);
@@ -337,9 +337,10 @@ pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
         Some((path, query)) => (path, query),
         None => (tail, ""),
     };
-    // Reached when the password held an unencoded `/`: refuse rather than keep
-    // part of it in the stored URI.
-    if path.contains('@') {
+    // Reached when the password held an unencoded `/` (the rest of it then sits
+    // in the path or, after a `?`, in the query): refuse rather than keep part
+    // of it in the stored URI. A raw `@` in a query value must be `%40`.
+    if tail.contains('@') {
         return Err(invalid(
             "'@' after the host list; percent-encode the user info",
         ));
@@ -625,7 +626,7 @@ mod tests {
         for uri in [
             "mongodb://[::1]:27017,%2Ftmp%2Fm.sock/?appName=a%20b&w=majority",
             "mongodb://u@h/?authMechanismProperties=SERVICE_NAME:x,CANONICALIZE_HOST_NAME:true",
-            "mongodb://h/?appName=a@b",
+            "mongodb://h/?appName=a%40b",
         ] {
             assert_eq!(split_mongo_uri(uri).unwrap().to_uri(), uri, "{uri}");
         }
@@ -667,6 +668,29 @@ mod tests {
         }
         let e = split_uri_password("mongodb://u:pa/ss@h1,h2/").unwrap_err();
         assert_eq!(e.code, codes::CONFIG_INVALID_URI);
+    }
+
+    #[test]
+    fn split_mongo_uri_refuses_raw_at_after_hosts() {
+        // An unencoded `/` then `?` in the password puts the rest of it in the
+        // query: a raw `@` anywhere after the hosts is refused, never stored.
+        for uri in [
+            "mongodb://u:123/abc?def=ghi@h1:27017,h2/db",
+            "mongodb://u:a@b/c?x=y@h/",
+            "mongodb://u:12/ss?a=b@h/",
+            "mongodb://h/?appName=a@b",
+        ] {
+            for e in [
+                split_mongo_uri(uri).unwrap_err(),
+                split_uri_password(uri).unwrap_err(),
+            ] {
+                assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
+                assert!(
+                    e.detail.unwrap_or_default().find(['/', '?']).is_none(),
+                    "{uri}"
+                );
+            }
+        }
     }
 
     #[test]

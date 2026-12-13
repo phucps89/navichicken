@@ -15,10 +15,14 @@ const PG_PREFIX: &str = r"(?:[Ee]|[Uu]&)?";
 const ACCOUNT_PART: &str =
     r#"(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`|[^\s=@'"`;]+)"#;
 
+/// Redis `CONFIG SET` parameters whose value is a password or passphrase.
+const CONFIG_SECRET_PARAMS: &str =
+    "(?:requirepass|masterauth|tls-key-file-pass|tls-client-key-file-pass)";
+
 /// Rules for SQL text and log lines, all case-insensitive and compiled once. They run
 /// in order, so a later rule may rely on an earlier one having masked a literal.
 static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    let rules: [(String, &str); 7] = [
+    let rules: [(String, &str); 6] = [
         // MySQL: IDENTIFIED [WITH plugin] BY 'x'
         (
             format!(r"(?i)(\bIDENTIFIED\s+(?:WITH\s+\w+\s+)?BY\s+){QUOTED}"),
@@ -49,13 +53,7 @@ static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         // Phase 1 single-pair form, kept for its `\s+` (which may span a line
         // break); multi-pair lines are handled by `redact_redis_commands`.
         (
-            format!(r"(?i)(\bCONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(?:{QUOTED}|\S+)"),
-            "${1}'***'",
-        ),
-        // Redis HELLO [protover] … AUTH user pass [SETNAME name]: everything after
-        // the first AUTH on that line.
-        (
-            r"(?im)^([ \t]*HELLO\b[^\r\n]*?\bAUTH[ \t]+)[^\r\n]+".to_owned(),
+            format!(r"(?i)(\bCONFIG\s+SET\s+{CONFIG_SECRET_PARAMS}\s+)(?:{QUOTED}|\S+)"),
             "${1}'***'",
         ),
     ];
@@ -88,11 +86,12 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A Redis command line whose credentials sit at token positions a regex cannot
-/// track (several per line, or after a keyword that may also be a key name):
-/// `ACL SETUSER` and `MIGRATE` at the start of a line, `CONFIG SET` anywhere.
+/// track (several per line, quoted keywords, or after a keyword that may also be
+/// a key name): `ACL SETUSER`, `MIGRATE` and `HELLO` at the start of a line,
+/// `CONFIG SET` anywhere.
 static REDIS_CREDENTIAL_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)(?:^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE))|\bCONFIG\s+SET)\b(?P<args>[^\r\n]*)",
+        r"(?im)(?:^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE)|(?P<hello>HELLO))|\bCONFIG\s+SET)\b(?P<args>[^\r\n]*)",
     )
     .expect("static redaction pattern")
 });
@@ -108,8 +107,17 @@ static REDIS_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 enum RedisCredentialCommand {
     AclSetUser,
     Migrate,
+    Hello,
     ConfigSet,
 }
+
+/// [`CONFIG_SECRET_PARAMS`] as a list, for the token walk.
+const CONFIG_SECRET_PARAM_NAMES: [&str; 4] = [
+    "requirepass",
+    "masterauth",
+    "tls-key-file-pass",
+    "tls-client-key-file-pass",
+];
 
 /// A token without its surrounding quotes.
 fn unquoted(token: &str) -> &str {
@@ -122,16 +130,19 @@ fn unquoted(token: &str) -> &str {
 }
 
 /// Masks the credentials in the arguments of one command, keeping the text
-/// between tokens as it is: `ACL SETUSER` rules `>pass` / `<pass` / `#hash` /
-/// `!hash` become `>***` …; the token after each `MIGRATE` `AUTH`, the two after
-/// each `AUTH2`, and the value after each `CONFIG SET` `requirepass` /
-/// `masterauth` become `'***'`.
+/// between tokens as it is. Keywords match quoted or not, in any case.
+/// - `ACL SETUSER`: rules `>pass` / `<pass` / `#hash` / `!hash` become `>***` ….
+/// - `MIGRATE`: the token after each `AUTH` and the two after each `AUTH2`
+///   become `'***'`.
+/// - `HELLO`: everything after the first `AUTH` becomes `'***'`.
+/// - `CONFIG SET`: arguments are `(parameter, value)` pairs; the value of a
+///   [`CONFIG_SECRET_PARAM_NAMES`] parameter becomes `'***'`.
 fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
     let mut out = String::with_capacity(args.len());
     let mut pos = 0;
     // How many of the following tokens are credentials.
     let mut mask_next = 0;
-    for token in REDIS_TOKEN.find_iter(args) {
+    for (index, token) in REDIS_TOKEN.find_iter(args).enumerate() {
         out.push_str(&args[pos..token.start()]);
         pos = token.end();
         if mask_next > 0 {
@@ -151,7 +162,21 @@ fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
             }
             RedisCredentialCommand::Migrate if is("AUTH") => mask_next = 1,
             RedisCredentialCommand::Migrate if is("AUTH2") => mask_next = 2,
-            RedisCredentialCommand::ConfigSet if is("requirepass") || is("masterauth") => {
+            RedisCredentialCommand::Hello if is("AUTH") => {
+                let rest = &args[token.end()..];
+                let gap = rest.len() - rest.trim_start().len();
+                out.push_str(token.as_str());
+                if gap < rest.len() {
+                    out.push_str(&rest[..gap]);
+                    out.push_str("'***'");
+                } else {
+                    out.push_str(rest);
+                }
+                return out;
+            }
+            RedisCredentialCommand::ConfigSet
+                if index % 2 == 0 && CONFIG_SECRET_PARAM_NAMES.iter().any(|n| is(n)) =>
+            {
                 mask_next = 1;
             }
             _ => {}
@@ -162,8 +187,8 @@ fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
     out
 }
 
-/// Masks the credentials of `ACL SETUSER`, `MIGRATE … AUTH/AUTH2` and multi-pair
-/// `CONFIG SET` lines. The `regex` crate cannot mask a variable number of tokens
+/// Masks the credentials of `ACL SETUSER`, `MIGRATE … AUTH/AUTH2`,
+/// `HELLO … AUTH` and multi-pair `CONFIG SET` lines. The `regex` crate cannot mask a variable number of tokens
 /// per line, so each matching line is walked token by token.
 fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
     if !REDIS_CREDENTIAL_COMMAND.is_match(&text) {
@@ -174,6 +199,8 @@ fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
             RedisCredentialCommand::AclSetUser
         } else if caps.name("migrate").is_some() {
             RedisCredentialCommand::Migrate
+        } else if caps.name("hello").is_some() {
+            RedisCredentialCommand::Hello
         } else {
             RedisCredentialCommand::ConfigSet
         };
@@ -529,6 +556,66 @@ mod tests {
             assert_eq!(out, want, "{line}");
             assert!(!out.contains("s3"), "{line}");
         }
+    }
+
+    fn assert_redacted(cases: &[(&str, &str)]) {
+        for (line, want) in cases {
+            let out = redact_sql(line);
+            assert_eq!(out, *want, "{line}");
+            assert!(!out.contains("s3"), "{line}");
+        }
+    }
+
+    #[test]
+    fn redact_redis_config_set_walks_pairs() {
+        // A value spelled like a credential parameter does not shift the pairs.
+        assert_redacted(&[
+            (
+                "CONFIG SET dbfilename requirepass masterauth s3cr3t",
+                "CONFIG SET dbfilename requirepass masterauth '***'",
+            ),
+            (
+                "CONFIG SET requirepass masterauth masterauth s3cr3t",
+                "CONFIG SET requirepass '***' masterauth '***'",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_config_set_tls_passphrases() {
+        assert_redacted(&[
+            (
+                "CONFIG SET tls-key-file-pass s3cr3t tls-client-key-file-pass s3cr3t2",
+                "CONFIG SET tls-key-file-pass '***' tls-client-key-file-pass '***'",
+            ),
+            (
+                "config set TLS-KEY-FILE-PASS \"s3 cr3t\"",
+                "config set TLS-KEY-FILE-PASS '***'",
+            ),
+            (
+                "CONFIG SET tls-client-key-file-pass\ns3cr3t",
+                "CONFIG SET tls-client-key-file-pass\n'***'",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_quoted_auth_keyword() {
+        assert_redacted(&[
+            ("HELLO 3 \"AUTH\" alice s3cr3t", "HELLO 3 \"AUTH\" '***'"),
+            (
+                "hello 3 'auth' alice s3cr3t setname app",
+                "hello 3 'auth' '***'",
+            ),
+            (
+                "MIGRATE h 6379 k 0 5000 \"AUTH\" s3cr3t",
+                "MIGRATE h 6379 k 0 5000 \"AUTH\" '***'",
+            ),
+            (
+                "MIGRATE h 6379 k 0 5000 'auth2' bob s3cr3t",
+                "MIGRATE h 6379 k 0 5000 'auth2' '***' '***'",
+            ),
+        ]);
     }
 
     #[test]
