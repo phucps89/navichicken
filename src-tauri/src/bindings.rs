@@ -34,6 +34,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             transfer::export_profile,
             transfer::read_import,
             transfer::apply_import,
+            transfer::discard_import,
             connections::list_connections,
             connections::save_connection,
             connections::duplicate_connection,

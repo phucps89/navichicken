@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
 import { flushTabs } from "@/features/sql-editor/autosave";
 import { commands, type ConflictResolution, type ExportOptions_Deserialize, type ImportTargetInput } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
@@ -12,6 +13,22 @@ export const MIN_EXPORT_PASSPHRASE_CHARS = 12;
 /** Characters (code points), not UTF-16 units: "ậ" counts once, like Rust's `chars()`. */
 export function charCount(s: string): number {
   return [...s].length;
+}
+
+/** A profile name as a default file name: characters no OS allows in a file name become `_`. */
+export function safeFileName(name: string): string {
+  return name.replace(/[/\\:*?"<>|]/g, "_");
+}
+
+/** The native file dialog itself failed (not cancelled): a message plus the plugin's text. */
+export function dialogErrorText(t: TFunction, error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return `${t("transfer.dialog_failed")} ${t("errors.details_label")} ${detail}`;
+}
+
+/** Drops the backend's pending bundle of an import that will not be applied. Failures are harmless (it expires). */
+export function discardImport(token: string): void {
+  void call(commands.discardImport(token)).catch(() => undefined);
 }
 
 /**

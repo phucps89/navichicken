@@ -17,6 +17,7 @@
     "allow-export-profile",
     "allow-read-import",
     "allow-apply-import",
+    "allow-discard-import",
     "allow-list-connections",
     "allow-save-connection",
     "allow-duplicate-connection",

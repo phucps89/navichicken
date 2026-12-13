@@ -1,5 +1,5 @@
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,7 +25,7 @@ import type {
 } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { useUiStore } from "@/stores/ui";
-import { PROFILE_FILE_EXTENSION, useApplyImport, useReadImport } from "./queries";
+import { PROFILE_FILE_EXTENSION, dialogErrorText, discardImport, useApplyImport, useReadImport } from "./queries";
 
 /**
  * Import a `.ncprofile` file: choose it, enter its passphrase, review the
@@ -61,6 +61,16 @@ interface KeyFix {
 function ImportFlow({ onClose }: { onClose: () => void }) {
   const [path, setPath] = useState<string | null>(null);
   const [step, setStep] = useState<Step>({ kind: "file", error: null });
+  // The token of a read file not yet handed to apply: the backend holds its
+  // decrypted bundle until then, so closing the dialog discards it.
+  const pendingToken = useRef<string | null>(null);
+  useEffect(
+    () => () => {
+      if (pendingToken.current) discardImport(pendingToken.current);
+      pendingToken.current = null;
+    },
+    [],
+  );
   switch (step.kind) {
     case "file":
       return (
@@ -68,13 +78,18 @@ function ImportFlow({ onClose }: { onClose: () => void }) {
           path={path}
           onPath={setPath}
           error={step.error}
-          onRead={(session) => setStep({ kind: "preview", session })}
+          onRead={(session) => {
+            pendingToken.current = session.token;
+            setStep({ kind: "preview", session });
+          }}
         />
       );
     case "preview":
       return (
         <PreviewStep
           session={step.session}
+          // Apply consumes the token, whatever its outcome.
+          onApplying={() => (pendingToken.current = null)}
           onDone={(report, needKey) => setStep({ kind: "report", report, needKey })}
           // The backend drops the bundle on any failed apply: the file must be read again.
           onFailed={(error) => setStep({ kind: "file", error })}
@@ -96,20 +111,29 @@ function FileStep(props: {
   const id = useId();
   const read = useReadImport();
   const [passphrase, setPassphrase] = useState("");
-  const error = read.error ?? props.error;
+  // Copied out of the mutation, which is reset so it forgets the passphrase.
+  const [readError, setReadError] = useState<unknown>(null);
+  const [dialogError, setDialogError] = useState<unknown>(null);
+  const error = readError ?? props.error;
 
   const choose = async () => {
-    const picked = await openFileDialog({
-      multiple: false,
-      directory: false,
-      filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
-    });
-    if (typeof picked === "string") props.onPath(picked);
+    setDialogError(null);
+    try {
+      const picked = await openFileDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
+      });
+      if (typeof picked === "string") props.onPath(picked);
+    } catch (e) {
+      setDialogError(e);
+    }
   };
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!props.path || passphrase === "") return;
+    setReadError(null);
     read.mutate(
       { path: props.path, passphrase },
       {
@@ -118,7 +142,11 @@ function FileStep(props: {
           read.reset();
           props.onRead(session);
         },
-        onError: () => setPassphrase(""),
+        onError: (e) => {
+          setPassphrase("");
+          setReadError(e);
+          read.reset();
+        },
       },
     );
   };
@@ -145,9 +173,9 @@ function FileStep(props: {
         />
       </div>
       {read.isPending ? <p className="text-sm text-muted-foreground">{t("transfer.import.reading")}</p> : null}
-      {error ? (
+      {error || dialogError ? (
         <p role="alert" className="text-sm text-destructive">
-          {errorText(error)}
+          {dialogError ? dialogErrorText(t, dialogError) : errorText(error)}
         </p>
       ) : null}
       <DialogFooter>
@@ -166,6 +194,7 @@ type Protection = "os" | "passphrase";
 
 function PreviewStep(props: {
   session: ImportSession_Serialize;
+  onApplying: () => void;
   onDone: (report: ImportReport, needKey: KeyFix[]) => void;
   onFailed: (error: unknown) => void;
 }) {
@@ -199,6 +228,7 @@ function PreviewStep(props: {
     if (!canSubmit) return;
     const newProtection: NewProtectionInput = protection === "os" ? { kind: "os" } : { kind: "passphrase", passphrase };
     const sent = target === "current" ? resolutions : {};
+    props.onApplying();
     // What happens to each connection: only conflicts in the open profile can be skipped or copied.
     const outcome = (i: ImportItem_Serialize) => (target === "current" && i.conflict ? (sent[i.connection_id] ?? "skip") : "new");
     const needKey = items
@@ -216,6 +246,7 @@ function PreviewStep(props: {
         onSettled: () => {
           setPassphrase("");
           setConfirm("");
+          apply.reset();
         },
       },
     );

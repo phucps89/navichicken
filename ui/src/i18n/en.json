@@ -155,7 +155,7 @@
         "bad_passphrase_or_corrupt": "Wrong passphrase, or the file is damaged.",
         "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported.",
         "file_unreadable": "Cannot read the file {{path}}.",
-        "session_expired": "The file read has expired (after 10 minutes, a profile switch, or an earlier import attempt). Read the file again."
+        "session_expired": "This import has expired. Choose the file again."
       },
       "not_open": "Open a profile first.",
       "name_required": "Enter a profile name."
@@ -671,7 +671,8 @@
       "submit": "Export…",
       "running": "Encrypting and saving…",
       "done_one": "Exported {{count}} connection.",
-      "done_other": "Exported {{count}} connections."
+      "done_other": "Exported {{count}} connections.",
+      "none_selected": "Choose at least one connection to export."
     },
     "import": {
       "title": "Import profile",
@@ -720,6 +721,7 @@
       "choose_key": "Choose key file for {{name}}",
       "choose_key_short": "Choose key file…",
       "copy_fix_hint": "Imported as a copy: find it in the connection list."
-    }
+    },
+    "dialog_failed": "The file dialog could not be opened."
   }
 }

@@ -31,23 +31,27 @@ function connection(id: string, name: string): ConnectionView_Serialize {
 }
 
 let calls: { cmd: string; args: Record<string, unknown> }[];
+let profileName: string;
+let saveDialog: () => unknown;
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   calls = [];
+  profileName = "Team";
+  saveDialog = () => "/home/me/Team.ncprofile";
   mockIPC((cmd, args) => {
     calls.push({ cmd, args: args as Record<string, unknown> });
     switch (cmd) {
       case "list_profiles":
         return {
-          profiles: [{ id: "p1", name: "Team", protection: "os_keychain", created_at: "2026-12-12T00:00:00Z" }],
+          profiles: [{ id: "p1", name: profileName, protection: "os_keychain", created_at: "2026-12-12T00:00:00Z" }],
           active: "p1",
           os_keychain_available: true,
         };
       case "list_connections":
         return [connection("c1", "orders"), connection("c2", "billing")];
       case "plugin:dialog|save":
-        return "/home/me/Team.ncprofile";
+        return saveDialog();
       case "export_profile":
         return 2;
       default:
@@ -59,7 +63,7 @@ beforeEach(async () => {
 describe("ExportDialog", () => {
   it("export_dialog_blocks_short_or_mismatched_passphrase", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<ExportDialog open onOpenChange={vitest.fn()} />);
+    const { client } = renderWithProviders(<ExportDialog open onOpenChange={vitest.fn()} />);
     const submit = await screen.findByRole("button", { name: t("transfer.export.submit") });
     const pass = screen.getByLabelText(t("transfer.export.passphrase"));
     const confirm = screen.getByLabelText(t("transfer.export.passphrase_confirm"));
@@ -114,9 +118,46 @@ describe("ExportDialog", () => {
         path: "/home/me/Team.ncprofile",
       },
     });
-    // The passphrase does not stay on screen.
+    // The passphrase does not stay on screen, nor in the mutation cache.
     expect(pass).toHaveValue("");
     expect(confirm).toHaveValue("");
+    await waitFor(() =>
+      expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state.variables))).not.toContain(
+        "mật khẩu abc",
+      ),
+    );
+  });
+
+  it("sanitizes the default file name, shows dialog failures and needs a connection", async () => {
+    profileName = 'Team/Ops: "A"*?<>|\\';
+    saveDialog = () => {
+      throw "dialog plugin unavailable";
+    };
+    const user = userEvent.setup();
+    renderWithProviders(<ExportDialog open onOpenChange={vitest.fn()} />);
+    const submit = await screen.findByRole("button", { name: t("transfer.export.submit") });
+    await user.type(screen.getByLabelText(t("transfer.export.passphrase")), "correct horse battery");
+    await user.type(screen.getByLabelText(t("transfer.export.passphrase_confirm")), "correct horse battery");
+
+    // No connection chosen: blocked, with a hint.
+    const all = await screen.findByRole("checkbox", { name: t("transfer.export.select_all") });
+    await waitFor(() => expect(all).toBeChecked());
+    await user.click(all);
+    expect(screen.getByText(t("transfer.export.none_selected"))).toBeInTheDocument();
+    expect(submit).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: "orders" }));
+    expect(screen.queryByText(t("transfer.export.none_selected"))).not.toBeInTheDocument();
+    await waitFor(() => expect(submit).toBeEnabled());
+
+    // The dialog plugin fails: the error is shown, nothing is exported.
+    await user.click(submit);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(t("transfer.dialog_failed"));
+    expect(alert).toHaveTextContent("dialog plugin unavailable");
+    expect(calls.find((c) => c.cmd === "plugin:dialog|save")!.args).toMatchObject({
+      options: { defaultPath: "Team_Ops_ _A_______.ncprofile" },
+    });
+    expect(calls.some((c) => c.cmd === "export_profile")).toBe(false);
   });
 
   it("exports only the chosen connections and key files only with passwords", async () => {

@@ -1,12 +1,16 @@
 use super::*;
 use crate::commands::profile::{self, NewProtectionInput, current, view};
-use crate::commands::testutil::state;
+use crate::commands::testutil::{state, state_and_keychain};
+use nc_core::ProfileId;
 use nc_core::{
     AuthConfig, AuthMethod, ConnectionConfig, DataSourceKind, Endpoint, Environment, SecretKey,
     SecretKind, Timeouts, TlsConfig,
 };
+use nc_profile::AppPaths;
 use nc_profile::{ProfileDbSecretStore, ProtectionKind};
+use nc_secrets::KeyVault;
 use nc_secrets::SecretStore;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -121,7 +125,7 @@ fn read_import_token_expires() {
     let sessions = ImportSessions::new(Duration::ZERO);
     let bundle =
         nc_profile::read_bundle(&std::fs::read(&file).unwrap(), &secret(EXPORT_PASS)).unwrap();
-    let token = sessions.insert(bundle);
+    let token = sessions.insert(bundle, sessions.generation()).unwrap();
     assert_eq!(
         sessions.take(&token).unwrap_err().code,
         codes::PROFILE_IMPORT_SESSION_EXPIRED
@@ -218,18 +222,24 @@ fn import_session_zeroized_after_apply() {
 #[test]
 fn failed_new_profile_import_deletes_the_new_profile() {
     let dir = tempfile::tempdir().unwrap();
-    let st = state(dir.path());
+    let (st, keychain) = state_and_keychain(dir.path());
     open_profile_with_connection(&st, "Team");
     let file = export_file(&st, dir.path());
     let before = view(&st);
 
     let s = read(&st, &file, &secret(EXPORT_PASS)).unwrap();
+    let created: Cell<Option<ProfileId>> = Cell::new(None);
     let e = apply_with(
         &st,
         &s.token,
         new_profile("Broken", None),
         &HashMap::new(),
-        |_, _, _| Err(NcError::new(codes::PROFILE_DB)),
+        |_, target, _| {
+            created.set(Some(target.meta.id));
+            // Its key really was stored before the import failed.
+            assert!(keychain.load(target.meta.id).unwrap().is_some());
+            Err(NcError::new(codes::PROFILE_DB))
+        },
     )
     .unwrap_err();
     assert_eq!(e.code, codes::PROFILE_DB);
@@ -241,6 +251,65 @@ fn failed_new_profile_import_deletes_the_new_profile() {
         before.profiles.len()
     );
     assert_eq!(st.import_sessions.len(), 0);
+    // Its keychain entry and its files are gone too.
+    let id = created
+        .get()
+        .expect("the import ran against the new profile");
+    assert!(
+        keychain.load(id).unwrap().is_none(),
+        "keychain entry deleted"
+    );
+    assert!(!AppPaths::new(dir.path()).profile_dir(id).exists());
+}
+
+#[test]
+fn discard_import_drops_the_bundle_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    open_profile_with_connection(&st, "Team");
+    let file = export_file(&st, dir.path());
+    let keep = read(&st, &file, &secret(EXPORT_PASS)).unwrap();
+    let s = read(&st, &file, &secret(EXPORT_PASS)).unwrap();
+    assert_eq!(st.import_sessions.len(), 2);
+
+    discard(&st, &s.token);
+    assert_eq!(st.import_sessions.len(), 1, "only that bundle is dropped");
+    let e = apply(&st, &s.token, ImportTargetInput::Current, &HashMap::new()).unwrap_err();
+    assert_eq!(e.code, codes::PROFILE_IMPORT_SESSION_EXPIRED);
+    // Unknown, already discarded or applied tokens: nothing to do, no error.
+    discard(&st, &s.token);
+    discard(&st, "not-a-token");
+    assert_eq!(st.import_sessions.len(), 1);
+    apply(
+        &st,
+        &keep.token,
+        ImportTargetInput::Current,
+        &HashMap::new(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn bundle_read_before_a_profile_switch_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    open_profile_with_connection(&st, "Team");
+    let file = export_file(&st, dir.path());
+    let bytes = std::fs::read(&file).unwrap();
+
+    // `read` takes the generation, then a switch clears the sessions while it
+    // is still decrypting / previewing: the bundle must not be stored.
+    let generation = st.import_sessions.generation();
+    let other = profile::create(&st, "Other", NewProtectionInput::Os).unwrap();
+    profile::open(&st, other.id, None).unwrap();
+    let bundle = nc_profile::read_bundle(&bytes, &secret(EXPORT_PASS)).unwrap();
+    let e = st.import_sessions.insert(bundle, generation).unwrap_err();
+    assert_eq!(e.code, codes::PROFILE_IMPORT_SESSION_EXPIRED);
+    assert_eq!(st.import_sessions.len(), 0);
+
+    // A read that starts after the switch is kept.
+    read(&st, &file, &secret(EXPORT_PASS)).unwrap();
+    assert_eq!(st.import_sessions.len(), 1);
 }
 
 #[test]

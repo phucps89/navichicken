@@ -18,6 +18,7 @@ export const commands = {
 	exportProfile: (opts: ExportOptions_Deserialize, passphrase: SecretInput, path: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("export_profile", { opts, passphrase, path }, options)),
 	readImport: (path: string, passphrase: SecretInput, options?: InvokeOptions) => typedError<ImportSession_Serialize, IpcError_Serialize>(__TAURI_INVOKE("read_import", { path, passphrase }, options)),
 	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportReport, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
+	discardImport: (token: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("discard_import", { token }, options)),
 	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
 	saveConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_connection", { input }, options)),
 	duplicateConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("duplicate_connection", { id }, options)),

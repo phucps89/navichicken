@@ -1,5 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi as vitest } from "vitest";
 import { useConnectionsUi } from "@/features/connections/connectionsStore";
@@ -70,6 +70,8 @@ beforeEach(async () => {
         return session;
       case "apply_import":
         return { imported: 1, skipped: 0, overwritten: 1, copied: 1 };
+      case "discard_import":
+        return null;
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
@@ -80,7 +82,7 @@ describe("ImportDialog", () => {
   it("import_dialog_apply_all_resolution", async () => {
     const user = userEvent.setup();
     const onOpenChange = vitest.fn();
-    renderWithProviders(<ImportDialog open onOpenChange={onOpenChange} />);
+    const { client } = renderWithProviders(<ImportDialog open onOpenChange={onOpenChange} />);
 
     await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
     await screen.findByText("/home/me/Team.ncprofile");
@@ -96,6 +98,12 @@ describe("ImportDialog", () => {
       cmd: "read_import",
       args: { path: "/home/me/Team.ncprofile", passphrase: "correct horse battery" },
     });
+    // The read mutation no longer holds the passphrase.
+    await waitFor(() =>
+      expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state.variables))).not.toContain(
+        "correct horse battery",
+      ),
+    );
     const orders = screen.getByRole("combobox", { name: t("transfer.import.resolution_for", { name: "orders" }) });
     const billing = screen.getByRole("combobox", { name: t("transfer.import.resolution_for", { name: "billing" }) });
     expect(orders).toHaveValue("skip");
@@ -188,5 +196,71 @@ describe("ImportDialog", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.profile.import.session_expired"));
     expect(screen.getByLabelText(t("transfer.import.passphrase"))).toHaveValue("");
     expect(screen.getByText("/home/me/Team.ncprofile")).toBeInTheDocument();
+  });
+
+  it("closing the dialog discards a read file that was not imported", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderWithProviders(<ImportDialog open onOpenChange={vitest.fn()} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    await user.type(await screen.findByLabelText(t("transfer.import.passphrase")), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.read") }));
+    await screen.findByRole("table");
+    expect(calls.some((c) => c.cmd === "discard_import")).toBe(false);
+
+    rerender(<ImportDialog open={false} onOpenChange={vitest.fn()} />);
+    await waitFor(() => expect(calls).toContainEqual({ cmd: "discard_import", args: { token: "tok-1" } }));
+  });
+
+  it("an applied import is not discarded on close", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderWithProviders(<ImportDialog open onOpenChange={vitest.fn()} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    await user.type(await screen.findByLabelText(t("transfer.import.passphrase")), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.read") }));
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.submit") }));
+    await screen.findByText(t("transfer.import.report.title"));
+    rerender(<ImportDialog open={false} onOpenChange={vitest.fn()} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls.some((c) => c.cmd === "discard_import")).toBe(false);
+  });
+
+  it("shows a failing file dialog", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "list_profiles") return { profiles: [], active: null, os_keychain_available: true };
+      if (cmd === "plugin:dialog|open") throw "dialog plugin unavailable";
+      throw { code: "test.unknown_command", params: {}, detail: cmd };
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<ImportDialog open onOpenChange={vitest.fn()} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(t("transfer.dialog_failed"));
+    expect(alert).toHaveTextContent("dialog plugin unavailable");
+    expect(screen.getByText(t("transfer.import.no_file"))).toBeInTheDocument();
+  });
+
+  it("a wrong passphrase is reported and forgotten", async () => {
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as Record<string, unknown> });
+      if (cmd === "list_profiles") return { profiles: [], active: null, os_keychain_available: true };
+      if (cmd === "plugin:dialog|open") return "/home/me/Team.ncprofile";
+      if (cmd === "read_import") throw { code: "profile.import.bad_passphrase_or_corrupt", params: {}, detail: null };
+      throw { code: "test.unknown_command", params: {}, detail: cmd };
+    });
+    const user = userEvent.setup();
+    const { client } = renderWithProviders(<ImportDialog open onOpenChange={vitest.fn()} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    const pass = await screen.findByLabelText(t("transfer.import.passphrase"));
+    await user.type(pass, "wrong passphrase!");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.read") }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.profile.import.bad_passphrase_or_corrupt"));
+    expect(pass).toHaveValue("");
+    await waitFor(() =>
+      expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state.variables))).not.toContain(
+        "wrong passphrase!",
+      ),
+    );
   });
 });

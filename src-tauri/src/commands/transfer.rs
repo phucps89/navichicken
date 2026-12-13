@@ -4,8 +4,9 @@
 //! files. The decrypted bundle never crosses IPC: [`read_import`] keeps it in
 //! [`ImportSessions`] under a random token and sends only the preview, and
 //! [`apply_import`] consumes the token. A pending bundle is dropped (its
-//! secrets zeroized) when applied, whether that succeeds or not, after
-//! [`IMPORT_SESSION_TTL`], and on every profile switch.
+//! secrets zeroized) when applied, whether that succeeds or not, when the
+//! dialog discards it, after [`IMPORT_SESSION_TTL`], and on every profile
+//! switch.
 
 use super::profile::{self, NewProtectionInput, current};
 use super::{SecretInput, blocking};
@@ -62,10 +63,26 @@ struct PendingImport {
     expires_at: Instant,
 }
 
+#[derive(Default)]
+struct Pending {
+    /// Bumped by every [`ImportSessions::clear`], so a bundle read under the
+    /// previous profile cannot be stored after the switch.
+    generation: u64,
+    by_token: HashMap<String, PendingImport>,
+}
+
+impl Pending {
+    /// Drops every expired bundle (dropping zeroizes its secrets).
+    fn purge(&mut self) {
+        let now = Instant::now();
+        self.by_token.retain(|_, p| p.expires_at > now);
+    }
+}
+
 /// Decrypted bundles waiting for [`apply_import`], by token.
 pub struct ImportSessions {
     ttl: Duration,
-    pending: Arc<Mutex<HashMap<String, PendingImport>>>,
+    pending: Arc<Mutex<Pending>>,
 }
 
 impl ImportSessions {
@@ -76,26 +93,29 @@ impl ImportSessions {
         }
     }
 
-    fn lock(
-        pending: &Mutex<HashMap<String, PendingImport>>,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, PendingImport>> {
+    fn lock(pending: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
         pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Drops every expired bundle (dropping zeroizes its secrets).
-    fn purge(pending: &mut HashMap<String, PendingImport>) {
-        let now = Instant::now();
-        pending.retain(|_, p| p.expires_at > now);
+    /// The current generation: take it before reading anything of the open
+    /// profile, and hand it to [`Self::insert`].
+    pub fn generation(&self) -> u64 {
+        Self::lock(&self.pending).generation
     }
 
-    /// Keeps `bundle` and returns its token. A timer drops it once expired,
-    /// even if nobody asks for it again.
-    pub fn insert(&self, bundle: ProfileBundle) -> String {
+    /// Keeps `bundle` and returns its token, unless a profile switch happened
+    /// since `generation` was taken: then the bundle is dropped and the result
+    /// is `profile.import.session_expired`. A timer drops a kept bundle once
+    /// expired, even if nobody asks for it again.
+    pub fn insert(&self, bundle: ProfileBundle, generation: u64) -> NcResult<String> {
         let token = uuid::Uuid::new_v4().to_string();
         {
             let mut pending = Self::lock(&self.pending);
-            Self::purge(&mut pending);
-            pending.insert(
+            if pending.generation != generation {
+                return Err(NcError::new(codes::PROFILE_IMPORT_SESSION_EXPIRED));
+            }
+            pending.purge();
+            pending.by_token.insert(
                 token.clone(),
                 PendingImport {
                     bundle,
@@ -109,31 +129,41 @@ impl ImportSessions {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(pending) = weak.upgrade() {
-                Self::purge(&mut Self::lock(&pending));
+                Self::lock(&pending).purge();
             }
         });
-        token
+        Ok(token)
     }
 
     /// Removes and returns the bundle of `token`, or
     /// `profile.import.session_expired`.
     pub fn take(&self, token: &str) -> NcResult<ProfileBundle> {
         let mut pending = Self::lock(&self.pending);
-        Self::purge(&mut pending);
+        pending.purge();
         pending
+            .by_token
             .remove(token)
             .map(|p| p.bundle)
             .ok_or_else(|| NcError::new(codes::PROFILE_IMPORT_SESSION_EXPIRED))
     }
 
+    /// Drops the bundle of `token`, if it is still there.
+    pub fn discard(&self, token: &str) {
+        let removed = Self::lock(&self.pending).by_token.remove(token);
+        // Dropped (zeroized) outside the lock.
+        drop(removed);
+    }
+
     /// Drops every pending bundle (on a profile switch).
     pub fn clear(&self) {
-        Self::lock(&self.pending).clear();
+        let mut pending = Self::lock(&self.pending);
+        pending.generation += 1;
+        pending.by_token.clear();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        Self::lock(&self.pending).len()
+        Self::lock(&self.pending).by_token.len()
     }
 }
 
@@ -210,12 +240,15 @@ fn read_file(path: &Path) -> NcResult<Zeroizing<Vec<u8>>> {
 /// passphrase or a damaged file: `profile.import.bad_passphrase_or_corrupt`,
 /// nothing kept.
 pub fn read(state: &AppState, path: &Path, passphrase: &SecretString) -> NcResult<ImportSession> {
+    // Before the preview reads the open profile: a switch from here on makes
+    // `insert` refuse the bundle instead of keeping a stale preview's bundle.
+    let generation = state.import_sessions.generation();
     let bytes = read_file(path)?;
     let bundle = nc_profile::read_bundle(&bytes, passphrase)?;
     let target = current(state).ok();
     let preview = nc_profile::preview_import(&bundle, target.as_deref());
     let profile_name = bundle.profile.name.clone();
-    let token = state.import_sessions.insert(bundle);
+    let token = state.import_sessions.insert(bundle, generation)?;
     Ok(ImportSession {
         token,
         profile_name,
@@ -223,11 +256,11 @@ pub fn read(state: &AppState, path: &Path, passphrase: &SecretString) -> NcResul
     })
 }
 
-type ApplyFn = fn(
-    ProfileBundle,
-    &OpenProfile,
-    &HashMap<ConnectionId, ConflictResolution>,
-) -> NcResult<ImportReport>;
+/// Drops the pending bundle of `token` (the import dialog was closed). An
+/// unknown or expired token is fine: there is nothing left to drop.
+pub fn discard(state: &AppState, token: &str) {
+    state.import_sessions.discard(token);
+}
 
 /// Imports the bundle of `token` (consumed, whatever the outcome) into the
 /// open profile, or into a new profile that is then opened. A new profile
@@ -246,7 +279,11 @@ fn apply_with(
     token: &str,
     target: ImportTargetInput,
     resolutions: &HashMap<ConnectionId, ConflictResolution>,
-    apply_import: ApplyFn,
+    apply_import: impl FnOnce(
+        ProfileBundle,
+        &OpenProfile,
+        &HashMap<ConnectionId, ConflictResolution>,
+    ) -> NcResult<ImportReport>,
 ) -> NcResult<ImportReport> {
     let bundle = state.import_sessions.take(token)?;
     match target {
@@ -311,6 +348,15 @@ pub async fn apply_import(
     resolutions: HashMap<ConnectionId, ConflictResolution>,
 ) -> Result<ImportReport, IpcError> {
     blocking(app, move |s| apply(s, &token, target, &resolutions)).await
+}
+
+#[tauri::command]
+pub async fn discard_import(app: AppHandle, token: String) -> Result<(), IpcError> {
+    blocking(app, move |s| {
+        discard(s, &token);
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -155,7 +155,7 @@
         "bad_passphrase_or_corrupt": "Passphrase không đúng hoặc file đã bị hỏng.",
         "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được.",
         "file_unreadable": "Không đọc được file {{path}}.",
-        "session_expired": "Phiên đọc file đã hết hạn (sau 10 phút, khi đổi profile hoặc sau một lần import trước đó). Hãy đọc lại file."
+        "session_expired": "Phiên import này đã hết hạn. Hãy chọn lại file."
       },
       "not_open": "Hãy mở một profile trước.",
       "name_required": "Hãy nhập tên profile."
@@ -671,7 +671,8 @@
       "submit": "Export…",
       "running": "Đang mã hoá và lưu…",
       "done_one": "Đã export {{count}} kết nối.",
-      "done_other": "Đã export {{count}} kết nối."
+      "done_other": "Đã export {{count}} kết nối.",
+      "none_selected": "Hãy chọn ít nhất một kết nối để export."
     },
     "import": {
       "title": "Import profile",
@@ -720,6 +721,7 @@
       "choose_key": "Chọn file key cho {{name}}",
       "choose_key_short": "Chọn file key…",
       "copy_fix_hint": "Đã import dưới dạng bản sao: tìm nó trong danh sách kết nối."
-    }
+    },
+    "dialog_failed": "Không mở được hộp thoại chọn file."
   }
 }

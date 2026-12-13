@@ -17,7 +17,14 @@ import { useProfiles } from "@/features/profile/queries";
 import type { ExportOptions_Deserialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { usePassphraseStrength } from "./passphraseStrength";
-import { MIN_EXPORT_PASSPHRASE_CHARS, PROFILE_FILE_EXTENSION, charCount, useExportProfile } from "./queries";
+import {
+  MIN_EXPORT_PASSPHRASE_CHARS,
+  PROFILE_FILE_EXTENSION,
+  charCount,
+  dialogErrorText,
+  safeFileName,
+  useExportProfile,
+} from "./queries";
 
 /** Export the open profile to an encrypted `.ncprofile` file (spec §11.4). */
 export function ExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
@@ -36,6 +43,8 @@ export function ExportDialog({ open, onOpenChange }: { open: boolean; onOpenChan
 }
 
 type Options = Omit<ExportOptions_Deserialize, "connection_ids">;
+
+type Outcome = { kind: "done"; count: number } | { kind: "error"; error: unknown } | { kind: "dialog_error"; error: unknown };
 
 /** Defaults from spec §11.4. */
 const DEFAULT_OPTIONS: Options = {
@@ -62,12 +71,15 @@ function ExportForm() {
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
   const strength = usePassphraseStrength(passphrase);
+  // Kept here rather than in the mutation, which is reset so it forgets the passphrase.
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
 
   const selected = connections.filter((c) => !excluded.has(c.config.id));
   const tooShort = passphrase !== "" && charCount(passphrase) < MIN_EXPORT_PASSPHRASE_CHARS;
   const mismatch = !tooShort && confirm !== "" && passphrase !== confirm;
   const valid = charCount(passphrase) >= MIN_EXPORT_PASSPHRASE_CHARS && passphrase === confirm;
-  const canSubmit = valid && profiles?.active != null && !exportProfile.isPending;
+  const noneSelected = selected.length === 0;
+  const canSubmit = valid && !noneSelected && profiles?.active != null && !exportProfile.isPending;
 
   const toggle = (connectionId: string, include: boolean) =>
     setExcluded((prev) => {
@@ -88,10 +100,17 @@ function ExportForm() {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
-    const path = await save({
-      defaultPath: `${profileName}.${PROFILE_FILE_EXTENSION}`,
-      filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
-    });
+    setOutcome(null);
+    let path: string | null;
+    try {
+      path = await save({
+        defaultPath: `${safeFileName(profileName)}.${PROFILE_FILE_EXTENSION}`,
+        filters: [{ name: t("transfer.export.file_filter"), extensions: [PROFILE_FILE_EXTENSION] }],
+      });
+    } catch (error) {
+      setOutcome({ kind: "dialog_error", error });
+      return;
+    }
     if (!path) return;
     const opts: ExportOptions_Deserialize = {
       ...options,
@@ -100,9 +119,15 @@ function ExportForm() {
     exportProfile.mutate(
       { opts, passphrase, path },
       {
-        onSuccess: () => {
+        onSuccess: (count) => {
           setPassphrase("");
           setConfirm("");
+          setOutcome({ kind: "done", count });
+          exportProfile.reset();
+        },
+        onError: (error) => {
+          setOutcome({ kind: "error", error });
+          exportProfile.reset();
         },
       },
     );
@@ -140,6 +165,9 @@ function ExportForm() {
             </div>
           </>
         )}
+        {noneSelected && connections.length > 0 ? (
+          <p className="text-sm text-destructive">{t("transfer.export.none_selected")}</p>
+        ) : null}
       </fieldset>
 
       <fieldset className="grid gap-2">
@@ -190,14 +218,14 @@ function ExportForm() {
       </p>
 
       {exportProfile.isPending ? <p className="text-sm text-muted-foreground">{t("transfer.export.running")}</p> : null}
-      {exportProfile.isSuccess ? (
+      {outcome?.kind === "done" ? (
         <p role="status" className="text-sm">
-          {t("transfer.export.done", { count: exportProfile.data })}
+          {t("transfer.export.done", { count: outcome.count })}
         </p>
       ) : null}
-      {exportProfile.error ? (
+      {outcome?.kind === "error" || outcome?.kind === "dialog_error" ? (
         <p role="alert" className="text-sm text-destructive">
-          {errorText(exportProfile.error)}
+          {outcome.kind === "error" ? errorText(outcome.error) : dialogErrorText(t, outcome.error)}
         </p>
       ) : null}
       <DialogFooter>

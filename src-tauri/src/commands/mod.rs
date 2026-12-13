@@ -69,4 +69,16 @@ pub(crate) mod testutil {
     pub fn state(dir: &Path) -> AppState {
         state_with(dir, true)
     }
+
+    /// Like [`state`], also returning the in-memory "OS keychain".
+    pub fn state_and_keychain(dir: &Path) -> (AppState, Arc<InMemoryKeyVault>) {
+        let paths = AppPaths::new(dir);
+        let keychain = Arc::new(InMemoryKeyVault::default());
+        let vault = Some(keychain.clone() as Arc<dyn KeyVault>);
+        let mut state = AppState::new(paths.clone(), vault.clone(), Vec::new());
+        state.profiles = ProfileManager::new(paths.clone(), vault).with_passphrase_vault(
+            PassphraseKeyVault::with_work_factor(paths.profiles_dir(), 2),
+        );
+        (state, keychain)
+    }
 }

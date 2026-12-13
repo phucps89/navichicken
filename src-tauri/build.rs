@@ -17,6 +17,7 @@ const COMMANDS: &[&str] = &[
     "export_profile",
     "read_import",
     "apply_import",
+    "discard_import",
     "list_connections",
     "save_connection",
     "duplicate_connection",
