@@ -10,6 +10,8 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
 import { useSessions } from "@/features/connections/sessionStore";
 import { useDatabases } from "@/features/explorer/queries";
+import { ConfirmDialog } from "@/features/safety/ConfirmDialog";
+import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import type { ConnectionView_Serialize, RunMode } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
@@ -115,13 +117,20 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
         <Panel id="results" minSize="10">
           <ResultPanel
             state={runner.state}
-            onDismissConfirm={runner.dismissConfirm}
             connId={tab.connId}
             kind={kind ?? "MySql"}
             readOnly={connection?.config.read_only ?? true}
           />
         </Panel>
       </Group>
+      {runner.state.confirm && connection ? (
+        <ConfirmDialog
+          connection={{ name: connection.config.name, environment: connection.config.environment }}
+          items={runner.state.confirm}
+          onConfirm={runner.confirm}
+          onCancel={runner.dismissConfirm}
+        />
+      ) : null}
     </div>
   );
 }
@@ -230,9 +239,7 @@ function EditorBar(props: {
   return (
     <div className={cn("border-b-2", env?.border ?? "border-border")}>
       <div role="toolbar" aria-label={t("editor.toolbar")} className="flex flex-wrap items-center gap-1 px-2 py-1">
-        {env ? (
-          <span className={cn("rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>{t(env.label)}</span>
-        ) : null}
+        {connection ? <EnvBadge environment={connection.config.environment} /> : null}
         <span className="max-w-48 truncate text-sm font-medium">{connection?.config.name}</span>
         {props.connectionOpen ? (
           <NativeSelect

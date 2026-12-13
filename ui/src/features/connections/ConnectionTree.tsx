@@ -18,6 +18,7 @@ import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
+import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { useConnectionsUi } from "./connectionsStore";
 import {
@@ -308,14 +309,12 @@ function ConnectionRow({
               <span className="size-4 shrink-0" aria-hidden />
             )}
             <Database className="size-4 shrink-0 text-muted-foreground" />
-            <span className="truncate">{config.name}</span>
+            <span className={cn("truncate border-l-2 pl-1", env.border)}>{config.name}</span>
             <LinkDot link={link} opening={opening} />
             {config.read_only ? (
               <Lock className="size-3 shrink-0 text-muted-foreground" aria-label={t("tree.read_only")} />
             ) : null}
-            <span className={cn("ml-auto shrink-0 rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>
-              {t(env.label)}
-            </span>
+            <EnvBadge environment={config.environment} className="ml-auto" />
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>

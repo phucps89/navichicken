@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { useConnections } from "@/features/connections/queries";
+import { ConfirmDialog } from "@/features/safety/ConfirmDialog";
 import { commands, type ConfirmItem_Serialize, type RowEditInput, type TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
 
@@ -20,9 +21,11 @@ export interface ApplyRequest {
 
 /**
  * Applying grid edits: first the SQL that will run (`preview_edits`), then
- * `apply_edits`. When the safety gate asks (Prod), the statements are listed
- * for confirmation and applied again with the single-use token; a blocked
- * edit (read-only connection) or a failure (rolled back) is shown here.
+ * `apply_edits`. When the safety gate asks (Prod, dangerous statements), the
+ * confirm dialog opens over this one: confirming applies the same edits again
+ * with the single-use token, cancelling drops the token and goes back to the
+ * preview. A blocked edit (read-only connection) or a failure (rolled back)
+ * is shown here.
  */
 export function ApplyEditsDialog({
   request,
@@ -57,7 +60,7 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
   const { t } = useTranslation();
   const errorText = useErrorText();
   const [phase, setPhase] = useState<Phase>({ kind: "preview" });
-  const [typed, setTyped] = useState("");
+  const connection = useConnections().data?.find((c) => c.config.id === request.connId);
   const preview = useQuery({
     queryKey: ["preview-edits", request.id],
     queryFn: () => call(commands.previewEdits(request.connId, request.table, request.edits, request.only)),
@@ -75,7 +78,6 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
           onApplied(outcome.statements);
           break;
         case "needs_confirmation":
-          setTyped("");
           setPhase({ kind: "confirm", token: outcome.token, items: outcome.items });
           break;
         case "blocked":
@@ -110,47 +112,6 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
     );
   }
 
-  if (phase.kind === "confirm") {
-    const names = phase.items.flatMap((i) => (i.type_name ? [i.type_name] : []));
-    const ready = names.length === 0 || names.every((n) => n === typed);
-    return (
-      <>
-        <p role="alert" className="flex items-center gap-2 text-sm font-medium text-red-600">
-          <AlertTriangle className="size-4" aria-hidden />
-          {t("edit.confirm_needed")}
-        </p>
-        <ul className="grid max-h-80 gap-1 overflow-auto">
-          {phase.items.map((item) => (
-            <li key={item.statement_index} className="rounded border border-red-600/40 px-2 py-1">
-              <span className="text-xs text-muted-foreground">
-                {t("results.confirm_item", {
-                  n: item.statement_index + 1,
-                  reason:
-                    item.reason.kind === "prod_write" ? t("results.confirm_reason.prod_write") : t("results.confirm_reason.dangerous"),
-                })}
-              </span>
-              <pre className="font-mono text-xs break-all whitespace-pre-wrap">{item.sql_preview}</pre>
-            </li>
-          ))}
-        </ul>
-        {names.length > 0 ? (
-          <label className="grid gap-1 text-sm">
-            {t("edit.type_name", { name: names[0] })}
-            <Input value={typed} onChange={(e) => setTyped(e.target.value)} />
-          </label>
-        ) : null}
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="button" variant="destructive" disabled={!ready} onClick={() => void apply(phase.token)}>
-            {t("edit.confirm_apply")}
-          </Button>
-        </DialogFooter>
-      </>
-    );
-  }
-
   return (
     <>
       <ol className="grid max-h-96 list-decimal gap-1 overflow-auto pl-6">
@@ -169,11 +130,24 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
         <Button type="button" variant="outline" onClick={onClose}>
           {t("common.cancel")}
         </Button>
-        <Button type="button" disabled={phase.kind === "applying"} onClick={() => void apply(null)}>
+        <Button type="button" disabled={phase.kind !== "preview" && phase.kind !== "error"} onClick={() => void apply(null)}>
           {phase.kind === "applying" ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
           {t("edit.apply", { count: preview.data.length })}
         </Button>
       </DialogFooter>
+      {phase.kind === "confirm" ? (
+        <ConfirmDialog
+          key={phase.token}
+          // The connection list is loaded before a table opens; if it is gone, err on the side of Prod.
+          connection={{
+            name: connection?.config.name ?? request.connId,
+            environment: connection?.config.environment ?? "Prod",
+          }}
+          items={phase.items}
+          onConfirm={() => void apply(phase.token)}
+          onCancel={() => setPhase({ kind: "preview" })}
+        />
+      ) : null}
     </>
   );
 }

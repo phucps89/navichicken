@@ -141,12 +141,27 @@ describe("TableDataTab", () => {
     const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
     expect(within(dialog).getByText("DELETE FROM `shop`.`users` WHERE `id` = 1")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
-    // Prod: the gate asks first; nothing ran.
-    await user.click(await within(dialog).findByRole("button", { name: t("edit.confirm_apply") }));
+    // Prod: the gate asks first; nothing ran. Cancelling drops the token and goes back to the preview.
+    let confirm = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(confirm).toHaveTextContent("shop-prod");
+    expect(within(confirm).getByText(t("env.prod"))).toBeInTheDocument();
+    expect(confirm).toHaveTextContent(t("safety.confirm.reason.prod_write"));
+    // Escape closes only the confirm dialog, not the apply dialog under it.
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByRole("dialog", { name: t("edit.apply_title") })).toBeInTheDocument();
+    expect(applied).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    confirm = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    await user.click(within(confirm).getByRole("button", { name: t("safety.confirm.confirm") }));
 
-    await waitFor(() => expect(applied).toHaveLength(2));
-    expect(applied[0]).toEqual({ edits: [{ kind: "delete", key: [{ column: "id", value: { t: "int", v: 1 } }] }], token: null });
-    expect(applied[1]!.token).toBe("tok");
+    await waitFor(() => expect(applied).toHaveLength(3));
+    const edits = [{ kind: "delete", key: [{ column: "id", value: { t: "int", v: 1 } }] }];
+    expect(applied).toEqual([
+      { edits, token: null },
+      { edits, token: null },
+      { edits, token: "tok" },
+    ]);
     expect(await screen.findByText(t("edit.applied", { count: 1 }))).toBeInTheDocument();
     // Reloaded from the server; the first page's result is released.
     await waitFor(() => expect(pages).toBe(2));

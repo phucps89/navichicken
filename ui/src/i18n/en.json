@@ -1,6 +1,7 @@
 {
   "app": {
-    "name": "Navichicken"
+    "name": "Navichicken",
+    "title_prod": "[PROD] {{name}}"
   },
   "common": {
     "close": "Close",
@@ -205,6 +206,26 @@
     "staging": "STAGING",
     "dev": "DEV",
     "other": "OTHER"
+  },
+  "safety": {
+    "confirm": {
+      "title": "Confirm before running",
+      "description_one": "{{count}} statement on {{connection}} needs your confirmation. Nothing has run yet.",
+      "description_other": "{{count}} statements on {{connection}} need your confirmation. Nothing has run yet.",
+      "statements": "Statements to confirm",
+      "item": "Statement {{n}}: {{reason}}",
+      "reason": {
+        "prod_write": "writes to a production connection",
+        "drop_database": "drops the database {{name}}",
+        "drop_table": "drops the table {{name}}",
+        "drop_other": "drops {{kind}} {{name}}",
+        "truncate": "empties the table {{name}} (TRUNCATE)",
+        "delete_without_where": "deletes every row of {{table}} (DELETE without WHERE)",
+        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)"
+      },
+      "type_name": "Type {{name}} to confirm",
+      "confirm": "Confirm and run"
+    }
   },
   "profile": {
     "menu": {
@@ -465,13 +486,7 @@
     "blocked": "Statement {{n}} was blocked, nothing was executed: {{message}}",
     "done_one": "Done: {{count}} statement in {{ms}} ms · {{tx}}",
     "done_other": "Done: {{count}} statements in {{ms}} ms · {{tx}}",
-    "confirm_needed": "These statements need your confirmation. Nothing was executed.",
-    "confirm_item": "Statement {{n}} · {{reason}}",
-    "confirm_reason": {
-      "prod_write": "changes data on a production connection",
-      "dangerous": "dangerous statement"
-    },
-    "confirm_unavailable": "Confirming statements is not available in this version yet."
+    "confirm_cancelled": "Not run: you cancelled the confirmation. Nothing was executed."
   },
   "grid": {
     "length_one": "{{count}} B",
@@ -517,9 +532,6 @@
     "apply_title": "Apply changes",
     "apply_description": "These statements run in one transaction. If any of them fails or changes another number of rows than expected, everything is rolled back.",
     "preparing": "Preparing the statements…",
-    "confirm_needed": "Production connection: confirm these statements before they run. Nothing was executed yet.",
-    "type_name": "Type {{name}} to confirm",
-    "confirm_apply": "Confirm and apply",
     "apply_one": "Apply {{count}} statement",
     "apply_other": "Apply {{count}} statements",
     "read_only": "Read-only: {{reason}}",

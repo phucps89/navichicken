@@ -8,6 +8,7 @@ import { useConnections, useOpenConnection } from "@/features/connections/querie
 import { useSessions } from "@/features/connections/sessionStore";
 import { qualifiedName } from "@/features/grid/cellContent";
 import { type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
+import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { commands, type TablePage_Serialize, type TableRef_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -138,7 +139,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   return (
     <div className="flex h-full flex-col">
       <div className={cn("flex flex-wrap items-center gap-2 border-b border-t-2 px-2 py-1 text-xs", env?.border)}>
-        {env ? <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold", env.color)}>{t(env.label)}</span> : null}
+        {connection ? <EnvBadge environment={connection.config.environment} /> : null}
         <span className="font-medium">{qualifiedName(table, kind)}</span>
         {connection ? <span className="text-muted-foreground">{connection.config.name}</span> : null}
         <Button

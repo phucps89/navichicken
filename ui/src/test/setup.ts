@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { clearMocks } from "@tauri-apps/api/mocks";
+import { clearMocks, mockWindows } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
-import { afterEach, vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 // jsdom has no ResizeObserver; react-resizable-panels needs one.
 class NoopResizeObserver {
@@ -21,6 +21,11 @@ vi.mock("@glideapps/glide-data-grid", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@glideapps/glide-data-grid")>();
   const { MockDataEditor } = await import("./glideMock");
   return { ...actual, DataEditor: MockDataEditor };
+});
+
+// The app always runs in its window ("main"); the window API needs to know it.
+beforeEach(() => {
+  mockWindows("main");
 });
 
 afterEach(() => {

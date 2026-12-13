@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
 import { envStyles } from "@/features/safety/envStyles";
+import { useWindowTitle } from "@/features/safety/useWindowTitle";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
 import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
@@ -13,7 +14,8 @@ import { type Tab, useTabs } from "./tabsStore";
 /**
  * The workspace tabs: a tab strip (environment colour on each tab) and the
  * tabs' content. Every tab stays mounted while open, hidden when inactive,
- * so editors keep their text, undo history, session and results.
+ * so editors keep their text, undo history, session and results. The window
+ * title says "[PROD]" while the active tab is on a Prod connection.
  */
 export function TabsHost() {
   const { t } = useTranslation();
@@ -21,6 +23,10 @@ export function TabsHost() {
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
   const autosave = useAutosaveError();
+  const connections = useConnections().data;
+  const activeConnId = tabs.find((tab) => tab.id === activeId)?.connId;
+  const activeEnv = connections?.find((c) => c.config.id === activeConnId)?.config.environment ?? null;
+  useWindowTitle(activeEnv);
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">

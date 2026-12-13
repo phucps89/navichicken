@@ -21,6 +21,7 @@ export type Message =
   | { kind: "error"; statement: number | null; error: unknown; ms: number | null }
   | { kind: "warning"; error: IpcError_Serialize }
   | { kind: "blocked"; statement: number; code: string }
+  | { kind: "confirm_cancelled" }
   | { kind: "done"; statements: number; ms: number; inTransaction: boolean };
 
 /** What the result panel shows for the last run. */
@@ -28,7 +29,7 @@ export interface RunState {
   running: boolean;
   results: ResultSet[];
   messages: Message[];
-  /** Statements that need confirming (nothing ran). Confirming arrives with the confirm dialog. */
+  /** Statements the safety gate asks to confirm before they run (nothing ran yet). */
   confirm: ConfirmItem_Serialize[] | null;
 }
 

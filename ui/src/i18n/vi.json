@@ -1,6 +1,7 @@
 {
   "app": {
-    "name": "Navichicken"
+    "name": "Navichicken",
+    "title_prod": "[PROD] {{name}}"
   },
   "common": {
     "close": "Đóng",
@@ -205,6 +206,26 @@
     "staging": "STAGING",
     "dev": "DEV",
     "other": "KHÁC"
+  },
+  "safety": {
+    "confirm": {
+      "title": "Xác nhận trước khi chạy",
+      "description_one": "{{count}} câu lệnh trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "description_other": "{{count}} câu lệnh trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "statements": "Các câu lệnh cần xác nhận",
+      "item": "Câu {{n}}: {{reason}}",
+      "reason": {
+        "prod_write": "ghi dữ liệu trên kết nối production",
+        "drop_database": "xoá database {{name}}",
+        "drop_table": "xoá bảng {{name}}",
+        "drop_other": "xoá {{kind}} {{name}}",
+        "truncate": "xoá sạch dữ liệu bảng {{name}} (TRUNCATE)",
+        "delete_without_where": "xoá mọi dòng của bảng {{table}} (DELETE không có WHERE)",
+        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)"
+      },
+      "type_name": "Gõ {{name}} để xác nhận",
+      "confirm": "Xác nhận và chạy"
+    }
   },
   "profile": {
     "menu": {
@@ -465,13 +486,7 @@
     "blocked": "Câu {{n}} bị chặn, chưa câu nào được chạy: {{message}}",
     "done_one": "Xong: {{count}} câu trong {{ms}} ms · {{tx}}",
     "done_other": "Xong: {{count}} câu trong {{ms}} ms · {{tx}}",
-    "confirm_needed": "Các câu lệnh này cần bạn xác nhận. Chưa câu nào được chạy.",
-    "confirm_item": "Câu {{n}} · {{reason}}",
-    "confirm_reason": {
-      "prod_write": "thay đổi dữ liệu trên kết nối production",
-      "dangerous": "câu lệnh nguy hiểm"
-    },
-    "confirm_unavailable": "Phiên bản này chưa hỗ trợ xác nhận câu lệnh."
+    "confirm_cancelled": "Chưa chạy: bạn đã huỷ xác nhận. Không câu nào được thực thi."
   },
   "grid": {
     "length_one": "{{count}} B",
@@ -517,9 +532,6 @@
     "apply_title": "Áp dụng thay đổi",
     "apply_description": "Các câu lệnh này chạy trong một transaction. Nếu có câu nào lỗi hoặc làm thay đổi số dòng khác với dự kiến thì toàn bộ sẽ được rollback.",
     "preparing": "Đang chuẩn bị câu lệnh…",
-    "confirm_needed": "Kết nối production: hãy xác nhận các câu lệnh này trước khi chạy. Chưa có gì được thực thi.",
-    "type_name": "Gõ {{name}} để xác nhận",
-    "confirm_apply": "Xác nhận và áp dụng",
     "apply_one": "Áp dụng {{count}} câu lệnh",
     "apply_other": "Áp dụng {{count}} câu lệnh",
     "read_only": "Chỉ đọc: {{reason}}",

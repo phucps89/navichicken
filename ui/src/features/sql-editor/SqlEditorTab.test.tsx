@@ -2,6 +2,7 @@ import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Tab } from "@/app/tabsStore";
 import { useTabs } from "@/app/tabsStore";
@@ -288,19 +289,84 @@ describe("SqlEditorTab", () => {
     await waitFor(() => expect(messages).toHaveTextContent("SET sql_mode = 'ANSI'"));
   });
 
-  it("asks for confirmation without a way to confirm here", async () => {
+  it("confirms with the token and runs the same script and mode again", async () => {
+    const user = userEvent.setup();
+    const drop: RunOutcome_Serialize = {
+      kind: "needs_confirmation",
+      token: "tok-1",
+      items: [
+        {
+          statement_index: 1,
+          sql_preview: "DROP TABLE users",
+          reason: { kind: "dangerous", reason: { t: "drop_table", v: { name: "users" } } },
+          type_name: "users",
+        },
+      ],
+    };
+    outcome = drop;
+    const view = await editor();
+    const offset = SCRIPT.indexOf("SELECT 1") + 2;
+    act(() => view.dispatch({ selection: EditorSelection.cursor(offset) }));
+    press(view, { key: "Enter", ctrlKey: true });
+
+    const dialog = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(dialog).toHaveTextContent("DROP TABLE users");
+    expect(dialog).toHaveTextContent("shop-dev");
+    expect(within(dialog).getByText(t("env.dev"))).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: t("common.cancel") })).toHaveFocus();
+    // The text changes behind the dialog: the confirmed run is still the script that was asked about.
+    act(() => view.dispatch({ changes: { from: 0, insert: "-- edited\n" } }));
+
+    // The backend asks again (e.g. another token): the new items are shown.
+    outcome = { ...drop, token: "tok-2" };
+    await user.type(within(dialog).getByRole("textbox"), "users");
+    await user.click(within(dialog).getByRole("button", { name: t("safety.confirm.confirm") }));
+    await waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1]).toEqual({ script: SCRIPT, mode: { kind: "at_cursor", offset_utf16: offset }, confirmToken: "tok-1" });
+
+    const again = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(within(again).getByRole("button", { name: t("safety.confirm.confirm") })).toBeDisabled();
+    outcome = completed;
+    await user.type(within(again).getByRole("textbox"), "users");
+    await user.click(within(again).getByRole("button", { name: t("safety.confirm.confirm") }));
+    await waitFor(() => expect(runs).toHaveLength(3));
+    expect(runs[2]).toEqual({ script: SCRIPT, mode: { kind: "at_cursor", offset_utf16: offset }, confirmToken: "tok-2" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(await screen.findByRole("cell", { name: "phở 🍜" })).toBeInTheDocument();
+  });
+
+  it("cancelling drops the token: nothing runs and the next run asks again", async () => {
+    const user = userEvent.setup();
     outcome = {
       kind: "needs_confirmation",
       token: "tok",
-      items: [{ statement_index: 0, sql_preview: "DROP TABLE users", reason: { kind: "prod_write" }, type_name: "users" }],
+      items: [{ statement_index: 0, sql_preview: "UPDATE users SET a = 1 WHERE id = 1", reason: { kind: "prod_write" }, type_name: null }],
     };
     const view = await editor();
     press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
-    const notice = await screen.findByRole("alert");
-    expect(notice).toHaveTextContent("DROP TABLE users");
-    expect(within(notice).queryByRole("button", { name: /run|confirm/i })).toBeNull();
-    fireEvent.click(within(notice).getByRole("button", { name: t("common.cancel") }));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: t("common.cancel") }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(runs).toHaveLength(1);
+    expect(await screen.findByText(t("results.confirm_cancelled"))).toBeInTheDocument();
+
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1]!.confirmToken).toBeNull();
+    // Escape cancels too.
+    await screen.findByRole("alertdialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(runs).toHaveLength(2);
+  });
+
+  it("a blocked statement is reported by number with the read-only reason", async () => {
+    outcome = { kind: "blocked", statement_index: 2, code: "safety.read_only_blocked" };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    const messages = await screen.findByRole("tabpanel", { name: t("results.messages") });
+    expect(messages).toHaveTextContent(
+      t("results.blocked", { n: 3, message: t("errors.safety.read_only_blocked") }),
+    );
   });
 });

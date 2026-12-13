@@ -161,15 +161,21 @@ mod tests {
             .map(|p| p.as_str().expect("plain permission identifiers").to_owned())
             .collect();
         granted.sort();
-        let mut expected: Vec<String> = ["core:default", "dialog:allow-open", "dialog:allow-save"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(
-                build_rs_commands()
-                    .iter()
-                    .map(|c| format!("allow-{}", c.replace('_', "-"))),
-            )
-            .collect();
+        // `core:window:allow-set-title`: the "[PROD]" window title (not in `core:default`).
+        let mut expected: Vec<String> = [
+            "core:default",
+            "core:window:allow-set-title",
+            "dialog:allow-open",
+            "dialog:allow-save",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            build_rs_commands()
+                .iter()
+                .map(|c| format!("allow-{}", c.replace('_', "-"))),
+        )
+        .collect();
         expected.sort();
         assert_eq!(granted, expected);
     }

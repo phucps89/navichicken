@@ -7,6 +7,7 @@ import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { useConnections } from "@/features/connections/queries";
 import { useSessions } from "@/features/connections/sessionStore";
+import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { baseExtensions, sqlLanguage } from "@/features/sql-editor/editorSetup";
 import { useErrorText } from "@/ipc/client";
@@ -52,9 +53,7 @@ export function DdlViewer({ tab, active }: { tab: Tab; active: boolean }) {
         aria-label={t("ddl.toolbar")}
         className={cn("flex items-center gap-2 border-b-2 px-2 py-1", env?.border ?? "border-border")}
       >
-        {env ? (
-          <span className={cn("rounded px-1 text-[10px] leading-4 font-semibold", env.color)}>{t(env.label)}</span>
-        ) : null}
+        {connection ? <EnvBadge environment={connection.config.environment} /> : null}
         <span className="truncate text-sm font-medium">{connection?.config.name}</span>
         {obj ? (
           <span className="truncate text-sm text-muted-foreground">
