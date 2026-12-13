@@ -1,0 +1,4 @@
+# macOS: sign the dev app binary with the project's self-signed certificate so
+# the Keychain remembers "Always Allow" across rebuilds. See scripts/macos-dev-sign.sh.
+[target.'cfg(target_os = "macos")']
+runner = "scripts/macos-dev-sign.sh"

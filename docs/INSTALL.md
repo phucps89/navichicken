@@ -201,3 +201,28 @@ Kiểm tra Keychain không hỏi lại quyền khi cập nhật:
 
 1. Cài bản `rc.1`, tạo một profile dùng system keychain, chọn **Always Allow**.
 2. Cài đè bản `rc.2`, rồi mở lại profile đó. Lần này macOS không được hỏi lại.
+
+### 6. Ký luôn bản dev để Keychain không hỏi lại
+
+Khi chạy bản dev (`cargo tauri dev` hoặc `cargo run`), binary chưa được ký nên mỗi
+lần build lại, macOS coi đó là một app khác và hỏi lại mật khẩu keychain, kể cả khi
+trước đó đã chọn **Always Allow**.
+
+Repo đã cấu hình sẵn `.cargo/config.toml` để cargo chạy app qua
+`scripts/macos-dev-sign.sh`. Nếu máy có chứng chỉ `Navichicken Code Signing` (bước 1
+ở trên), script ký binary `navichicken` bằng chứng chỉ đó, với cùng identifier
+`dev.navichicken.desktop` như bản phát hành, rồi mới mở app. Binary test không bị ký.
+Máy không có chứng chỉ thì app vẫn chạy như cũ, chỉ in một dòng nhắc.
+
+Cách dùng:
+
+1. Tạo chứng chỉ theo bước 1 (nếu đã có trên máy thì bỏ qua). Máy chỉ để dev, không
+   cần export `.p12`.
+2. Chạy `cargo tauri dev` như bình thường. Lần đầu:
+   - macOS có thể hỏi cho `codesign` dùng khoá của chứng chỉ: chọn **Always Allow**.
+   - Hộp thoại keychain của Navichicken hiện thêm một lần: nhập mật khẩu và chọn
+     **Always Allow** (không phải **Allow**).
+3. Từ đó, build lại hay mở lại app đều không bị hỏi nữa.
+
+Muốn dùng chứng chỉ có tên khác, đặt biến môi trường `NC_DEV_SIGNING_IDENTITY` bằng
+common name của chứng chỉ đó.
