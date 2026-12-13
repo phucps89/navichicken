@@ -6,11 +6,13 @@
 //! * [`sessions`]: [`Engine`], open connections and editor sessions.
 //! * [`run`]: running scripts (safety gate, results, history).
 //! * [`data`]: table pages, grid edits and result export.
+//! * [`find`]: finding text in buffered results (the grid's find bar).
 //! * `connect`: the connect pipeline shared by open and test, and the
 //!   [`TestReport`] it produces.
 
 mod connect;
 pub mod data;
+pub mod find;
 pub mod host_keys;
 pub mod run;
 pub mod sessions;
@@ -19,6 +21,7 @@ pub use connect::{TestReport, TestStep, TestStepKind};
 pub use data::{
     ApplyOutcome, CopyFormat, CopyPart, CopyTarget, ExportFormat, ExportSummary, TablePage,
 };
+pub use find::{FindMatch, FindPart, FindQuery, FindResult};
 pub use host_keys::{
     AppHostKeyVerifier, HOST_KEY_PROMPT_EVENT, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompt,
     HostKeyPrompts, PromptSink,

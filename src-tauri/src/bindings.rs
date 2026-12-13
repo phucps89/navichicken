@@ -56,6 +56,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             query::fetch_page,
             query::sort_result,
             query::fetch_cell,
+            query::find_in_results,
             query::release_result,
             query::cancel_query,
             query::set_manual_transaction,

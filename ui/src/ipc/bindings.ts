@@ -56,6 +56,14 @@ export const commands = {
 	 * again since is refused with `run.result_reordered`.
 	 */
 	fetchCell: (resultId: ResultId, row: number, col: number, generation: number, options?: InvokeOptions) => typedError<IpcFullValue, IpcError_Serialize>(__TAURI_INVOKE("fetch_cell", { resultId, row, col, generation }, options)),
+	/**
+	 * The cells of buffered results (`parts`, their rows concatenated in this
+	 * order) whose displayed text contains `query.text`: case-insensitive
+	 * unless `match_case`, in one column or all, NULL never matching; at most
+	 * 10,000 (`capped` past that). Each part names the display order the grid
+	 * shows; a result sorted again since: `run.result_reordered`.
+	 */
+	findInResults: (parts: FindPart[], query: FindQuery_Deserialize, options?: InvokeOptions) => typedError<FindResult, IpcError_Serialize>(__TAURI_INVOKE("find_in_results", { parts, query }, options)),
 	releaseResult: (resultId: ResultId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("release_result", { resultId }, options)),
 	cancelQuery: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("cancel_query", { sessionId }, options)),
 	setManualTransaction: (sessionId: SessionId, on: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_manual_transaction", { sessionId, on }, options)),
@@ -712,6 +720,58 @@ export type FilterOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Like" | "IsNul
 "In" | 
 /**  `col NOT IN (..)` over [`ColumnFilter::values`]. */
 "NotIn";
+
+/**  One matching cell. */
+export type FindMatch = {
+	/**
+	 *  Row position across the parts, in display order: the rows of the
+	 *  first part, then those of the next, and so on.
+	 */
+	row: number,
+	col: number,
+};
+
+/**  One buffered result to search, in the display order the grid shows. */
+export type FindPart = {
+	result_id: ResultId,
+	/**
+	 *  The display order the grid shows (0, or `SortedResult::generation`
+	 *  of the last sort). A result sorted again since is refused with
+	 *  `run.result_reordered`.
+	 */
+	generation: number,
+};
+
+/**  What to look for. */
+export type FindQuery = FindQuery_Serialize | FindQuery_Deserialize;
+
+/**  What to look for. */
+export type FindQuery_Deserialize = {
+	/**  The text to find; empty finds nothing. */
+	text: string,
+	/**  Compare case-sensitively (default: Unicode lower-case on both sides). */
+	match_case: boolean,
+	/**  Only this column (index in the result); `None`: every column. */
+	column?: number | null,
+};
+
+/**  What to look for. */
+export type FindQuery_Serialize = {
+	/**  The text to find; empty finds nothing. */
+	text: string,
+	/**  Compare case-sensitively (default: Unicode lower-case on both sides). */
+	match_case: boolean,
+	/**  Only this column (index in the result); `None`: every column. */
+	column: number | null,
+};
+
+/**  The matching cells, row by row and left to right. */
+export type FindResult = {
+	/**  At most [`MAX_FIND_MATCHES`] (10,000). */
+	matches: FindMatch[],
+	/**  More cells match than `matches` holds (the search stopped there). */
+	capped: boolean,
+};
 
 export type Group = Group_Serialize | Group_Deserialize;
 

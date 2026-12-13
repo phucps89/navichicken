@@ -39,6 +39,7 @@
     "allow-fetch-page",
     "allow-sort-result",
     "allow-fetch-cell",
+    "allow-find-in-results",
     "allow-release-result",
     "allow-cancel-query",
     "allow-set-manual-transaction",

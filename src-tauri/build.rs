@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "fetch_page",
     "sort_result",
     "fetch_cell",
+    "find_in_results",
     "release_result",
     "cancel_query",
     "set_manual_transaction",
