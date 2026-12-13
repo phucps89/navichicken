@@ -1,5 +1,5 @@
 import { screen, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
 import type { TestReport_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
@@ -95,5 +95,18 @@ describe("TestConnectionPanel", () => {
     expect(container).toBeEmptyDOMElement();
     rerender(<TestConnectionPanel report={undefined} pending error={null} />);
     expect(screen.getByRole("status")).toHaveTextContent(t("connections.test.running"));
+  });
+
+  it("lists two warnings with the same code without a duplicate-key warning", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const fallback = { code: "tls.prefer_plaintext_fallback", params: {}, detail: null };
+    const report: TestReport_Serialize = {
+      steps: [{ step: "Tls", ok: true, elapsed_ms: 2, error: null, warnings: [fallback, { ...fallback, detail: "2nd" }] }],
+      server: null,
+    };
+    renderWithProviders(<TestConnectionPanel report={report} pending={false} error={null} />);
+    expect(screen.getAllByText(t("errors.tls.prefer_plaintext_fallback"), { exact: false })).toHaveLength(2);
+    expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    errors.mockRestore();
   });
 });

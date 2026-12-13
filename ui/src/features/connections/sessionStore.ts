@@ -9,7 +9,15 @@ export interface OpenConnectionInfo {
   link: LinkState;
   /** Why the SSH tunnel gave up, when `link` is `down`. */
   downError: IpcError_Serialize | null;
+  /**
+   * Differs every time the connection is opened. Server-side state (result
+   * ids, pages) belongs to one opening: queries key on it so a reopened
+   * connection never shows rows of the previous one.
+   */
+  generation: number;
 }
+
+let nextGeneration = 0;
 
 /** A failed "Open" from the tree: shown in a dialog. */
 export interface OpenFailure {
@@ -55,10 +63,16 @@ export const useSessions = create<SessionsState>((set) => ({
   setOpening: (id, opening) =>
     set((s) => ({ opening: opening ? { ...s.opening, [id]: true } : without(s.opening, id) })),
   opened: (view) =>
-    set((s) => ({
-      open: { ...s.open, [view.conn_id]: { view, link: "connected", downError: null } },
-      active: view.conn_id,
-    })),
+    set((s) => {
+      // "Open" on a connection that is already up returns it unchanged; one
+      // whose tunnel was down is reopened on the server.
+      const current = s.open[view.conn_id];
+      const generation = current && current.link !== "down" ? current.generation : ++nextGeneration;
+      return {
+        open: { ...s.open, [view.conn_id]: { view, link: "connected", downError: null, generation } },
+        active: view.conn_id,
+      };
+    }),
   closed: (id) =>
     set((s) => {
       const open = without(s.open, id);

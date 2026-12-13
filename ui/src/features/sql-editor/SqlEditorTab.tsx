@@ -143,9 +143,14 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
           />
         </Panel>
       </Group>
-      {runner.state.confirm && connection ? (
+      {runner.state.confirm ? (
         <ConfirmDialog
-          connection={{ name: connection.config.name, environment: connection.config.environment }}
+          // Like the grid's dialog: without the connection's details (list not
+          // loaded yet), name it by id and err on the side of Prod.
+          connection={{
+            name: connection?.config.name ?? tab.connId ?? "",
+            environment: connection?.config.environment ?? "Prod",
+          }}
           items={runner.state.confirm}
           onConfirm={runner.confirm}
           onCancel={runner.dismissConfirm}

@@ -12,19 +12,32 @@ import { IDLE, type Message, resultIds, type RunState, summarize, totalMs } from
  * When the safety gate asks (`needs_confirmation`), its items are shown for
  * confirming; `confirm` runs the same script with the same mode again with
  * the token (the token is bound to both), `dismissConfirm` drops the token.
+ * The token belongs to the session that asked: when the tab's session changes
+ * (the connection closed, the database switched) the confirmation is dropped
+ * with a message instead of running anywhere else.
  */
 export function useRunner(sessionId: string | null, afterRun: () => void) {
   const [state, setState] = useState<RunState>(IDLE);
   const running = useRef(false);
   const held = useRef<string[]>([]);
-  /** The run the shown confirmation is for, with its token. */
-  const awaiting = useRef<{ script: string; mode: RunMode; token: string } | null>(null);
+  /** The run the shown confirmation is for: its session, script, mode and token. */
+  const [awaiting, setAwaiting] = useState<{ sessionId: string; script: string; mode: RunMode; token: string } | null>(
+    null,
+  );
+  const [seenSession, setSeenSession] = useState(sessionId);
+  if (sessionId !== seenSession) {
+    setSeenSession(sessionId);
+    if (awaiting) {
+      setAwaiting(null);
+      setState({ ...IDLE, messages: [{ kind: "confirm_expired" }] });
+    }
+  }
 
   const execute = useCallback(
     async (script: string, mode: RunMode, token: string | null) => {
       if (!sessionId || running.current) return;
       running.current = true;
-      awaiting.current = null;
+      setAwaiting(null);
       // The previous results are replaced: let the backend drop their buffers.
       for (const id of held.current) call(commands.releaseResult(id)).catch(() => undefined);
       held.current = [];
@@ -57,7 +70,7 @@ export function useRunner(sessionId: string | null, afterRun: () => void) {
             break;
           }
           case "needs_confirmation":
-            awaiting.current = { script, mode, token: outcome.token };
+            setAwaiting({ sessionId, script, mode, token: outcome.token });
             setState({ ...IDLE, confirm: outcome.items });
             break;
           case "blocked":
@@ -96,15 +109,20 @@ export function useRunner(sessionId: string | null, afterRun: () => void) {
 
   const run = useCallback((script: string, mode: RunMode) => execute(script, mode, null), [execute]);
 
-  /** Runs what the shown confirmation asked about, with its token. */
+  /** Runs what the shown confirmation asked about, with its token, on the session that asked. */
   const confirm = useCallback(() => {
-    const pending = awaiting.current;
-    if (pending) void execute(pending.script, pending.mode, pending.token);
-  }, [execute]);
+    if (!awaiting) return;
+    if (awaiting.sessionId !== sessionId) {
+      setAwaiting(null);
+      setState({ ...IDLE, messages: [{ kind: "confirm_expired" }] });
+      return;
+    }
+    void execute(awaiting.script, awaiting.mode, awaiting.token);
+  }, [awaiting, sessionId, execute]);
 
   /** Drops the confirmation and its token; nothing runs. */
   const dismissConfirm = useCallback(() => {
-    awaiting.current = null;
+    setAwaiting(null);
     setState({ ...IDLE, messages: [{ kind: "confirm_cancelled" }] });
   }, []);
 

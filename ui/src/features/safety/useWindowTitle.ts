@@ -13,12 +13,25 @@ export function useWindowTitle(environment: Environment | null) {
   const { t } = useTranslation();
   const name = t("app.name");
   const title = environment === "Prod" ? t("app.title_prod", { name }) : name;
+  /** The title the window has (set successfully). */
   const shown = useRef(name);
+  /** The title it should have (the latest asked for). */
+  const wanted = useRef(name);
   useEffect(() => {
-    if (shown.current === title) return;
-    shown.current = title;
-    getCurrentWindow()
-      .setTitle(title)
-      .catch((error: unknown) => console.warn("could not set the window title", error));
+    wanted.current = title;
+    const apply = (next: string) => {
+      getCurrentWindow()
+        .setTitle(next)
+        .then(
+          () => {
+            shown.current = next;
+            // Another title was asked for while this one was being set.
+            if (wanted.current !== next) apply(wanted.current);
+          },
+          // Not recorded as shown: the next change sets it again.
+          (error: unknown) => console.warn("could not set the window title", error),
+        );
+    };
+    if (shown.current !== title) apply(title);
   }, [title]);
 }

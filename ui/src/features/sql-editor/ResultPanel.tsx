@@ -75,7 +75,8 @@ export function ResultPanel({
       </div>
       {state.results.map((r) => (
         <TabsContent key={r.n} value={`result-${r.n}`} className="flex min-h-0 flex-col">
-          <ResultView result={r} connId={connId} kind={kind} readOnly={readOnly} />
+          {/* Keyed by the result: a new run starts with fresh edit state. */}
+          <ResultView key={r.view.result_id} result={r} connId={connId} kind={kind} readOnly={readOnly} />
         </TabsContent>
       ))}
       <TabsContent value={MESSAGES} className="min-h-0 overflow-auto p-2">
@@ -129,6 +130,10 @@ function MessageLine({ message: m }: { message: Message }) {
       break;
     case "confirm_cancelled":
       text = t("results.confirm_cancelled");
+      tone = "text-muted-foreground";
+      break;
+    case "confirm_expired":
+      text = t("results.confirm_expired");
       tone = "text-muted-foreground";
       break;
     case "done":

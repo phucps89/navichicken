@@ -14,7 +14,9 @@ import type { ResultSet } from "./runModel";
  * One result set of a run in the data grid: rows load in blocks as it
  * scrolls, export writes the whole buffer, and a result over one table with
  * its key (`editable_table`) can be edited like the table data tab. Applied
- * changes do not change the buffered result: run the query again to see them.
+ * changes do not change the buffered result, so after an apply the result
+ * is read-only (its rows are no longer what the table holds): run the query
+ * again to see them and keep editing.
  */
 export function ResultView({
   result,
@@ -33,12 +35,17 @@ export function ResultView({
   const view = result.view;
   const rows = useResultRows(view.result_id, view.total_buffered, view.first_page);
   const [notice, setNotice] = useState<string | null>(null);
+  // Set by an apply: the buffered rows are stale from then on.
+  const [stale, setStale] = useState(false);
   const table = view.editable_table;
-  const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly;
+  const editable = table !== null && view.key_columns.length > 0 && connId !== null && !readOnly && !stale;
   const edits = useGridEdits(
     editable ? { connId, table, only: view.from_only } : null,
     { keyColumns: view.key_columns, sourceColumns: view.source_columns, original: rows.row },
-    (n) => setNotice(t("edit.applied_rerun", { count: n })),
+    (n) => {
+      setStale(true);
+      setNotice(t("edit.applied_rerun", { count: n }));
+    },
   );
   const source: GridSource = useMemo(
     () => ({

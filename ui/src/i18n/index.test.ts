@@ -25,3 +25,12 @@ describe("i18n language selection", () => {
     expect(i18n.language).toBe("en");
   });
 });
+
+describe("error copy", () => {
+  it("the run-alone error names Unicode-escape identifiers, rendered unescaped", () => {
+    for (const lng of ["vi", "en"]) {
+      const text = i18n.getFixedT(lng)("errors.run.lexer_mode_change_must_run_alone", { statement_preview: "x" });
+      expect(text, lng).toContain('U&"..."');
+    }
+  });
+});

@@ -64,8 +64,9 @@ export function TestConnectionPanel({
                     {s.error.code === HOST_KEY_MISMATCH ? <HostKeyMismatchDetails error={s.error} /> : null}
                   </div>
                 ) : null}
-                {s.warnings.map((w) => (
-                  <p key={w.code} className="flex items-start gap-1 pl-6 text-amber-600 dark:text-amber-400">
+                {s.warnings.map((w, i) => (
+                  // Two warnings can share a code (e.g. one per host): key by position.
+                  <p key={i} className="flex items-start gap-1 pl-6 text-amber-600 dark:text-amber-400">
                     <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                     {errorText(w)}
                   </p>

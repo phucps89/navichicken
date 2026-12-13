@@ -161,6 +161,29 @@ describe("App shell", () => {
     expect(alert).toHaveTextContent(vi("errors.profile.io"));
     expect(alert).toHaveTextContent("disk full");
   });
+
+  it("settings that cannot be read show the translated error, not a silently disabled dialog", async () => {
+    mockIPC((cmd, args) => {
+      if (cmd === "get_app_settings") throw { code: "profile.io", params: {}, detail: "app.json: expected value" };
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "get_app_info":
+          return info;
+        case "list_profiles":
+          return profiles;
+        default:
+          return [];
+      }
+    });
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByRole("button", { name: en("toolbar.settings") }));
+    const dialog = await screen.findByRole("dialog");
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(en("errors.profile.io"));
+    expect(alert).toHaveTextContent("app.json: expected value");
+    expect(within(dialog).getByRole("button", { name: en("theme.dark") })).toBeDisabled();
+  });
 });
 
 describe("Profiles in the shell", () => {

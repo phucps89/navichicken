@@ -1,0 +1,113 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { I18nextProvider } from "react-i18next";
+import { beforeEach, describe, expect, it } from "vitest";
+import { i18n } from "@/i18n";
+import { renderWithProviders } from "@/test/render";
+import { ResultView } from "./ResultView";
+import type { ResultSet } from "./runModel";
+
+const t = i18n.getFixedT("en");
+
+const table = { database: "shop", schema: null, name: "users" };
+
+const col = (name: string) => ({
+  name,
+  db_type: "VARCHAR",
+  nullable: true,
+  is_primary_key: name === "id",
+  source_table: table,
+  source_column: name,
+});
+
+const result: ResultSet = {
+  n: 1,
+  statement: 1,
+  view: {
+    kind: "rows",
+    result_id: "r1",
+    columns: [col("id"), col("tên")],
+    source_columns: ["id", "tên"],
+    first_page: [
+      [
+        { t: "int", v: 1 },
+        { t: "text", v: "An" },
+      ],
+    ],
+    total_buffered: 1,
+    has_more: false,
+    truncated: false,
+    elapsed_ms: 3,
+    editable_table: table,
+    key_columns: ["id"],
+    read_only_reason: null,
+    from_only: false,
+  },
+};
+
+let applied: number;
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  applied = 0;
+  mockIPC((cmd) => {
+    switch (cmd) {
+      case "list_connections":
+        return [];
+      case "preview_edits":
+        return ["DELETE FROM `shop`.`users` WHERE `id` = 1"];
+      case "apply_edits":
+        applied += 1;
+        return { kind: "applied", statements: 1 };
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+describe("ResultView", () => {
+  it("stops editing after an apply until the query is run again", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ResultView result={result} connId="c1" kind="MySql" readOnly={false} />);
+    expect(screen.getByRole("button", { name: t("edit.add_row") })).toBeInTheDocument();
+
+    fireEvent.contextMenu(await screen.findByRole("cell", { name: "An" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+    await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+    const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    await waitFor(() => expect(applied).toBe(1));
+
+    // The buffered rows no longer match the table: editing them could revert
+    // or misdirect changes, so the grid is read-only with a hint.
+    expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: t("edit.add_row") })).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByRole("cell", { name: "An" }));
+    expect(screen.queryByRole("menuitem", { name: t("grid.delete_row") })).not.toBeInTheDocument();
+  });
+
+  it("a new run of the query is editable again", async () => {
+    const user = userEvent.setup();
+    const { rerender, client } = renderWithProviders(
+      <ResultView key="r1" result={result} connId="c1" kind="MySql" readOnly={false} />,
+    );
+    fireEvent.contextMenu(await screen.findByRole("cell", { name: "An" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+    await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+    const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+    // How ResultPanel renders a new run's result: keyed by its id.
+    const rerun = { ...result, view: { ...result.view, result_id: "r2" } };
+    rerender(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <ResultView key="r2" result={rerun} connId="c1" kind="MySql" readOnly={false} />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("button", { name: t("edit.add_row") })).toBeInTheDocument();
+  });
+});

@@ -84,8 +84,12 @@ function tab(): Tab {
   return { id: "t1", kind: "sql", title: "Query 1", connId: "c1", database: "shop", content: SCRIPT, cursor: 0 };
 }
 
+/** While true, `list_connections` never answers (the list is still loading). */
+let connectionsPending: boolean;
+
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  connectionsPending = false;
   runs = [];
   outcome = completed;
   runError = null;
@@ -106,7 +110,7 @@ beforeEach(async () => {
       case "list_profiles":
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "list_connections":
-        return [conn];
+        return connectionsPending ? new Promise(() => undefined) : [conn];
       case "list_groups":
         return [];
       case "open_editor_session":
@@ -367,6 +371,52 @@ describe("SqlEditorTab", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(runs).toHaveLength(2);
+  });
+
+  it("a confirmation is dropped with a message when the tab's session changes", async () => {
+    const user = userEvent.setup();
+    outcome = {
+      kind: "needs_confirmation",
+      token: "tok",
+      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null }],
+    };
+    const view = await editor();
+    press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
+    await screen.findByRole("alertdialog");
+    // The connection closes: the session the token belongs to is gone.
+    act(() => useSessions.getState().closed("c1"));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(await screen.findByText(t("results.confirm_expired"))).toBeInTheDocument();
+    expect(runs).toHaveLength(1);
+    // Reopened: a run asks again, without the old token.
+    act(() =>
+      useSessions.getState().opened({
+        conn_id: "c1",
+        server: { product: "MySQL", version: "8.0.36" },
+        via_tunnel: false,
+        warnings: [],
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: t("editor.run") }));
+    await waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1]!.confirmToken).toBeNull();
+  });
+
+  it("asks to confirm even before the connection list has loaded, assuming Prod", async () => {
+    connectionsPending = true;
+    outcome = {
+      kind: "needs_confirmation",
+      token: "tok",
+      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null }],
+    };
+    const user = userEvent.setup();
+    renderWithProviders(<SqlEditorTab tab={tab()} active />);
+    await waitFor(() => expect(screen.getByRole("button", { name: t("editor.run") })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: t("editor.run") }));
+    const dialog = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(dialog).toHaveTextContent("c1");
+    expect(within(dialog).getByText(t("env.prod"))).toBeInTheDocument();
   });
 
   it("a blocked statement is reported by number with the read-only reason", async () => {

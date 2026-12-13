@@ -75,6 +75,42 @@ describe("CreateProfileDialog", () => {
     );
   });
 
+  it("a retry after a failed open opens the profile already created instead of creating another", async () => {
+    let openFails = true;
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as Record<string, unknown> });
+      switch (cmd) {
+        case "list_profiles":
+          return { profiles: [], active: null, os_keychain_available: true };
+        case "create_profile":
+          return meta;
+        case "open_profile":
+          if (openFails) {
+            openFails = false;
+            throw { code: "profile.io", params: {}, detail: "busy" };
+          }
+          return meta;
+        default:
+          throw { code: "test.unknown_command", params: {}, detail: cmd };
+      }
+    });
+    const user = userEvent.setup();
+    const onOpenChange = vitest.fn();
+    renderWithProviders(<CreateProfileDialog open onOpenChange={onOpenChange} />);
+    await waitFor(() => expect(screen.getByRole("radio", { name: t("profile.create.protection_os") })).toBeChecked());
+    await user.type(screen.getByLabelText(t("profile.create.name")), "Work");
+    await user.click(screen.getByRole("button", { name: t("profile.create.submit") }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.profile.io"));
+
+    await user.click(screen.getByRole("button", { name: t("profile.create.submit") }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(calls.filter((c) => c.cmd === "create_profile")).toHaveLength(1);
+    expect(calls.filter((c) => c.cmd === "open_profile")).toEqual([
+      { cmd: "open_profile", args: { id: "p1", passphrase: null } },
+      { cmd: "open_profile", args: { id: "p1", passphrase: null } },
+    ]);
+  });
+
   it("refuses mismatched passphrases without calling the backend", async () => {
     install(false);
     const user = userEvent.setup();

@@ -1,5 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Tab } from "@/app/tabsStore";
@@ -166,6 +166,24 @@ describe("TableDataTab", () => {
     // Reloaded from the server; the first page's result is released.
     await waitFor(() => expect(pages).toBe(2));
     await waitFor(() => expect(released).toContain("page-1"));
+  });
+
+  it("reads the table again after the connection is closed and reopened", async () => {
+    renderWithProviders(<TableDataTab tab={tab()} active />);
+    const grid = await screen.findByRole("region", { name: t("table_data.grid_label", { name: "users" }) });
+    expect(within(grid).getByRole("cell", { name: "An" })).toBeInTheDocument();
+    expect(pages).toBe(1);
+    const view = useSessions.getState().open.c1!.view;
+    // "Open" on the connection that is already up keeps its pages.
+    act(() => useSessions.getState().opened(view));
+    expect(pages).toBe(1);
+    // Closed: the old page (and its server-side result) is gone.
+    act(() => useSessions.getState().closed("c1"));
+    await waitFor(() => expect(screen.queryByRole("cell", { name: "An" })).toBeNull());
+    // Reopened: a new page is read instead of showing the stale one.
+    act(() => useSessions.getState().opened(view));
+    await waitFor(() => expect(pages).toBe(2));
+    expect(await screen.findByRole("cell", { name: "An" })).toBeInTheDocument();
   });
 
   it("is read-only with the reason, counts rows on demand and shows a preview in full", async () => {

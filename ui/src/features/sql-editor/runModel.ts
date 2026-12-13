@@ -22,6 +22,8 @@ export type Message =
   | { kind: "warning"; error: IpcError_Serialize }
   | { kind: "blocked"; statement: number; code: string }
   | { kind: "confirm_cancelled" }
+  /** The tab's session changed while a confirmation was shown: it was dropped. */
+  | { kind: "confirm_expired" }
   | { kind: "done"; statements: number; ms: number; inTransaction: boolean };
 
 /** What the result panel shows for the last run. */

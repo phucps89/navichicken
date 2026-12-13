@@ -26,7 +26,7 @@ export function SettingsDialog() {
   const { t } = useTranslation();
   const open = useUiStore((s) => s.settingsOpen);
   const setOpen = useUiStore((s) => s.setSettingsOpen);
-  const { data: settings } = useAppSettings();
+  const { data: settings, error: loadError } = useAppSettings();
   const save = useSaveAppSettings();
   const errorText = useErrorText();
   const language = settings?.language ?? null;
@@ -54,9 +54,10 @@ export function SettingsDialog() {
           disabled={busy}
           onSelect={(key) => save.mutate({ language, theme: key as Theme })}
         />
-        {save.error ? (
+        {/* app.json could not be read (e.g. it is corrupt): say why the choices are off. */}
+        {loadError || save.error ? (
           <p role="alert" className="text-destructive">
-            {errorText(save.error)}
+            {errorText(loadError ?? save.error)}
           </p>
         ) : null}
         <HistorySettings />

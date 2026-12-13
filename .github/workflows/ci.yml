@@ -85,6 +85,14 @@ jobs:
       # check-i18n (vi/en key parity) + vitest.
       - run: pnpm test
       - run: pnpm audit --prod
+      # Release-mode frontend build: the E2E file-dialog hook must not be in it.
+      - run: pnpm build
+      - name: No E2E hook in the release bundle
+        run: |
+          if grep -rq __NC_E2E_DIALOG_PATH__ dist; then
+            echo "ui/dist contains the E2E dialog hook (__NC_E2E_DIALOG_PATH__)" >&2
+            exit 1
+          fi
       # Generated TypeScript bindings must match the Rust commands and types.
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
@@ -143,11 +151,11 @@ jobs:
         name: Install msedgedriver
         shell: pwsh
         run: |
-          cargo install --git https://github.com/chippers/msedgedriver-tool
+          cargo install --git https://github.com/chippers/msedgedriver-tool --rev 8c4b34f51b45f5cf08013366d703de464ab871d1
           & "$HOME/.cargo/bin/msedgedriver-tool.exe"
           $PWD.Path >> $env:GITHUB_PATH
       - uses: Swatinem/rust-cache@v2
-      - run: cargo install tauri-driver --locked
+      - run: cargo install tauri-driver --version 2.2.0 --locked
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: ui/package.json

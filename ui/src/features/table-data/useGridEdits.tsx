@@ -96,14 +96,23 @@ export function EditBar({
   const { t } = useTranslation();
   const errorText = useErrorText();
   if (!edits.editing) {
-    return readOnlyReason ? (
-      <p role="note" className="flex items-center gap-1 border-b bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
+    if (readOnlyReason) {
+      return (
+        <p role="note" className="flex items-center gap-1 border-b bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
+          <Lock className="size-3" aria-hidden />
+          {t("edit.read_only", {
+            reason: t(`edit.why.${readOnlyReason.replaceAll(".", "_")}`, {
+              defaultValue: errorText({ code: readOnlyReason, params: {}, detail: null }),
+            }),
+          })}
+        </p>
+      );
+    }
+    // Editing ended by the last apply (an editor result): say so and why.
+    return notice ? (
+      <p role="status" className="flex items-center gap-1 border-b bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
         <Lock className="size-3" aria-hidden />
-        {t("edit.read_only", {
-          reason: t(`edit.why.${readOnlyReason.replaceAll(".", "_")}`, {
-            defaultValue: errorText({ code: readOnlyReason, params: {}, detail: null }),
-          }),
-        })}
+        {notice}
       </p>
     ) : null;
   }

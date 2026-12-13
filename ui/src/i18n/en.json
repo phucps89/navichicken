@@ -177,7 +177,7 @@
       "copy_stdio_unsupported": "COPY FROM STDIN and COPY TO STDOUT are not supported in the editor. Nothing was executed.",
       "no_statement": "There is no statement to run here.",
       "timeout": "The statement ran longer than {{secs}} s and was cancelled.",
-      "lexer_mode_change_must_run_alone": "This statement changes how the server reads text or its character set, or runs SQL that cannot be checked in advance (sql_mode, standard_conforming_strings, SET NAMES or another client charset change, EXECUTE, DO, set_config), so it must be the last one in the run. Run it on its own: {{statement_preview}} — nothing was executed.",
+      "lexer_mode_change_must_run_alone": "This statement changes how the server reads text or its character set, or runs SQL that cannot be checked in advance (sql_mode, standard_conforming_strings, SET NAMES or another client charset change, EXECUTE, DO, set_config, a U&\"...\" identifier), so it must be the last one in the run. Run it on its own: {{statement_preview}} — nothing was executed.",
       "lexer_mode_changed": "The server's string or character set settings changed during the run; the remaining statements were not executed. Run them again.",
       "result_not_found": "This result is no longer available. Run the query again.",
       "cell_not_found": "That cell is outside the result.",
@@ -497,7 +497,8 @@
     "blocked": "Statement {{n}} was blocked, nothing was executed: {{message}}",
     "done_one": "Done: {{count}} statement in {{ms}} ms · {{tx}}",
     "done_other": "Done: {{count}} statements in {{ms}} ms · {{tx}}",
-    "confirm_cancelled": "Not run: you cancelled the confirmation. Nothing was executed."
+    "confirm_cancelled": "Not run: you cancelled the confirmation. Nothing was executed.",
+    "confirm_expired": "Not run: the tab's session changed (the connection was closed or the database switched), so the confirmation was dropped. Nothing was executed; run it again."
   },
   "grid": {
     "length_one": "{{count}} B",
@@ -559,8 +560,8 @@
     "apply_n_other": "Apply ({{count}} rows)",
     "applied_one": "{{count}} statement applied.",
     "applied_other": "{{count}} statements applied.",
-    "applied_rerun_one": "{{count}} statement applied. Run the query again to see the current data.",
-    "applied_rerun_other": "{{count}} statements applied. Run the query again to see the current data."
+    "applied_rerun_one": "{{count}} statement applied. This result does not show the change: run the query again to keep editing.",
+    "applied_rerun_other": "{{count}} statements applied. This result does not show the changes: run the query again to keep editing."
   },
   "table_data": {
     "filters": "Filters",

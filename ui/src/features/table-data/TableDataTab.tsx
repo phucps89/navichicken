@@ -35,7 +35,9 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const errorText = useErrorText();
   const connections = useConnections();
   const connection = connections.data?.find((c) => c.config.id === tab.connId);
-  const isOpen = useSessions((s) => (tab.connId ? s.open[tab.connId] !== undefined : false));
+  // Changes on every (re)open: pages and their result ids belong to one opening.
+  const generation = useSessions((s) => (tab.connId ? s.open[tab.connId]?.generation : undefined));
+  const isOpen = generation !== undefined;
   const openConnection = useOpenConnection();
   const [shown, setShown] = useState(active);
   if (active && !shown) setShown(true);
@@ -47,7 +49,7 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const connId = tab.connId ?? "";
 
   const pages = useInfiniteQuery({
-    queryKey: ["table-page", connId, table, query, reload],
+    queryKey: ["table-page", connId, generation, table, query, reload],
     queryFn: ({ pageParam }) =>
       call(
         commands.openTablePage(connId, table, {

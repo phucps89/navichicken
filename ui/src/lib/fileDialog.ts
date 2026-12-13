@@ -12,20 +12,20 @@ declare global {
 }
 
 /**
- * Whether this is an E2E build (`VITE_E2E=1`, set by `ui/wdio.conf.ts`).
- * Vite replaces the variable at build time, so release builds never read the
- * global above.
+ * The path queued by an E2E spec, taken once; `undefined` when none is queued.
+ * Only E2E builds (`VITE_E2E=1`, set by `ui/wdio.conf.ts`) read the global:
+ * Vite replaces the variable at build time, and the check is written inline
+ * (not in a helper) so the minifier drops the whole branch from release
+ * builds; CI checks that `dist` never mentions the global.
  */
-function e2eBuild(): boolean {
-  return import.meta.env.VITE_E2E === "1";
-}
-
-/** The path queued by an E2E spec, taken once; `undefined` when none is queued. */
 function takeE2ePath(): string | null | undefined {
-  if (!e2eBuild() || window.__NC_E2E_DIALOG_PATH__ === undefined) return undefined;
-  const path = window.__NC_E2E_DIALOG_PATH__;
-  delete window.__NC_E2E_DIALOG_PATH__;
-  return path;
+  if (import.meta.env.VITE_E2E === "1") {
+    if (window.__NC_E2E_DIALOG_PATH__ === undefined) return undefined;
+    const path = window.__NC_E2E_DIALOG_PATH__;
+    delete window.__NC_E2E_DIALOG_PATH__;
+    return path;
+  }
+  return undefined;
 }
 
 /** The native "save file" dialog: the chosen path, or `null` when cancelled. */
