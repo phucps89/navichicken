@@ -25,10 +25,10 @@ export interface Tab {
   verifyDatabase?: boolean;
   /**
    * The saved query's database that no longer existed (the tab is on the
-   * connection's default instead; a re-save keeps it). Not kept.
+   * connection's default instead; a re-save keeps it). Kept across restarts.
    */
   missingDatabase?: string;
-  /** The warning about `missingDatabase` was dismissed. */
+  /** The warning about `missingDatabase` was dismissed. Kept across restarts. */
   missingDismissed?: boolean;
   /** The table a `table` tab shows. */
   table?: TableRef_Serialize;

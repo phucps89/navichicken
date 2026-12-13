@@ -9,7 +9,11 @@ export const AUTOSAVE_MS = 3000;
 /** ...and at the latest this long after the first unsaved change, so typing without a pause still saves every 3 s. */
 export const AUTOSAVE_MAX_WAIT_MS = 3000;
 
-/** The stored form of the editor tabs: SQL tabs only, in order, text and cursor (never a secret). */
+/**
+ * The stored form of the editor tabs: SQL tabs only, in order, text and
+ * cursor (never a secret), and a saved query's database found missing (a
+ * re-save after a restart still keeps the query on it).
+ */
 export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
   return tabs
     .filter((t) => t.kind === "sql")
@@ -22,6 +26,8 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
       content: t.content ?? "",
       cursor: t.cursor ?? 0,
       saved_query_id: t.savedQueryId ?? null,
+      missing_database: t.missingDatabase ?? null,
+      missing_dismissed: t.missingDismissed ?? false,
     }));
 }
 
@@ -35,6 +41,8 @@ export function fromEditorTab(t: EditorTab_Serialize): Tab {
     content: t.content,
     cursor: t.cursor,
     savedQueryId: t.saved_query_id ?? undefined,
+    missingDatabase: t.missing_database ?? undefined,
+    missingDismissed: t.missing_dismissed || undefined,
   };
 }
 

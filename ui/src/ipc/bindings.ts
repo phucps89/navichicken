@@ -616,6 +616,14 @@ export type EditorTab_Deserialize = {
 	cursor: number,
 	/**  The saved query this tab was saved as (its id), if any. */
 	saved_query_id?: string | null,
+	/**
+	 *  The saved query's database that no longer existed when the tab
+	 *  opened (the tab is on the connection's default instead, and a
+	 *  re-save keeps the query on this one).
+	 */
+	missing_database?: string | null,
+	/**  The warning about `missing_database` was dismissed. */
+	missing_dismissed: boolean,
 };
 
 export type EditorTab_Serialize = {
@@ -628,6 +636,14 @@ export type EditorTab_Serialize = {
 	cursor: number,
 	/**  The saved query this tab was saved as (its id), if any. */
 	saved_query_id: string | null,
+	/**
+	 *  The saved query's database that no longer existed when the tab
+	 *  opened (the tab is on the connection's default instead, and a
+	 *  re-save keeps the query on this one).
+	 */
+	missing_database: string | null,
+	/**  The warning about `missing_database` was dismissed. */
+	missing_dismissed: boolean,
 };
 
 export type Endpoint = ({ Tcp: {
