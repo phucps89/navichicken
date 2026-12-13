@@ -1,0 +1,827 @@
+{
+  "app": {
+    "name": "Navichicken",
+    "title_prod": "[PROD] {{name}}"
+  },
+  "common": {
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "delete": "Delete",
+    "undo": "Undo"
+  },
+  "toolbar": {
+    "label": "Main toolbar",
+    "profile": "Profile: {{name}}",
+    "no_profile": "No profile",
+    "new_connection": "New connection",
+    "new_query": "New query",
+    "compare": "Compare",
+    "clone": "Clone",
+    "settings": "Settings",
+    "new_query_hint": "New query on the selected connection"
+  },
+  "tree": {
+    "title": "Connections",
+    "filter_placeholder": "Filter…",
+    "empty": "No connections yet.",
+    "no_profile": "Create a profile to start adding connections.",
+    "no_profile_open": "No profile is open. Choose one from the Profile menu.",
+    "no_match": "No matches.",
+    "read_only": "Read-only",
+    "menu": {
+      "open": "Open",
+      "edit": "Edit…",
+      "duplicate": "Duplicate",
+      "delete": "Delete…",
+      "new_connection": "New connection…",
+      "new_group": "New group…",
+      "new_subgroup": "New subgroup…",
+      "rename": "Rename…",
+      "close": "Close connection",
+      "reopen": "Open again"
+    },
+    "connected": "Connected",
+    "connecting": "Connecting…",
+    "driver_short": {
+      "MySql": "MY",
+      "Postgres": "PG"
+    }
+  },
+  "tabs": {
+    "title": "Workspace",
+    "empty": "Open a connection or start a new query.",
+    "query_title": "Query {{n}}",
+    "label": "{{title}} · {{connection}}",
+    "close": "Close {{title}}",
+    "save_failed": "Could not save the editor tabs: {{message}}",
+    "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again."
+  },
+  "status": {
+    "not_connected": "Not connected",
+    "version": "Navichicken {{version}}",
+    "server": "{{product}} {{version}}",
+    "via_ssh": "via SSH",
+    "reconnecting": "Reconnecting…",
+    "down": "Disconnected",
+    "warnings": "Warnings: {{count}}"
+  },
+  "settings": {
+    "title": "Settings",
+    "description": "Changes apply immediately.",
+    "language": "Language",
+    "theme": "Theme"
+  },
+  "language": {
+    "system": "System default",
+    "vi": "Tiếng Việt",
+    "en": "English"
+  },
+  "theme": {
+    "system": "System",
+    "light": "Light",
+    "dark": "Dark"
+  },
+  "errors": {
+    "unknown": "Unexpected error ({{code}}).",
+    "unexpected": "Something went wrong.",
+    "details_label": "Details:",
+    "config": {
+      "invalid_uri": "The connection URI is not valid.",
+      "missing_host": "Enter the server host.",
+      "unix_socket_unsupported": "Unix sockets are not supported on this system.",
+      "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP.",
+      "name_required": "Enter a name.",
+      "group_not_found": "The group no longer exists.",
+      "group_cycle": "A group cannot be moved into itself or one of its subgroups.",
+      "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead.",
+      "ssh_needs_tcp": "An SSH tunnel needs a host and port (or a URI with a single host). Unix sockets cannot be tunnelled.",
+      "connection_not_found": "The connection no longer exists in this profile."
+    },
+    "driver": {
+      "not_registered": "No driver is available for {{kind}}."
+    },
+    "db": {
+      "query_canceled": "The query was cancelled.",
+      "object_not_found": "The object was not found. It may have been dropped or renamed.",
+      "read_only_transaction": "The server rejected the statement because the transaction is read-only.",
+      "auth_failed": "The database rejected the user name or password.",
+      "unknown_database": "The database does not exist.",
+      "connect_failed": "Cannot connect to the database server.",
+      "timeout": "The database server did not respond in time.",
+      "server_error": "The database server returned an error.",
+      "not_implemented": "This is not supported yet."
+    },
+    "session": {
+      "connection_lost": "The connection to the server was lost. The statement was not run again.",
+      "in_transaction": "Commit or roll back the open transaction first.",
+      "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
+      "not_found": "This editor session is closed.",
+      "connection_not_open": "The connection is not open.",
+      "closed": "The connection was closed while it was opening."
+    },
+    "safety": {
+      "read_only_blocked": "Blocked: this connection is read-only and the statement may change data."
+    },
+    "edit": {
+      "missing_key": "The table has no primary or unique key, so rows cannot be edited safely.",
+      "no_changes": "There are no changes to save.",
+      "affected_rows_mismatch": "Statement {{statement}} changed {{actual}} rows instead of {{expected}} (the row may have been changed or deleted meanwhile). Everything was rolled back.",
+      "key_value_truncated": "A key value of this row is too long to identify it (only its start was loaded). The row cannot be edited here.",
+      "inherited_table": "Other tables inherit from this table, so its rows cannot be edited here. Query it with FROM ONLY to edit it.",
+      "keys_unavailable": "The keys of this table could not be read, so its rows cannot be edited safely.",
+      "source_column_unknown": "A column of the result does not say which table column it is, so rows cannot be edited here."
+    },
+    "tls": {
+      "ca_unreadable": "Cannot read the certificate file {{path}}.",
+      "handshake_failed": "Could not establish a TLS connection.",
+      "prefer_plaintext_fallback": "The server does not support TLS, so the connection is not encrypted.",
+      "invalid_material": "The TLS certificate or key is not valid."
+    },
+    "secrets": {
+      "bad_passphrase": "Wrong passphrase.",
+      "io": "Cannot read or write the key file.",
+      "keychain": "The system keychain reported an error.",
+      "corrupt": "The stored key is damaged."
+    },
+    "profile": {
+      "bad_key": "Cannot unlock the profile: its key is missing or wrong.",
+      "passphrase_required": "Enter the profile passphrase.",
+      "os_keychain_unavailable": "The system keychain is not available on this computer. Use a profile protected by a passphrase.",
+      "not_found": "Profile not found.",
+      "io": "Cannot read or write the app's data files.",
+      "db": "The profile database reported an error.",
+      "export": {
+        "weak_passphrase": "The export passphrase must be at least {{min}} characters long.",
+        "ssh_key_unreadable": "Cannot read the SSH key file {{path}}."
+      },
+      "import": {
+        "bad_passphrase_or_corrupt": "Wrong passphrase, or the file is damaged.",
+        "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported.",
+        "file_unreadable": "Cannot read the file {{path}}.",
+        "session_expired": "This import has expired. Choose the file again."
+      },
+      "not_open": "Open a profile first.",
+      "name_required": "Enter a profile name."
+    },
+    "ssh": {
+      "connect_failed": "Cannot connect to the SSH server.",
+      "auth_failed": "SSH authentication failed.",
+      "key_parse_failed": "Cannot read the SSH private key. The format or the passphrase is wrong.",
+      "key_passphrase_required": "The SSH key is protected by a passphrase. Enter it to continue.",
+      "agent_unavailable": "No SSH agent is running, or it cannot be reached.",
+      "timeout": "The SSH server did not respond in time.",
+      "host_key_mismatch": "Warning: the SSH server's host key has changed. Someone may be intercepting the connection, so it was blocked.",
+      "host_key_rejected": "The SSH server's host key was not accepted.",
+      "host_key_prompt_expired": "This host key question is no longer open (it was answered, timed out, or the profile was switched).",
+      "known_hosts_unreadable": "Cannot read the known hosts file {{path}}."
+    },
+    "run": {
+      "multiple_statements": "Only one statement can be run at a time here. Nothing was executed.",
+      "copy_stdio_unsupported": "COPY FROM STDIN and COPY TO STDOUT are not supported in the editor. Nothing was executed.",
+      "no_statement": "There is no statement to run here.",
+      "timeout": "The statement ran longer than {{secs}} s and was cancelled.",
+      "lexer_mode_change_must_run_alone": "This statement changes how the server reads text or its character set, or runs SQL that cannot be checked in advance (sql_mode, standard_conforming_strings, SET NAMES or another client charset change, EXECUTE, DO, set_config, a U&\"...\" identifier), so it must be the last one in the run. Run it on its own: {{statement_preview}} — nothing was executed.",
+      "lexer_mode_changed": "The server's string or character set settings changed during the run; the remaining statements were not executed. Run them again.",
+      "result_not_found": "This result is no longer available. Run the query again.",
+      "cell_not_found": "That cell is outside the result.",
+      "cell_too_large": "The value is too large to open ({{len}} bytes; the limit is 64 MB).",
+      "unsafe_client_charset": "The session's client character set is {{charset}}, in which a character can hide a quote or backslash from the safety check. Run SET NAMES utf8mb4 (MySQL) or SET client_encoding = 'UTF8' (PostgreSQL) on its own, or reconnect. Nothing was executed.",
+      "timeout_outcome_unknown": "The statement ran longer than {{secs}} s and could not be stopped in time. It may have completed: check the data before running it again.",
+      "local_infile_unsupported": "LOAD DATA LOCAL INFILE (sending a file from this computer to the server) is not supported. The tab's session was closed; the next run opens a new one."
+    },
+    "settings": {
+      "invalid_language": "Unsupported language: {{language}}."
+    },
+    "app": {
+      "internal": "An internal error occurred."
+    },
+    "editor": {
+      "format_failed": "The SQL could not be formatted."
+    },
+    "data": {
+      "query_not_read": "The filter must keep the query a single read (SELECT). Nothing was executed."
+    },
+    "export": {
+      "io": "Could not write the export file.",
+      "invalid_path": "Choose where to save the file in the save dialog.",
+      "result_truncated": "The result had been cut off at the buffer limit: only its first {{rows}} rows were exported."
+    },
+    "copy": {
+      "too_large": "The selection is too large to copy (at most {{mb}} MB). Export it to a file instead."
+    },
+    "saved_query": {
+      "invalid_id": "The saved query id is not valid: {{id}}."
+    },
+    "paging": {
+      "filter_value_required": "The filter on column {{column}} needs at least one value.",
+      "not_in_null": "The NOT IN filter on column {{column}} lists NULL, so it would match no row. Remove NULL from the list.",
+      "filter_too_many_values": "The filter on column {{column}} lists too many values (at most {{max}})."
+    }
+  },
+  "env": {
+    "prod": "PROD",
+    "staging": "STAGING",
+    "dev": "DEV",
+    "other": "OTHER"
+  },
+  "safety": {
+    "confirm": {
+      "title": "Confirm before running",
+      "description_one": "{{count}} statement on {{connection}} needs your confirmation. Nothing has run yet.",
+      "description_other": "{{count}} statements on {{connection}} need your confirmation. Nothing has run yet.",
+      "statements": "Statements to confirm",
+      "item": "Statement {{n}}: {{reason}}",
+      "reason": {
+        "prod_write": "writes to a production connection",
+        "drop_database": "drops the database {{name}}",
+        "drop_table": "drops the table {{name}}",
+        "drop_other": "drops {{kind}} {{name}}",
+        "truncate": "empties the table {{name}} (TRUNCATE)",
+        "delete_without_where": "deletes every row of {{table}} (DELETE without WHERE)",
+        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)"
+      },
+      "type_name": "Type {{name}} to confirm",
+      "confirm": "Confirm and run"
+    }
+  },
+  "profile": {
+    "menu": {
+      "switch": "Switch profile",
+      "create": "New profile…",
+      "rename": "Rename profile…",
+      "delete": "Delete profile…"
+    },
+    "create": {
+      "title": "New profile",
+      "description": "A profile keeps its own connections, groups and history, encrypted on this computer.",
+      "name": "Profile name",
+      "protection": "Protect the profile key with",
+      "protection_os": "The system keychain (recommended)",
+      "protection_passphrase": "A master password",
+      "keychain_unavailable": "The system keychain is not available on this computer, so the profile must be locked with a master password.",
+      "passphrase": "Master password",
+      "passphrase_hint": "You will enter it every time you open the profile. If you forget it, the profile cannot be recovered.",
+      "passphrase_confirm": "Confirm master password",
+      "passphrase_mismatch": "The two passwords do not match.",
+      "submit": "Create and open"
+    },
+    "unlock": {
+      "title": "Unlock profile",
+      "description": "Enter the master password of “{{name}}”.",
+      "passphrase": "Master password",
+      "submit": "Unlock"
+    },
+    "rename": {
+      "title": "Rename profile"
+    },
+    "delete": {
+      "title": "Delete profile",
+      "description": "Delete “{{name}}” with all of its connections, saved passwords and history? This cannot be undone."
+    }
+  },
+  "groups": {
+    "new_title": "New group",
+    "rename_title": "Rename group",
+    "name": "Group name",
+    "delete_title": "Delete group",
+    "delete_description": "Delete the group “{{name}}”? Its connections and subgroups move to the parent group."
+  },
+  "connections": {
+    "delete_title": "Delete connection",
+    "delete_description": "Delete the connection “{{name}}” and its saved passwords?",
+    "tls_mode": {
+      "Disable": "Disable (no TLS)",
+      "Prefer": "Prefer (TLS when available)",
+      "Require": "Require (no certificate check)",
+      "VerifyCa": "Verify CA",
+      "VerifyFull": "Verify CA and host name"
+    },
+    "form": {
+      "title_new": "New connection",
+      "title_edit": "Edit connection",
+      "description": "Passwords and keys are stored encrypted in the profile and are never shown again.",
+      "rds_hint": "This is an Amazon RDS host. Verifying the server with the bundled RDS certificates (Verify CA and host name) is recommended.",
+      "rds_apply": "Use RDS settings",
+      "prod_tls_warning": "This is a production connection, but TLS is off or may fall back to an unencrypted connection.",
+      "tab_general": "General",
+      "tab_ssh": "SSH",
+      "tab_tls": "TLS",
+      "tab_advanced": "Advanced",
+      "uri": "Connection URI",
+      "uri_hint": "Paste a URI to fill in the form. The password goes to the password field and is not kept in the URI.",
+      "uri_placeholder": "mysql://user:password@host:3306/database",
+      "uri_apply": "Fill in",
+      "name": "Name",
+      "kind": "Database type",
+      "environment": "Environment",
+      "group": "Group",
+      "no_group": "(No group)",
+      "endpoint": "Connect via",
+      "endpoint_tcp": "Host and port",
+      "endpoint_socket": "Unix socket",
+      "endpoint_uri": "Connection URI",
+      "endpoint_uri_hint": "Used for settings the form cannot show (several hosts, socket parameters). Never include the password here.",
+      "host": "Host",
+      "port": "Port",
+      "socket_path": "Socket path",
+      "username": "User name",
+      "auth_method": "Authentication",
+      "auth_password": "Password",
+      "auth_none": "None",
+      "password": "Password",
+      "clear_saved_password": "Delete saved password",
+      "secret_saved": "Saved — leave empty to keep it",
+      "secret_will_clear": "The saved value will be deleted when you save.",
+      "clear_saved_value": "Delete saved value",
+      "database": "Default database",
+      "read_only": "Read-only connection",
+      "ssh_enabled": "Connect through an SSH tunnel",
+      "ssh_host": "SSH host",
+      "ssh_auth": "SSH authentication",
+      "ssh_auth_password": "Password",
+      "ssh_auth_key_file": "Private key file",
+      "ssh_auth_key_stored": "Private key stored in the profile",
+      "ssh_auth_agent": "SSH agent",
+      "ssh_password": "SSH password",
+      "ssh_key_file": "Private key file",
+      "ssh_private_key": "Private key (PEM)",
+      "ssh_key_passphrase": "Key passphrase",
+      "keepalive_secs": "Keepalive (seconds)",
+      "tls_mode": "TLS mode",
+      "use_rds_bundle": "Use the bundled Amazon RDS certificates",
+      "ca_cert": "CA certificate file",
+      "client_cert": "Client certificate file",
+      "client_key": "Client private key (PEM)",
+      "browse": "Browse…",
+      "connect_timeout": "Connect timeout (seconds)",
+      "query_timeout": "Query timeout (seconds)",
+      "query_timeout_hint": "Leave empty for no limit.",
+      "options": "Driver options",
+      "options_hint": "One key=value per line.",
+      "save": "Save"
+    },
+    "open_failed": "Cannot open “{{name}}”",
+    "test": {
+      "button": "Test connection",
+      "title": "Connection test",
+      "running": "Testing…",
+      "passed": "All steps passed.",
+      "failed": "The test stopped at the failed step.",
+      "server": "Server: {{product}} {{version}}",
+      "elapsed": "{{ms}} ms",
+      "ok": "Passed",
+      "not_ok": "Failed",
+      "step": {
+        "SshConnect": "SSH connection",
+        "SshHostKey": "SSH host key",
+        "SshAuth": "SSH authentication",
+        "Tls": "Connection and TLS",
+        "DbAuth": "Database login",
+        "Ping": "Ping"
+      }
+    },
+    "lost_title": "Connection to “{{name}}” lost"
+  },
+  "host_key": {
+    "title": "Trust this SSH server?",
+    "description": "This is the first connection to {{host}}:{{port}}. Check that the fingerprint below matches the server's key before trusting it.",
+    "key_type": "Key type",
+    "fingerprint": "Fingerprint (SHA256)",
+    "trust": "Trust",
+    "mismatch_title": "SSH host key changed",
+    "mismatch_description": "The SSH server {{host}}:{{port}} presented a different host key than the one saved. Someone may be intercepting the connection, so it was blocked.",
+    "expected": "Saved fingerprint",
+    "presented": "Presented fingerprint",
+    "mismatch_hint": "If the server's key was changed on purpose, delete the old key in Settings → Known hosts, then connect again.",
+    "other_type_title": "The SSH server's key type changed",
+    "other_type_description": "{{host}}:{{port}} is already trusted with a key of type {{types}}, but now presents a key of another type. Someone may be intercepting the connection. Trust it only if you know the server's keys were changed.",
+    "known_types": "Already trusted key types"
+  },
+  "known_hosts": {
+    "title": "Known hosts",
+    "description": "SSH servers trusted in this profile.",
+    "no_profile": "Open a profile to manage its known hosts.",
+    "empty": "No known hosts yet.",
+    "import": "Import ~/.ssh/known_hosts",
+    "imported": "Host keys imported: {{count}}",
+    "host": "Host",
+    "key_type": "Key type",
+    "fingerprint": "Fingerprint",
+    "delete": "Delete host key of {{host}}"
+  },
+  "explorer": {
+    "filter_more_one": "… {{count}} more match",
+    "filter_more_other": "… {{count}} more matches",
+    "filter_capped": "Searching the first {{max}} databases only",
+    "objects_of": "Objects of {{name}}",
+    "loading": "Loading…",
+    "empty": "Nothing here.",
+    "expand": "Show objects",
+    "collapse": "Hide objects",
+    "kind_count": "{{kind}} ({{count}})",
+    "kind": {
+      "Database": "Databases",
+      "Schema": "Schemas",
+      "Table": "Tables",
+      "View": "Views",
+      "Procedure": "Procedures",
+      "Function": "Functions",
+      "Trigger": "Triggers",
+      "Sequence": "Sequences",
+      "Index": "Indexes"
+    },
+    "kind_one": {
+      "Database": "Database",
+      "Schema": "Schema",
+      "Table": "Table",
+      "View": "View",
+      "Procedure": "Procedure",
+      "Function": "Function",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Index"
+    },
+    "menu": {
+      "open_data": "Open data",
+      "view_ddl": "View DDL",
+      "new_query": "New query here",
+      "copy_name": "Copy name",
+      "refresh": "Refresh"
+    }
+  },
+  "ddl": {
+    "toolbar": "DDL",
+    "title": "{{kind}} {{name}}",
+    "copy": "Copy",
+    "refresh": "Refresh",
+    "not_open": "Open the connection to read the DDL."
+  },
+  "quick_open": {
+    "title": "Find an object",
+    "description": "Searches the objects already loaded in the tree and the tables known to autocompletion.",
+    "placeholder": "Object name…",
+    "where": "{{kind}} · {{path}} · {{connection}}",
+    "nothing_loaded": "Nothing loaded yet. Expand a connection in the tree or open a query tab first.",
+    "no_match": "No object matches."
+  },
+  "editor": {
+    "database_missing": "Database {{db}} no longer exists: the query was opened on the connection's default database.",
+    "toolbar": "Editor",
+    "database": "Database",
+    "database_locked": "Commit or roll back the transaction before switching databases.",
+    "no_database": "(No database)",
+    "open_connection": "Open connection",
+    "run": "Run",
+    "run_hint": "Run the statement at the cursor, or the selection",
+    "run_all": "Run all",
+    "run_all_hint": "Run the whole script",
+    "stop": "Stop",
+    "stop_hint": "Cancel the running statement (Esc)",
+    "manual_tx": "Manual transaction",
+    "commit": "Commit",
+    "rollback": "Rollback",
+    "tx": {
+      "in_transaction": "in a transaction",
+      "autocommit": "auto-commit"
+    },
+    "format": "Format SQL",
+    "format_hint": "Format SQL",
+    "refresh_completion": "Reload table and column names for autocompletion",
+    "connection_missing": "The connection of this tab no longer exists. Copy the text into a tab on another connection.",
+    "save": "Save query",
+    "save_hint": "Save query"
+  },
+  "results": {
+    "sorted_loaded_only_one": "Only the {{count}} loaded row is sorted",
+    "sorted_loaded_only_other": "Only the {{count}} loaded rows are sorted",
+    "result_n": "Result {{n}}",
+    "messages": "Messages",
+    "running": "Running…",
+    "footer_one": "Statement {{statement}} · {{count}} row · {{ms}} ms",
+    "footer_other": "Statement {{statement}} · {{count}} rows · {{ms}} ms",
+    "truncated": "the result was cut off at the buffer limit",
+    "no_messages": "Run a query to see its messages here.",
+    "rows_one": "Statement {{n}}: {{count}} row · {{ms}} ms",
+    "rows_other": "Statement {{n}}: {{count}} rows · {{ms}} ms",
+    "affected_one": "Statement {{n}}: {{count}} row affected · {{ms}} ms",
+    "affected_other": "Statement {{n}}: {{count}} rows affected · {{ms}} ms",
+    "affected_insert_id_one": "Statement {{n}}: {{count}} row affected, last insert id {{id}} · {{ms}} ms",
+    "affected_insert_id_other": "Statement {{n}}: {{count}} rows affected, last insert id {{id}} · {{ms}} ms",
+    "statement_error": "Statement {{n}} failed ({{ms}} ms): {{message}}",
+    "blocked": "Statement {{n}} was blocked, nothing was executed: {{message}}",
+    "done_one": "Done: {{count}} statement in {{ms}} ms · {{tx}}",
+    "done_other": "Done: {{count}} statements in {{ms}} ms · {{tx}}",
+    "confirm_cancelled": "Not run: you cancelled the confirmation. Nothing was executed.",
+    "confirm_expired": "Not run: the tab's session changed (the connection was closed or the database switched), so the confirmation was dropped. Nothing was executed; run it again."
+  },
+  "grid": {
+    "insert_placeholder": "Copied with the placeholder table_name (the table is not known): replace it before running.",
+    "copy_rows_csv_one": "Copy row as CSV",
+    "copy_rows_csv_other": "Copy {{count}} rows as CSV",
+    "copy_rows_json_one": "Copy row as JSON",
+    "copy_rows_json_other": "Copy {{count}} rows as JSON",
+    "copy_range_csv": "Copy as CSV",
+    "copy_range_json": "Copy as JSON",
+    "rows_selected_one": "{{count}} row selected",
+    "rows_selected_other": "{{count}} rows selected",
+    "loaded_rows_only": "only the loaded rows",
+    "copy_rows_tsv_one": "Copy row",
+    "copy_rows_tsv_other": "Copy {{count}} rows",
+    "copy_rows_header": "Copy with column names",
+    "copy_rows_insert_one": "Copy as INSERT",
+    "copy_rows_insert_other": "Copy {{count}} rows as INSERT",
+    "delete_rows_one": "Delete row",
+    "delete_rows_other": "Delete {{count}} rows",
+    "sort_asc": "Sort ascending",
+    "sort_desc": "Sort descending",
+    "sort_clear": "Remove sort",
+    "sort_multi_hint": "Shift+click adds a column",
+    "sort_columns": "Sort by column",
+    "sort_by": "Sort by {{column}}",
+    "sort_by_state": "Sort by {{column}}: {{state}}",
+    "sort_state_asc": "ascending",
+    "sort_state_desc": "descending",
+    "length_one": "{{count}} B",
+    "length_other": "{{count}} B",
+    "default": "DEFAULT",
+    "copy": "Copy",
+    "set_null": "Set to NULL",
+    "view_value": "View full value",
+    "copy_cell": "Copy cell",
+    "copy_row_tsv": "Copy row (tab-separated)",
+    "copy_row_insert": "Copy row as INSERT",
+    "edit_value": "Edit value…",
+    "revert_cell": "Revert cell",
+    "revert_row": "Revert row",
+    "delete_row": "Delete row",
+    "viewer": {
+      "title": "Value of {{column}}",
+      "edit_hint": "The whole value. Change it here, or set it to NULL; nothing is saved until you apply the changes.",
+      "read_hint": "The whole value of the cell.",
+      "loading": "Loading the full value…",
+      "bytes_one": "{{count}} byte (hex; at most the first 64 KB are shown)",
+      "bytes_other": "{{count}} bytes (hex; at most the first 64 KB are shown)",
+      "value": "Value",
+      "chars_one": "{{count}} character",
+      "chars_other": "{{count}} characters",
+      "is_null": "The value is NULL.",
+      "apply": "Use this value"
+    },
+    "export": {
+      "button": "Export",
+      "csv": "CSV (Excel)…",
+      "json": "JSON…",
+      "csv_filter": "CSV file",
+      "json_filter": "JSON file",
+      "running": "Exporting…",
+      "done_one": "Exported {{count}} row",
+      "done_other": "Exported {{count}} rows",
+      "truncated": "only the buffered rows: the result was cut off at the buffer limit",
+      "default_name": "result-{{n}}"
+    }
+  },
+  "edit": {
+    "apply_title": "Apply changes",
+    "apply_description": "These statements run in one transaction. If any of them fails or changes another number of rows than expected, everything is rolled back.",
+    "preparing": "Preparing the statements…",
+    "apply_one": "Apply {{count}} statement",
+    "apply_other": "Apply {{count}} statements",
+    "read_only": "Read-only: {{reason}}",
+    "why": {
+      "safety_read_only_blocked": "the connection is read-only.",
+      "edit_missing_key": "the result has no primary key or unique NOT NULL key of its table, so rows cannot be told apart safely.",
+      "edit_inherited_table": "other tables inherit from this table and its rows include theirs. Query it with FROM ONLY to edit it.",
+      "edit_keys_unavailable": "the table's keys could not be read (see the log), so rows cannot be told apart safely.",
+      "edit_source_column_unknown": "the server did not say which table column each result column is."
+    },
+    "add_row": "Add row",
+    "discard": "Discard changes",
+    "apply_n_one": "Apply ({{count}} row)",
+    "apply_n_other": "Apply ({{count}} rows)",
+    "applied_one": "{{count}} statement applied.",
+    "applied_other": "{{count}} statements applied.",
+    "applied_rerun_one": "{{count}} statement applied. This result does not show the change: run the query again to keep editing.",
+    "applied_rerun_other": "{{count}} statements applied. This result does not show the changes: run the query again to keep editing.",
+    "nothing_to_apply": "There are no changes to apply.",
+    "discard_confirm_title": "Discard all changes?",
+    "discard_confirm_description_one": "{{count}} pending change will be dropped. Nothing was sent to the server.",
+    "discard_confirm_description_other": "{{count}} pending changes will be dropped. Nothing was sent to the server."
+  },
+  "table_data": {
+    "filters": "Filters",
+    "filter_column": "Column",
+    "choose_column": "(choose a column)",
+    "filter_op": "Operator",
+    "op": {
+      "Eq": "=",
+      "Ne": "≠",
+      "Lt": "<",
+      "Le": "≤",
+      "Gt": ">",
+      "Ge": "≥",
+      "Like": "LIKE",
+      "IsNull": "IS NULL",
+      "IsNotNull": "IS NOT NULL",
+      "In": "IN (list)",
+      "NotIn": "NOT IN (list)"
+    },
+    "filter_value": "Value",
+    "remove_filter": "Remove filter",
+    "add_filter": "Filter",
+    "sort": "Sort by",
+    "sort_column": "Sort column",
+    "default_order": "(key order)",
+    "sort_direction": "Sort direction",
+    "asc": "ascending",
+    "desc": "descending",
+    "where": "WHERE",
+    "raw_where": "WHERE condition",
+    "raw_where_placeholder": "e.g. created_at > '2026-01-01'",
+    "apply_filters": "Apply",
+    "pending_first": "Apply or discard the pending changes first.",
+    "refresh": "Refresh",
+    "count": "Count rows",
+    "counted_one": "{{count}} row",
+    "counted_other": "{{count}} rows",
+    "counting": "Counting rows…",
+    "loading": "Loading…",
+    "loaded_one": "{{count}} row loaded",
+    "loaded_other": "{{count}} rows loaded",
+    "more": "scroll for more",
+    "connection_closed": "The connection is not open.",
+    "grid_label": "Data of {{name}}",
+    "filter_values": "List of values",
+    "list_hint": "Separate values with commas; put a value in \"…\" if it contains a comma."
+  },
+  "saved": {
+    "title": "Saved queries",
+    "unbound": "No connection",
+    "save_title": "Save query",
+    "name": "Query name",
+    "rename_title": "Rename query",
+    "delete_title": "Delete saved query",
+    "delete_description": "Delete the query “{{name}}”? This cannot be undone.",
+    "menu": {
+      "open": "Open in new tab",
+      "rename": "Rename…",
+      "delete": "Delete…"
+    }
+  },
+  "history": {
+    "title": "History",
+    "search": "Search history…",
+    "empty": "No statements in the history yet.",
+    "no_match": "No entry matches.",
+    "clear": "Clear history",
+    "clear_title": "Clear the whole history?",
+    "clear_description": "Every statement recorded in this profile will be deleted. This cannot be undone.",
+    "insert_hint": "Click to insert into the editor",
+    "ok": "Succeeded",
+    "failed": "Failed",
+    "rows_one": "{{n}} row",
+    "rows_other": "{{n}} rows",
+    "settings": {
+      "title": "Query history",
+      "enabled": "Record query history",
+      "description": "When off, statements run from now on are not recorded; the history already stored is kept. The change takes effect at once.",
+      "no_profile": "Open a profile to change its history setting."
+    }
+  },
+  "transfer": {
+    "backup": {
+      "title": "Profile backup",
+      "description": "The profile key lives in this computer's keychain: if it is lost (keychain reset, OS reinstall), the profile cannot be opened. Export the profile regularly and keep the file somewhere safe.",
+      "no_profile": "Open a profile to export it.",
+      "export": "Export profile…",
+      "import": "Import profile…"
+    },
+    "export": {
+      "title": "Export profile",
+      "description": "Saves an encrypted .ncprofile file that can be imported on another computer.",
+      "connections": "Connections",
+      "select_all": "All connections",
+      "no_connections": "This profile has no connections.",
+      "options": "Include",
+      "include_secrets": "Saved passwords and keys",
+      "include_saved_queries": "Saved queries",
+      "include_history": "Query history",
+      "embed_ssh_keys": "Contents of SSH private key files",
+      "embed_ssh_keys_hint": "For connections that use a key file: the key goes inside the encrypted file, so the other computer does not need it. Requires saved passwords and keys.",
+      "passphrase": "Passphrase",
+      "passphrase_confirm": "Confirm passphrase",
+      "too_short": "Use at least {{min}} characters.",
+      "mismatch": "The two passphrases do not match.",
+      "strength": "Strength: {{level}}",
+      "strength_level": {
+        "very_weak": "very weak",
+        "weak": "weak",
+        "fair": "fair",
+        "strong": "strong",
+        "very_strong": "very strong"
+      },
+      "channel_reminder": "Send the passphrase through a different channel than the file, for example by phone or in person if the file goes by email or chat.",
+      "file_filter": "Navichicken profile",
+      "submit": "Export…",
+      "running": "Encrypting and saving…",
+      "done_one": "Exported {{count}} connection.",
+      "done_other": "Exported {{count}} connections.",
+      "none_selected": "Choose at least one connection to export."
+    },
+    "import": {
+      "title": "Import profile",
+      "description": "Reads an encrypted .ncprofile file. Nothing is imported until you confirm.",
+      "file": "File",
+      "choose_file": "Choose file…",
+      "no_file": "No file chosen.",
+      "passphrase": "Passphrase of the file",
+      "read": "Read file",
+      "reading": "Decrypting…",
+      "preview": "Connections in the file",
+      "column_name": "Connection",
+      "column_status": "Status",
+      "column_resolution": "If it already exists",
+      "status_new": "New",
+      "status_conflict": "Already exists",
+      "resolution_for": "If {{name}} already exists",
+      "resolution": {
+        "skip": "Skip",
+        "overwrite": "Overwrite",
+        "copy": "Create a copy"
+      },
+      "apply_all_label": "Resolution for every existing connection",
+      "apply_all": "Apply to all",
+      "missing_key": "⚠ Key file must be chosen again",
+      "missing_key_path": "not found on this computer: {{path}}",
+      "target": "Import into",
+      "target_current": "The open profile ({{name}})",
+      "target_current_none": "The open profile (none is open)",
+      "target_new": "A new profile",
+      "new_name": "New profile name",
+      "submit": "Import",
+      "applying": "Importing…",
+      "report": {
+        "title": "Import finished",
+        "imported_one": "{{count}} new connection imported",
+        "imported_other": "{{count}} new connections imported",
+        "skipped_one": "{{count}} existing connection skipped",
+        "skipped_other": "{{count}} existing connections skipped",
+        "overwritten_one": "{{count}} existing connection overwritten",
+        "overwritten_other": "{{count}} existing connections overwritten",
+        "copied_one": "{{count}} connection added as a copy",
+        "copied_other": "{{count}} connections added as copies"
+      },
+      "fix_keys": "These connections point to an SSH key file that is not on this computer. Choose the key file again in their settings:",
+      "choose_key": "Choose key file for {{name}}",
+      "choose_key_short": "Choose key file…",
+      "copy_fix_hint": "Imported as a copy: find it in the connection list."
+    },
+    "dialog_failed": "The file dialog could not be opened."
+  },
+  "shortcuts": {
+    "hint": "{{label}} ({{keys}})",
+    "title": "Keyboard shortcuts",
+    "description": "Shortcuts do nothing while a dialog is open.",
+    "open": "Keyboard shortcuts…",
+    "area": {
+      "global": "General",
+      "grid": "Table data and result grids",
+      "tree": "Connection tree",
+      "editor": "SQL editor"
+    },
+    "action": {
+      "global_new_query": "New query tab",
+      "global_close_tab": "Close the current tab",
+      "global_quick_open": "Find a table or object",
+      "global_shortcuts": "Show keyboard shortcuts",
+      "grid_apply": "Apply changes",
+      "grid_refresh": "Refresh the table data",
+      "grid_discard": "Discard all pending changes",
+      "grid_add_row": "Add a row (table data tab)",
+      "grid_delete_rows": "Mark the selected rows for deletion",
+      "grid_copy_insert": "Copy the selected rows as INSERT",
+      "grid_copy_rows": "Copy the selected rows (tab-separated)",
+      "grid_select_all": "Select all loaded rows",
+      "tree_refresh": "Refresh the selected item's children",
+      "tree_open": "Open a connection, or a table's data",
+      "editor_run_statement": "Run the statement at the cursor or the selection",
+      "editor_run_all": "Run the whole script",
+      "editor_format": "Format SQL",
+      "editor_save": "Save query",
+      "editor_toggle_comment": "Toggle line comment"
+    }
+  },
+  "temporal": {
+    "pick": "Pick a date and time",
+    "today": "Today",
+    "now": "Now",
+    "time": "Time",
+    "hour": "Hours",
+    "minute": "Minutes",
+    "second": "Seconds",
+    "fraction": "Fraction of a second",
+    "offset": "UTC offset",
+    "year": "Year",
+    "use": "Set"
+  }
+}

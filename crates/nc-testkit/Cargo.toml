@@ -1,0 +1,26 @@
+[package]
+name = "nc-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+
+testcontainers = { version = "0.27", optional = true }
+testcontainers-modules = { version = "0.15", features = ["mysql", "postgres"], optional = true }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"], optional = true }
+uuid = { workspace = true, optional = true }
+
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "test-util"] }
+[features]
+# Needs a Docker daemon (or NC_TEST_MYSQL_URL). Off by default.
+integration = ["dep:testcontainers", "dep:testcontainers-modules", "dep:mysql_async", "dep:uuid", "tokio/rt-multi-thread", "tokio/net", "tokio/process"]

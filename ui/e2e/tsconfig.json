@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "@wdio/globals/types", "@wdio/mocha-framework"]
+  },
+  "include": [".", "../wdio.conf.ts", "../src/lib/fileDialog.ts", "../src/vite-env.d.ts"]
+}

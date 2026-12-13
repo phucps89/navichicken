@@ -1,0 +1,827 @@
+{
+  "app": {
+    "name": "Navichicken",
+    "title_prod": "[PROD] {{name}}"
+  },
+  "common": {
+    "close": "Đóng",
+    "cancel": "Huỷ",
+    "save": "Lưu",
+    "delete": "Xoá",
+    "undo": "Hoàn tác"
+  },
+  "toolbar": {
+    "label": "Thanh công cụ chính",
+    "profile": "Profile: {{name}}",
+    "no_profile": "Chưa chọn profile",
+    "new_connection": "Kết nối mới",
+    "new_query": "Query mới",
+    "compare": "So sánh",
+    "clone": "Nhân bản",
+    "settings": "Cài đặt",
+    "new_query_hint": "Query mới trên kết nối đang chọn"
+  },
+  "tree": {
+    "title": "Kết nối",
+    "filter_placeholder": "Lọc…",
+    "empty": "Chưa có kết nối nào.",
+    "no_profile": "Hãy tạo một profile để bắt đầu thêm kết nối.",
+    "no_profile_open": "Chưa mở profile nào. Hãy chọn một profile trong menu Profile.",
+    "no_match": "Không tìm thấy.",
+    "read_only": "Chỉ đọc",
+    "menu": {
+      "open": "Mở",
+      "edit": "Sửa…",
+      "duplicate": "Nhân bản",
+      "delete": "Xoá…",
+      "new_connection": "Tạo kết nối…",
+      "new_group": "Tạo nhóm…",
+      "new_subgroup": "Tạo nhóm con…",
+      "rename": "Đổi tên…",
+      "close": "Đóng kết nối",
+      "reopen": "Mở lại"
+    },
+    "connected": "Đã kết nối",
+    "connecting": "Đang kết nối…",
+    "driver_short": {
+      "MySql": "MY",
+      "Postgres": "PG"
+    }
+  },
+  "tabs": {
+    "title": "Vùng làm việc",
+    "empty": "Mở một kết nối hoặc tạo query mới để bắt đầu.",
+    "query_title": "Query {{n}}",
+    "label": "{{title}} · {{connection}}",
+    "close": "Đóng {{title}}",
+    "save_failed": "Không lưu được các tab editor: {{message}}",
+    "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile."
+  },
+  "status": {
+    "not_connected": "Chưa kết nối",
+    "version": "Navichicken {{version}}",
+    "server": "{{product}} {{version}}",
+    "via_ssh": "qua SSH",
+    "reconnecting": "Đang kết nối lại…",
+    "down": "Đã mất kết nối",
+    "warnings": "Cảnh báo: {{count}}"
+  },
+  "settings": {
+    "title": "Cài đặt",
+    "description": "Thay đổi được áp dụng ngay.",
+    "language": "Ngôn ngữ",
+    "theme": "Giao diện"
+  },
+  "language": {
+    "system": "Theo hệ thống",
+    "vi": "Tiếng Việt",
+    "en": "English"
+  },
+  "theme": {
+    "system": "Theo hệ thống",
+    "light": "Sáng",
+    "dark": "Tối"
+  },
+  "errors": {
+    "unknown": "Lỗi không xác định ({{code}}).",
+    "unexpected": "Đã xảy ra lỗi ngoài dự kiến.",
+    "details_label": "Chi tiết:",
+    "config": {
+      "invalid_uri": "URI kết nối không hợp lệ.",
+      "missing_host": "Hãy nhập địa chỉ máy chủ.",
+      "unix_socket_unsupported": "Hệ thống này không hỗ trợ Unix socket.",
+      "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP.",
+      "name_required": "Hãy nhập tên.",
+      "group_not_found": "Nhóm này không còn tồn tại.",
+      "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó.",
+      "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS.",
+      "ssh_needs_tcp": "SSH tunnel cần host và port (hoặc URI chỉ có một host). Không thể đi qua tunnel bằng Unix socket.",
+      "connection_not_found": "Kết nối này không còn trong profile."
+    },
+    "driver": {
+      "not_registered": "Không có driver cho {{kind}}."
+    },
+    "db": {
+      "query_canceled": "Câu lệnh đã bị huỷ.",
+      "object_not_found": "Không tìm thấy đối tượng. Có thể nó đã bị xoá hoặc đổi tên.",
+      "read_only_transaction": "Máy chủ từ chối câu lệnh vì transaction đang ở chế độ chỉ đọc.",
+      "auth_failed": "Cơ sở dữ liệu từ chối tên đăng nhập hoặc mật khẩu.",
+      "unknown_database": "Database không tồn tại.",
+      "connect_failed": "Không kết nối được tới máy chủ cơ sở dữ liệu.",
+      "timeout": "Máy chủ cơ sở dữ liệu không phản hồi kịp.",
+      "server_error": "Máy chủ cơ sở dữ liệu báo lỗi.",
+      "not_implemented": "Tính năng này chưa được hỗ trợ."
+    },
+    "session": {
+      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
+      "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã.",
+      "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
+      "not_found": "Session của editor này đã đóng.",
+      "connection_not_open": "Kết nối chưa được mở.",
+      "closed": "Kết nối đã bị đóng trong lúc đang mở."
+    },
+    "safety": {
+      "read_only_blocked": "Đã chặn: kết nối này ở chế độ chỉ đọc mà câu lệnh có thể làm thay đổi dữ liệu."
+    },
+    "edit": {
+      "missing_key": "Bảng không có khoá chính hoặc khoá duy nhất nên không thể sửa dòng một cách an toàn.",
+      "no_changes": "Không có thay đổi nào để lưu.",
+      "affected_rows_mismatch": "Câu {{statement}} làm thay đổi {{actual}} dòng thay vì {{expected}} (có thể dòng đã bị sửa hoặc xoá trong lúc đó). Toàn bộ đã được rollback.",
+      "key_value_truncated": "Giá trị khoá của dòng này quá dài để xác định dòng (chỉ mới tải phần đầu). Không thể sửa dòng này ở đây.",
+      "inherited_table": "Có bảng khác kế thừa bảng này nên không sửa được dòng ở đây. Hãy query bằng FROM ONLY để sửa.",
+      "keys_unavailable": "Không đọc được khoá của bảng này nên không thể sửa dòng một cách an toàn.",
+      "source_column_unknown": "Có cột trong kết quả không cho biết là cột nào của bảng nên không sửa được dòng ở đây."
+    },
+    "tls": {
+      "ca_unreadable": "Không đọc được file chứng chỉ {{path}}.",
+      "handshake_failed": "Không thiết lập được kết nối TLS.",
+      "prefer_plaintext_fallback": "Máy chủ không hỗ trợ TLS nên kết nối không được mã hoá.",
+      "invalid_material": "Chứng chỉ hoặc khoá TLS không hợp lệ."
+    },
+    "secrets": {
+      "bad_passphrase": "Passphrase không đúng.",
+      "io": "Không đọc hoặc ghi được file khoá.",
+      "keychain": "Keychain của hệ điều hành báo lỗi.",
+      "corrupt": "Khoá đã lưu bị hỏng."
+    },
+    "profile": {
+      "bad_key": "Không mở khoá được profile: khoá bị thiếu hoặc không đúng.",
+      "passphrase_required": "Hãy nhập passphrase của profile.",
+      "os_keychain_unavailable": "Máy này không dùng được keychain của hệ điều hành. Hãy dùng profile được bảo vệ bằng passphrase.",
+      "not_found": "Không tìm thấy profile.",
+      "io": "Không đọc hoặc ghi được file dữ liệu của ứng dụng.",
+      "db": "Cơ sở dữ liệu của profile báo lỗi.",
+      "export": {
+        "weak_passphrase": "Passphrase dùng để export phải có ít nhất {{min}} ký tự.",
+        "ssh_key_unreadable": "Không đọc được file SSH key {{path}}."
+      },
+      "import": {
+        "bad_passphrase_or_corrupt": "Passphrase không đúng hoặc file đã bị hỏng.",
+        "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được.",
+        "file_unreadable": "Không đọc được file {{path}}.",
+        "session_expired": "Phiên import này đã hết hạn. Hãy chọn lại file."
+      },
+      "not_open": "Hãy mở một profile trước.",
+      "name_required": "Hãy nhập tên profile."
+    },
+    "ssh": {
+      "connect_failed": "Không kết nối được tới máy chủ SSH.",
+      "auth_failed": "Xác thực SSH không thành công.",
+      "key_parse_failed": "Không đọc được SSH private key: sai định dạng hoặc sai passphrase.",
+      "key_passphrase_required": "SSH key được bảo vệ bằng passphrase. Hãy nhập passphrase để tiếp tục.",
+      "agent_unavailable": "Không có SSH agent nào đang chạy, hoặc không kết nối được tới agent.",
+      "timeout": "Máy chủ SSH không phản hồi kịp.",
+      "host_key_mismatch": "Cảnh báo: host key của máy chủ SSH đã thay đổi. Có thể có người đang nghe lén hoặc can thiệp vào đường truyền, nên kết nối đã bị chặn.",
+      "host_key_rejected": "Host key của máy chủ SSH không được chấp nhận.",
+      "host_key_prompt_expired": "Câu hỏi về host key này không còn hiệu lực (đã được trả lời, đã hết giờ, hoặc profile đã được đổi).",
+      "known_hosts_unreadable": "Không đọc được file known hosts {{path}}."
+    },
+    "run": {
+      "multiple_statements": "Ở đây mỗi lần chỉ chạy được một câu lệnh. Chưa có gì được thực thi.",
+      "copy_stdio_unsupported": "Trình soạn thảo không hỗ trợ COPY FROM STDIN và COPY TO STDOUT. Chưa có gì được thực thi.",
+      "no_statement": "Không có câu lệnh nào để chạy ở đây.",
+      "timeout": "Câu lệnh chạy quá {{secs}} giây nên đã bị huỷ.",
+      "lexer_mode_change_must_run_alone": "Câu lệnh này đổi cách máy chủ đọc văn bản hoặc bảng mã ký tự, hoặc chạy SQL không kiểm tra trước được (sql_mode, standard_conforming_strings, SET NAMES hay đổi bảng mã client khác, EXECUTE, DO, set_config, tên viết dạng U&\"...\"), nên phải là câu chạy sau cùng. Hãy chạy riêng câu này: {{statement_preview}} — chưa có gì được thực thi.",
+      "lexer_mode_changed": "Thiết lập chuỗi hoặc bảng mã của máy chủ đã đổi trong lúc chạy; các câu còn lại chưa được thực thi. Hãy chạy lại chúng.",
+      "result_not_found": "Kết quả này không còn nữa. Hãy chạy lại query.",
+      "cell_not_found": "Ô này nằm ngoài kết quả.",
+      "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB).",
+      "unsafe_client_charset": "Bảng mã ký tự phía client của session là {{charset}}, trong đó một ký tự có thể che dấu nháy hoặc dấu gạch chéo ngược khỏi bước kiểm tra an toàn. Hãy chạy riêng SET NAMES utf8mb4 (MySQL) hoặc SET client_encoding = 'UTF8' (PostgreSQL), hoặc kết nối lại. Chưa có gì được thực thi.",
+      "timeout_outcome_unknown": "Câu lệnh chạy quá {{secs}} giây và không dừng kịp. Có thể nó đã chạy xong: hãy kiểm tra dữ liệu trước khi chạy lại.",
+      "local_infile_unsupported": "Ứng dụng không hỗ trợ LOAD DATA LOCAL INFILE (gửi file từ máy này lên máy chủ). Session của tab đã đóng; lần chạy sau sẽ mở session mới."
+    },
+    "settings": {
+      "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."
+    },
+    "app": {
+      "internal": "Đã xảy ra lỗi nội bộ."
+    },
+    "editor": {
+      "format_failed": "Không định dạng được câu SQL này."
+    },
+    "data": {
+      "query_not_read": "Bộ lọc phải giữ câu truy vấn là một câu đọc (SELECT) duy nhất. Chưa có gì được thực thi."
+    },
+    "export": {
+      "io": "Không ghi được tệp xuất.",
+      "invalid_path": "Hãy chọn nơi lưu tệp trong hộp thoại lưu.",
+      "result_truncated": "Kết quả đã bị cắt vì vượt giới hạn bộ đệm: chỉ {{rows}} dòng đầu được xuất."
+    },
+    "copy": {
+      "too_large": "Vùng chọn quá lớn để sao chép (tối đa {{mb}} MB). Hãy xuất ra tệp."
+    },
+    "saved_query": {
+      "invalid_id": "Mã query đã lưu không hợp lệ: {{id}}."
+    },
+    "paging": {
+      "filter_value_required": "Bộ lọc trên cột {{column}} cần ít nhất một giá trị.",
+      "not_in_null": "Bộ lọc NOT IN trên cột {{column}} có NULL trong danh sách nên sẽ không khớp dòng nào. Hãy bỏ NULL khỏi danh sách.",
+      "filter_too_many_values": "Bộ lọc trên cột {{column}} có quá nhiều giá trị (tối đa {{max}})."
+    }
+  },
+  "env": {
+    "prod": "PROD",
+    "staging": "STAGING",
+    "dev": "DEV",
+    "other": "KHÁC"
+  },
+  "safety": {
+    "confirm": {
+      "title": "Xác nhận trước khi chạy",
+      "description_one": "{{count}} câu lệnh trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "description_other": "{{count}} câu lệnh trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "statements": "Các câu lệnh cần xác nhận",
+      "item": "Câu {{n}}: {{reason}}",
+      "reason": {
+        "prod_write": "ghi dữ liệu trên kết nối production",
+        "drop_database": "xoá database {{name}}",
+        "drop_table": "xoá bảng {{name}}",
+        "drop_other": "xoá {{kind}} {{name}}",
+        "truncate": "xoá sạch dữ liệu bảng {{name}} (TRUNCATE)",
+        "delete_without_where": "xoá mọi dòng của bảng {{table}} (DELETE không có WHERE)",
+        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)"
+      },
+      "type_name": "Gõ {{name}} để xác nhận",
+      "confirm": "Xác nhận và chạy"
+    }
+  },
+  "profile": {
+    "menu": {
+      "switch": "Chuyển profile",
+      "create": "Tạo profile…",
+      "rename": "Đổi tên profile…",
+      "delete": "Xoá profile…"
+    },
+    "create": {
+      "title": "Tạo profile",
+      "description": "Mỗi profile có danh sách kết nối, nhóm và lịch sử riêng, được mã hoá trên máy này.",
+      "name": "Tên profile",
+      "protection": "Bảo vệ khoá của profile bằng",
+      "protection_os": "Keychain của hệ điều hành (khuyên dùng)",
+      "protection_passphrase": "Mật khẩu chính",
+      "keychain_unavailable": "Máy này không dùng được keychain của hệ điều hành, nên profile phải được khoá bằng mật khẩu chính.",
+      "passphrase": "Mật khẩu chính",
+      "passphrase_hint": "Bạn sẽ phải nhập mật khẩu này mỗi lần mở profile. Nếu quên, không thể khôi phục profile.",
+      "passphrase_confirm": "Nhập lại mật khẩu chính",
+      "passphrase_mismatch": "Hai mật khẩu không khớp nhau.",
+      "submit": "Tạo và mở"
+    },
+    "unlock": {
+      "title": "Mở khoá profile",
+      "description": "Nhập mật khẩu chính của “{{name}}”.",
+      "passphrase": "Mật khẩu chính",
+      "submit": "Mở khoá"
+    },
+    "rename": {
+      "title": "Đổi tên profile"
+    },
+    "delete": {
+      "title": "Xoá profile",
+      "description": "Xoá “{{name}}” cùng toàn bộ kết nối, mật khẩu đã lưu và lịch sử? Không thể hoàn tác."
+    }
+  },
+  "groups": {
+    "new_title": "Tạo nhóm",
+    "rename_title": "Đổi tên nhóm",
+    "name": "Tên nhóm",
+    "delete_title": "Xoá nhóm",
+    "delete_description": "Xoá nhóm “{{name}}”? Các kết nối và nhóm con bên trong sẽ được chuyển lên nhóm cha."
+  },
+  "connections": {
+    "delete_title": "Xoá kết nối",
+    "delete_description": "Xoá kết nối “{{name}}” cùng các mật khẩu đã lưu?",
+    "tls_mode": {
+      "Disable": "Tắt (không dùng TLS)",
+      "Prefer": "Ưu tiên (dùng TLS nếu có)",
+      "Require": "Bắt buộc (không kiểm tra chứng chỉ)",
+      "VerifyCa": "Kiểm tra CA",
+      "VerifyFull": "Kiểm tra CA và tên máy chủ"
+    },
+    "form": {
+      "title_new": "Kết nối mới",
+      "title_edit": "Sửa kết nối",
+      "description": "Mật khẩu và khoá được lưu mã hoá trong profile và không bao giờ hiển thị lại.",
+      "rds_hint": "Đây là máy chủ Amazon RDS. Nên kiểm tra máy chủ bằng bộ chứng chỉ RDS có sẵn trong app (Kiểm tra CA và tên máy chủ).",
+      "rds_apply": "Dùng thiết lập cho RDS",
+      "prod_tls_warning": "Đây là kết nối production nhưng TLS đang tắt hoặc có thể quay về kết nối không mã hoá.",
+      "tab_general": "Chung",
+      "tab_ssh": "SSH",
+      "tab_tls": "TLS",
+      "tab_advanced": "Nâng cao",
+      "uri": "URI kết nối",
+      "uri_hint": "Dán URI vào đây để tự điền form. Mật khẩu được chuyển sang ô mật khẩu và không giữ lại trong URI.",
+      "uri_placeholder": "mysql://user:password@host:3306/database",
+      "uri_apply": "Điền",
+      "name": "Tên",
+      "kind": "Loại cơ sở dữ liệu",
+      "environment": "Môi trường",
+      "group": "Nhóm",
+      "no_group": "(Không thuộc nhóm nào)",
+      "endpoint": "Kết nối qua",
+      "endpoint_tcp": "Host và cổng",
+      "endpoint_socket": "Unix socket",
+      "endpoint_uri": "URI kết nối",
+      "endpoint_uri_hint": "Dùng cho những thiết lập form không hiển thị được (nhiều host, tham số socket). Đừng đưa mật khẩu vào đây.",
+      "host": "Host",
+      "port": "Cổng",
+      "socket_path": "Đường dẫn socket",
+      "username": "Tên đăng nhập",
+      "auth_method": "Xác thực",
+      "auth_password": "Mật khẩu",
+      "auth_none": "Không",
+      "password": "Mật khẩu",
+      "clear_saved_password": "Xoá mật khẩu đã lưu",
+      "secret_saved": "Đã lưu — để trống để giữ nguyên",
+      "secret_will_clear": "Giá trị đã lưu sẽ bị xoá khi bạn bấm Lưu.",
+      "clear_saved_value": "Xoá giá trị đã lưu",
+      "database": "Database mặc định",
+      "read_only": "Kết nối chỉ đọc",
+      "ssh_enabled": "Kết nối qua SSH tunnel",
+      "ssh_host": "Host SSH",
+      "ssh_auth": "Xác thực SSH",
+      "ssh_auth_password": "Mật khẩu",
+      "ssh_auth_key_file": "File private key",
+      "ssh_auth_key_stored": "Private key lưu trong profile",
+      "ssh_auth_agent": "SSH agent",
+      "ssh_password": "Mật khẩu SSH",
+      "ssh_key_file": "File private key",
+      "ssh_private_key": "Private key (PEM)",
+      "ssh_key_passphrase": "Passphrase của key",
+      "keepalive_secs": "Keepalive (giây)",
+      "tls_mode": "Chế độ TLS",
+      "use_rds_bundle": "Dùng bộ chứng chỉ Amazon RDS có sẵn",
+      "ca_cert": "File chứng chỉ CA",
+      "client_cert": "File chứng chỉ client",
+      "client_key": "Private key của client (PEM)",
+      "browse": "Chọn file…",
+      "connect_timeout": "Thời gian chờ kết nối (giây)",
+      "query_timeout": "Thời gian chờ câu lệnh (giây)",
+      "query_timeout_hint": "Để trống nếu không giới hạn.",
+      "options": "Tuỳ chọn driver",
+      "options_hint": "Mỗi dòng một cặp key=value.",
+      "save": "Lưu"
+    },
+    "open_failed": "Không mở được “{{name}}”",
+    "test": {
+      "button": "Kiểm tra kết nối",
+      "title": "Kiểm tra kết nối",
+      "running": "Đang kiểm tra…",
+      "passed": "Tất cả các bước đều thành công.",
+      "failed": "Quá trình kiểm tra dừng ở bước bị lỗi.",
+      "server": "Máy chủ: {{product}} {{version}}",
+      "elapsed": "{{ms}} ms",
+      "ok": "Thành công",
+      "not_ok": "Lỗi",
+      "step": {
+        "SshConnect": "Kết nối SSH",
+        "SshHostKey": "Host key SSH",
+        "SshAuth": "Xác thực SSH",
+        "Tls": "Kết nối và TLS",
+        "DbAuth": "Đăng nhập database",
+        "Ping": "Ping"
+      }
+    },
+    "lost_title": "Mất kết nối tới “{{name}}”"
+  },
+  "host_key": {
+    "title": "Tin cậy máy chủ SSH này?",
+    "description": "Đây là lần đầu kết nối tới {{host}}:{{port}}. Hãy kiểm tra fingerprint bên dưới có khớp với key của máy chủ không trước khi tin cậy.",
+    "key_type": "Loại key",
+    "fingerprint": "Fingerprint (SHA256)",
+    "trust": "Tin cậy",
+    "mismatch_title": "Host key SSH đã thay đổi",
+    "mismatch_description": "Máy chủ SSH {{host}}:{{port}} gửi một host key khác với key đã lưu. Có thể có người đang can thiệp vào đường truyền, nên kết nối đã bị chặn.",
+    "expected": "Fingerprint đã lưu",
+    "presented": "Fingerprint nhận được",
+    "mismatch_hint": "Nếu key của máy chủ được thay có chủ đích, hãy xoá key cũ trong Cài đặt → Known hosts rồi kết nối lại.",
+    "other_type_title": "Loại key của máy chủ SSH đã thay đổi",
+    "other_type_description": "{{host}}:{{port}} đã được tin cậy với key loại {{types}}, nhưng giờ lại gửi key loại khác. Có thể có người đang can thiệp vào đường truyền. Chỉ tin cậy khi bạn biết chắc key của máy chủ đã được thay.",
+    "known_types": "Loại key đã tin cậy"
+  },
+  "known_hosts": {
+    "title": "Known hosts",
+    "description": "Các máy chủ SSH được tin cậy trong profile này.",
+    "no_profile": "Hãy mở một profile để quản lý known hosts của nó.",
+    "empty": "Chưa có known host nào.",
+    "import": "Import ~/.ssh/known_hosts",
+    "imported": "Đã import host key: {{count}}",
+    "host": "Host",
+    "key_type": "Loại key",
+    "fingerprint": "Fingerprint",
+    "delete": "Xoá host key của {{host}}"
+  },
+  "explorer": {
+    "filter_more_one": "… còn {{count}} kết quả",
+    "filter_more_other": "… còn {{count}} kết quả",
+    "filter_capped": "Chỉ tìm trong {{max}} database đầu",
+    "objects_of": "Đối tượng của {{name}}",
+    "loading": "Đang tải…",
+    "empty": "Không có gì.",
+    "expand": "Hiện đối tượng",
+    "collapse": "Ẩn đối tượng",
+    "kind_count": "{{kind}} ({{count}})",
+    "kind": {
+      "Database": "Cơ sở dữ liệu",
+      "Schema": "Schema",
+      "Table": "Bảng",
+      "View": "View",
+      "Procedure": "Thủ tục",
+      "Function": "Hàm",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Chỉ mục"
+    },
+    "kind_one": {
+      "Database": "Cơ sở dữ liệu",
+      "Schema": "Schema",
+      "Table": "Bảng",
+      "View": "View",
+      "Procedure": "Thủ tục",
+      "Function": "Hàm",
+      "Trigger": "Trigger",
+      "Sequence": "Sequence",
+      "Index": "Chỉ mục"
+    },
+    "menu": {
+      "open_data": "Mở dữ liệu",
+      "view_ddl": "Xem DDL",
+      "new_query": "Query mới tại đây",
+      "copy_name": "Copy tên",
+      "refresh": "Làm mới"
+    }
+  },
+  "ddl": {
+    "toolbar": "DDL",
+    "title": "{{kind}} {{name}}",
+    "copy": "Copy",
+    "refresh": "Làm mới",
+    "not_open": "Mở kết nối để đọc DDL."
+  },
+  "quick_open": {
+    "title": "Tìm đối tượng",
+    "description": "Tìm trong các đối tượng đã tải trên cây và các bảng mà phần gợi ý code đã biết.",
+    "placeholder": "Tên đối tượng…",
+    "where": "{{kind}} · {{path}} · {{connection}}",
+    "nothing_loaded": "Chưa tải đối tượng nào. Hãy mở một kết nối trên cây hoặc mở một tab query trước.",
+    "no_match": "Không có đối tượng nào khớp."
+  },
+  "editor": {
+    "database_missing": "Database {{db}} không còn tồn tại: query được mở trên database mặc định của kết nối.",
+    "toolbar": "Editor",
+    "database": "Database",
+    "database_locked": "Commit hoặc rollback transaction trước khi đổi database.",
+    "no_database": "(Chưa chọn database)",
+    "open_connection": "Mở kết nối",
+    "run": "Chạy",
+    "run_hint": "Chạy câu tại con trỏ, hoặc phần đang chọn",
+    "run_all": "Chạy tất cả",
+    "run_all_hint": "Chạy toàn bộ script",
+    "stop": "Dừng",
+    "stop_hint": "Huỷ câu lệnh đang chạy (Esc)",
+    "manual_tx": "Transaction thủ công",
+    "commit": "Commit",
+    "rollback": "Rollback",
+    "tx": {
+      "in_transaction": "đang trong transaction",
+      "autocommit": "auto-commit"
+    },
+    "format": "Định dạng SQL",
+    "format_hint": "Định dạng SQL",
+    "refresh_completion": "Tải lại tên bảng và cột cho phần gợi ý",
+    "connection_missing": "Kết nối của tab này không còn nữa. Hãy copy nội dung sang một tab của kết nối khác.",
+    "save": "Lưu query",
+    "save_hint": "Lưu query"
+  },
+  "results": {
+    "sorted_loaded_only_one": "Chỉ sắp xếp {{count}} dòng đã tải",
+    "sorted_loaded_only_other": "Chỉ sắp xếp {{count}} dòng đã tải",
+    "result_n": "Kết quả {{n}}",
+    "messages": "Thông báo",
+    "running": "Đang chạy…",
+    "footer_one": "Câu {{statement}} · {{count}} dòng · {{ms}} ms",
+    "footer_other": "Câu {{statement}} · {{count}} dòng · {{ms}} ms",
+    "truncated": "kết quả bị cắt vì vượt giới hạn bộ đệm",
+    "no_messages": "Chạy một query để xem thông báo ở đây.",
+    "rows_one": "Câu {{n}}: {{count}} dòng · {{ms}} ms",
+    "rows_other": "Câu {{n}}: {{count}} dòng · {{ms}} ms",
+    "affected_one": "Câu {{n}}: {{count}} dòng bị ảnh hưởng · {{ms}} ms",
+    "affected_other": "Câu {{n}}: {{count}} dòng bị ảnh hưởng · {{ms}} ms",
+    "affected_insert_id_one": "Câu {{n}}: {{count}} dòng bị ảnh hưởng, id vừa chèn {{id}} · {{ms}} ms",
+    "affected_insert_id_other": "Câu {{n}}: {{count}} dòng bị ảnh hưởng, id vừa chèn {{id}} · {{ms}} ms",
+    "statement_error": "Câu {{n}} bị lỗi ({{ms}} ms): {{message}}",
+    "blocked": "Câu {{n}} bị chặn, chưa câu nào được chạy: {{message}}",
+    "done_one": "Xong: {{count}} câu trong {{ms}} ms · {{tx}}",
+    "done_other": "Xong: {{count}} câu trong {{ms}} ms · {{tx}}",
+    "confirm_cancelled": "Chưa chạy: bạn đã huỷ xác nhận. Không câu nào được thực thi.",
+    "confirm_expired": "Chưa chạy: session của tab đã thay đổi (kết nối bị đóng hoặc đã đổi database) nên yêu cầu xác nhận bị huỷ. Không câu nào được thực thi, hãy chạy lại."
+  },
+  "grid": {
+    "insert_placeholder": "Đã sao chép với tên bảng tạm table_name (không rõ bảng): hãy thay trước khi chạy.",
+    "copy_rows_csv_one": "Sao chép dòng dạng CSV",
+    "copy_rows_csv_other": "Sao chép {{count}} dòng dạng CSV",
+    "copy_rows_json_one": "Sao chép dòng dạng JSON",
+    "copy_rows_json_other": "Sao chép {{count}} dòng dạng JSON",
+    "copy_range_csv": "Sao chép dạng CSV",
+    "copy_range_json": "Sao chép dạng JSON",
+    "rows_selected_one": "{{count}} dòng đã chọn",
+    "rows_selected_other": "{{count}} dòng đã chọn",
+    "loaded_rows_only": "chỉ các dòng đã tải",
+    "copy_rows_tsv_one": "Sao chép dòng",
+    "copy_rows_tsv_other": "Sao chép {{count}} dòng",
+    "copy_rows_header": "Sao chép kèm tên cột",
+    "copy_rows_insert_one": "Sao chép dạng INSERT",
+    "copy_rows_insert_other": "Sao chép {{count}} dòng dạng INSERT",
+    "delete_rows_one": "Xoá dòng",
+    "delete_rows_other": "Xoá {{count}} dòng",
+    "sort_asc": "Sắp xếp tăng dần",
+    "sort_desc": "Sắp xếp giảm dần",
+    "sort_clear": "Bỏ sắp xếp",
+    "sort_multi_hint": "Shift+nhấp để sắp xếp thêm cột",
+    "sort_columns": "Sắp xếp theo cột",
+    "sort_by": "Sắp xếp theo {{column}}",
+    "sort_by_state": "Sắp xếp theo {{column}}: {{state}}",
+    "sort_state_asc": "tăng dần",
+    "sort_state_desc": "giảm dần",
+    "length_one": "{{count}} B",
+    "length_other": "{{count}} B",
+    "default": "DEFAULT",
+    "copy": "Sao chép",
+    "set_null": "Đặt thành NULL",
+    "view_value": "Xem đầy đủ giá trị",
+    "copy_cell": "Sao chép ô",
+    "copy_row_tsv": "Sao chép dòng (phân cách bằng tab)",
+    "copy_row_insert": "Sao chép dòng dạng INSERT",
+    "edit_value": "Sửa giá trị…",
+    "revert_cell": "Hoàn tác ô",
+    "revert_row": "Hoàn tác dòng",
+    "delete_row": "Xoá dòng",
+    "viewer": {
+      "title": "Giá trị của {{column}}",
+      "edit_hint": "Toàn bộ giá trị. Sửa ở đây hoặc đặt thành NULL; chưa có gì được lưu cho đến khi bạn áp dụng thay đổi.",
+      "read_hint": "Toàn bộ giá trị của ô.",
+      "loading": "Đang tải toàn bộ giá trị…",
+      "bytes_one": "{{count}} byte (hex; chỉ hiện tối đa 64 KB đầu)",
+      "bytes_other": "{{count}} byte (hex; chỉ hiện tối đa 64 KB đầu)",
+      "value": "Giá trị",
+      "chars_one": "{{count}} ký tự",
+      "chars_other": "{{count}} ký tự",
+      "is_null": "Giá trị là NULL.",
+      "apply": "Dùng giá trị này"
+    },
+    "export": {
+      "button": "Xuất",
+      "csv": "CSV (Excel)…",
+      "json": "JSON…",
+      "csv_filter": "Tệp CSV",
+      "json_filter": "Tệp JSON",
+      "running": "Đang xuất…",
+      "done_one": "Đã xuất {{count}} dòng",
+      "done_other": "Đã xuất {{count}} dòng",
+      "truncated": "chỉ gồm các dòng trong bộ đệm: kết quả đã bị cắt vì vượt giới hạn bộ đệm",
+      "default_name": "ket-qua-{{n}}"
+    }
+  },
+  "edit": {
+    "apply_title": "Áp dụng thay đổi",
+    "apply_description": "Các câu lệnh này chạy trong một transaction. Nếu có câu nào lỗi hoặc làm thay đổi số dòng khác với dự kiến thì toàn bộ sẽ được rollback.",
+    "preparing": "Đang chuẩn bị câu lệnh…",
+    "apply_one": "Áp dụng {{count}} câu lệnh",
+    "apply_other": "Áp dụng {{count}} câu lệnh",
+    "read_only": "Chỉ đọc: {{reason}}",
+    "why": {
+      "safety_read_only_blocked": "kết nối đang ở chế độ chỉ đọc.",
+      "edit_missing_key": "kết quả không chứa khoá chính hoặc khoá duy nhất NOT NULL của bảng, nên không phân biệt được các dòng một cách an toàn.",
+      "edit_inherited_table": "có bảng khác kế thừa bảng này và các dòng của bảng gồm cả dòng của chúng. Hãy query bằng FROM ONLY để sửa.",
+      "edit_keys_unavailable": "không đọc được khoá của bảng (xem log) nên không phân biệt được các dòng một cách an toàn.",
+      "edit_source_column_unknown": "server không cho biết mỗi cột của kết quả là cột nào của bảng."
+    },
+    "add_row": "Thêm dòng",
+    "discard": "Huỷ thay đổi",
+    "apply_n_one": "Áp dụng ({{count}} dòng)",
+    "apply_n_other": "Áp dụng ({{count}} dòng)",
+    "applied_one": "Đã áp dụng {{count}} câu lệnh.",
+    "applied_other": "Đã áp dụng {{count}} câu lệnh.",
+    "applied_rerun_one": "Đã áp dụng {{count}} câu lệnh. Kết quả này chưa có các thay đổi đó: chạy lại query để sửa tiếp.",
+    "applied_rerun_other": "Đã áp dụng {{count}} câu lệnh. Kết quả này chưa có các thay đổi đó: chạy lại query để sửa tiếp.",
+    "nothing_to_apply": "Không có thay đổi nào để áp dụng.",
+    "discard_confirm_title": "Huỷ mọi thay đổi?",
+    "discard_confirm_description_one": "{{count}} thay đổi đang chờ sẽ bị bỏ đi. Chưa có gì được gửi tới máy chủ.",
+    "discard_confirm_description_other": "{{count}} thay đổi đang chờ sẽ bị bỏ đi. Chưa có gì được gửi tới máy chủ."
+  },
+  "table_data": {
+    "filters": "Bộ lọc",
+    "filter_column": "Cột",
+    "choose_column": "(chọn cột)",
+    "filter_op": "Toán tử",
+    "op": {
+      "Eq": "=",
+      "Ne": "≠",
+      "Lt": "<",
+      "Le": "≤",
+      "Gt": ">",
+      "Ge": "≥",
+      "Like": "LIKE",
+      "IsNull": "IS NULL",
+      "IsNotNull": "IS NOT NULL",
+      "In": "IN (danh sách)",
+      "NotIn": "NOT IN (danh sách)"
+    },
+    "filter_value": "Giá trị",
+    "remove_filter": "Bỏ bộ lọc",
+    "add_filter": "Lọc",
+    "sort": "Sắp xếp theo",
+    "sort_column": "Cột sắp xếp",
+    "default_order": "(thứ tự khoá)",
+    "sort_direction": "Chiều sắp xếp",
+    "asc": "tăng dần",
+    "desc": "giảm dần",
+    "where": "WHERE",
+    "raw_where": "Điều kiện WHERE",
+    "raw_where_placeholder": "ví dụ: created_at > '2026-01-01'",
+    "apply_filters": "Áp dụng",
+    "pending_first": "Hãy áp dụng hoặc huỷ các thay đổi đang chờ trước.",
+    "refresh": "Tải lại",
+    "count": "Đếm dòng",
+    "counted_one": "{{count}} dòng",
+    "counted_other": "{{count}} dòng",
+    "counting": "Đang đếm dòng…",
+    "loading": "Đang tải…",
+    "loaded_one": "Đã tải {{count}} dòng",
+    "loaded_other": "Đã tải {{count}} dòng",
+    "more": "cuộn xuống để tải thêm",
+    "connection_closed": "Kết nối chưa được mở.",
+    "grid_label": "Dữ liệu của {{name}}",
+    "filter_values": "Danh sách giá trị",
+    "list_hint": "Các giá trị cách nhau bằng dấu phẩy; đặt trong \"…\" nếu giá trị có dấu phẩy."
+  },
+  "saved": {
+    "title": "Query đã lưu",
+    "unbound": "Không gắn kết nối",
+    "save_title": "Lưu query",
+    "name": "Tên query",
+    "rename_title": "Đổi tên query",
+    "delete_title": "Xoá query đã lưu",
+    "delete_description": "Xoá query “{{name}}”? Thao tác này không hoàn tác được.",
+    "menu": {
+      "open": "Mở trong tab mới",
+      "rename": "Đổi tên…",
+      "delete": "Xoá…"
+    }
+  },
+  "history": {
+    "title": "Lịch sử",
+    "search": "Tìm trong lịch sử…",
+    "empty": "Chưa có câu lệnh nào trong lịch sử.",
+    "no_match": "Không có mục nào khớp.",
+    "clear": "Xoá lịch sử",
+    "clear_title": "Xoá toàn bộ lịch sử?",
+    "clear_description": "Mọi câu lệnh đã ghi trong profile này sẽ bị xoá. Thao tác này không hoàn tác được.",
+    "insert_hint": "Bấm để chèn vào editor",
+    "ok": "Thành công",
+    "failed": "Lỗi",
+    "rows_one": "{{n}} dòng",
+    "rows_other": "{{n}} dòng",
+    "settings": {
+      "title": "Lịch sử query",
+      "enabled": "Ghi lại lịch sử query",
+      "description": "Khi tắt, các câu lệnh chạy từ bây giờ sẽ không được ghi lại; lịch sử đã có vẫn được giữ. Thay đổi có hiệu lực ngay.",
+      "no_profile": "Hãy mở một profile để đổi cài đặt lịch sử của nó."
+    }
+  },
+  "transfer": {
+    "backup": {
+      "title": "Sao lưu profile",
+      "description": "Khoá của profile nằm trong keychain của máy này: nếu mất (keychain bị xoá, cài lại hệ điều hành) thì không mở được profile nữa. Hãy export profile định kỳ và cất file ở nơi an toàn.",
+      "no_profile": "Hãy mở một profile để export.",
+      "export": "Export profile…",
+      "import": "Import profile…"
+    },
+    "export": {
+      "title": "Export profile",
+      "description": "Lưu thành file .ncprofile đã mã hoá, có thể import trên máy khác.",
+      "connections": "Kết nối",
+      "select_all": "Tất cả kết nối",
+      "no_connections": "Profile này chưa có kết nối nào.",
+      "options": "Kèm theo",
+      "include_secrets": "Mật khẩu và key đã lưu",
+      "include_saved_queries": "Query đã lưu",
+      "include_history": "Lịch sử query",
+      "embed_ssh_keys": "Nội dung file SSH private key",
+      "embed_ssh_keys_hint": "Với kết nối dùng file key: nội dung key được đưa vào file đã mã hoá, máy kia không cần có file key. Cần chọn kèm mật khẩu và key đã lưu.",
+      "passphrase": "Passphrase",
+      "passphrase_confirm": "Nhập lại passphrase",
+      "too_short": "Dùng ít nhất {{min}} ký tự.",
+      "mismatch": "Hai lần nhập passphrase không khớp.",
+      "strength": "Độ mạnh: {{level}}",
+      "strength_level": {
+        "very_weak": "rất yếu",
+        "weak": "yếu",
+        "fair": "trung bình",
+        "strong": "mạnh",
+        "very_strong": "rất mạnh"
+      },
+      "channel_reminder": "Hãy gửi passphrase qua một kênh khác với kênh gửi file, ví dụ gọi điện hoặc nói trực tiếp nếu file được gửi qua email hay chat.",
+      "file_filter": "Profile Navichicken",
+      "submit": "Export…",
+      "running": "Đang mã hoá và lưu…",
+      "done_one": "Đã export {{count}} kết nối.",
+      "done_other": "Đã export {{count}} kết nối.",
+      "none_selected": "Hãy chọn ít nhất một kết nối để export."
+    },
+    "import": {
+      "title": "Import profile",
+      "description": "Đọc file .ncprofile đã mã hoá. Chưa có gì được import cho đến khi bạn xác nhận.",
+      "file": "File",
+      "choose_file": "Chọn file…",
+      "no_file": "Chưa chọn file.",
+      "passphrase": "Passphrase của file",
+      "read": "Đọc file",
+      "reading": "Đang giải mã…",
+      "preview": "Các kết nối trong file",
+      "column_name": "Kết nối",
+      "column_status": "Trạng thái",
+      "column_resolution": "Nếu đã tồn tại",
+      "status_new": "Mới",
+      "status_conflict": "Đã tồn tại",
+      "resolution_for": "Nếu {{name}} đã tồn tại",
+      "resolution": {
+        "skip": "Bỏ qua",
+        "overwrite": "Ghi đè",
+        "copy": "Tạo bản sao"
+      },
+      "apply_all_label": "Cách xử lý cho mọi kết nối đã tồn tại",
+      "apply_all": "Áp dụng cho tất cả",
+      "missing_key": "⚠ Cần chọn lại file key",
+      "missing_key_path": "không có trên máy này: {{path}}",
+      "target": "Import vào",
+      "target_current": "Profile đang mở ({{name}})",
+      "target_current_none": "Profile đang mở (chưa mở profile nào)",
+      "target_new": "Một profile mới",
+      "new_name": "Tên profile mới",
+      "submit": "Import",
+      "applying": "Đang import…",
+      "report": {
+        "title": "Đã import xong",
+        "imported_one": "Đã import {{count}} kết nối mới",
+        "imported_other": "Đã import {{count}} kết nối mới",
+        "skipped_one": "Bỏ qua {{count}} kết nối đã tồn tại",
+        "skipped_other": "Bỏ qua {{count}} kết nối đã tồn tại",
+        "overwritten_one": "Ghi đè {{count}} kết nối đã tồn tại",
+        "overwritten_other": "Ghi đè {{count}} kết nối đã tồn tại",
+        "copied_one": "Thêm {{count}} kết nối dưới dạng bản sao",
+        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao"
+      },
+      "fix_keys": "Các kết nối này trỏ tới file SSH key không có trên máy này. Hãy chọn lại file key trong phần cài đặt của từng kết nối:",
+      "choose_key": "Chọn file key cho {{name}}",
+      "choose_key_short": "Chọn file key…",
+      "copy_fix_hint": "Đã import dưới dạng bản sao: tìm nó trong danh sách kết nối."
+    },
+    "dialog_failed": "Không mở được hộp thoại chọn file."
+  },
+  "shortcuts": {
+    "hint": "{{label}} ({{keys}})",
+    "title": "Phím tắt",
+    "description": "Phím tắt không hoạt động khi đang mở một hộp thoại.",
+    "open": "Phím tắt…",
+    "area": {
+      "global": "Chung",
+      "grid": "Dữ liệu bảng và lưới kết quả",
+      "tree": "Cây kết nối",
+      "editor": "Trình soạn thảo SQL"
+    },
+    "action": {
+      "global_new_query": "Mở tab query mới",
+      "global_close_tab": "Đóng tab hiện tại",
+      "global_quick_open": "Tìm bảng hoặc đối tượng",
+      "global_shortcuts": "Xem danh sách phím tắt",
+      "grid_apply": "Áp dụng thay đổi",
+      "grid_refresh": "Tải lại dữ liệu bảng",
+      "grid_discard": "Huỷ mọi thay đổi đang chờ",
+      "grid_add_row": "Thêm dòng (tab dữ liệu bảng)",
+      "grid_delete_rows": "Đánh dấu xoá các dòng đang chọn",
+      "grid_copy_insert": "Sao chép các dòng đang chọn dưới dạng INSERT",
+      "grid_copy_rows": "Sao chép các dòng đã chọn (phân cách bằng tab)",
+      "grid_select_all": "Chọn tất cả các dòng đã tải",
+      "tree_refresh": "Tải lại các mục con của mục đang chọn",
+      "tree_open": "Mở kết nối, hoặc mở dữ liệu của bảng",
+      "editor_run_statement": "Chạy câu tại con trỏ hoặc phần đang chọn",
+      "editor_run_all": "Chạy toàn bộ script",
+      "editor_format": "Định dạng SQL",
+      "editor_save": "Lưu query",
+      "editor_toggle_comment": "Bật/tắt comment dòng"
+    }
+  },
+  "temporal": {
+    "pick": "Chọn ngày giờ",
+    "today": "Hôm nay",
+    "now": "Bây giờ",
+    "time": "Giờ",
+    "hour": "Giờ",
+    "minute": "Phút",
+    "second": "Giây",
+    "fraction": "Phần lẻ của giây",
+    "offset": "Lệch múi giờ",
+    "year": "Năm",
+    "use": "Chọn"
+  }
+}

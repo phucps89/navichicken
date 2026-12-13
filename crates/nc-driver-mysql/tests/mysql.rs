@@ -1,0 +1,1792 @@
+//! Integration tests against real MySQL servers (8.0, stock 5.7 and a TLS-capable 5.7).
+//! Run with `cargo test -p nc-driver-mysql --features integration` (needs
+//! Docker; the tunnel test also needs `scripts/build-test-images.sh`).
+//! `NC_TEST_MYSQL_URL` points most tests at an external server instead; the
+//! TLS tests always use a container because they need its generated CA.
+#![cfg(feature = "integration")]
+
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{NaiveDate, NaiveDateTime};
+use nc_core::{
+    AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
+    ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
+    ExecSink, FilterOp, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
+    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlFlavor,
+    SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode,
+    Value, build_paged_select, codes, plan_edits,
+};
+use nc_driver_mysql::MySqlConnection;
+use nc_testkit::containers::{self, TestDb};
+use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
+use secrecy::SecretString;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+
+// ---------------------------------------------------------------- helpers
+
+/// Collects events; returns `Break` once `stop_after_rows` rows were seen.
+#[derive(Default)]
+struct Collect {
+    events: Vec<ExecEvent>,
+    stop_after_rows: Option<usize>,
+    rows_seen: usize,
+}
+
+impl ExecSink for Collect {
+    fn on_event(&mut self, ev: ExecEvent) -> ControlFlow<()> {
+        if let ExecEvent::Rows(rows) = &ev {
+            self.rows_seen += rows.len();
+        }
+        self.events.push(ev);
+        match self.stop_after_rows {
+            Some(n) if self.rows_seen >= n => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+impl Collect {
+    fn result_starts(&self) -> Vec<&Vec<ColumnMeta>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::ResultStart { columns } => Some(columns),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<Vec<Value>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Rows(r) => Some(r.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn affected(&self) -> Vec<Option<u64>> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::ResultEnd { affected, .. } => Some(*affected),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn is_external(db: &TestDb) -> bool {
+    db.network_alias == "host.docker.internal"
+}
+
+fn config(db: &TestDb, host: &str, port: u16, tls: TlsMode) -> ConnectionConfig {
+    ConnectionConfig {
+        id: ConnectionId::new(),
+        name: "it".into(),
+        kind: DataSourceKind::MySql,
+        group_id: None,
+        environment: Environment::Dev,
+        read_only: false,
+        endpoint: Endpoint::Tcp {
+            host: host.to_owned(),
+            port,
+        },
+        auth: AuthConfig {
+            username: Some(db.user.clone()),
+            method: AuthMethod::Password,
+        },
+        default_database: Some(db.database.clone()),
+        tls: TlsConfig {
+            mode: tls,
+            ..TlsConfig::default()
+        },
+        ssh: None,
+        timeouts: Timeouts::default(),
+        options: BTreeMap::new(),
+    }
+}
+
+fn params(db: &TestDb, tls: TlsMode) -> ConnectParams {
+    ConnectParams {
+        config: config(db, &db.host, db.port, tls),
+        tcp_override: None,
+        secrets: ResolvedSecrets {
+            db_password: Some(SecretString::from(db.password.clone())),
+            ..ResolvedSecrets::default()
+        },
+        tls: None,
+    }
+}
+
+async fn connect(db: &TestDb) -> Box<dyn Connection> {
+    nc_driver_mysql::driver()
+        .connect(params(db, TlsMode::Disable))
+        .await
+        .expect("connect")
+}
+
+async fn session(conn: &dyn Connection, opts: SessionOptions) -> Box<dyn SqlSession> {
+    conn.as_sql()
+        .expect("sql connection")
+        .open_session(opts)
+        .await
+        .expect("open session")
+}
+
+async fn default_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
+    session(conn, SessionOptions::default()).await
+}
+
+async fn try_run(s: &mut dyn SqlSession, sql: &str) -> NcResult<Collect> {
+    let mut sink = Collect::default();
+    s.execute(sql, &ExecOptions::default(), &mut sink).await?;
+    Ok(sink)
+}
+
+async fn run(s: &mut dyn SqlSession, sql: &str) -> Collect {
+    try_run(s, sql)
+        .await
+        .unwrap_or_else(|e| panic!("`{sql}` failed: {e:?}"))
+}
+
+async fn select_one(s: &mut dyn SqlSession) {
+    let c = run(s, "SELECT 1").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(1)]]);
+}
+
+async fn docker_cat(container: &str, path: &str) -> Vec<u8> {
+    let out = tokio::process::Command::new("docker")
+        .args(["exec", container, "cat", path])
+        .output()
+        .await
+        .expect("docker exec");
+    assert!(out.status.success(), "cat {path} in {container} failed");
+    out.stdout
+}
+
+/// Waits until the container has written its auto-generated TLS files.
+async fn container_file(container: &str, path: &str) -> Vec<u8> {
+    for _ in 0..60 {
+        let out = tokio::process::Command::new("docker")
+            .args(["exec", container, "test", "-s", path])
+            .status()
+            .await
+            .expect("docker exec");
+        if out.success() {
+            return docker_cat(container, path).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{path} never appeared in {container}");
+}
+
+struct TrustAll;
+
+#[async_trait]
+impl HostKeyVerifier for TrustAll {
+    async fn verify(&self, _host: &str, _port: u16, _key: &HostKeyInfo) -> Result<(), NcError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- cases
+
+async fn mysql_connect_ping_server_info(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    conn.ping().await.expect("ping");
+    let info = conn.server_info().await.expect("server info");
+    assert!(
+        info.product == "MySQL" || info.product == "MariaDB",
+        "{info:?}"
+    );
+    assert!(!info.version.is_empty());
+    if !is_external(&db) {
+        assert!(info.version.starts_with(version), "{info:?}");
+    }
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_wrong_password_maps_to_auth_failed(version: &str) {
+    let db = containers::mysql(version).await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.secrets.db_password = Some(SecretString::from("wrong-pass-7731"));
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("must fail");
+    assert_eq!(err.code, codes::DB_AUTH_FAILED, "{err:?}");
+    let detail = err.detail.clone().unwrap_or_default();
+    assert!(detail.contains("Access denied"), "{err:?}");
+    assert!(!format!("{err:?}").contains("wrong-pass-7731"));
+    db.cleanup().await;
+}
+
+async fn mysql_unknown_database_maps_code(version: &str) {
+    let db = containers::mysql(version).await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.default_database = Some("nc_no_such_db_4711".into());
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("must fail");
+    assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+    assert!(
+        err.detail
+            .unwrap_or_default()
+            .contains("nc_no_such_db_4711")
+    );
+    db.cleanup().await;
+}
+
+async fn mysql_multi_result_sets_from_procedure(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE PROCEDURE two_sets() BEGIN SELECT 1 AS a; SELECT 'x' AS b, 2 AS c; END",
+    )
+    .await;
+    let c = run(s.as_mut(), "CALL two_sets()").await;
+    let starts = c.result_starts();
+    assert_eq!(starts.len(), 2, "{:?}", c.events);
+    assert_eq!(starts[0][0].name, "a");
+    assert_eq!(starts[1].len(), 2);
+    assert_eq!(
+        c.rows(),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Text("x".into()), Value::Int(2)]
+        ]
+    );
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_large_result_respects_sink_break(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE big (id INT PRIMARY KEY, pad VARCHAR(32))",
+    )
+    .await;
+    for chunk in 0..10 {
+        let values: Vec<String> = (0..1000)
+            .map(|i| format!("({}, 'row-{}')", chunk * 1000 + i, chunk * 1000 + i))
+            .collect();
+        run(
+            s.as_mut(),
+            &format!("INSERT INTO big VALUES {}", values.join(",")),
+        )
+        .await;
+    }
+    let mut sink = Collect {
+        stop_after_rows: Some(100),
+        ..Collect::default()
+    };
+    s.execute(
+        "SELECT id, pad FROM big ORDER BY id",
+        &ExecOptions { fetch_batch: 50 },
+        &mut sink,
+    )
+    .await
+    .expect("break is not an error");
+    assert_eq!(sink.rows_seen, 100);
+    assert!(
+        !sink
+            .events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::ResultEnd { .. })),
+        "no events after Break"
+    );
+    for batch in sink.events.iter().filter_map(|e| match e {
+        ExecEvent::Rows(r) => Some(r),
+        _ => None,
+    }) {
+        assert_eq!(batch.len(), 50);
+    }
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_cancel_long_query(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let canceller = s.canceller();
+    // Nothing running: a no-op that must not affect the next statement.
+    canceller.cancel().await.expect("idle cancel");
+    select_one(s.as_mut()).await;
+
+    let cancel_task = tokio::spawn({
+        let canceller = Arc::clone(&canceller);
+        async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            canceller.cancel().await
+        }
+    });
+    let started = Instant::now();
+    let err = try_run(s.as_mut(), "SELECT SLEEP(30)")
+        .await
+        .err()
+        .expect("cancelled statement fails");
+    let elapsed = started.elapsed();
+    cancel_task.await.unwrap().expect("cancel ok");
+    assert_eq!(err.code, codes::QUERY_CANCELED, "{err:?}");
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// TCP proxy that turns into a black hole (bytes held back, no RST, like a
+/// dead zero-trust link) as soon as a client sends bytes containing `trigger`.
+async fn black_hole_proxy(host: String, port: u16, trigger: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let local_port = listener.local_addr().unwrap().port();
+    let frozen = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect((host.as_str(), port)).await else {
+                continue;
+            };
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            tokio::spawn(pump(cr, sw, Arc::clone(&frozen), Some(trigger)));
+            tokio::spawn(pump(sr, cw, Arc::clone(&frozen), None));
+        }
+    });
+    local_port
+}
+
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    frozen: Arc<AtomicBool>,
+    trigger: Option<&'static [u8]>,
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if trigger.is_some_and(|t| buf[..n].windows(t.len()).any(|w| w == t)) {
+            frozen.store(true, Ordering::SeqCst);
+        }
+        while frozen.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The KILL itself disappears into a black hole: `cancel` must still return
+/// (`db.timeout`, bounded by the connect timeout) and release its gate.
+async fn mysql_cancel_is_bounded_on_blackholed_network(version: &str) {
+    let db = containers::mysql(version).await;
+    let port = black_hole_proxy(db.host.clone(), db.port, b"KILL QUERY").await;
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.endpoint = Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port,
+    };
+    p.config.timeouts.connect_secs = 2;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("connect");
+    let mut s = default_session(conn.as_ref()).await;
+    let canceller = s.canceller();
+    let running = tokio::spawn(async move {
+        let r = try_run(s.as_mut(), "SELECT SLEEP(30)").await;
+        (s, r)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    let err = canceller.cancel().await.expect_err("KILL never answered");
+    let elapsed = started.elapsed();
+    assert_eq!(err.code, codes::DB_TIMEOUT, "{err:?}");
+    assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    // The gate was released: a second cancel is bounded as well.
+    let started = Instant::now();
+    let _ = canceller.cancel().await;
+    assert!(started.elapsed() < Duration::from_secs(6));
+    running.abort();
+    db.cleanup().await;
+}
+
+async fn mysql_read_only_session_rejects_dml(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut rw = default_session(conn.as_ref()).await;
+    run(rw.as_mut(), "CREATE TABLE ro_t (id INT PRIMARY KEY)").await;
+    let mut ro = session(
+        conn.as_ref(),
+        SessionOptions {
+            database: None,
+            read_only: true,
+        },
+    )
+    .await;
+    let err = try_run(ro.as_mut(), "INSERT INTO ro_t VALUES (1)")
+        .await
+        .err()
+        .expect("read-only session rejects INSERT");
+    assert_eq!(err.code, codes::READ_ONLY_TRANSACTION, "{err:?}");
+    assert_eq!(
+        err.params.get("server_code").map(String::as_str),
+        Some("1792")
+    );
+    // Reads still work and nothing was written.
+    let c = run(ro.as_mut(), "SELECT COUNT(*) FROM ro_t").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(0)]]);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_update_same_value_reports_found_rows(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE fr (id INT PRIMARY KEY, v INT)").await;
+    let c = run(s.as_mut(), "INSERT INTO fr VALUES (1, 5), (2, 6)").await;
+    assert_eq!(c.affected(), vec![Some(2)]);
+    let c = run(s.as_mut(), "UPDATE fr SET v = 5 WHERE id = 1").await;
+    assert_eq!(c.affected(), vec![Some(1)]);
+    assert!(c.result_starts().is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_exotic_types_roundtrip(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE exotic (
+            id INT PRIMARY KEY,
+            b1 BIT(1), b8 BIT(8), st SET('a','b','c'), en ENUM('x','y'), yr YEAR,
+            geo GEOMETRY, js JSON, dec30 DECIMAL(30,10), ubig BIGINT UNSIGNED, bl BLOB,
+            tx TEXT, dt DATETIME(6), ts TIMESTAMP NULL, da DATE, tm TIME, dbl DOUBLE,
+            vb VARBINARY(8), sbig BIGINT, ti TINYINT
+        ) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    run(
+        s.as_mut(),
+        "INSERT INTO exotic VALUES (1, b'1', b'10100101', 'a,c', 'y', 2024,
+            ST_GeomFromText('POINT(1 2)'), '{\"k\": [1, 2]}',
+            12345678901234567890.0123456789, 18446744073709551615, X'00FF10',
+            'xin chào 🐔', '2024-02-29 13:14:15.123456', '2024-01-02 03:04:05',
+            '2024-02-29', '-838:59:59', 1.5, X'DEADBEEF', -9223372036854775808, -7)",
+    )
+    .await;
+    run(s.as_mut(), "INSERT INTO exotic (id) VALUES (2)").await;
+
+    let c = run(s.as_mut(), "SELECT * FROM exotic ORDER BY id").await;
+    let cols = c.result_starts()[0].clone();
+    let types: BTreeMap<&str, &str> = cols
+        .iter()
+        .map(|c| (c.name.as_str(), c.db_type.as_str()))
+        .collect();
+    assert_eq!(types["b1"], "BIT");
+    assert_eq!(types["st"], "SET");
+    assert_eq!(types["en"], "ENUM");
+    assert_eq!(types["yr"], "YEAR");
+    assert_eq!(types["geo"], "GEOMETRY");
+    assert_eq!(types["js"], "JSON");
+    assert_eq!(types["dec30"], "DECIMAL");
+    assert_eq!(types["ubig"], "BIGINT UNSIGNED");
+    assert_eq!(types["bl"], "BLOB");
+    assert_eq!(types["tx"], "TEXT");
+    let id = cols.iter().find(|c| c.name == "id").unwrap();
+    assert!(id.is_primary_key);
+    assert_eq!(id.nullable, Some(false));
+    assert_eq!(
+        id.source_table.as_ref().map(|t| t.name.as_str()),
+        Some("exotic")
+    );
+
+    let rows = c.rows();
+    assert_eq!(rows.len(), 2);
+    let row: BTreeMap<&str, &Value> = cols
+        .iter()
+        .map(|c| c.name.as_str())
+        .zip(rows[0].iter())
+        .collect();
+    assert_eq!(row["b1"], &Value::Bool(true));
+    assert_eq!(row["b8"], &Value::Bytes(vec![0xA5]));
+    assert_eq!(row["st"], &Value::Text("a,c".into()));
+    assert_eq!(row["en"], &Value::Text("y".into()));
+    assert_eq!(row["yr"], &Value::Int(2024));
+    match row["geo"] {
+        Value::Other { type_name, text } => {
+            assert_eq!(type_name, "geometry");
+            // SRID 0 + WKB point(1 2), little endian.
+            assert_eq!(text, "000000000101000000000000000000f03f0000000000000040");
+        }
+        other => panic!("geometry mapped to {other:?}"),
+    }
+    assert_eq!(row["js"], &Value::Json(serde_json::json!({"k": [1, 2]})));
+    assert_eq!(
+        row["dec30"],
+        &Value::Decimal("12345678901234567890.0123456789".into())
+    );
+    assert_eq!(row["ubig"], &Value::UInt(u64::MAX));
+    assert_eq!(row["bl"], &Value::Bytes(vec![0x00, 0xFF, 0x10]));
+    assert_eq!(row["tx"], &Value::Text("xin chào 🐔".into()));
+    assert_eq!(
+        row["dt"],
+        &Value::DateTime(
+            NaiveDateTime::parse_from_str("2024-02-29 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        row["ts"],
+        &Value::DateTime(
+            NaiveDateTime::parse_from_str("2024-01-02 03:04:05", "%Y-%m-%d %H:%M:%S").unwrap()
+        )
+    );
+    assert_eq!(
+        row["da"],
+        &Value::Date(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
+    );
+    assert_eq!(
+        row["tm"],
+        &Value::Other {
+            type_name: "time".into(),
+            text: "-838:59:59".into()
+        }
+    );
+    assert_eq!(row["dbl"], &Value::Float(1.5));
+    assert_eq!(row["vb"], &Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    assert_eq!(row["sbig"], &Value::Int(i64::MIN));
+    assert_eq!(row["ti"], &Value::Int(-7));
+    // Row 2: everything but the key is NULL.
+    assert!(
+        rows[1][1..].iter().all(|v| *v == Value::Null),
+        "{:?}",
+        rows[1]
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_transaction_state_and_use_database(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE tx_t (id INT PRIMARY KEY)").await;
+    assert!(!s.in_transaction());
+    s.begin().await.expect("begin");
+    assert!(s.in_transaction());
+    run(s.as_mut(), "INSERT INTO tx_t VALUES (1)").await;
+    s.rollback().await.expect("rollback");
+    assert!(!s.in_transaction());
+    let c = run(s.as_mut(), "SELECT COUNT(*) FROM tx_t").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(0)]]);
+    // A transaction started by a statement is tracked too.
+    run(s.as_mut(), "START TRANSACTION").await;
+    assert!(s.in_transaction());
+    run(s.as_mut(), "INSERT INTO tx_t VALUES (2)").await;
+    s.commit().await.expect("commit");
+    assert!(!s.in_transaction());
+
+    s.use_database("information_schema").await.expect("use");
+    let c = run(s.as_mut(), "SELECT DATABASE()").await;
+    assert_eq!(
+        c.rows(),
+        vec![vec![Value::Text("information_schema".into())]]
+    );
+    let err = s.use_database("nc_no_such_db_4711").await.unwrap_err();
+    assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+    // A `USE` run as a statement is what `current_database` reports.
+    run(s.as_mut(), "USE mysql").await;
+    assert_eq!(
+        s.current_database().await.expect("current database"),
+        Some("mysql".to_owned())
+    );
+
+    let mut other = session(
+        conn.as_ref(),
+        SessionOptions {
+            database: Some("information_schema".into()),
+            read_only: false,
+        },
+    )
+    .await;
+    let c = run(other.as_mut(), "SELECT DATABASE()").await;
+    assert_eq!(
+        c.rows(),
+        vec![vec![Value::Text("information_schema".into())]]
+    );
+    assert!(s.is_alive().await);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_server_error_keeps_message(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let err = try_run(s.as_mut(), "SELECT * FROM nc_missing_table")
+        .await
+        .err()
+        .expect("missing table");
+    assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+    assert_eq!(
+        err.params.get("server_code").map(String::as_str),
+        Some("1146")
+    );
+    assert_eq!(
+        err.params.get("sqlstate").map(String::as_str),
+        Some("42S02")
+    );
+    assert!(err.detail.unwrap_or_default().contains("nc_missing_table"));
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_lost_session_reports_connection_lost(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut victim = default_session(conn.as_ref()).await;
+    let mut killer = default_session(conn.as_ref()).await;
+    let c = run(victim.as_mut(), "SELECT CONNECTION_ID()").await;
+    let id = match &c.rows()[0][0] {
+        Value::UInt(v) => *v,
+        Value::Int(v) => u64::try_from(*v).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    victim.begin().await.expect("begin");
+    run(killer.as_mut(), &format!("KILL {id}")).await;
+    let err = try_run(victim.as_mut(), "SELECT 1")
+        .await
+        .err()
+        .expect("killed connection");
+    assert_eq!(err.code, codes::SESSION_CONNECTION_LOST, "{err:?}");
+    assert!(!victim.in_transaction());
+    let again = try_run(victim.as_mut(), "SELECT 1").await.err().unwrap();
+    assert_eq!(again.code, codes::SESSION_CONNECTION_LOST);
+    assert!(!victim.is_alive().await);
+    // The metadata pool and other sessions are unaffected.
+    conn.ping().await.expect("pool still works");
+    select_one(killer.as_mut()).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_session_tracks_no_backslash_escapes(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = MySqlConnection::connect(params(&db, TlsMode::Disable))
+        .await
+        .expect("connect");
+    let mut s = conn
+        .open_mysql_session(SessionOptions::default())
+        .await
+        .expect("session");
+    assert!(!s.no_backslash_escapes());
+    run(
+        &mut s,
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+    )
+    .await;
+    assert!(s.no_backslash_escapes());
+    run(&mut s, "SET SESSION sql_mode = ''").await;
+    assert!(!s.no_backslash_escapes());
+    Connection::close(&conn).await;
+    db.cleanup().await;
+}
+
+/// `refresh_lexer_mode` reads `sql_mode` (ANSI_QUOTES has no status flag),
+/// and the server really lexes strings the way the mode says.
+async fn mysql_session_refreshes_lexer_mode(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = MySqlConnection::connect(params(&db, TlsMode::Disable))
+        .await
+        .expect("connect");
+    let mut s = conn
+        .open_mysql_session(SessionOptions::default())
+        .await
+        .expect("session");
+    let mode = |backslash_escapes, ansi_quotes| LexerMode {
+        backslash_escapes,
+        ansi_quotes,
+    };
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, false));
+    run(&mut s, "SET SESSION sql_mode = 'ANSI_QUOTES'").await;
+    assert!(!s.lexer_mode().ansi_quotes, "not seen before the refresh");
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, true));
+    // `"a"` is an identifier now: the column, not a string.
+    let rows = run(&mut s, "SELECT \"a\" FROM (SELECT 7 AS a) AS t")
+        .await
+        .rows();
+    assert_eq!(rows, [[Value::Int(7)]]);
+    run(&mut s, "SET SESSION sql_mode = 'ANSI,NO_BACKSLASH_ESCAPES'").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(false, true));
+    // A backslash is an ordinary character: '\' is a complete string.
+    let rows = run(&mut s, "SELECT 'x\\'").await.rows();
+    assert_eq!(rows, [[Value::Text("x\\".into())]]);
+    run(&mut s, "SET SESSION sql_mode = ''").await;
+    assert_eq!(s.refresh_lexer_mode().await.unwrap(), mode(true, false));
+    assert_eq!(s.flavor(), SqlFlavor::MySql);
+    // The client charset is read along with it.
+    assert_eq!(s.client_charset().as_deref(), Some("utf8mb4"));
+    run(&mut s, "SET NAMES gbk").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("gbk"));
+    run(&mut s, "SET NAMES utf8mb4").await;
+    s.refresh_lexer_mode().await.unwrap();
+    assert_eq!(s.client_charset().as_deref(), Some("utf8mb4"));
+    Connection::close(&conn).await;
+    db.cleanup().await;
+}
+
+async fn mysql_tunnel_via_sshd(version: &str) {
+    let db = containers::mysql(version).await;
+    let sshd = containers::sshd().await;
+    let target_port = if is_external(&db) { db.port } else { 3306 };
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.endpoint = Endpoint::Tcp {
+        host: db.network_alias.clone(),
+        port: target_port,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("connect via tunnel");
+    conn.ping().await.expect("ping via tunnel");
+    let mut s = default_session(conn.as_ref()).await;
+    select_one(s.as_mut()).await;
+    conn.close().await;
+    tunnel.close().await;
+    db.cleanup().await;
+}
+
+/// TLS params using the container's own auto-generated CA (or `ca_file`).
+async fn tls_params(db: &TestDb, mode: TlsMode, ca_file: &str) -> ConnectParams {
+    let roots = container_file(&db.network_alias, ca_file).await;
+    let mut p = params(db, mode);
+    p.config.tls.mode = mode;
+    p.tls = Some(TlsMaterial {
+        mode,
+        roots_pem: vec![roots],
+        client_cert_pem: None,
+        client_key_pem: None,
+    });
+    p
+}
+
+async fn ssl_cipher(conn: &dyn Connection) -> Value {
+    let mut s = default_session(conn).await;
+    let c = run(s.as_mut(), "SHOW SESSION STATUS LIKE 'Ssl_cipher'").await;
+    c.rows()[0][1].clone()
+}
+
+/// The stock `mysql:5.7` image links OpenSSL 1.0.2 without ECDHE, and rustls
+/// only does ECDHE key exchange, so there is no TLS with that server build.
+fn stock_image_without_ecdhe(version: &str) -> bool {
+    version.starts_with("5.")
+}
+
+/// Against a server we cannot speak TLS to: verifying modes fail with
+/// `tls.handshake_failed`; `Prefer` falls back to plaintext with a warning.
+async fn assert_tls_unavailable(db: &TestDb) {
+    let ca = "/var/lib/mysql/ca.pem";
+    for mode in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+        let err = nc_driver_mysql::driver()
+            .connect(tls_params(db, mode, ca).await)
+            .await
+            .err()
+            .expect("no common cipher");
+        assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{mode:?}: {err:?}");
+    }
+    let mut p = params(db, TlsMode::Require);
+    p.config.tls.mode = TlsMode::Require;
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("require");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    let mut p = params(db, TlsMode::Prefer);
+    p.config.tls.mode = TlsMode::Prefer;
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("prefer falls back");
+    let warnings = conn.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, codes::TLS_PREFER_PLAINTEXT_FALLBACK);
+    assert_eq!(ssl_cipher(conn.as_ref()).await, Value::Text(String::new()));
+    conn.close().await;
+}
+
+async fn mysql_tls_verify_ca_with_container_ca(version: &str) {
+    let db = containers::mysql_container(version).await;
+    if stock_image_without_ecdhe(version) {
+        return assert_tls_unavailable(&db).await;
+    }
+    let ca = "/var/lib/mysql/ca.pem";
+
+    // The right CA: chain is verified, the host name (127.0.0.1 vs the
+    // auto-generated CN) is not.
+    let conn = nc_driver_mysql::driver()
+        .connect(tls_params(&db, TlsMode::VerifyCa, ca).await)
+        .await
+        .expect("verify-ca with container CA");
+    let cipher = ssl_cipher(conn.as_ref()).await;
+    assert!(
+        matches!(&cipher, Value::Text(t) if !t.is_empty()),
+        "{cipher:?}"
+    );
+    conn.close().await;
+
+    // A certificate that is not the server's issuer → handshake fails.
+    let wrong = tls_params(&db, TlsMode::VerifyCa, "/var/lib/mysql/client-cert.pem").await;
+    let err = nc_driver_mysql::driver()
+        .connect(wrong)
+        .await
+        .err()
+        .expect("wrong CA");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    // VerifyFull also checks the name, which the auto-generated cert lacks.
+    let full = tls_params(&db, TlsMode::VerifyFull, ca).await;
+    let err = nc_driver_mysql::driver()
+        .connect(full)
+        .await
+        .err()
+        .expect("name check");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+
+    // Require encrypts without verifying anything; Prefer behaves the same
+    // when the server supports TLS.
+    for mode in [TlsMode::Require, TlsMode::Prefer] {
+        let mut p = params(&db, mode);
+        p.config.tls.mode = mode;
+        let conn = nc_driver_mysql::driver()
+            .connect(p)
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: {e:?}"));
+        let cipher = ssl_cipher(conn.as_ref()).await;
+        assert!(
+            matches!(&cipher, Value::Text(t) if !t.is_empty()),
+            "{mode:?}"
+        );
+        assert!(conn.warnings().is_empty(), "{mode:?}");
+        conn.close().await;
+    }
+    // Disable → plaintext.
+    let conn = connect(&db).await;
+    assert_eq!(ssl_cipher(conn.as_ref()).await, Value::Text(String::new()));
+    conn.close().await;
+}
+
+async fn mysql_tls_verify_full_via_tunnel_checks_original_host(version: &str) {
+    let db = containers::mysql_container(version).await;
+    let sshd = containers::sshd().await;
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port: 3306,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = tls_params(&db, TlsMode::VerifyFull, "/var/lib/mysql/ca.pem").await;
+    p.config.endpoint = Endpoint::Tcp {
+        host: db.network_alias.clone(),
+        port: 3306,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let err = nc_driver_mysql::driver()
+        .connect(p.clone())
+        .await
+        .err()
+        .expect("auto-generated cert has no name for the host");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+    // The name checked is the configured host, not the tunnel's 127.0.0.1.
+    let detail = err.detail.unwrap_or_default();
+    assert!(detail.contains(&db.network_alias), "{detail}");
+
+    // VerifyCa through the tunnel works and needs no warning.
+    p.config.tls.mode = TlsMode::VerifyCa;
+    if let Some(m) = p.tls.as_mut() {
+        m.mode = TlsMode::VerifyCa;
+    }
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-ca via tunnel");
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    tunnel.close().await;
+}
+
+// ------------------------------- MySQL 5.7 with a TLS-capable OpenSSL build
+
+/// TLS params for the `nc-test-mysql57-tls` server trusting `ca_pem`.
+fn tls57_params(db: &TestDb, mode: TlsMode, ca_pem: &std::path::Path) -> ConnectParams {
+    let mut p = params(db, mode);
+    p.config.tls.mode = mode;
+    p.tls = Some(TlsMaterial {
+        mode,
+        roots_pem: vec![std::fs::read(ca_pem).expect("read test CA")],
+        client_cert_pem: None,
+        client_key_pem: None,
+    });
+    p
+}
+
+async fn assert_cipher_negotiated(conn: &dyn Connection) {
+    let cipher = ssl_cipher(conn).await;
+    assert!(
+        matches!(&cipher, Value::Text(t) if !t.is_empty()),
+        "{cipher:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_require_connects() {
+    let db = containers::mysql57_tls().await;
+    let mut p = params(&db, TlsMode::Require);
+    p.config.tls.mode = TlsMode::Require;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("require");
+    let mut s = default_session(conn.as_ref()).await;
+    select_one(s.as_mut()).await;
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_ca_with_test_ca() {
+    let db = containers::mysql57_tls().await;
+    let p = tls57_params(&db, TlsMode::VerifyCa, &containers::mysql57_tls_ca_pem());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-ca");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_full_localhost() {
+    let db = containers::mysql57_tls().await;
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    p.config.endpoint = Endpoint::Tcp {
+        host: "localhost".into(),
+        port: db.port,
+    };
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-full on localhost (in the SAN)");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_full_wrong_host_rejected() {
+    let db = containers::mysql57_tls().await;
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    // Reach the server at its real address, but expect a name that is not in the SAN.
+    p.config.endpoint = Endpoint::Tcp {
+        host: "wrong.example".into(),
+        port: db.port,
+    };
+    p.tcp_override = Some(std::net::SocketAddr::from(([127, 0, 0, 1], db.port)));
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("name mismatch");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_verify_ca_wrong_ca_rejected() {
+    let db = containers::mysql57_tls().await;
+    let p = tls57_params(
+        &db,
+        TlsMode::VerifyCa,
+        &containers::mysql57_tls_other_ca_pem(),
+    );
+    let err = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .err()
+        .expect("untrusted issuer");
+    assert_eq!(err.code, codes::TLS_HANDSHAKE_FAILED, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_prefer_uses_tls() {
+    let db = containers::mysql57_tls().await;
+    let mut p = params(&db, TlsMode::Prefer);
+    p.config.tls.mode = TlsMode::Prefer;
+    let conn = nc_driver_mysql::driver().connect(p).await.expect("prefer");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    assert!(conn.warnings().is_empty(), "{:?}", conn.warnings());
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql57_tls_via_tunnel_verify_full() {
+    let db = containers::mysql57_tls().await;
+    let sshd = containers::sshd().await;
+    let spec = TunnelSpec {
+        ssh: SshConfig {
+            host: sshd.host.clone(),
+            port: sshd.port,
+            username: sshd.user.clone(),
+            auth: SshAuth::Password,
+            keepalive_secs: 30,
+        },
+        target_host: db.network_alias.clone(),
+        target_port: 3306,
+        password: Some(SecretString::from(sshd.password.clone())),
+        key_passphrase: None,
+        private_key_pem: None,
+    };
+    let tunnel = Tunnel::start(spec, Arc::new(TrustAll), Duration::from_secs(10))
+        .await
+        .expect("tunnel up");
+    let mut p = tls57_params(&db, TlsMode::VerifyFull, &containers::mysql57_tls_ca_pem());
+    // The name checked is the configured host (in the SAN), not the tunnel's
+    // 127.0.0.1 and not the container name the tunnel dials.
+    p.config.endpoint = Endpoint::Tcp {
+        host: containers::MYSQL57_TLS_SAN_HOST.into(),
+        port: 3306,
+    };
+    p.tcp_override = Some(tunnel.local_addr());
+    let conn = nc_driver_mysql::driver()
+        .connect(p)
+        .await
+        .expect("verify-full via tunnel");
+    assert_cipher_negotiated(conn.as_ref()).await;
+    assert!(conn.warnings().is_empty());
+    conn.close().await;
+    tunnel.close().await;
+}
+
+// ------------------------------------------- introspection and dialect
+
+/// One object of every kind, with awkward names (reserved word, dash,
+/// Vietnamese, backtick).
+const FIXTURE: &[&str] = &[
+    "CREATE TABLE `order` (
+        id INT NOT NULL,
+        tenant INT NOT NULL,
+        `my-col` VARCHAR(50) NOT NULL,
+        `tên khách` VARCHAR(100) NULL,
+        `a``b` INT NULL,
+        code VARCHAR(20) NOT NULL DEFAULT 'x',
+        email VARCHAR(100) NULL,
+        PRIMARY KEY (id, tenant),
+        UNIQUE KEY uq_code (code),
+        UNIQUE KEY uq_email (email),
+        UNIQUE KEY uq_code_email (code, email),
+        UNIQUE KEY uq_mycol_code (`my-col`, code),
+        KEY ix_name (`tên khách`)
+    ) DEFAULT CHARSET = utf8mb4",
+    "CREATE TABLE nokey (a INT NULL, b INT NOT NULL, UNIQUE KEY uq_a (a), UNIQUE KEY uq_b (b))",
+    "CREATE VIEW `v-order` AS SELECT id, code FROM `order`",
+    "CREATE PROCEDURE `p``proc`() BEGIN SELECT 1; END",
+    "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT DETERMINISTIC NO SQL RETURN a + b",
+    "CREATE TRIGGER `trg-order` BEFORE INSERT ON `order` FOR EACH ROW SET NEW.code = UPPER(NEW.code)",
+];
+
+async fn with_fixture(db: &TestDb) -> Box<dyn Connection> {
+    let conn = connect(db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in FIXTURE {
+        run(s.as_mut(), sql).await;
+    }
+    conn
+}
+
+fn introspector(conn: &dyn Connection) -> Arc<dyn SchemaIntrospector> {
+    conn.as_sql().expect("sql connection").introspector()
+}
+
+fn tref(db: &TestDb, name: &str) -> TableRef {
+    TableRef {
+        database: db.database.clone(),
+        schema: None,
+        name: name.to_owned(),
+    }
+}
+
+fn oref(db: &TestDb, kind: ObjectKind, name: &str, parent: Option<&str>) -> ObjectRef {
+    ObjectRef {
+        kind,
+        database: db.database.clone(),
+        schema: None,
+        name: name.to_owned(),
+        parent: parent.map(str::to_owned),
+    }
+}
+
+/// `(name, parent)` of every object of `kind`, sorted (the server's order
+/// depends on its collation).
+async fn objects(
+    i: &dyn SchemaIntrospector,
+    db: &TestDb,
+    kind: ObjectKind,
+) -> Vec<(String, Option<String>)> {
+    let scope = ObjectScope {
+        database: db.database.clone(),
+        schema: None,
+        kind,
+    };
+    let list = i.list_objects(&scope).await.expect("list_objects");
+    for o in &list {
+        assert_eq!(o.kind, kind, "{o:?}");
+        assert_eq!(o.database, db.database, "{o:?}");
+        assert_eq!(o.schema, None, "{o:?}");
+    }
+    let mut out: Vec<_> = list.into_iter().map(|o| (o.name, o.parent)).collect();
+    out.sort();
+    out
+}
+
+fn named(items: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    items
+        .iter()
+        .map(|(n, p)| ((*n).to_owned(), p.map(str::to_owned)))
+        .collect()
+}
+
+async fn mysql_list_objects_all_kinds(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let i = i.as_ref();
+
+    let dbs = i.list_databases().await.expect("list_databases");
+    assert!(dbs.contains(&db.database), "{dbs:?}");
+    // System schemas are listed too; hiding them is up to the UI.
+    assert!(dbs.iter().any(|d| d == "information_schema"), "{dbs:?}");
+    assert!(i.list_schemas(&db.database).await.unwrap().is_empty());
+
+    use ObjectKind::*;
+    assert_eq!(
+        objects(i, &db, Table).await,
+        named(&[("nokey", None), ("order", None)])
+    );
+    assert_eq!(objects(i, &db, View).await, named(&[("v-order", None)]));
+    assert_eq!(objects(i, &db, Procedure).await, named(&[("p`proc", None)]));
+    assert_eq!(objects(i, &db, Function).await, named(&[("f_add", None)]));
+    assert_eq!(
+        objects(i, &db, Trigger).await,
+        named(&[("trg-order", Some("order"))])
+    );
+    assert_eq!(
+        objects(i, &db, Index).await,
+        named(&[
+            ("PRIMARY", Some("order")),
+            ("ix_name", Some("order")),
+            ("uq_a", Some("nokey")),
+            ("uq_b", Some("nokey")),
+            ("uq_code", Some("order")),
+            ("uq_code_email", Some("order")),
+            ("uq_email", Some("order")),
+            ("uq_mycol_code", Some("order")),
+        ])
+    );
+    // MySQL has no schemas and no sequences.
+    assert!(objects(i, &db, Schema).await.is_empty());
+    assert!(objects(i, &db, Sequence).await.is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_list_columns_of_weird_table(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let cols = i.list_columns(&tref(&db, "order")).await.expect("columns");
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "id",
+            "tenant",
+            "my-col",
+            "tên khách",
+            "a`b",
+            "code",
+            "email"
+        ]
+    );
+    let ordinals: Vec<u32> = cols.iter().map(|c| c.ordinal).collect();
+    assert_eq!(ordinals, [1, 2, 3, 4, 5, 6, 7]);
+    // 5.7 shows a display width (`int(11)`), 8.0 does not.
+    assert!(cols[0].db_type.starts_with("int"), "{:?}", cols[0]);
+    assert_eq!(cols[2].db_type, "varchar(50)");
+    let pk: Vec<bool> = cols.iter().map(|c| c.is_primary_key).collect();
+    assert_eq!(pk, [true, true, false, false, false, false, false]);
+    let nullable: Vec<bool> = cols.iter().map(|c| c.nullable).collect();
+    assert_eq!(nullable, [false, false, false, true, true, false, true]);
+    assert_eq!(cols[5].default.as_deref(), Some("x"));
+    assert_eq!(cols[4].default, None);
+
+    // `nokey.b` is a NOT NULL unique column: information_schema shows it as
+    // `PRI`, but it is not a primary key.
+    let cols = i.list_columns(&tref(&db, "nokey")).await.expect("columns");
+    assert!(cols.iter().all(|c| !c.is_primary_key), "{cols:?}");
+
+    let err = i
+        .list_columns(&tref(&db, "no_such_table"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{err:?}");
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_table_keys_pk_and_unique_not_null(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        i.table_keys(&tref(&db, "order")).await.expect("keys"),
+        TableKeys {
+            primary: s(&["id", "tenant"]),
+            // uq_email and uq_code_email contain a nullable column.
+            unique_not_null: vec![s(&["code"]), s(&["my-col", "code"])],
+        }
+    );
+    assert_eq!(
+        i.table_keys(&tref(&db, "nokey")).await.expect("keys"),
+        TableKeys {
+            primary: vec![],
+            unique_not_null: vec![s(&["b"])],
+        }
+    );
+    assert_eq!(
+        i.table_keys(&tref(&db, "v-order")).await.expect("keys"),
+        TableKeys::default()
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_object_ddl_table_and_view(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let ddl = |kind, name: &'static str, parent: Option<&'static str>| {
+        let i = i.clone();
+        let obj = oref(&db, kind, name, parent);
+        async move { i.object_ddl(&obj).await }
+    };
+
+    let table = ddl(ObjectKind::Table, "order", None).await.expect("table");
+    assert!(table.starts_with("CREATE TABLE `order`"), "{table}");
+    assert!(table.contains("`tên khách`"), "{table}");
+    assert!(table.contains("`a``b`"), "{table}");
+    assert!(table.contains("PRIMARY KEY (`id`,`tenant`)"), "{table}");
+
+    let view = ddl(ObjectKind::View, "v-order", None).await.expect("view");
+    assert!(view.starts_with("CREATE "), "{view}");
+    assert!(view.contains("VIEW `v-order` AS"), "{view}");
+
+    let procedure = ddl(ObjectKind::Procedure, "p`proc", None)
+        .await
+        .expect("procedure");
+    assert!(procedure.contains("PROCEDURE `p``proc`()"), "{procedure}");
+    let function = ddl(ObjectKind::Function, "f_add", None)
+        .await
+        .expect("function");
+    assert!(function.contains("FUNCTION `f_add`("), "{function}");
+    assert!(function.contains("RETURN a + b"), "{function}");
+    let trigger = ddl(ObjectKind::Trigger, "trg-order", Some("order"))
+        .await
+        .expect("trigger");
+    assert!(trigger.contains("TRIGGER `trg-order`"), "{trigger}");
+    assert!(trigger.contains("UPPER(NEW.code)"), "{trigger}");
+    let database = ddl(ObjectKind::Database, "", None).await;
+    // `name` is ignored for a database; the scope's database is used.
+    let database = database.expect("database");
+    assert!(
+        database.starts_with(&format!("CREATE DATABASE `{}`", db.database)),
+        "{database}"
+    );
+
+    for (kind, name) in [
+        (ObjectKind::Table, "no_such"),
+        (ObjectKind::View, "no_such"),
+        (ObjectKind::Procedure, "no_such"),
+        (ObjectKind::Function, "no_such"),
+        (ObjectKind::Trigger, "no_such"),
+    ] {
+        let err = ddl(kind, name, None).await.unwrap_err();
+        assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{kind:?}: {err:?}");
+    }
+    let err = ddl(ObjectKind::Index, "PRIMARY", Some("order"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::DB_NOT_IMPLEMENTED, "{err:?}");
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_completion_schema_lists_columns(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let i = introspector(conn.as_ref());
+    let table = |name: &str, cols: &[&str]| CompletionTable {
+        schema: None,
+        name: name.to_owned(),
+        columns: cols.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    assert_eq!(
+        i.completion_schema(&db.database, None)
+            .await
+            .expect("completion"),
+        vec![
+            table("nokey", &["a", "b"]),
+            table(
+                "order",
+                &[
+                    "id",
+                    "tenant",
+                    "my-col",
+                    "tên khách",
+                    "a`b",
+                    "code",
+                    "email"
+                ]
+            ),
+            table("v-order", &["id", "code"]),
+        ]
+    );
+    assert!(
+        i.completion_schema("nc_no_such_db_4711", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// Statements built by nc-core with `MySqlDialect` run correctly on the
+/// server, in the default sql_mode and under `NO_BACKSLASH_ESCAPES`, and
+/// store exactly the values that were rendered.
+async fn mysql_dialect_statements_roundtrip_weird_identifiers(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE `order` (
+            `my-col` VARCHAR(200) NOT NULL PRIMARY KEY,
+            `tên khách` TEXT NULL,
+            `a``b` VARBINARY(16) NULL,
+            js JSON NULL,
+            amount DECIMAL(30,10) NULL,
+            at DATETIME(6) NULL,
+            flag TINYINT NULL
+        ) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    let d = conn.as_sql().unwrap().dialect();
+    let t = tref(&db, "order");
+    let key = Value::Text("O'Reilly\\".into());
+    let at = NaiveDateTime::parse_from_str("2024-02-29 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+        .unwrap();
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+        sort: vec![SortSpec {
+            column: "tên khách".into(),
+            desc: false,
+        }],
+        filters: vec![ColumnFilter {
+            column: "my-col".into(),
+            op: FilterOp::Eq,
+            value: Some(key.clone()),
+            values: Vec::new(),
+        }],
+        raw_where: None,
+    };
+
+    run(s.as_mut(), "SET @nc_base_mode = @@SESSION.sql_mode").await;
+    for (no_backslash_escapes, ansi_quotes) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut extra = Vec::new();
+        if no_backslash_escapes {
+            extra.push("NO_BACKSLASH_ESCAPES");
+        }
+        if ansi_quotes {
+            extra.push("ANSI_QUOTES");
+        }
+        run(
+            s.as_mut(),
+            &format!(
+                "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@nc_base_mode, ''), NULLIF('{}', ''))",
+                extra.join(",")
+            ),
+        )
+        .await;
+        let mode = run(
+            s.as_mut(),
+            "SELECT FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode) > 0, \
+                    FIND_IN_SET('ANSI_QUOTES', @@SESSION.sql_mode) > 0",
+        )
+        .await;
+        assert_eq!(
+            mode.rows(),
+            vec![vec![
+                Value::Int(i64::from(no_backslash_escapes)),
+                Value::Int(i64::from(ansi_quotes))
+            ]]
+        );
+
+        let evil = Value::Text("nul\0 tab\t nl\n \\'; DROP TABLE `order`; -- ".into());
+        let json = serde_json::json!({ "k": "a\\b'c\u{0}" });
+        let row = vec![
+            kv("my-col", key.clone()),
+            kv("tên khách", evil.clone()),
+            kv("a`b", Value::Bytes(vec![0x00, 0x27, 0x5c, 0xff])),
+            kv("js", Value::Json(json.clone())),
+            kv(
+                "amount",
+                Value::Decimal("12345678901234567890.0123456789".into()),
+            ),
+            kv("at", Value::DateTime(at)),
+            kv("flag", Value::Bool(true)),
+        ];
+        let plan = plan_edits(d.as_ref(), &t, &[RowEdit::Insert { values: row }]).unwrap();
+        assert_eq!(run(s.as_mut(), &plan[0].sql).await.affected(), [Some(1)]);
+
+        let select = build_paged_select(d.as_ref(), &t, &page).unwrap();
+        let expected = vec![
+            key.clone(),
+            evil.clone(),
+            Value::Bytes(vec![0x00, 0x27, 0x5c, 0xff]),
+            Value::Json(json.clone()),
+            Value::Decimal("12345678901234567890.0123456789".into()),
+            Value::DateTime(at),
+            Value::Int(1),
+        ];
+        assert_eq!(run(s.as_mut(), &select).await.rows(), vec![expected]);
+
+        // IN / NOT IN lists carry the same literals in every sql_mode.
+        let listed = |op: FilterOp, values: Vec<Value>| PageRequest {
+            filters: vec![ColumnFilter {
+                column: "my-col".into(),
+                op,
+                value: None,
+                values,
+            }],
+            ..page.clone()
+        };
+        let in_list = listed(
+            FilterOp::In,
+            vec![Value::Text("other".into()), key.clone(), Value::Null],
+        );
+        let in_select = build_paged_select(d.as_ref(), &t, &in_list).unwrap();
+        assert_eq!(
+            run(s.as_mut(), &in_select).await.rows().len(),
+            1,
+            "{in_select}"
+        );
+        let not_in = listed(FilterOp::NotIn, vec![key.clone(), evil.clone()]);
+        let not_in_select = build_paged_select(d.as_ref(), &t, &not_in).unwrap();
+        assert!(
+            run(s.as_mut(), &not_in_select).await.rows().is_empty(),
+            "{not_in_select}"
+        );
+        let others = listed(FilterOp::NotIn, vec![Value::Text("other".into())]);
+        let others_select = build_paged_select(d.as_ref(), &t, &others).unwrap();
+        assert_eq!(run(s.as_mut(), &others_select).await.rows().len(), 1);
+
+        // Plain-quoted text (no backslash) in SET, hex text in WHERE.
+        let bobby = Value::Text("Bobby'); DROP TABLE `order`; -- ".into());
+        let plan = plan_edits(
+            d.as_ref(),
+            &t,
+            &[RowEdit::Update {
+                key: vec![kv("my-col", key.clone())],
+                changes: vec![kv("tên khách", bobby.clone()), kv("a`b", Value::Null)],
+            }],
+        )
+        .unwrap();
+        assert!(plan[0].sql.contains("'Bobby''); DROP"), "{}", plan[0].sql);
+        assert_eq!(
+            run(s.as_mut(), &plan[0].sql).await.affected(),
+            [plan[0].expect_affected]
+        );
+        let rows = run(s.as_mut(), &select).await.rows();
+        assert_eq!(rows[0][1], bobby);
+        assert_eq!(rows[0][2], Value::Null);
+
+        let plan = plan_edits(
+            d.as_ref(),
+            &t,
+            &[RowEdit::Delete {
+                key: vec![kv("my-col", key.clone())],
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            run(s.as_mut(), &plan[0].sql).await.affected(),
+            [plan[0].expect_affected]
+        );
+        let count = run(s.as_mut(), "SELECT COUNT(*) FROM `order`").await;
+        assert_eq!(count.rows(), vec![vec![Value::Int(0)]]);
+    }
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// A NUL inside an identifier must not end the quoted name and let the rest
+/// run as SQL (multi-statements are always on): every statement built from
+/// such a name fails, and a sentinel table survives.
+async fn mysql_nul_in_identifier_cannot_inject(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE TABLE sentinel (id INT PRIMARY KEY)").await;
+    run(s.as_mut(), "INSERT INTO sentinel VALUES (1)").await;
+    let d = conn.as_sql().unwrap().dialect();
+    let i = introspector(conn.as_ref());
+    let evil = "sentinel\0` WHERE 1; DROP TABLE sentinel; -- ";
+
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+        sort: vec![SortSpec {
+            column: evil.into(),
+            desc: false,
+        }],
+        filters: vec![],
+        raw_where: None,
+    };
+    let select = build_paged_select(d.as_ref(), &tref(&db, evil), &page).unwrap();
+    assert!(!select.contains('\0'), "{select:?}");
+    let err = try_run(s.as_mut(), &select).await.err().expect("must fail");
+    assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+    // The same name as a sort column of the real table.
+    let select = build_paged_select(d.as_ref(), &tref(&db, "sentinel"), &page).unwrap();
+    assert!(try_run(s.as_mut(), &select).await.is_err());
+    let plan = plan_edits(
+        d.as_ref(),
+        &tref(&db, evil),
+        &[RowEdit::Delete {
+            key: vec![(evil.to_owned(), Value::Int(1))],
+        }],
+    )
+    .unwrap();
+    assert!(try_run(s.as_mut(), &plan[0].sql).await.is_err());
+
+    for kind in [
+        ObjectKind::Table,
+        ObjectKind::View,
+        ObjectKind::Procedure,
+        ObjectKind::Function,
+        ObjectKind::Trigger,
+    ] {
+        // Not found, or 1103 "Incorrect table name" (it ends in a space).
+        let err = i
+            .object_ddl(&oref(&db, kind, evil, None))
+            .await
+            .unwrap_err();
+        assert!(
+            [codes::OBJECT_NOT_FOUND, codes::DB_SERVER_ERROR].contains(&err.code.as_str()),
+            "{kind:?}: {err:?}"
+        );
+    }
+    let mut evil_db = oref(&db, ObjectKind::Database, evil, None);
+    evil_db.database = format!("{}\0`; DROP TABLE sentinel; -- ", db.database);
+    assert!(i.object_ddl(&evil_db).await.is_err());
+
+    let c = run(s.as_mut(), "SELECT id FROM sentinel").await;
+    assert_eq!(c.rows(), vec![vec![Value::Int(1)]]);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// `(database, name)` of each result column's source table.
+fn sources(cols: &[ColumnMeta]) -> Vec<Option<(String, String)>> {
+    cols.iter()
+        .map(|c| {
+            c.source_table.as_ref().map(|t| {
+                assert_eq!(t.schema, None, "{t:?}");
+                (t.database.clone(), t.name.clone())
+            })
+        })
+        .collect()
+}
+
+fn source_columns(cols: &[ColumnMeta]) -> Vec<Option<&str>> {
+    cols.iter().map(|c| c.source_column.as_deref()).collect()
+}
+
+async fn mysql_result_columns_report_source_table(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE `my-src` (id INT PRIMARY KEY, `tên` VARCHAR(10) NULL)",
+    )
+    .await;
+    run(s.as_mut(), "CREATE TABLE other (id INT NOT NULL)").await;
+    let src = |name: &str| Some((db.database.clone(), name.to_owned()));
+
+    let c = run(s.as_mut(), "SELECT * FROM `my-src`").await;
+    assert_eq!(
+        sources(c.result_starts()[0]),
+        vec![src("my-src"), src("my-src")]
+    );
+
+    let c = run(
+        s.as_mut(),
+        "SELECT m.id, m.id + 1 AS expr, o.id AS oid, NOW() FROM `my-src` m JOIN other o ON 1 = 1",
+    )
+    .await;
+    assert_eq!(
+        sources(c.result_starts()[0]),
+        vec![src("my-src"), None, src("other"), None]
+    );
+    assert_eq!(
+        source_columns(c.result_starts()[0]),
+        [Some("id"), None, Some("id"), None]
+    );
+    assert_eq!(
+        sources(run(s.as_mut(), "SELECT 1").await.result_starts()[0]),
+        [None]
+    );
+
+    // An alias keeps the table's column name as `source_column`.
+    let c = run(s.as_mut(), "SELECT id AS x, `tên` AS `y z` FROM `my-src`").await;
+    let cols = c.result_starts()[0];
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["x", "y z"]);
+    assert_eq!(sources(cols), vec![src("my-src"), src("my-src")]);
+    assert_eq!(source_columns(cols), [Some("id"), Some("tên")]);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+// ---------------------------------------------------------------- matrix
+
+macro_rules! versions {
+    (all: [$($case:ident),* $(,)?], tls_8_0_only: [$($tls:ident),* $(,)?] $(,)?) => {
+        mod v8_0 {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $case() {
+                    super::$case("8.0").await
+                }
+            )*
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $tls() {
+                    super::$tls("8.0").await
+                }
+            )*
+        }
+        mod v5_7 {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $case() {
+                    super::$case("5.7").await
+                }
+            )*
+        }
+    };
+}
+
+versions!(
+    all: [
+        mysql_connect_ping_server_info,
+        mysql_wrong_password_maps_to_auth_failed,
+        mysql_unknown_database_maps_code,
+        mysql_multi_result_sets_from_procedure,
+        mysql_large_result_respects_sink_break,
+        mysql_cancel_long_query,
+        mysql_cancel_is_bounded_on_blackholed_network,
+        mysql_read_only_session_rejects_dml,
+        mysql_update_same_value_reports_found_rows,
+        mysql_exotic_types_roundtrip,
+        mysql_transaction_state_and_use_database,
+        mysql_server_error_keeps_message,
+        mysql_lost_session_reports_connection_lost,
+        mysql_session_tracks_no_backslash_escapes,
+        mysql_session_refreshes_lexer_mode,
+        mysql_tunnel_via_sshd,
+        // On 5.7 this checks the no-TLS behaviour (see `assert_tls_unavailable`).
+        mysql_tls_verify_ca_with_container_ca,
+        mysql_list_objects_all_kinds,
+        mysql_list_columns_of_weird_table,
+        mysql_table_keys_pk_and_unique_not_null,
+        mysql_object_ddl_table_and_view,
+        mysql_completion_schema_lists_columns,
+        mysql_dialect_statements_roundtrip_weird_identifiers,
+        mysql_nul_in_identifier_cannot_inject,
+        mysql_result_columns_report_source_table,
+    ],
+    // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
+    tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],
+);

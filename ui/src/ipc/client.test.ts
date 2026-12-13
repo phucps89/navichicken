@@ -1,0 +1,92 @@
+import { renderHook } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { i18n } from "@/i18n";
+import { call, type IpcError, IpcErrorException, useErrorText } from "./client";
+
+const err = (e: Partial<IpcError> & { code: string }): IpcError => ({ params: {}, detail: null, ...e });
+
+describe("ipc client", () => {
+  it("call unwraps ok results", async () => {
+    await expect(call(Promise.resolve({ status: "ok" as const, data: 42 }))).resolves.toBe(42);
+  });
+
+  it("call throws IpcErrorException carrying the IpcError", async () => {
+    const e = err({ code: "db.timeout", params: { secs: "10" } });
+    const p = call(Promise.resolve({ status: "error" as const, error: e }));
+    await expect(p).rejects.toBeInstanceOf(IpcErrorException);
+    await expect(p).rejects.toMatchObject({ error: e });
+  });
+
+  it("error_text_uses_code_translation_and_appends_detail", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const text = result.current;
+    const exc = new IpcErrorException(
+      err({ code: "ssh.auth_failed", params: { user: "bob" }, detail: "Permission denied (publickey)" }),
+    );
+    expect(text(exc)).toBe(
+      `${i18n.t("errors.ssh.auth_failed", { replace: { user: "bob" } })} ${i18n.t("errors.details_label")} Permission denied (publickey)`,
+    );
+    // Params are interpolated into the message.
+    expect(text(err({ code: "profile.export.weak_passphrase", params: { min: "12" } }))).toContain("12");
+    // No detail: just the translated message.
+    expect(text(err({ code: "db.timeout", params: { secs: "10" } }))).toBe(
+      i18n.t("errors.db.timeout", { replace: { secs: "10" } }),
+    );
+
+    await i18n.changeLanguage("vi");
+    const { result: vi } = renderHook(() => useErrorText());
+    expect(vi.current(err({ code: "profile.not_found" }))).toBe(i18n.t("errors.profile.not_found"));
+    expect(vi.current(err({ code: "profile.not_found" }))).not.toBe(
+      i18n.getFixedT("en")("errors.profile.not_found"),
+    );
+  });
+
+  it("unknown codes and non-IPC errors still produce text", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    expect(result.current(err({ code: "brand.new_code" }))).toContain("brand.new_code");
+    expect(result.current(new Error("boom"))).toContain("boom");
+    expect(result.current("plain string")).toContain("plain string");
+  });
+
+  it("tauri-level rejections (plain strings) keep their message", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    // ACL denials, bad arguments, missing state: Tauri rejects with a string,
+    // which the generated binding puts in the error branch unchanged.
+    const p = call(Promise.resolve({ status: "error" as const, error: "not allowed by ACL" as unknown as IpcError }));
+    const caught: unknown = await p.catch((e: unknown) => e);
+    expect(caught).not.toBeInstanceOf(IpcErrorException);
+    expect(caught).toBeInstanceOf(Error);
+    const text = result.current(caught);
+    expect(text).toContain("not allowed by ACL");
+    expect(text).toContain(i18n.t("errors.unexpected"));
+    expect(text).not.toContain("undefined");
+  });
+
+  it("a malformed IpcErrorException still produces text", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const bogus = new IpcErrorException({ oops: true } as unknown as IpcError);
+    expect(result.current(bogus)).not.toContain("undefined");
+    expect(result.current(bogus)).toContain(i18n.t("errors.unexpected"));
+  });
+
+  it("a timeout whose outcome is unknown warns that the statement may have completed", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const unknown = err({ code: "run.timeout", params: { secs: "30", outcome_unknown: "true" } });
+    expect(result.current(unknown)).toBe(i18n.t("errors.run.timeout_outcome_unknown", { replace: { secs: "30" } }));
+    expect(result.current(err({ code: "run.timeout", params: { secs: "30" } }))).toBe(
+      i18n.t("errors.run.timeout", { replace: { secs: "30" } }),
+    );
+  });
+
+  it("params never act as i18next options", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const text = result.current(err({ code: "db.timeout", params: { secs: "5", lng: "vi" } }));
+    expect(text).toBe(i18n.getFixedT("en")("errors.db.timeout", { replace: { secs: "5" } }));
+  });
+});

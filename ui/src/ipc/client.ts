@@ -1,0 +1,83 @@
+import type { TFunction } from "i18next";
+import { useCallback } from "react";
+import { useTranslation } from "react-i18next";
+import type { IpcError_Serialize } from "./bindings";
+
+/** The error every command returns: `{ code, params, detail }`. */
+export type IpcError = IpcError_Serialize;
+
+/** What a generated command resolves to (tauri-specta `ErrorHandlingMode::Result`). */
+export type Result<T, E> = { status: "ok"; data: T } | { status: "error"; error: E };
+
+export class IpcErrorException extends Error {
+  readonly error: IpcError;
+
+  constructor(error: IpcError) {
+    super(error.code);
+    this.name = "IpcErrorException";
+    this.error = error;
+  }
+}
+
+/** `{ code: string, ... }`, normalised to a full IpcError; anything else is `null`. */
+function toIpcError(value: unknown): IpcError | null {
+  if (!value || typeof value !== "object" || typeof (value as IpcError).code !== "string") return null;
+  const e = value as Partial<IpcError> & { code: string };
+  const params = e.params && typeof e.params === "object" ? e.params : {};
+  return { code: e.code, params, detail: typeof e.detail === "string" ? e.detail : null };
+}
+
+/**
+ * Unwraps a command result. A command's own error (`{ code, params, detail }`)
+ * throws [`IpcErrorException`]. Anything else in the error branch is a Tauri-level
+ * rejection (ACL denial, bad arguments, missing state), which Tauri sends as a
+ * plain string: it throws a plain `Error` carrying that message.
+ */
+export async function call<T>(p: Promise<Result<T, IpcError>>): Promise<T> {
+  const r = await p;
+  if (r.status === "ok") return r.data;
+  const ipc = toIpcError(r.error);
+  if (ipc) throw new IpcErrorException(ipc);
+  throw new Error(typeof r.error === "string" ? r.error : JSON.stringify(r.error));
+}
+
+function asIpcError(err: unknown): IpcError | null {
+  return toIpcError(err instanceof IpcErrorException ? err.error : err);
+}
+
+/**
+ * The translation key of an error. A query timeout whose statement could not
+ * be stopped (`outcome_unknown`) gets its own message: it may have completed.
+ */
+function messageKey(e: IpcError): string {
+  if (e.code === "run.timeout" && e.params.outcome_unknown === "true") return "errors.run.timeout_outcome_unknown";
+  return `errors.${e.code}`;
+}
+
+/**
+ * Display text for any error: `errors.<code>` translated with its params, then
+ * the original `detail` (DB/SSH message) verbatim. Params go through `replace`
+ * so a param can never be read as an i18next option (`lng`, `count`, ...).
+ */
+export function errorText(t: TFunction, err: unknown): string {
+  const ipc = asIpcError(err);
+  let message: string;
+  let detail: string | null;
+  if (ipc) {
+    message = t(messageKey(ipc), {
+      replace: ipc.params,
+      defaultValue: t("errors.unknown", { replace: { code: ipc.code } }),
+    });
+    detail = ipc.detail;
+  } else {
+    message = t("errors.unexpected");
+    detail = err instanceof Error ? err.message : String(err);
+  }
+  return detail ? `${message} ${t("errors.details_label")} ${detail}` : message;
+}
+
+/** `(err) => string` in the current language. */
+export function useErrorText(): (err: unknown) => string {
+  const { t } = useTranslation();
+  return useCallback((err: unknown) => errorText(t, err), [t]);
+}

@@ -1,0 +1,12 @@
+---
+source: crates/nc-core/src/sql/split.rs
+expression: spans
+---
+[
+    StatementSpan {
+        start: 0,
+        end: 146,
+        line_end: 147,
+        text: "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $fn$\nBEGIN\n  PERFORM 1; -- not a comment end: $$ ;\n  RAISE NOTICE 'a;b';\n  RETURN 1;\nEND;\n$fn$",
+    },
+]

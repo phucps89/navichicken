@@ -1,0 +1,285 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { I18nextProvider } from "react-i18next";
+import { beforeEach, describe, expect, it } from "vitest";
+import { i18n } from "@/i18n";
+import { renderWithProviders } from "@/test/render";
+import { ResultView } from "./ResultView";
+import type { ResultSet } from "./runModel";
+
+const t = i18n.getFixedT("en");
+
+const table = { database: "shop", schema: null, name: "users" };
+
+const col = (name: string) => ({
+  name,
+  db_type: "VARCHAR",
+  nullable: true,
+  is_primary_key: name === "id",
+  source_table: table,
+  source_column: name,
+});
+
+const result: ResultSet = {
+  n: 1,
+  statement: 1,
+  view: {
+    kind: "rows",
+    result_id: "r1",
+    columns: [col("id"), col("tên")],
+    source_columns: ["id", "tên"],
+    first_page: [
+      [
+        { t: "int", v: 1 },
+        { t: "text", v: "An" },
+      ],
+    ],
+    total_buffered: 1,
+    has_more: false,
+    truncated: false,
+    elapsed_ms: 3,
+    editable_table: table,
+    key_columns: ["id"],
+    read_only_reason: null,
+    from_only: false,
+  },
+};
+
+let applied: number;
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  applied = 0;
+  mockIPC((cmd) => {
+    switch (cmd) {
+      case "list_connections":
+        return [];
+      case "preview_edits":
+        return ["DELETE FROM `shop`.`users` WHERE `id` = 1"];
+      case "apply_edits":
+        applied += 1;
+        return { kind: "applied", statements: 1 };
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+describe("ResultView", () => {
+  it("stops editing after an apply until the query is run again", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ResultView result={result} connId="c1" kind="MySql" readOnly={false} />);
+    expect(screen.getByRole("button", { name: t("edit.add_row") })).toBeInTheDocument();
+
+    fireEvent.contextMenu(await screen.findByRole("cell", { name: "An" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+    await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+    const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    await waitFor(() => expect(applied).toBe(1));
+
+    // The buffered rows no longer match the table: editing them could revert
+    // or misdirect changes, so the grid is read-only with a hint.
+    expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: t("edit.add_row") })).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByRole("cell", { name: "An" }));
+    expect(screen.queryByRole("menuitem", { name: t("grid.delete_row") })).not.toBeInTheDocument();
+  });
+
+  it("a new run of the query is editable again", async () => {
+    const user = userEvent.setup();
+    const { rerender, client } = renderWithProviders(
+      <ResultView key="r1" result={result} connId="c1" kind="MySql" readOnly={false} />,
+    );
+    fireEvent.contextMenu(await screen.findByRole("cell", { name: "An" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+    await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+    const dialog = await screen.findByRole("dialog", { name: t("edit.apply_title") });
+    await user.click(within(dialog).getByRole("button", { name: t("edit.apply", { count: 1 }) }));
+    expect(await screen.findByText(t("edit.applied_rerun", { count: 1 }))).toBeInTheDocument();
+    // How ResultPanel renders a new run's result: keyed by its id.
+    const rerun = { ...result, view: { ...result.view, result_id: "r2" } };
+    rerender(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <ResultView key="r2" result={rerun} connId="c1" kind="MySql" readOnly={false} />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("button", { name: t("edit.add_row") })).toBeInTheDocument();
+  });
+
+  it("a date/time cell opens the viewer with the date picker; the picked text becomes the change", async () => {
+    const user = userEvent.setup();
+    const dated: ResultSet = {
+      ...result,
+      view: {
+        ...result.view,
+        columns: [col("id"), { ...col("at"), db_type: "DATETIME" }],
+        source_columns: ["id", "at"],
+        first_page: [
+          [
+            { t: "int", v: 1 },
+            { t: "date_time", v: "2024-02-29T13:14:15.500" },
+          ],
+        ],
+      },
+    };
+    renderWithProviders(<ResultView result={dated} connId="c1" kind="MySql" readOnly={false} />);
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "2024-02-29T13:14:15.500" }));
+    const viewer = await screen.findByRole("dialog", { name: t("grid.viewer.title", { column: "at" }) });
+    expect(within(viewer).getByRole("textbox", { name: t("grid.viewer.value") })).toHaveValue("2024-02-29T13:14:15.500");
+    await user.click(within(viewer).getByRole("button", { name: t("temporal.pick") }));
+    await user.click(await screen.findByRole("button", { name: /February 1st, 2024/ }));
+    await user.click(screen.getByRole("button", { name: t("temporal.use") }));
+    expect(within(viewer).getByRole("textbox", { name: t("grid.viewer.value") })).toHaveValue("2024-02-01 13:14:15.500");
+    await user.click(within(viewer).getByRole("button", { name: t("grid.viewer.apply") }));
+    expect(await screen.findByRole("button", { name: t("edit.apply_n", { count: 1 }) })).toBeEnabled();
+    expect(screen.getByRole("cell", { name: "2024-02-01 13:14:15.500" })).toBeInTheDocument();
+  });
+
+  describe("sorting by column headers", () => {
+    const two: ResultSet = {
+      ...result,
+      view: {
+        ...result.view,
+        result_id: "r-sort",
+        first_page: [
+          [
+            { t: "int", v: 1 },
+            { t: "text", v: "Bình" },
+          ],
+          [
+            { t: "int", v: 2 },
+            { t: "text", v: "an" },
+          ],
+        ],
+        total_buffered: 2,
+        truncated: true,
+      },
+    };
+    let sortCalls: { resultId: string; sorts: unknown }[];
+    let edits: unknown[];
+
+    beforeEach(() => {
+      sortCalls = [];
+      edits = [];
+      mockIPC((cmd, args) => {
+        const a = args as Record<string, unknown>;
+        switch (cmd) {
+          case "list_connections":
+            return [];
+          case "sort_result": {
+            sortCalls.push({ resultId: a.resultId as string, sorts: a.sorts });
+            const rows = two.view.first_page;
+            const sorted = (a.sorts as unknown[]).length === 0 ? rows : [rows[1]!, rows[0]!];
+            return { first_page: sorted, total_buffered: 2, truncated: true };
+          }
+          case "preview_edits":
+            edits.push(a.edits);
+            return ["UPDATE `shop`.`users` SET `tên` = 'x' WHERE `id` = 2"];
+          default:
+            throw { code: "test.unknown_command", params: {}, detail: cmd };
+        }
+      });
+    });
+
+    const rowTexts = () =>
+      screen
+        .getAllByRole("row")
+        .slice(1)
+        .map((r) => within(r).getAllByRole("cell").map((c) => c.textContent).join(""));
+
+    it("sorts the whole buffer on the backend and shows the rows in the new order", async () => {
+      renderWithProviders(<ResultView result={two} connId="c1" kind="MySql" readOnly={false} />);
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      await waitFor(() => expect(rowTexts()).toEqual(["2an", "1Bình"]));
+      expect(sortCalls).toEqual([{ resultId: "r-sort", sorts: [{ column: 1, desc: false }] }]);
+      // Cut off at the buffer cap: only the loaded rows were sorted.
+      expect(screen.getByText(new RegExp(t("results.sorted_loaded_only", { count: 2 })))).toBeInTheDocument();
+
+      // Shift+click adds the id column as the second key.
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }), { shiftKey: true });
+      await waitFor(() => expect(sortCalls).toHaveLength(2));
+      expect(sortCalls[1]!.sorts).toEqual([
+        { column: 1, desc: false },
+        { column: 0, desc: false },
+      ]);
+    });
+
+    it("clicks while a sort runs are queued: rows and header end on the last click", async () => {
+      // Each sort_result answers only when the test says so.
+      const pending: { sorts: { column: number; desc: boolean }[]; resolve: () => void }[] = [];
+      const rows = two.view.first_page;
+      mockIPC((cmd, args) => {
+        const a = args as Record<string, unknown>;
+        if (cmd === "list_connections") return [];
+        if (cmd !== "sort_result") throw { code: "test.unknown_command", params: {}, detail: cmd };
+        const sorts = a.sorts as { column: number; desc: boolean }[];
+        return new Promise((resolve) => {
+          // Sorted by id descending or by tên ascending: id 2 first.
+          const first = sorts.length > 0 && (sorts[0]!.column === 1) !== sorts[0]!.desc ? [rows[1]!, rows[0]!] : rows;
+          pending.push({ sorts, resolve: () => resolve({ first_page: first, total_buffered: 2, truncated: false }) });
+        });
+      });
+      const sortState = (column: string, state: string) =>
+        screen.queryByRole("button", { name: t("grid.sort_by_state", { column, state }) });
+      renderWithProviders(<ResultView result={two} connId="c1" kind="MySql" readOnly={false} />);
+
+      // A double click on tên: ascending, then descending (not ascending twice).
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      // Then id while those run.
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      await waitFor(() => expect(pending).toHaveLength(1));
+      expect(pending[0]!.sorts).toEqual([{ column: 1, desc: false }]);
+
+      // The first sort returns: the latest wanted sort (id) is sent next, the
+      // stale answer is not shown.
+      act(() => pending[0]!.resolve());
+      await waitFor(() => expect(pending).toHaveLength(2));
+      expect(pending[1]!.sorts).toEqual([{ column: 0, desc: false }]);
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+      expect(sortState("tên", t("grid.sort_state_asc"))).toBeNull();
+
+      act(() => pending[1]!.resolve());
+      await waitFor(() => expect(sortState("id", t("grid.sort_state_asc"))).not.toBeNull());
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+      expect(pending).toHaveLength(2);
+
+      // Two clicks on id while idle-then-running: descending, then none.
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      fireEvent.click(screen.getByRole("columnheader", { name: "id" }));
+      await waitFor(() => expect(pending).toHaveLength(3));
+      expect(pending[2]!.sorts).toEqual([{ column: 0, desc: true }]);
+      act(() => pending[2]!.resolve());
+      await waitFor(() => expect(pending).toHaveLength(4));
+      expect(pending[3]!.sorts).toEqual([]);
+      act(() => pending[3]!.resolve());
+      await waitFor(() => expect(sortState("id", t("grid.sort_state_desc"))).toBeNull());
+      expect(screen.getByRole("button", { name: t("grid.sort_by", { column: "id" }) })).toBeInTheDocument();
+      expect(rowTexts()).toEqual(["1Bình", "2an"]);
+    });
+
+    it("an edit after sorting addresses the row shown (its key); no sorting while edits are pending", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<ResultView result={two} connId="c1" kind="MySql" readOnly={false} />);
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      await waitFor(() => expect(rowTexts()).toEqual(["2an", "1Bình"]));
+
+      // Row 0 is now id 2: deleting it sends id 2's key.
+      fireEvent.contextMenu(screen.getByRole("cell", { name: "an" }));
+      await user.click(await screen.findByRole("menuitem", { name: t("grid.delete_row") }));
+      // Pending edits: headers do not sort.
+      fireEvent.click(screen.getByRole("columnheader", { name: "tên" }));
+      expect(sortCalls).toHaveLength(1);
+      await user.click(screen.getByRole("button", { name: t("edit.apply_n", { count: 1 }) }));
+      await waitFor(() => expect(edits).toHaveLength(1));
+      expect(JSON.stringify(edits[0])).toContain('{"t":"int","v":2}');
+      expect(JSON.stringify(edits[0])).not.toContain('{"t":"int","v":1}');
+    });
+  });
+});

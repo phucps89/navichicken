@@ -1,0 +1,133 @@
+/**
+ * E2E tests: WebdriverIO drives the real app through `tauri-driver`
+ * (Linux: WebKitWebDriver, Windows: msedgedriver; macOS is not supported by
+ * tauri-driver and is checked by hand, see docs/acceptance/phase-1.md).
+ *
+ * `pnpm e2e` builds a debug binary with the E2E file-dialog hook
+ * (`VITE_E2E=1`, see src/lib/fileDialog.ts), then runs every `e2e/*.e2e.ts`
+ * spec in its own app session with a fresh data dir (`NC_DATA_DIR`).
+ *
+ * Environment:
+ * - `NC_E2E_SKIP_BUILD=1`: reuse the binary already built.
+ * - `NC_E2E_APP`: the app binary (default: `target/debug/navichicken[.exe]`).
+ * - `TAURI_DRIVER`: the tauri-driver binary (default: `~/.cargo/bin/tauri-driver`).
+ * - `NC_E2E_ROOT`: parent of the per-session data dirs (default: `<tmp>/navichicken-e2e`).
+ *   They are kept after the run so CI can upload the logs.
+ * - Database URIs: see e2e/env.ts.
+ */
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const uiDir = path.dirname(fileURLToPath(import.meta.url));
+const repoDir = path.resolve(uiDir, "..");
+const exe = process.platform === "win32" ? ".exe" : "";
+const application = process.env.NC_E2E_APP ?? path.join(repoDir, "target", "debug", `navichicken${exe}`);
+const tauriDriverBin = process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${exe}`);
+const e2eRoot = process.env.NC_E2E_ROOT ?? path.join(os.tmpdir(), "navichicken-e2e");
+const DRIVER_PORT = 4444;
+
+let tauriDriver: ChildProcess | undefined;
+let stopping = false;
+
+/** Resolves once something listens on the port (tauri-driver is up). */
+async function waitForPort(port: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const open = await new Promise<boolean>((resolve) => {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("error", () => resolve(false));
+    });
+    if (open) return;
+    if (Date.now() > deadline) throw new Error(`tauri-driver did not listen on port ${port}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function stopTauriDriver() {
+  stopping = true;
+  tauriDriver?.kill();
+  tauriDriver = undefined;
+}
+
+export const config: WebdriverIO.Config = {
+  runner: "local",
+  hostname: "127.0.0.1",
+  port: DRIVER_PORT,
+  specs: ["./e2e/**/*.e2e.ts"],
+  maxInstances: 1,
+  capabilities: [
+    {
+      // tauri-driver turns this into the native driver's capabilities.
+      "tauri:options": { application },
+    } as WebdriverIO.Capabilities,
+  ],
+  logLevel: "warn",
+  waitforTimeout: 30_000,
+  connectionRetryCount: 3,
+  framework: "mocha",
+  reporters: ["spec"],
+  // Each step of a spec builds on the previous one: stop at the first failure.
+  mochaOpts: { ui: "bdd", timeout: 180_000, bail: true },
+
+  onPrepare() {
+    fs.mkdirSync(e2eRoot, { recursive: true });
+    if (process.env.NC_E2E_SKIP_BUILD === "1") return;
+    // `tauri build` runs `pnpm build` (beforeBuildCommand), which sees VITE_E2E.
+    const build = spawnSync("pnpm", ["tauri", "build", "--debug", "--no-bundle"], {
+      cwd: uiDir,
+      stdio: "inherit",
+      shell: process.platform === "win32",
+      env: { ...process.env, VITE_E2E: "1" },
+    });
+    if (build.status !== 0) throw new Error(`E2E build failed (exit ${build.status})`);
+  },
+
+  async beforeSession() {
+    // A clean data dir per spec, in English whatever the runner's locale.
+    const dataDir = fs.mkdtempSync(path.join(e2eRoot, "data-"));
+    fs.writeFileSync(path.join(dataDir, "app.json"), JSON.stringify({ language: "en" }));
+    process.env.NC_DATA_DIR = dataDir;
+    stopping = false;
+    // The app inherits this environment through tauri-driver and the native driver.
+    tauriDriver = spawn(tauriDriverBin, [], {
+      stdio: [null, process.stdout, process.stderr],
+      env: { ...process.env, NC_DATA_DIR: dataDir },
+    });
+    tauriDriver.on("error", (error) => {
+      console.error("tauri-driver error:", error);
+      process.exit(1);
+    });
+    tauriDriver.on("exit", (code) => {
+      if (!stopping) {
+        console.error("tauri-driver exited with code:", code);
+        process.exit(1);
+      }
+    });
+    await waitForPort(DRIVER_PORT, 15_000);
+  },
+
+  afterSession() {
+    stopTauriDriver();
+  },
+
+  onComplete() {
+    stopTauriDriver();
+  },
+};
+
+// afterSession does not run when a session fails to start.
+process.on("exit", stopTauriDriver);
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    stopTauriDriver();
+    process.exit(1);
+  });
+}

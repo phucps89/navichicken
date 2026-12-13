@@ -1,0 +1,26 @@
+[package]
+name = "nc-secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Exposes `PassphraseKeyVault::with_work_factor` for fast tests. Dev-dependencies only.
+test-util = []
+
+[dependencies]
+nc-core = { path = "../nc-core" }
+secrecy.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+age = "0.13"
+getrandom = "0.3"
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile.workspace = true

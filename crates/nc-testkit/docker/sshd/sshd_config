@@ -1,0 +1,9 @@
+# TEST-ONLY configuration.
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+AllowTcpForwarding yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+PermitRootLogin no
+UsePAM no
+AllowUsers tester
