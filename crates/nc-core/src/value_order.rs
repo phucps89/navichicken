@@ -6,14 +6,25 @@
 //! everything: last when ascending, first when descending (the order is
 //! simply reversed). Values of different kinds (rare within one column)
 //! order by kind: booleans, numbers, dates, times, text, binary, arrays.
+//!
+//! A sort keeps one small key per value ([`SortKey`]): for text only its
+//! first [`PREFIX_LETTERS`] letters, for binary nothing. Values that tie on
+//! their keys are then compared in full from the values themselves, so the
+//! memory a sort takes grows with the rows, not with the size of the text.
 
 use crate::value::Value;
 use chrono::NaiveDateTime;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-/// A value reduced to what it sorts by. Variants are in kind order.
+/// Letters of a text its [`SortKey`] holds (case- and accent-folded).
+pub const PREFIX_LETTERS: usize = 64;
+
+/// A value reduced to what it sorts by, as far as a small key can tell.
+/// Variants are in kind order. Two keys that are equal may still be
+/// different values: [`compare`] then compares the values in full.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SortKey {
     Bool(bool),
@@ -21,9 +32,12 @@ pub enum SortKey {
     /// Dates, date-times and timestamps (timestamps at their UTC instant).
     Instant(NaiveDateTime),
     Time(chrono::NaiveTime),
-    Text(TextKey),
-    Bytes(Vec<u8>),
-    Array(TextKey),
+    /// The first [`PREFIX_LETTERS`] collation letters of the text.
+    Text(Box<[u32]>),
+    /// Binary values compare their bytes in place.
+    Bytes,
+    /// The first letters of the array's display text.
+    Array(Box<[u32]>),
     Null,
 }
 
@@ -40,19 +54,42 @@ impl SortKey {
             Value::DateTime(dt) => SortKey::Instant(*dt),
             Value::Timestamp(ts) => SortKey::Instant(ts.naive_utc()),
             Value::Time(t) => SortKey::Time(*t),
-            Value::Text(s) => SortKey::Text(TextKey::new(s)),
-            Value::Uuid(u) => SortKey::Text(TextKey::new(&u.to_string())),
-            Value::Json(j) => SortKey::Text(TextKey::new(&j.to_string())),
-            Value::Other { text, .. } => SortKey::Text(TextKey::new(text)),
-            Value::Bytes(b) => SortKey::Bytes(b.clone()),
-            Value::Array(_) => SortKey::Array(TextKey::new(&value.to_display_string())),
+            Value::Text(_) | Value::Uuid(_) | Value::Json(_) | Value::Other { .. } => {
+                SortKey::Text(prefix(&text_of(value)))
+            }
+            Value::Bytes(_) => SortKey::Bytes,
+            Value::Array(_) => SortKey::Array(prefix(&text_of(value))),
+        }
+    }
+
+    /// Heap memory the key holds (bytes).
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            SortKey::Text(p) | SortKey::Array(p) => p.len() * 4,
+            SortKey::Number(Number::Exact(d)) => d.int.capacity() + d.frac.capacity(),
+            _ => 0,
         }
     }
 }
 
 /// How `a` and `b` sort ascending.
 pub fn compare(a: &Value, b: &Value) -> Ordering {
-    SortKey::of(a).cmp(&SortKey::of(b))
+    compare_keyed(&SortKey::of(a), a, &SortKey::of(b), b)
+}
+
+/// How `a` and `b` (whose keys are `ka`, `kb`) sort ascending: by the keys,
+/// then, on a tie, by the values in full.
+fn compare_keyed(ka: &SortKey, a: &Value, kb: &SortKey, b: &Value) -> Ordering {
+    ka.cmp(kb).then_with(|| match ka {
+        // Equal prefixes: the texts may still differ further on.
+        SortKey::Text(_) | SortKey::Array(_) => compare_text(&text_of(a), &text_of(b)),
+        SortKey::Bytes => match (a, b) {
+            (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        },
+        _ => Ordering::Equal,
+    })
 }
 
 /// The order of `rows` sorted by `sorts` (column index, descending), as
@@ -75,9 +112,10 @@ pub fn sort_order(rows: &[Vec<Value>], sorts: &[(usize, bool)]) -> Vec<usize> {
                 .collect()
         })
         .collect();
+    let cell = |row: usize, col: usize| rows[row].get(col).unwrap_or(&Value::Null);
     order.sort_by(|&a, &b| {
-        for (i, (_, desc)) in sorts.iter().enumerate() {
-            let ord = keys[a][i].cmp(&keys[b][i]);
+        for (i, (col, desc)) in sorts.iter().enumerate() {
+            let ord = compare_keyed(&keys[a][i], cell(a, *col), &keys[b][i], cell(b, *col));
             let ord = if *desc { ord.reverse() } else { ord };
             if ord != Ordering::Equal {
                 return ord;
@@ -104,22 +142,44 @@ impl Number {
             Number::Exact,
         )
     }
-
-    fn as_f64(&self) -> f64 {
-        match self {
-            Number::Exact(d) => d.to_f64(),
-            Number::Float(f) => *f,
-        }
-    }
 }
 
+/// A total order over every number: finite ones by value (exact against
+/// exact, a float by its decimal value; `-0` = `0`), infinities beyond every
+/// finite number (decimals too large for a float included), `NaN` after
+/// everything (a negative `NaN` before everything).
 impl Ord for Number {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Number::Exact(a), Number::Exact(b)) => a.cmp(b),
-            _ => self.as_f64().total_cmp(&other.as_f64()),
+            (Number::Float(a), Number::Float(b)) => {
+                a.partial_cmp(b).unwrap_or_else(|| a.total_cmp(b))
+            }
+            (Number::Exact(a), Number::Float(b)) => compare_exact_float(a, *b),
+            (Number::Float(a), Number::Exact(b)) => compare_exact_float(b, *a).reverse(),
         }
     }
+}
+
+/// How the exact number `d` compares with the float `f`.
+fn compare_exact_float(d: &Decimal, f: f64) -> Ordering {
+    if f.is_nan() {
+        return if f.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if f.is_infinite() {
+        return if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    // A finite float prints as a plain decimal (no exponent): its exact
+    // shortest form, which orders floats as their values do.
+    Decimal::parse(&f.to_string()).map_or(Ordering::Equal, |f| d.cmp(&f))
 }
 
 impl PartialOrd for Number {
@@ -170,20 +230,6 @@ impl Decimal {
         })
     }
 
-    fn to_f64(&self) -> f64 {
-        let text = format!(
-            "{}{}.{}",
-            if self.negative { "-" } else { "" },
-            if self.int.is_empty() { "0" } else { &self.int },
-            if self.frac.is_empty() {
-                "0"
-            } else {
-                &self.frac
-            }
-        );
-        text.parse().unwrap_or(f64::NAN)
-    }
-
     fn cmp_magnitude(&self, other: &Self) -> Ordering {
         self.int
             .len()
@@ -210,41 +256,49 @@ impl PartialOrd for Decimal {
     }
 }
 
-/// Text collated in three levels: letters ignoring case and accents (`đ`
-/// as its own letter after `d`, as in Vietnamese), then the accents, then
-/// the exact text.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TextKey {
-    letters: Vec<u32>,
-    accents: Vec<char>,
-    text: String,
+/// The text a value sorts by (text-like values and arrays), borrowed when
+/// the value holds it.
+fn text_of(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::Text(s) | Value::Other { text: s, .. } => Cow::Borrowed(s),
+        Value::Uuid(u) => Cow::Owned(u.to_string()),
+        Value::Json(j) => Cow::Owned(j.to_string()),
+        other => Cow::Owned(other.to_display_string()),
+    }
 }
 
-impl TextKey {
-    pub fn new(text: &str) -> TextKey {
-        let mut letters = Vec::with_capacity(text.len());
-        let mut accents = Vec::new();
-        for c in text.nfd() {
-            if is_combining_mark(c) {
-                accents.push(c);
-                continue;
-            }
-            for lower in c.to_lowercase() {
-                // Weights leave room for đ right after d.
-                let weight = match lower {
-                    'đ' => u32::from('d') * 2 + 1,
-                    other => u32::from(other) * 2,
-                };
-                letters.push(weight);
-            }
-            accents.push(' ');
-        }
-        TextKey {
-            letters,
-            accents,
-            text: text.to_owned(),
-        }
-    }
+/// The collation letters of `text`: case- and accent-folded, weighted so
+/// `đ` is its own letter right after `d` (as in Vietnamese).
+fn letters(text: &str) -> impl Iterator<Item = u32> + '_ {
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'đ' => u32::from('d') * 2 + 1,
+            other => u32::from(other) * 2,
+        })
+}
+
+/// The accents of `text`: its combining marks in place, a space for every
+/// other character.
+fn accents(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.nfd()
+        .map(|c| if is_combining_mark(c) { c } else { ' ' })
+}
+
+/// The first [`PREFIX_LETTERS`] letters of `text`. Two prefixes that differ
+/// order their texts already (a shorter one holds its whole text).
+fn prefix(text: &str) -> Box<[u32]> {
+    letters(text).take(PREFIX_LETTERS).collect()
+}
+
+/// Text collated in three levels: letters ignoring case and accents, then
+/// the accents, then the exact text. Streams both texts: nothing is copied.
+fn compare_text(a: &str, b: &str) -> Ordering {
+    letters(a)
+        .cmp(letters(b))
+        .then_with(|| accents(a).cmp(accents(b)))
+        .then_with(|| a.cmp(b))
 }
 
 #[cfg(test)]
@@ -416,5 +470,109 @@ mod tests {
         );
         // Out-of-range columns are ignored; no sort keeps the order.
         assert_eq!(sort_order(&rows, &[(9, false)]), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn keys_hold_a_bounded_prefix_not_a_copy_of_the_text() {
+        // A sort keeps one key per row: for big text, JSON or binary cells
+        // it must not hold (a multiple of) the value itself.
+        let long = "Đà Nẵng é ".repeat(100_000);
+        for value in [
+            Value::Text(long.clone()),
+            Value::Json(serde_json::json!({ "k": long })),
+            Value::Other {
+                type_name: "money".into(),
+                text: long.clone(),
+            },
+            Value::Array(vec![Value::Text(long.clone())]),
+            Value::Bytes(vec![7; 1_000_000]),
+        ] {
+            let key = SortKey::of(&value);
+            assert!(key.heap_bytes() <= 512, "{} bytes", key.heap_bytes());
+        }
+    }
+
+    #[test]
+    fn long_texts_that_share_a_prefix_still_sort_in_full() {
+        let base = "x".repeat(10_000);
+        let rows: Vec<Vec<Value>> = ["b", "A", "é", "a", "e", "đ", "d"]
+            .iter()
+            .map(|tail| vec![Value::Text(format!("{base}{tail}"))])
+            .collect();
+        let order: Vec<&str> = sort_order(&rows, &[(0, false)])
+            .into_iter()
+            .map(|i| match &rows[i][0] {
+                Value::Text(t) => &t[base.len()..],
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, vec!["A", "a", "b", "d", "đ", "e", "é"]);
+        // Binary: by bytes, past any common prefix.
+        let bytes = |tail: u8| {
+            let mut b = vec![0u8; 5_000];
+            b.push(tail);
+            Value::Bytes(b)
+        };
+        assert_eq!(compare(&bytes(2), &bytes(1)), Ordering::Greater);
+        assert_eq!(compare(&bytes(1), &bytes(1)), Ordering::Equal);
+        // JSON past the prefix too.
+        let json = |n: i64| Value::Json(serde_json::json!({ "pad": base, "n": n }));
+        assert_eq!(compare(&json(1), &json(2)), Ordering::Less);
+    }
+
+    #[test]
+    fn numbers_beyond_f64_and_infinities_are_a_total_order() {
+        let d = |s: &str| Value::Decimal(s.to_owned());
+        let huge = format!("1{}", "0".repeat(400));
+        let huger = format!("2{}", "0".repeat(400));
+        // Postgres numeric holds both Infinity and values beyond f64.
+        let values = vec![
+            Value::Float(f64::INFINITY),
+            d(&huger),
+            d("Infinity"),
+            d(&format!("-{huge}")),
+            d(&huge),
+            Value::Float(-0.0),
+            d("-Infinity"),
+            Value::Int(0),
+            Value::Float(1e300),
+            Value::Float(f64::NAN),
+            d("0.1"),
+            Value::Float(0.1),
+        ];
+        for a in &values {
+            for b in &values {
+                assert_eq!(compare(a, b), compare(b, a).reverse(), "{a:?} vs {b:?}");
+                for c in &values {
+                    if compare(a, b) != Ordering::Greater && compare(b, c) != Ordering::Greater {
+                        assert_ne!(compare(a, c), Ordering::Greater, "{a:?} <= {b:?} <= {c:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compare(&d(&huge), &Value::Float(f64::INFINITY)),
+            Ordering::Less
+        );
+        assert_eq!(compare(&d(&huge), &d(&huger)), Ordering::Less);
+        assert_eq!(compare(&d(&huge), &Value::Float(1e300)), Ordering::Greater);
+        assert_eq!(
+            compare(&d(&format!("-{huge}")), &d("-Infinity")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare(&Value::Float(-0.0), &Value::Int(0)),
+            Ordering::Equal
+        );
+        assert_eq!(compare(&d("0.1"), &Value::Float(0.1)), Ordering::Equal);
+        assert_eq!(
+            compare(&Value::Float(f64::NAN), &Value::Float(f64::INFINITY)),
+            Ordering::Greater
+        );
+        // The sort itself finishes (a non-total order may panic in `sort_by`).
+        let rows: Vec<Vec<Value>> = values.iter().cloned().map(|v| vec![v]).collect();
+        let order = sort_order(&rows, &[(0, false)]);
+        assert_eq!(rows[order[0]][0], d("-Infinity"));
+        assert!(matches!(rows[*order.last().unwrap()][0], Value::Float(f) if f.is_nan()));
     }
 }
