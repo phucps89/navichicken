@@ -20,6 +20,7 @@ secrecy.workspace = true
 serde_json.workspace = true
 url.workspace = true
 uuid.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = "0.14"

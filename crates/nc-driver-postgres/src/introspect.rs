@@ -319,7 +319,7 @@ impl PgIntrospector {
     }
 
     async fn named_objects(&self, sql: &str, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>> {
-        let schema = scope.schema.as_deref();
+        let schema = schema_name(scope.schema.as_deref());
         let rows = self.rows(&scope.database, sql, &[&schema]).await?;
         rows.iter()
             .map(|r| {
@@ -349,7 +349,7 @@ impl PgIntrospector {
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
-        let schema = obj.schema.as_deref();
+        let schema = schema_name(obj.schema.as_deref());
         let db = obj.database.as_str();
         let rows = self.rows(db, DDL_TABLE_SQL, &[&schema, &obj.name]).await?;
         let row = rows.first().ok_or_else(|| not_found(obj))?;
@@ -405,7 +405,7 @@ impl PgIntrospector {
     }
 
     async fn view_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
-        let schema = obj.schema.as_deref();
+        let schema = schema_name(obj.schema.as_deref());
         let rows = self
             .rows(&obj.database, DDL_VIEW_SQL, &[&schema, &obj.name])
             .await?;
@@ -439,7 +439,7 @@ impl PgIntrospector {
     }
 
     async fn sequence_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
-        let schema = obj.schema.as_deref();
+        let schema = schema_name(obj.schema.as_deref());
         let rows = self
             .rows(&obj.database, DDL_SEQUENCE_SQL, &[&schema, &obj.name])
             .await?;
@@ -558,7 +558,7 @@ impl SchemaIntrospector for PgIntrospector {
     /// ones). `default` is the column default; identity and generated
     /// columns have none. A missing table is `db.object_not_found`.
     async fn list_columns(&self, table: &TableRef) -> NcResult<Vec<ColumnInfo>> {
-        let schema = table.schema.as_deref();
+        let schema = schema_name(table.schema.as_deref());
         let rows = self
             .rows(&table.database, COLUMNS_SQL, &[&schema, &table.name])
             .await?;
@@ -586,7 +586,7 @@ impl SchemaIntrospector for PgIntrospector {
     /// unique index without expressions whose columns are all NOT NULL
     /// (ordered by index name). A missing table has no keys.
     async fn table_keys(&self, table: &TableRef) -> NcResult<TableKeys> {
-        let schema = table.schema.as_deref();
+        let schema = schema_name(table.schema.as_deref());
         let rows = self
             .rows(&table.database, UNIQUE_KEYS_SQL, &[&schema, &table.name])
             .await?;
@@ -607,7 +607,7 @@ impl SchemaIntrospector for PgIntrospector {
     /// `true` when other tables inherit from this plain table. Partitions of
     /// a partitioned table do not count: its unique keys hold across them.
     async fn has_inheritance_children(&self, table: &TableRef) -> NcResult<bool> {
-        let schema = table.schema.as_deref();
+        let schema = schema_name(table.schema.as_deref());
         let rows = self
             .rows(
                 &table.database,
@@ -635,7 +635,7 @@ impl SchemaIntrospector for PgIntrospector {
     /// Each statement ends with `;`. A missing object is
     /// `db.object_not_found`.
     async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
-        let schema = obj.schema.as_deref();
+        let schema = schema_name(obj.schema.as_deref());
         match obj.kind {
             ObjectKind::Table => self.table_ddl(obj).await,
             ObjectKind::View => self.view_ddl(obj).await,
@@ -671,7 +671,7 @@ impl SchemaIntrospector for PgIntrospector {
         db: &str,
         schema: Option<&str>,
     ) -> NcResult<Vec<CompletionTable>> {
-        self.completion_tables(db, schema, COMPLETION_TABLE_LIMIT)
+        self.completion_tables(db, schema_name(schema), COMPLETION_TABLE_LIMIT)
             .await
     }
 }
@@ -713,6 +713,12 @@ fn not_found_table(t: &TableRef) -> NcError {
         name: t.name.clone(),
         parent: None,
     })
+}
+
+/// The schema an entry point was asked about: an empty name means none
+/// (the search path), like `None`, so it never matches no schema at all.
+fn schema_name(schema: Option<&str>) -> Option<&str> {
+    schema.filter(|s| !s.is_empty())
 }
 
 /// Column `i` of `row`; a type mismatch (a bug in a query here) is a server
@@ -889,6 +895,13 @@ fn create_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_schema_means_the_search_path() {
+        assert_eq!(schema_name(Some("")), None);
+        assert_eq!(schema_name(None), None);
+        assert_eq!(schema_name(Some("public")), Some("public"));
+    }
 
     fn part(index: &str, primary: bool, column: Option<&str>, not_null: bool) -> KeyPart {
         KeyPart {

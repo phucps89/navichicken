@@ -384,10 +384,10 @@ impl MetadataPools {
         }
     }
 
-    /// The pool for `database` (empty: the default database), created if
-    /// needed and marked most recently used.
-    fn pool(&self, database: &str) -> NcResult<Pool> {
-        let database = self.resolve(database);
+    /// The pool for `database` (already resolved): the kept one, marked most
+    /// recently used (`true`), or a new one that is not kept yet (`false`,
+    /// see [`Self::keep`]).
+    fn pool(&self, database: &str) -> NcResult<(Pool, bool)> {
         let mut st = self.state();
         if st.closed {
             return Err(NcError::new(codes::DB_CONNECT_FAILED).with_param("reason", "closed"));
@@ -396,17 +396,41 @@ impl MetadataPools {
             let entry = st.pools.remove(i).expect("index from position");
             let pool = entry.1.clone();
             st.pools.push_front(entry);
-            return Ok(pool);
+            return Ok((pool, true));
         }
-        let pool = self.build_pool(database)?;
-        st.pools.push_front((database.to_owned(), pool.clone()));
+        drop(st);
+        Ok((self.build_pool(database)?, false))
+    }
+
+    /// Keeps `pool` as the most recently used pool of `database`, evicting
+    /// (and closing) the least recently used beyond
+    /// [`METADATA_POOL_DATABASES`]. Called only once the pool has handed out
+    /// a connection, so a database that does not answer never evicts a
+    /// working pool. When another caller kept a pool for `database` first,
+    /// `pool` is not kept (its connection returns nowhere and closes).
+    fn keep(&self, database: &str, pool: Pool) {
+        let mut st = self.state();
+        if st.closed || st.pools.iter().any(|(db, _)| db == database) {
+            pool.close();
+            return;
+        }
+        st.pools.push_front((database.to_owned(), pool));
         while st.pools.len() > METADATA_POOL_DATABASES {
             if let Some((_, evicted)) = st.pools.pop_back() {
                 // Idle connections close now; ones in use when returned.
                 evicted.close();
             }
         }
-        Ok(pool)
+    }
+
+    /// Drops (and closes) the kept pool of `database`.
+    fn forget(&self, database: &str) {
+        let mut st = self.state();
+        if let Some(i) = st.pools.iter().position(|(db, _)| db == database)
+            && let Some((_, p)) = st.pools.remove(i)
+        {
+            p.close();
+        }
     }
 
     fn build_pool(&self, database: &str) -> NcResult<Pool> {
@@ -434,21 +458,43 @@ impl MetadataPools {
 
     /// A connection to `database` (empty: the default database), bounded by
     /// the connect timeout. A database the server does not know does not
-    /// keep a pool (it would only evict a useful one).
+    /// keep a pool (it would only evict a useful one). A pool closed by an
+    /// eviction between taking it and getting a connection is retried once
+    /// with a fresh pool.
     pub(crate) async fn client(&self, database: &str) -> NcResult<deadpool_postgres::Object> {
-        let pool = self.pool(database)?;
-        let res = pool_client(&pool, self.target.timeout).await;
-        if res
-            .as_ref()
-            .is_err_and(|e| e.code == codes::DB_UNKNOWN_DATABASE)
-        {
-            let database = self.resolve(database);
-            let mut st = self.state();
-            if let Some(i) = st.pools.iter().position(|(db, _)| db == database)
-                && let Some((_, p)) = st.pools.remove(i)
-            {
-                p.close();
+        let database = self.resolve(database).to_owned();
+        let first = self.pool(&database)?;
+        self.client_or_retry(&database, first).await
+    }
+
+    async fn client_or_retry(
+        &self,
+        database: &str,
+        (pool, kept): (Pool, bool),
+    ) -> NcResult<deadpool_postgres::Object> {
+        match self.client_from(database, &pool, kept).await {
+            Err(_) if pool.is_closed() && !self.state().closed => {
+                let (pool, kept) = self.pool(database)?;
+                self.client_from(database, &pool, kept).await
             }
+            res => res,
+        }
+    }
+
+    /// One attempt at a connection from `pool` (the pool of `database`;
+    /// `kept` when it is in the LRU).
+    async fn client_from(
+        &self,
+        database: &str,
+        pool: &Pool,
+        kept: bool,
+    ) -> NcResult<deadpool_postgres::Object> {
+        let res = pool_client(pool, self.target.timeout).await;
+        match &res {
+            Ok(_) if !kept => self.keep(database, pool.clone()),
+            Err(e) if e.code == codes::DB_UNKNOWN_DATABASE && kept => self.forget(database),
+            Err(_) if !kept => pool.close(),
+            _ => {}
         }
         res
     }
@@ -796,35 +842,102 @@ mod tests {
         assert!(d.contains("db"));
     }
 
-    #[tokio::test]
-    async fn metadata_pools_keep_two_databases_lru() {
-        let (config, dial) = pg_config(&params(tcp("db", 5432))).unwrap();
+    fn pools_for(endpoint: Endpoint) -> MetadataPools {
+        let (config, dial) = pg_config(&params(endpoint)).unwrap();
         let target = Target {
             config,
             tls: crate::tls::connector(TlsMode::Require, None).unwrap(),
             dial,
             timeout: Duration::from_secs(1),
         };
-        let pools = MetadataPools::new(target, "shop".into());
+        MetadataPools::new(target, "shop".into())
+    }
+
+    /// The pool `pool` gives for `database`, kept as if it had connected.
+    fn kept(pools: &MetadataPools, database: &str) -> Pool {
+        let (pool, kept) = pools.pool(database).unwrap();
+        if !kept {
+            pools.keep(database, pool.clone());
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn metadata_pools_keep_two_databases_lru() {
+        let pools = pools_for(tcp("db", 5432));
         assert!(pools.databases().is_empty(), "pools are created on use");
-        let a = pools.pool("a").unwrap();
-        let b = pools.pool("b").unwrap();
+        let (a, was_kept) = pools.pool("a").unwrap();
+        assert!(!was_kept);
+        assert!(
+            pools.databases().is_empty(),
+            "a pool is kept only once it connects"
+        );
+        pools.keep("a", a.clone());
+        let b = kept(&pools, "b");
         assert_eq!(pools.databases(), ["b", "a"]);
         assert_eq!(a.status().max_size, 2);
-        pools.pool("a").unwrap();
+        assert!(pools.pool("a").unwrap().1);
         assert_eq!(pools.databases(), ["a", "b"]);
         // A third database evicts (and closes) the least recently used one.
-        let shop = pools.pool("").unwrap();
+        let shop = kept(&pools, pools.resolve(""));
         assert_eq!(pools.databases(), ["shop", "a"]);
         assert!(b.is_closed());
         assert!(!a.is_closed() && !shop.is_closed());
         // The default database by name is the same pool as the empty name.
-        pools.pool("shop").unwrap();
+        assert!(pools.pool("shop").unwrap().1);
+        assert_eq!(pools.databases(), ["shop", "a"]);
+        // A second pool for a kept database is not kept.
+        let dup = pools.build_pool("a").unwrap();
+        pools.keep("a", dup.clone());
+        assert!(dup.is_closed() && !a.is_closed());
         assert_eq!(pools.databases(), ["shop", "a"]);
         pools.close();
         assert!(a.is_closed() && shop.is_closed());
         assert!(pools.databases().is_empty());
         assert_eq!(pools.pool("a").unwrap_err().code, codes::DB_CONNECT_FAILED);
+    }
+
+    fn refused_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn failing_database_never_evicts_a_kept_pool() {
+        let pools = pools_for(tcp("127.0.0.1", refused_port()));
+        let a = kept(&pools, "a");
+        let b = kept(&pools, "b");
+        let e = pools.client("missing").await.unwrap_err();
+        assert_eq!(e.code, codes::DB_CONNECT_FAILED, "{e:?}");
+        assert_eq!(pools.databases(), ["b", "a"]);
+        assert!(!a.is_closed() && !b.is_closed());
+    }
+
+    #[tokio::test]
+    async fn pool_closed_by_eviction_is_retried_with_a_fresh_one() {
+        let pools = pools_for(tcp("127.0.0.1", refused_port()));
+        let a = kept(&pools, "a");
+        // Another caller evicts `a` after this one took its pool.
+        kept(&pools, "b");
+        kept(&pools, "c");
+        assert!(a.is_closed());
+        let once = pools.client_from("a", &a, true).await.unwrap_err();
+        assert!(
+            once.detail.as_deref().unwrap_or("").contains("closed"),
+            "{once:?}"
+        );
+        // The retry dials with a fresh pool: the error is the server's.
+        let e = pools.client_or_retry("a", (a, true)).await.unwrap_err();
+        assert_eq!(e.code, codes::DB_CONNECT_FAILED, "{e:?}");
+        assert!(
+            !e.detail.as_deref().unwrap_or("").contains("closed"),
+            "{e:?}"
+        );
+        assert_eq!(
+            pools.databases(),
+            ["c", "b"],
+            "the failed retry keeps nothing"
+        );
     }
 
     fn local_params(port: u16, mode: TlsMode) -> ConnectParams {

@@ -1668,6 +1668,41 @@ async fn pg_metadata_pools_per_database(version: &str) {
         let n = app_backends(admin.as_mut(), name).await;
         assert!((1..=2).contains(&n), "{name}: {n}");
     }
+    // A database the server does not know never evicts a working pool.
+    let missing = i
+        .list_objects(&ObjectScope {
+            database: "nc_missing".into(),
+            schema: None,
+            kind: ObjectKind::Table,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, codes::DB_UNKNOWN_DATABASE, "{missing:?}");
+    for name in ["nc_b", "nc_c"] {
+        let n = app_backends(admin.as_mut(), name).await;
+        assert!((1..=2).contains(&n), "{name} pool kept: {n}");
+    }
+    // An empty schema name means the search path, like no schema.
+    let raw = |schema: Option<&str>| ObjectScope {
+        database: "nc_c".into(),
+        schema: schema.map(str::to_owned),
+        kind: ObjectKind::Table,
+    };
+    assert_eq!(
+        i.list_objects(&raw(Some(""))).await.unwrap(),
+        i.list_objects(&raw(None)).await.unwrap()
+    );
+    assert_eq!(
+        i.list_columns(&TableRef {
+            database: "nc_c".into(),
+            schema: Some(String::new()),
+            name: "t_nc_c".into(),
+        })
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
     // Used again, nc_a gets a new pool.
     assert_eq!(tables("nc_a").await, ["t_nc_a"]);
     // Concurrent calls never open more than two connections per database.

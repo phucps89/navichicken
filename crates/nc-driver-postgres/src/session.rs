@@ -152,19 +152,32 @@ async fn resolve_relations(
         return Ok(());
     }
     for row in client.query(RELATIONS_SQL, &[&missing]).await? {
-        let numbers: Vec<i16> = row.try_get(4)?;
-        let names: Vec<String> = row.try_get(5)?;
-        cache.insert(
-            row.try_get(0)?,
-            Relation {
-                schema: row.try_get(1)?,
-                name: row.try_get(2)?,
-                primary_key: row.try_get(3)?,
-                columns: numbers.into_iter().zip(names).collect(),
-            },
-        );
+        match relation_of(&row) {
+            Ok((oid, relation)) => {
+                cache.insert(oid, relation);
+            }
+            // A catalog value that does not decode says nothing about the
+            // connection (it must not end the session as lost). It only costs
+            // that table's source info: its columns are not editable.
+            Err(e) => tracing::warn!(error = %e, "relation lookup row did not decode"),
+        }
     }
     Ok(())
+}
+
+/// One row of [`RELATIONS_SQL`].
+fn relation_of(row: &tokio_postgres::Row) -> Result<(Oid, Relation), tokio_postgres::Error> {
+    let numbers: Vec<i16> = row.try_get(4)?;
+    let names: Vec<String> = row.try_get(5)?;
+    Ok((
+        row.try_get(0)?,
+        Relation {
+            schema: row.try_get(1)?,
+            name: row.try_get(2)?,
+            primary_key: row.try_get(3)?,
+            columns: numbers.into_iter().zip(names).collect(),
+        },
+    ))
 }
 
 /// Column description for the grid, with its source table and the column's
