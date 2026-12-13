@@ -153,7 +153,9 @@
       },
       "import": {
         "bad_passphrase_or_corrupt": "Passphrase không đúng hoặc file đã bị hỏng.",
-        "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được."
+        "unsupported_version": "File này được tạo bởi phiên bản mới hơn (định dạng {{found}}) nên không import được.",
+        "file_unreadable": "Không đọc được file {{path}}.",
+        "session_expired": "Phiên đọc file đã hết hạn (sau 10 phút, khi đổi profile hoặc sau một lần import trước đó). Hãy đọc lại file."
       },
       "not_open": "Hãy mở một profile trước.",
       "name_required": "Hãy nhập tên profile."
@@ -630,6 +632,94 @@
       "enabled": "Ghi lại lịch sử query",
       "description": "Khi tắt, các câu lệnh chạy từ bây giờ sẽ không được ghi lại; lịch sử đã có vẫn được giữ. Thay đổi có hiệu lực ngay.",
       "no_profile": "Hãy mở một profile để đổi cài đặt lịch sử của nó."
+    }
+  },
+  "transfer": {
+    "backup": {
+      "title": "Sao lưu profile",
+      "description": "Khoá của profile nằm trong keychain của máy này: nếu mất (keychain bị xoá, cài lại hệ điều hành) thì không mở được profile nữa. Hãy export profile định kỳ và cất file ở nơi an toàn.",
+      "no_profile": "Hãy mở một profile để export.",
+      "export": "Export profile…",
+      "import": "Import profile…"
+    },
+    "export": {
+      "title": "Export profile",
+      "description": "Lưu thành file .ncprofile đã mã hoá, có thể import trên máy khác.",
+      "connections": "Kết nối",
+      "select_all": "Tất cả kết nối",
+      "no_connections": "Profile này chưa có kết nối nào.",
+      "options": "Kèm theo",
+      "include_secrets": "Mật khẩu và key đã lưu",
+      "include_saved_queries": "Query đã lưu",
+      "include_history": "Lịch sử query",
+      "embed_ssh_keys": "Nội dung file SSH private key",
+      "embed_ssh_keys_hint": "Với kết nối dùng file key: nội dung key được đưa vào file đã mã hoá, máy kia không cần có file key. Cần chọn kèm mật khẩu và key đã lưu.",
+      "passphrase": "Passphrase",
+      "passphrase_confirm": "Nhập lại passphrase",
+      "too_short": "Dùng ít nhất {{min}} ký tự.",
+      "mismatch": "Hai lần nhập passphrase không khớp.",
+      "strength": "Độ mạnh: {{level}}",
+      "strength_level": {
+        "very_weak": "rất yếu",
+        "weak": "yếu",
+        "fair": "trung bình",
+        "strong": "mạnh",
+        "very_strong": "rất mạnh"
+      },
+      "channel_reminder": "Hãy gửi passphrase qua một kênh khác với kênh gửi file, ví dụ gọi điện hoặc nói trực tiếp nếu file được gửi qua email hay chat.",
+      "file_filter": "Profile Navichicken",
+      "submit": "Export…",
+      "running": "Đang mã hoá và lưu…",
+      "done_one": "Đã export {{count}} kết nối.",
+      "done_other": "Đã export {{count}} kết nối."
+    },
+    "import": {
+      "title": "Import profile",
+      "description": "Đọc file .ncprofile đã mã hoá. Chưa có gì được import cho đến khi bạn xác nhận.",
+      "file": "File",
+      "choose_file": "Chọn file…",
+      "no_file": "Chưa chọn file.",
+      "passphrase": "Passphrase của file",
+      "read": "Đọc file",
+      "reading": "Đang giải mã…",
+      "preview": "Các kết nối trong file",
+      "column_name": "Kết nối",
+      "column_status": "Trạng thái",
+      "column_resolution": "Nếu đã tồn tại",
+      "status_new": "Mới",
+      "status_conflict": "Đã tồn tại",
+      "resolution_for": "Nếu {{name}} đã tồn tại",
+      "resolution": {
+        "skip": "Bỏ qua",
+        "overwrite": "Ghi đè",
+        "copy": "Tạo bản sao"
+      },
+      "apply_all_label": "Cách xử lý cho mọi kết nối đã tồn tại",
+      "apply_all": "Áp dụng cho tất cả",
+      "missing_key": "⚠ Cần chọn lại file key",
+      "missing_key_path": "không có trên máy này: {{path}}",
+      "target": "Import vào",
+      "target_current": "Profile đang mở ({{name}})",
+      "target_current_none": "Profile đang mở (chưa mở profile nào)",
+      "target_new": "Một profile mới",
+      "new_name": "Tên profile mới",
+      "submit": "Import",
+      "applying": "Đang import…",
+      "report": {
+        "title": "Đã import xong",
+        "imported_one": "Đã import {{count}} kết nối mới",
+        "imported_other": "Đã import {{count}} kết nối mới",
+        "skipped_one": "Bỏ qua {{count}} kết nối đã tồn tại",
+        "skipped_other": "Bỏ qua {{count}} kết nối đã tồn tại",
+        "overwritten_one": "Ghi đè {{count}} kết nối đã tồn tại",
+        "overwritten_other": "Ghi đè {{count}} kết nối đã tồn tại",
+        "copied_one": "Thêm {{count}} kết nối dưới dạng bản sao",
+        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao"
+      },
+      "fix_keys": "Các kết nối này trỏ tới file SSH key không có trên máy này. Hãy chọn lại file key trong phần cài đặt của từng kết nối:",
+      "choose_key": "Chọn file key cho {{name}}",
+      "choose_key_short": "Chọn file key…",
+      "copy_fix_hint": "Đã import dưới dạng bản sao: tìm nó trong danh sách kết nối."
     }
   }
 }

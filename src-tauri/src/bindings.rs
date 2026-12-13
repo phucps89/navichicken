@@ -9,7 +9,8 @@
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
 use crate::commands::{
-    connections, data, explorer, export, history, known_hosts, profile, query, saved, session, tabs,
+    connections, data, explorer, export, history, known_hosts, profile, query, saved, session,
+    tabs, transfer,
 };
 use crate::engine::{ConnectionStatus, HostKeyPrompt};
 use crate::exit_gate;
@@ -30,6 +31,9 @@ pub fn builder() -> Builder<tauri::Wry> {
             profile::rename_profile,
             profile::delete_profile,
             profile::open_profile,
+            transfer::export_profile,
+            transfer::read_import,
+            transfer::apply_import,
             connections::list_connections,
             connections::save_connection,
             connections::duplicate_connection,

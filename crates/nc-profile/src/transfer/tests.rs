@@ -1,5 +1,7 @@
-use super::export::{encrypt, export_with_work_factor};
+use super::export::{MAX_SSH_KEY_BYTES, encrypt, export_with_work_factor};
 use super::import::decrypt_bundle;
+use super::import::missing_key_path_with;
+use super::key_path::expand_key_path;
 use super::*;
 use crate::{
     ConnectionRepo, Group, GroupRepo, HistoryEntry, HistoryRepo, KnownHost, KnownHostRepo,
@@ -469,7 +471,7 @@ fn import_non_json_payload_is_corrupt() {
 
 #[test]
 fn import_excessive_work_factor_is_rejected() {
-    let json = serde_json::to_vec(&empty_bundle(Vec::new())).unwrap();
+    let json = serde_json::to_vec(&empty_bundle(Vec::new()).plaintext()).unwrap();
     let bytes = encrypt(&json, &pass(PASS), Some(TEST_WF + 2)).unwrap();
     decrypt_bundle(&bytes, &pass(PASS), Some(TEST_WF + 2)).unwrap();
     let e = code_of(decrypt_bundle(&bytes, &pass(PASS), Some(TEST_WF + 1)));
@@ -487,7 +489,7 @@ fn import_newer_version_rejected() {
 
     let mut b = empty_bundle(Vec::new());
     b.format_version = 2;
-    let json = serde_json::to_vec(&b).unwrap();
+    let json = serde_json::to_vec(&b.plaintext()).unwrap();
     let bytes = encrypt(&json, &pass(PASS), Some(TEST_WF)).unwrap();
     let e = code_of(read_bundle(&bytes, &pass(PASS)));
     assert_eq!(e.code, codes::PROFILE_IMPORT_UNSUPPORTED_VERSION);
@@ -814,7 +816,7 @@ fn bundle_json_uses_spec_shape() {
         &conn("one"),
         &[(SecretKind::DbPassword, "pw")],
     )]);
-    let v: serde_json::Value = serde_json::to_value(&b).unwrap();
+    let v: serde_json::Value = serde_json::to_value(b.plaintext()).unwrap();
     assert_eq!(v["format_version"], 1);
     assert_eq!(v["connections"][0]["secrets"]["db_password"], "pw");
     for k in [
@@ -958,4 +960,128 @@ fn reimport_does_not_duplicate_history() {
     assert_eq!(got.len(), 3);
     assert_eq!(got.iter().filter(|h| h.sql == "SELECT 1").count(), 1);
     assert_eq!(got.iter().filter(|h| h.sql == "SELECT 2").count(), 2);
+}
+
+/// `true` when `$t: Serialize`, decided at compile time without requiring it
+/// (inherent methods win over trait methods only when their bounds hold).
+macro_rules! implements_serialize {
+    ($t:ty) => {{
+        #[allow(dead_code)]
+        trait Fallback {
+            fn implemented(&self) -> bool {
+                false
+            }
+        }
+        impl<T: ?Sized> Fallback for std::marker::PhantomData<T> {}
+        struct Probe<T: ?Sized>(std::marker::PhantomData<T>);
+        impl<T: ?Sized> std::ops::Deref for Probe<T> {
+            type Target = std::marker::PhantomData<T>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        #[allow(dead_code)]
+        impl<T: ?Sized + serde::Serialize> Probe<T> {
+            fn implemented(&self) -> bool {
+                true
+            }
+        }
+        Probe::<$t>(std::marker::PhantomData).implemented()
+    }};
+}
+
+#[test]
+fn bundle_with_secrets_is_not_publicly_serializable() {
+    // Only export's encrypt step may write secrets out, via the crate-private mirror.
+    assert!(!implements_serialize!(ProfileBundle));
+    assert!(!implements_serialize!(BundledConnection));
+    // The probe itself works: secret-free parts stay serializable.
+    assert!(implements_serialize!(BundledProfile));
+    assert!(implements_serialize!(ImportPreview));
+}
+
+#[test]
+fn export_embed_ssh_key_rejects_non_files_and_oversized_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = ExportOptions {
+        embed_ssh_keys: true,
+        ..Default::default()
+    };
+    let not_a_file = dir.path().join("a_directory");
+    std::fs::create_dir(&not_a_file).unwrap();
+    let huge = dir.path().join("huge_key");
+    std::fs::write(&huge, vec![b'a'; MAX_SSH_KEY_BYTES + 1]).unwrap();
+    for path in [&not_a_file, &huge] {
+        let a = profile(dir.path(), &format!("p{}", Uuid::new_v4().simple()));
+        add(&a, &ssh_conn("tunnel", path), &[]);
+        // Not `unwrap_err`: on failure, do not print the whole encrypted file.
+        let Err(e) = export_with_work_factor(&a, &opts, &pass(PASS), Some(TEST_WF)) else {
+            panic!("export of {} must fail", path.display());
+        };
+        assert_eq!(e.code, codes::PROFILE_EXPORT_SSH_KEY_UNREADABLE);
+        assert_eq!(e.params["path"], path.display().to_string());
+    }
+
+    // Exactly at the limit is fine.
+    let max = dir.path().join("max_key");
+    std::fs::write(&max, vec![b'k'; MAX_SSH_KEY_BYTES]).unwrap();
+    let a = profile(dir.path(), "max");
+    add(&a, &ssh_conn("tunnel", &max), &[]);
+    let bundle = roundtrip(&a, &opts);
+    assert_eq!(
+        bundle.connections[0].secrets[&SecretKind::SshPrivateKey]
+            .expose_secret()
+            .len(),
+        MAX_SSH_KEY_BYTES
+    );
+}
+
+#[test]
+fn key_paths_expand_home_like_the_tunnel() {
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(
+        expand_key_path(Path::new("~/.ssh/id_ed25519")),
+        Some(home.join(".ssh").join("id_ed25519"))
+    );
+    assert_eq!(
+        expand_key_path(Path::new(r"~\.ssh\id")),
+        cfg!(windows).then(|| home.join(".ssh").join("id")),
+        "a backslash separates components only on Windows"
+    );
+    let abs = std::env::temp_dir().join("k");
+    assert_eq!(expand_key_path(&abs), Some(abs.clone()));
+    assert_eq!(expand_key_path(Path::new("keys/id")), None);
+    assert_eq!(expand_key_path(Path::new("~other/id")), None);
+}
+
+#[test]
+fn preview_never_probes_unc_or_verbatim_key_paths() {
+    let mut probed = Vec::new();
+    for raw in [
+        r"\\server\share\id_rsa",
+        r"\\?\UNC\server\share\id_rsa",
+        r"\\?\C:\keys\id_rsa",
+        r"\\.\pipe\x",
+        "//server/share/id_rsa",
+    ] {
+        let path = Path::new(raw);
+        let c = ssh_conn("remote key", path);
+        let got = missing_key_path_with(&c, |p| {
+            probed.push(p.to_path_buf());
+            true
+        });
+        assert_eq!(got.as_deref(), Some(path), "{raw}");
+    }
+    assert!(probed.is_empty(), "probed {probed:?}");
+
+    // A local path is probed (after `~` expansion) and reported only if missing.
+    let home = std::env::home_dir().unwrap();
+    let c = ssh_conn("home key", Path::new("~/.ssh/id_ed25519"));
+    let got = missing_key_path_with(&c, |p| {
+        probed.push(p.to_path_buf());
+        false
+    });
+    assert_eq!(got.as_deref(), Some(Path::new("~/.ssh/id_ed25519")));
+    assert_eq!(probed, vec![home.join(".ssh").join("id_ed25519")]);
+    assert_eq!(missing_key_path_with(&c, |_| true), None);
 }

@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Label } from "@/components/ui/label";
 import { HistorySettings } from "@/features/history/HistorySettings";
 import { KnownHostsSection } from "@/features/known-hosts/KnownHostsSection";
+import { BackupSection } from "@/features/profile-transfer/BackupSection";
 import type { Theme } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { useUiStore } from "@/stores/ui";
@@ -60,6 +61,7 @@ export function SettingsDialog() {
         ) : null}
         <HistorySettings />
         <KnownHostsSection />
+        <BackupSection />
       </DialogContent>
     </Dialog>
   );

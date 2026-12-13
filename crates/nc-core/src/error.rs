@@ -31,6 +31,12 @@ pub mod codes {
     pub const PROFILE_IMPORT_BAD_PASSPHRASE_OR_CORRUPT: &str =
         "profile.import.bad_passphrase_or_corrupt";
     pub const PROFILE_IMPORT_UNSUPPORTED_VERSION: &str = "profile.import.unsupported_version";
+    /// The `.ncprofile` file could not be read (`params.path`; `detail` holds
+    /// the OS message), or is larger than any profile export.
+    pub const PROFILE_IMPORT_FILE_UNREADABLE: &str = "profile.import.file_unreadable";
+    /// The import token is unknown: it expired (10 minutes), was already
+    /// applied, or the profile was switched. The file must be read again.
+    pub const PROFILE_IMPORT_SESSION_EXPIRED: &str = "profile.import.session_expired";
     pub const SSH_CONNECT_FAILED: &str = "ssh.connect_failed";
     pub const SSH_AUTH_FAILED: &str = "ssh.auth_failed";
     pub const SSH_KEY_PARSE_FAILED: &str = "ssh.key_parse_failed";

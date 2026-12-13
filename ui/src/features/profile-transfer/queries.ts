@@ -1,0 +1,61 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { flushTabs } from "@/features/sql-editor/autosave";
+import { commands, type ConflictResolution, type ExportOptions_Deserialize, type ImportTargetInput } from "@/ipc/bindings";
+import { call } from "@/ipc/client";
+
+/** `.ncprofile`: the default of the save and open dialogs. */
+export const PROFILE_FILE_EXTENSION = "ncprofile";
+
+/** Minimum export passphrase length, in characters (as the backend counts them). */
+export const MIN_EXPORT_PASSPHRASE_CHARS = 12;
+
+/** Characters (code points), not UTF-16 units: "ậ" counts once, like Rust's `chars()`. */
+export function charCount(s: string): number {
+  return [...s].length;
+}
+
+/**
+ * These mutations carry passphrases in their variables: they are dropped from
+ * the mutation cache as soon as nothing observes them (and the dialogs reset
+ * them after use).
+ */
+const SECRET_MUTATION = { gcTime: 0 } as const;
+
+export function useExportProfile() {
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: ({ opts, passphrase, path }: { opts: ExportOptions_Deserialize; passphrase: string; path: string }) =>
+      call(commands.exportProfile(opts, passphrase, path)),
+  });
+}
+
+/** Decrypts a file; the bundle stays in the backend, only the preview and a token come back. */
+export function useReadImport() {
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: ({ path, passphrase }: { path: string; passphrase: string }) =>
+      call(commands.readImport(path, passphrase)),
+  });
+}
+
+export function useApplyImport() {
+  const client = useQueryClient();
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: async ({
+      token,
+      target,
+      resolutions,
+    }: {
+      token: string;
+      target: ImportTargetInput;
+      resolutions: Record<string, ConflictResolution>;
+    }) => {
+      // A new profile is opened by the import: pending tab edits belong to the one being left.
+      if (target.kind === "new_profile") await flushTabs();
+      return call(commands.applyImport(token, target, resolutions));
+    },
+    // Connections changed, or a new profile is open (also when the import failed halfway).
+    onSettled: () => client.invalidateQueries(),
+  });
+}

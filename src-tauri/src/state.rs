@@ -1,6 +1,7 @@
 //! Process-wide state shared by every command.
 
 use crate::commands::session::TauriEvents;
+use crate::commands::transfer::{IMPORT_SESSION_TTL, ImportSessions};
 use crate::engine::{Engine, EngineCtx};
 use nc_core::{DriverRegistry, NcError, NcResult, codes};
 use nc_profile::{AppPaths, AppSettings, OpenProfile, ProfileManager};
@@ -24,6 +25,9 @@ pub struct AppState {
     /// Amazon RDS CA bundle (PEM), loaded from the bundled resource; empty when
     /// the resource could not be read.
     pub rds_ca: Arc<Vec<u8>>,
+    /// Decrypted `.ncprofile` bundles waiting for `apply_import`; cleared on
+    /// every profile switch.
+    pub import_sessions: ImportSessions,
 }
 
 impl AppState {
@@ -58,6 +62,7 @@ impl AppState {
             engine: Engine::new(events.clone(), events.clone()),
             events,
             rds_ca: Arc::new(rds_ca),
+            import_sessions: ImportSessions::new(IMPORT_SESSION_TTL),
         }
     }
 }

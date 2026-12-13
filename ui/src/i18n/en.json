@@ -153,7 +153,9 @@
       },
       "import": {
         "bad_passphrase_or_corrupt": "Wrong passphrase, or the file is damaged.",
-        "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported."
+        "unsupported_version": "This file was created by a newer version (format {{found}}) and cannot be imported.",
+        "file_unreadable": "Cannot read the file {{path}}.",
+        "session_expired": "The file read has expired (after 10 minutes, a profile switch, or an earlier import attempt). Read the file again."
       },
       "not_open": "Open a profile first.",
       "name_required": "Enter a profile name."
@@ -630,6 +632,94 @@
       "enabled": "Record query history",
       "description": "When off, statements run from now on are not recorded; the history already stored is kept. The change takes effect at once.",
       "no_profile": "Open a profile to change its history setting."
+    }
+  },
+  "transfer": {
+    "backup": {
+      "title": "Profile backup",
+      "description": "The profile key lives in this computer's keychain: if it is lost (keychain reset, OS reinstall), the profile cannot be opened. Export the profile regularly and keep the file somewhere safe.",
+      "no_profile": "Open a profile to export it.",
+      "export": "Export profile…",
+      "import": "Import profile…"
+    },
+    "export": {
+      "title": "Export profile",
+      "description": "Saves an encrypted .ncprofile file that can be imported on another computer.",
+      "connections": "Connections",
+      "select_all": "All connections",
+      "no_connections": "This profile has no connections.",
+      "options": "Include",
+      "include_secrets": "Saved passwords and keys",
+      "include_saved_queries": "Saved queries",
+      "include_history": "Query history",
+      "embed_ssh_keys": "Contents of SSH private key files",
+      "embed_ssh_keys_hint": "For connections that use a key file: the key goes inside the encrypted file, so the other computer does not need it. Requires saved passwords and keys.",
+      "passphrase": "Passphrase",
+      "passphrase_confirm": "Confirm passphrase",
+      "too_short": "Use at least {{min}} characters.",
+      "mismatch": "The two passphrases do not match.",
+      "strength": "Strength: {{level}}",
+      "strength_level": {
+        "very_weak": "very weak",
+        "weak": "weak",
+        "fair": "fair",
+        "strong": "strong",
+        "very_strong": "very strong"
+      },
+      "channel_reminder": "Send the passphrase through a different channel than the file, for example by phone or in person if the file goes by email or chat.",
+      "file_filter": "Navichicken profile",
+      "submit": "Export…",
+      "running": "Encrypting and saving…",
+      "done_one": "Exported {{count}} connection.",
+      "done_other": "Exported {{count}} connections."
+    },
+    "import": {
+      "title": "Import profile",
+      "description": "Reads an encrypted .ncprofile file. Nothing is imported until you confirm.",
+      "file": "File",
+      "choose_file": "Choose file…",
+      "no_file": "No file chosen.",
+      "passphrase": "Passphrase of the file",
+      "read": "Read file",
+      "reading": "Decrypting…",
+      "preview": "Connections in the file",
+      "column_name": "Connection",
+      "column_status": "Status",
+      "column_resolution": "If it already exists",
+      "status_new": "New",
+      "status_conflict": "Already exists",
+      "resolution_for": "If {{name}} already exists",
+      "resolution": {
+        "skip": "Skip",
+        "overwrite": "Overwrite",
+        "copy": "Create a copy"
+      },
+      "apply_all_label": "Resolution for every existing connection",
+      "apply_all": "Apply to all",
+      "missing_key": "⚠ Key file must be chosen again",
+      "missing_key_path": "not found on this computer: {{path}}",
+      "target": "Import into",
+      "target_current": "The open profile ({{name}})",
+      "target_current_none": "The open profile (none is open)",
+      "target_new": "A new profile",
+      "new_name": "New profile name",
+      "submit": "Import",
+      "applying": "Importing…",
+      "report": {
+        "title": "Import finished",
+        "imported_one": "{{count}} new connection imported",
+        "imported_other": "{{count}} new connections imported",
+        "skipped_one": "{{count}} existing connection skipped",
+        "skipped_other": "{{count}} existing connections skipped",
+        "overwritten_one": "{{count}} existing connection overwritten",
+        "overwritten_other": "{{count}} existing connections overwritten",
+        "copied_one": "{{count}} connection added as a copy",
+        "copied_other": "{{count}} connections added as copies"
+      },
+      "fix_keys": "These connections point to an SSH key file that is not on this computer. Choose the key file again in their settings:",
+      "choose_key": "Choose key file for {{name}}",
+      "choose_key_short": "Choose key file…",
+      "copy_fix_hint": "Imported as a copy: find it in the connection list."
     }
   }
 }

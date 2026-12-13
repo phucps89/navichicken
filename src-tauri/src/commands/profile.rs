@@ -64,7 +64,7 @@ fn require_name(name: &str) -> NcResult<&str> {
 
 /// Refreshes the cached `app.json` after a profile command rewrote it. The
 /// command already succeeded, so a read failure is only logged.
-fn refresh_settings_cache(state: &AppState) {
+pub(super) fn refresh_settings_cache(state: &AppState) {
     if let Err(e) = ipc::app_settings(state) {
         tracing::warn!(code = %e.code, "cannot re-read app.json after a profile change");
     }
@@ -114,6 +114,7 @@ pub fn remove(state: &AppState, id: ProfileId) -> NcResult<()> {
             .unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|p| p.meta.id == id) {
             state.engine.close_all();
+            state.import_sessions.clear();
             *slot = None;
         }
     }
@@ -139,6 +140,14 @@ pub fn open(
         return Ok(cur.meta.clone());
     }
     let opened = state.profiles.open(id, passphrase)?;
+    Ok(activate(state, opened))
+}
+
+/// Makes an unlocked profile the active one: the previous profile's sessions
+/// and pending imports are dropped, and `last_profile` is saved so the next
+/// start reopens it.
+pub(super) fn activate(state: &AppState, opened: OpenProfile) -> ProfileMeta {
+    let id = opened.meta.id;
     let meta = opened.meta.clone();
     // Held while `last_profile` is written, so concurrent opens cannot leave
     // app.json naming a different profile than the one open.
@@ -151,9 +160,11 @@ pub fn open(
     if let Some(cur) = slot.as_ref()
         && cur.meta.id == id
     {
-        return Ok(cur.meta.clone());
+        return cur.meta.clone();
     }
     state.engine.close_all();
+    // Their previews were computed against the profile being left.
+    state.import_sessions.clear();
     *slot = Some(Arc::new(opened));
     match state
         .profiles
@@ -163,7 +174,7 @@ pub fn open(
         // The profile is open; only "reopen it next time" is lost.
         Err(e) => tracing::warn!(code = %e.code, "cannot save the last opened profile"),
     }
-    Ok(meta)
+    meta
 }
 
 #[tauri::command]

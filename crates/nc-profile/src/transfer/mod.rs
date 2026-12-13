@@ -4,6 +4,7 @@
 mod bundle;
 mod export;
 mod import;
+mod key_path;
 #[cfg(test)]
 mod tests;
 

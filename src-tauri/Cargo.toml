@@ -41,6 +41,7 @@ serde_json.workspace = true
 tracing.workspace = true
 # `serde`: IPC inputs deserialize passwords straight into `SecretString`.
 secrecy = { workspace = true, features = ["serde"] }
+zeroize.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 specta = { workspace = true, features = ["derive"] }

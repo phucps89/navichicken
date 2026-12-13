@@ -1,4 +1,5 @@
 use super::bundle::{FORMAT_VERSION, ProfileBundle};
+use super::key_path::{expand_key_path, is_unc_or_verbatim};
 use crate::repo::{copy_name, db_err, set_secret_on};
 use crate::{
     ConnectionRepo, GroupRepo, HistoryRepo, KnownHostRepo, OpenProfile, ProfileSettingsRepo,
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::iter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,10 +131,24 @@ pub fn preview_import(b: &ProfileBundle, target: Option<&OpenProfile>) -> Import
 }
 
 fn missing_key_path(c: &ConnectionConfig) -> Option<PathBuf> {
-    match &c.ssh.as_ref()?.auth {
-        SshAuth::PrivateKeyFile { path } if !path.is_file() => Some(path.clone()),
-        _ => None,
-    }
+    missing_key_path_with(c, Path::is_file)
+}
+
+/// The key file path of `c` when `is_file` says it is not a file on this
+/// machine (after `~` expansion). A relative path counts as missing; a UNC or
+/// verbatim path counts as missing without being probed (see
+/// [`is_unc_or_verbatim`]): the bundle comes from someone else.
+pub(super) fn missing_key_path_with(
+    c: &ConnectionConfig,
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    let SshAuth::PrivateKeyFile { path } = &c.ssh.as_ref()?.auth else {
+        return None;
+    };
+    let present = !is_unc_or_verbatim(path)
+        && expand_key_path(path)
+            .is_some_and(|local| !is_unc_or_verbatim(&local) && is_file(&local));
+    (!present).then(|| path.clone())
 }
 
 /// Writes the bundle into `target` in one transaction; any error rolls everything

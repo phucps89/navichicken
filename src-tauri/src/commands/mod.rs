@@ -15,6 +15,7 @@ pub mod query;
 pub mod saved;
 pub mod session;
 pub mod tabs;
+pub mod transfer;
 mod uri;
 
 use crate::ipc::error::IpcError;

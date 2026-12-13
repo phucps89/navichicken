@@ -13,7 +13,11 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// Decrypted contents of a `.ncprofile` file. Secret values are `SecretString`s:
 /// zeroized on drop and redacted by `Debug`.
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// Deliberately not `Serialize`: the only way to write a bundle out is the
+/// crate-private [`ProfileBundle::plaintext`] mirror, used by export right
+/// before encrypting. Other crates cannot turn a bundle back into plaintext.
+#[derive(Debug, Deserialize)]
 pub struct ProfileBundle {
     pub format_version: u32,
     pub app_version: String,
@@ -39,11 +43,65 @@ pub struct BundledProfile {
     pub settings: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Not `Serialize`, for the same reason as [`ProfileBundle`].
+#[derive(Debug, Deserialize)]
 pub struct BundledConnection {
     pub config: ConnectionConfig,
-    #[serde(default, with = "secret_map")]
+    #[serde(default, deserialize_with = "secret_map::deserialize")]
     pub secrets: BTreeMap<SecretKind, SecretString>,
+}
+
+impl ProfileBundle {
+    /// The bundle as its plaintext JSON shape (secrets included). Only for
+    /// export's encrypt step (and this module's tests).
+    pub(super) fn plaintext(&self) -> BundleOut<'_> {
+        BundleOut {
+            format_version: self.format_version,
+            app_version: &self.app_version,
+            exported_at: &self.exported_at,
+            profile: &self.profile,
+            groups: &self.groups,
+            connections: self
+                .connections
+                .iter()
+                .map(|c| ConnectionOut {
+                    config: &c.config,
+                    secrets: SecretsOut(&c.secrets),
+                })
+                .collect(),
+            known_hosts: &self.known_hosts,
+            saved_queries: &self.saved_queries,
+            query_history: &self.query_history,
+        }
+    }
+}
+
+/// Serialize-only mirror of [`ProfileBundle`]; same field names and order.
+#[derive(Serialize)]
+pub(super) struct BundleOut<'a> {
+    format_version: u32,
+    app_version: &'a str,
+    exported_at: &'a DateTime<Utc>,
+    profile: &'a BundledProfile,
+    groups: &'a [Group],
+    connections: Vec<ConnectionOut<'a>>,
+    known_hosts: &'a [KnownHost],
+    saved_queries: &'a [SavedQuery],
+    query_history: &'a [HistoryEntry],
+}
+
+#[derive(Serialize)]
+struct ConnectionOut<'a> {
+    config: &'a ConnectionConfig,
+    secrets: SecretsOut<'a>,
+}
+
+struct SecretsOut<'a>(&'a BTreeMap<SecretKind, SecretString>);
+
+impl Serialize for SecretsOut<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        secret_map::serialize(self.0, s)
+    }
 }
 
 /// Serde for `BTreeMap<SecretKind, SecretString>` as a JSON object of strings.

@@ -1,4 +1,5 @@
 use super::bundle::{BundledConnection, BundledProfile, FORMAT_VERSION, ProfileBundle};
+use super::key_path::expand_key_path;
 use crate::io_err;
 use crate::repo::secrets_for_on;
 use crate::{
@@ -10,13 +11,16 @@ use chrono::Utc;
 use nc_core::{ConnectionId, NcError, NcResult, SecretKind, SshAuth, codes};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::iter;
 use std::path::Path;
 use zeroize::Zeroizing;
 
 /// Minimum export passphrase length, in characters (not bytes).
 const MIN_PASSPHRASE_CHARS: usize = 12;
+
+/// Largest SSH private key file embedded on export (1 MiB); real keys are a few KiB.
+pub(crate) const MAX_SSH_KEY_BYTES: usize = 1 << 20;
 
 /// What goes into an export. Defaults follow spec §11.4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,12 +152,27 @@ fn embed_ssh_key(c: &mut BundledConnection) -> NcResult<()> {
     Ok(())
 }
 
+/// Reads a private key file for embedding: `~` expanded like the tunnel does,
+/// a regular file (symlinks followed) of at most [`MAX_SSH_KEY_BYTES`], UTF-8.
 fn read_key_file(path: &Path) -> NcResult<SecretString> {
     let unreadable = || {
         NcError::new(codes::PROFILE_EXPORT_SSH_KEY_UNREADABLE).with_param("path", path.display())
     };
-    let bytes =
-        Zeroizing::new(std::fs::read(path).map_err(|e| unreadable().with_detail(e.to_string()))?);
+    let local = expand_key_path(path)
+        .ok_or_else(|| unreadable().with_detail("key path must be absolute or start with ~"))?;
+    let meta = std::fs::metadata(&local).map_err(|e| unreadable().with_detail(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(unreadable().with_detail("not a regular file"));
+    }
+    let file = std::fs::File::open(&local).map_err(|e| unreadable().with_detail(e.to_string()))?;
+    // Bounded read: the size checked above may change before the read.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SSH_KEY_BYTES + 1));
+    file.take(MAX_SSH_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable().with_detail(e.to_string()))?;
+    if bytes.len() > MAX_SSH_KEY_BYTES {
+        return Err(unreadable().with_detail("larger than 1 MiB"));
+    }
     let text = std::str::from_utf8(&bytes).map_err(|_| unreadable().with_detail("not utf-8"))?;
     Ok(SecretString::from(text))
 }
@@ -162,9 +181,10 @@ fn read_key_file(path: &Path) -> NcResult<SecretString> {
 /// the plaintext is left behind by a reallocation; the buffer is zeroized on drop.
 fn to_json(bundle: &ProfileBundle) -> NcResult<Zeroizing<Vec<u8>>> {
     let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, bundle).map_err(io_err)?;
+    let plain = bundle.plaintext();
+    serde_json::to_writer(&mut counter, &plain).map_err(io_err)?;
     let mut json = Zeroizing::new(Vec::with_capacity(counter.0));
-    serde_json::to_writer(&mut *json, bundle).map_err(io_err)?;
+    serde_json::to_writer(&mut *json, &plain).map_err(io_err)?;
     Ok(json)
 }
 

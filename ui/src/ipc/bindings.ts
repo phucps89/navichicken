@@ -15,6 +15,9 @@ export const commands = {
 	renameProfile: (id: ProfileId, name: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rename_profile", { id, name }, options)),
 	deleteProfile: (id: ProfileId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_profile", { id }, options)),
 	openProfile: (id: ProfileId, passphrase: SecretInput | null, options?: InvokeOptions) => typedError<ProfileMeta, IpcError_Serialize>(__TAURI_INVOKE("open_profile", { id, passphrase }, options)),
+	exportProfile: (opts: ExportOptions_Deserialize, passphrase: SecretInput, path: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("export_profile", { opts, passphrase, path }, options)),
+	readImport: (path: string, passphrase: SecretInput, options?: InvokeOptions) => typedError<ImportSession_Serialize, IpcError_Serialize>(__TAURI_INVOKE("read_import", { path, passphrase }, options)),
+	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportReport, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
 	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
 	saveConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_connection", { input }, options)),
 	duplicateConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("duplicate_connection", { id }, options)),
@@ -337,6 +340,8 @@ export type ConfirmReasonView =
 /**  A dangerous statement (drop, truncate, delete/update without WHERE). */
 { kind: "dangerous"; reason: DangerReason };
 
+export type ConflictResolution = "skip" | "overwrite" | "copy";
+
 export type ConnectionConfig = ConnectionConfig_Serialize | ConnectionConfig_Deserialize;
 
 export type ConnectionConfig_Deserialize = {
@@ -566,6 +571,31 @@ export type ExportFormat =
 /**  An array of objects, one per row, keyed by column name. */
 "json";
 
+/**  What goes into an export. Defaults follow spec §11.4. */
+export type ExportOptions = ExportOptions_Serialize | ExportOptions_Deserialize;
+
+/**  What goes into an export. Defaults follow spec §11.4. */
+export type ExportOptions_Deserialize = {
+	/**  `None` = every connection. */
+	connection_ids?: ConnectionId[] | null,
+	include_secrets: boolean,
+	include_saved_queries: boolean,
+	include_history: boolean,
+	/**  Embed key files of `PrivateKeyFile` SSH auth; only with `include_secrets`. */
+	embed_ssh_keys: boolean,
+};
+
+/**  What goes into an export. Defaults follow spec §11.4. */
+export type ExportOptions_Serialize = {
+	/**  `None` = every connection. */
+	connection_ids: ConnectionId[] | null,
+	include_secrets: boolean,
+	include_saved_queries: boolean,
+	include_history: boolean,
+	/**  Embed key files of `PrivateKeyFile` SSH auth; only with `include_secrets`. */
+	embed_ssh_keys: boolean,
+};
+
 /**  What `export_result` wrote. */
 export type ExportSummary = ExportSummary_Serialize | ExportSummary_Deserialize;
 
@@ -644,6 +674,81 @@ export type HostKeyPrompt = {
 	 */
 	known_key_types: string[],
 };
+
+export type ImportItem = ImportItem_Serialize | ImportItem_Deserialize;
+
+export type ImportItem_Deserialize = {
+	connection_id: ConnectionId,
+	name: string,
+	/**  A connection with this id already exists in the target profile. */
+	conflict: boolean,
+	/**  SSH key file the connection points at that does not exist on this machine. */
+	missing_ssh_key_path?: string | null,
+};
+
+export type ImportItem_Serialize = {
+	connection_id: ConnectionId,
+	name: string,
+	/**  A connection with this id already exists in the target profile. */
+	conflict: boolean,
+	/**  SSH key file the connection points at that does not exist on this machine. */
+	missing_ssh_key_path: string | null,
+};
+
+export type ImportPreview = ImportPreview_Serialize | ImportPreview_Deserialize;
+
+export type ImportPreview_Deserialize = {
+	items: ImportItem_Deserialize[],
+};
+
+export type ImportPreview_Serialize = {
+	items: ImportItem_Serialize[],
+};
+
+/**
+ *  Per-connection outcome counts of [`apply_import`]; each connection in the bundle
+ *  is counted exactly once.
+ */
+export type ImportReport = {
+	/**  New connections (no id conflict with the target). */
+	imported: number,
+	/**  Conflicting connections left untouched (`Skip`, also the default). */
+	skipped: number,
+	/**  Conflicting connections replaced by the bundle's version (`Overwrite`). */
+	overwritten: number,
+	/**  Conflicting connections added under a new id and ` (n)` name (`Copy`). */
+	copied: number,
+};
+
+/**  What the import dialog gets back from reading a file: never the bundle. */
+export type ImportSession = ImportSession_Serialize | ImportSession_Deserialize;
+
+/**  What the import dialog gets back from reading a file: never the bundle. */
+export type ImportSession_Deserialize = {
+	/**  Hands the pending bundle to [`apply_import`]; valid for 10 minutes. */
+	token: string,
+	/**  Name of the exported profile (the default name of a new profile). */
+	profile_name: string,
+	/**  Conflicts are computed against the open profile, if any. */
+	preview: ImportPreview_Deserialize,
+};
+
+/**  What the import dialog gets back from reading a file: never the bundle. */
+export type ImportSession_Serialize = {
+	/**  Hands the pending bundle to [`apply_import`]; valid for 10 minutes. */
+	token: string,
+	/**  Name of the exported profile (the default name of a new profile). */
+	profile_name: string,
+	/**  Conflicts are computed against the open profile, if any. */
+	preview: ImportPreview_Serialize,
+};
+
+/**  Where an import goes. `Debug` never shows a passphrase. */
+export type ImportTargetInput = 
+/**  A profile created for the import, then opened. */
+{ kind: "new_profile"; name: string; protection: NewProtectionInput } | 
+/**  Merged into the open profile. */
+{ kind: "current" };
 
 /**
  *  Error returned by every command. `code` is a stable `group.name` key the UI
