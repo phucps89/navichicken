@@ -76,13 +76,15 @@ impl PassphraseKeyVault {
                 }
                 other => SecretError::Corrupt(other.to_string()),
             })?;
-        let mut buf = Zeroizing::new(Vec::new());
-        reader.read_to_end(&mut buf)?;
-        let bytes: [u8; 32] = buf
-            .as_slice()
-            .try_into()
-            .map_err(|_| SecretError::Corrupt("key is not 32 bytes".into()))?;
-        Ok(ProfileKey::from_bytes(bytes))
+        // A read error here comes from the payload (its authentication tag
+        // failed: the file was tampered with or damaged), not from the disk.
+        let corrupt = |e: std::io::Error| SecretError::Corrupt(e.to_string());
+        let key = ProfileKey::read_exact_from(&mut reader).map_err(corrupt)?;
+        let mut rest = Zeroizing::new([0u8; 1]);
+        if reader.read(&mut *rest).map_err(corrupt)? != 0 {
+            return Err(SecretError::Corrupt("key is not 32 bytes".into()));
+        }
+        Ok(key)
     }
 }
 
@@ -174,6 +176,53 @@ mod tests {
             v.unlock(p, &SecretString::from("x")),
             Err(SecretError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn passphrase_vault_tampered_payload_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let v = vault(d.path());
+        let p = ProfileId::new();
+        v.create(p, &ProfileKey::generate(), &SecretString::from("pw"))
+            .unwrap();
+        let path = d.path().join(p.to_string()).join("profile.key");
+        let mut raw = std::fs::read(&path).unwrap();
+        // The last byte is in the encrypted payload (its tag), past the header.
+        *raw.last_mut().unwrap() ^= 0x01;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(matches!(
+            v.unlock(p, &SecretString::from("pw")),
+            Err(SecretError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn passphrase_vault_wrong_key_length_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let v = vault(d.path());
+        let p = ProfileId::new();
+        for len in [31usize, 33] {
+            // Encrypt a payload that is not a 32-byte key.
+            let mut recipient = age::scrypt::Recipient::new(AgeSecret::from("pw".to_owned()));
+            recipient.set_work_factor(2);
+            let enc =
+                age::Encryptor::with_recipients(iter::once(&recipient as &dyn age::Recipient))
+                    .unwrap();
+            let mut out = Vec::new();
+            let mut w = enc.wrap_output(&mut out).unwrap();
+            w.write_all(&vec![7u8; len]).unwrap();
+            w.finish().unwrap();
+            let dir = d.path().join(p.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("profile.key"), &out).unwrap();
+            assert!(
+                matches!(
+                    v.unlock(p, &SecretString::from("pw")),
+                    Err(SecretError::Corrupt(_))
+                ),
+                "{len}"
+            );
+        }
     }
 
     #[test]

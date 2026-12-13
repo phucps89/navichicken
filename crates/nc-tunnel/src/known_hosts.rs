@@ -89,6 +89,14 @@ fn same_key(entry: &KnownHostEntry, presented: &HostKeyInfo) -> bool {
 /// handshake, before any credentials are sent. Return `Err` to refuse the
 /// connection: `ssh.host_key_mismatch` when the key differs from the stored
 /// one, `ssh.host_key_rejected` when the user declines a new key.
+///
+/// Cancellation: the future returned by [`HostKeyVerifier::verify`] may be
+/// dropped at any `.await` when the connection attempt is abandoned
+/// (connect timeout, the user closes the connection, the profile is
+/// switched). An implementation must therefore persist a trust decision
+/// atomically, and before any later await it could be dropped at: never
+/// leave a half-written known-hosts entry, and never rely on code after the
+/// last await running to record or roll back what was already decided.
 #[async_trait]
 pub trait HostKeyVerifier: Send + Sync {
     async fn verify(&self, host: &str, port: u16, key: &HostKeyInfo) -> Result<(), NcError>;

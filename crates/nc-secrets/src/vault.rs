@@ -22,6 +22,14 @@ impl ProfileKey {
         Self(Zeroizing::new(b))
     }
 
+    /// Reads exactly 32 bytes from `reader` straight into the key's own
+    /// zeroize-on-drop buffer (no plain stack copy of the key).
+    pub(crate) fn read_exact_from(reader: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut key = Self(Zeroizing::new([0u8; 32]));
+        reader.read_exact(&mut *key.0)?;
+        Ok(key)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
