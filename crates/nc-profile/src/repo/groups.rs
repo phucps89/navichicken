@@ -1,7 +1,7 @@
 use super::{db_err, parse_group_id};
 use crate::ProfileDb;
 use nc_core::{ConnectionConfig, GroupId, NcResult};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,9 +76,11 @@ impl GroupRepo {
             .query_row(
                 "SELECT parent_id FROM groups WHERE id = ?1",
                 params![id.to_string()],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
-            .unwrap_or(None);
+            .optional()
+            .map_err(db_err)?
+            .flatten();
         let parent_id = parent.as_deref().map(parse_group_id).transpose()?;
         tx.execute(
             "UPDATE groups SET parent_id = ?1 WHERE parent_id = ?2",

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 fn db() -> (tempfile::TempDir, ProfileDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = ProfileDb::open(&dir.path().join("p.db"), &ProfileKey::generate()).unwrap();
+    let db = ProfileDb::create(&dir.path().join("p.db"), &ProfileKey::generate()).unwrap();
     (dir, db)
 }
 
@@ -156,6 +156,43 @@ fn delete_group_reparents_children() {
 }
 
 #[test]
+fn delete_group_reports_an_unreadable_parent_instead_of_moving_to_root() {
+    let (_d, db) = db();
+    let root = Group {
+        id: GroupId::new(),
+        name: "root".into(),
+        parent_id: None,
+        sort: 0,
+    };
+    let mid = Group {
+        id: GroupId::new(),
+        name: "mid".into(),
+        parent_id: Some(root.id),
+        sort: 1,
+    };
+    for g in [&root, &mid] {
+        GroupRepo::upsert(&db, g).unwrap();
+    }
+    // A parent id that cannot be read as text: the lookup fails.
+    {
+        let conn = db.conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "UPDATE groups SET parent_id = X'00FF' WHERE id = ?1",
+            [mid.id.to_string()],
+        )
+        .unwrap();
+    }
+    let e = GroupRepo::delete(&db, mid.id).unwrap_err();
+    assert_eq!(e.code, nc_core::codes::PROFILE_DB);
+    let left: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM groups", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 2, "nothing deleted");
+}
+
+#[test]
 fn secret_store_set_get_has_delete() {
     let (_d, db) = db();
     let store = ProfileDbSecretStore::new(db);
@@ -287,6 +324,17 @@ fn history_search_escapes_wildcards_and_orders_newest_first() {
     assert_eq!(all[0].sql, "SELECT 2");
     HistoryRepo::clear(&db).unwrap();
     assert!(HistoryRepo::search(&db, "", 10).unwrap().is_empty());
+}
+
+#[test]
+fn history_search_folds_vietnamese_case() {
+    let (_d, db) = db();
+    HistoryRepo::record(&db, hist("SELECT * FROM khach WHERE ten = 'Đức Ánh'")).unwrap();
+    HistoryRepo::record(&db, hist("SELECT 'ĐƯỜNG'")).unwrap();
+    for q in ["đức", "ĐỨC", "đức ánh", "Ánh", "đường"] {
+        assert_eq!(HistoryRepo::search(&db, q, 10).unwrap().len(), 1, "{q}");
+    }
+    assert!(HistoryRepo::search(&db, "duc", 10).unwrap().is_empty());
 }
 
 #[test]

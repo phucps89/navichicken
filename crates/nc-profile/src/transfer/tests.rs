@@ -29,7 +29,7 @@ fn pass(s: &str) -> SecretString {
 }
 
 fn profile(dir: &Path, name: &str) -> OpenProfile {
-    let db = ProfileDb::open(&dir.join(format!("{name}.db")), &ProfileKey::generate()).unwrap();
+    let db = ProfileDb::create(&dir.join(format!("{name}.db")), &ProfileKey::generate()).unwrap();
     OpenProfile {
         meta: ProfileMeta {
             id: ProfileId::new(),

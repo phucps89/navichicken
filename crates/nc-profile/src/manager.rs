@@ -144,7 +144,7 @@ impl ProfileManager {
             }
             NewProtection::Passphrase(pass) => self.passphrase_vault.create(meta.id, &key, pass)?,
         }
-        ProfileDb::open(&self.paths.profile_db(meta.id), &key)?;
+        ProfileDb::create(&self.paths.profile_db(meta.id), &key)?;
         Ok(())
     }
 
@@ -350,10 +350,22 @@ mod tests {
     }
 
     #[test]
+    fn open_profile_whose_database_is_gone_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = mgr(dir.path(), true);
+        let meta = m.create("W", NewProtection::OsKeychain).unwrap();
+        let db_path = AppPaths::new(dir.path()).profile_db(meta.id);
+        std::fs::remove_file(&db_path).unwrap();
+        let e = m.open(meta.id, None).err().unwrap();
+        assert_eq!(e.code, "profile.not_found");
+        assert!(!db_path.exists(), "no empty profile created in its place");
+    }
+
+    #[test]
     fn wrong_key_fails_with_bad_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.db");
-        ProfileDb::open(&path, &ProfileKey::generate()).unwrap();
+        ProfileDb::create(&path, &ProfileKey::generate()).unwrap();
         let e = ProfileDb::open(&path, &ProfileKey::generate())
             .err()
             .unwrap();
@@ -366,7 +378,7 @@ mod tests {
         let path = dir.path().join("p.db");
         let key = ProfileKey::generate();
         {
-            let db = ProfileDb::open(&path, &key).unwrap();
+            let db = ProfileDb::create(&path, &key).unwrap();
             db.conn()
                 .execute(
                     "INSERT INTO settings(key, value) VALUES ('probe','HELLO_PLAINTEXT_123')",

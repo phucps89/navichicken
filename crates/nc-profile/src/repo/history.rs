@@ -22,17 +22,6 @@ pub struct HistoryEntry {
 
 pub struct HistoryRepo;
 
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl HistoryRepo {
     /// Stores the entry with its SQL redacted; does nothing when history is disabled.
     pub fn record(db: &ProfileDb, e: HistoryEntry) -> NcResult<()> {
@@ -62,7 +51,6 @@ impl HistoryRepo {
         Ok(())
     }
 
-    /// Case-insensitive substring match on the SQL, newest first.
     /// Like [`Self::insert_on`], unless an entry with the same connection, (redacted)
     /// SQL and execution time already exists. Returns whether a row was inserted.
     pub(crate) fn insert_if_absent_on(conn: &Connection, e: &HistoryEntry) -> NcResult<bool> {
@@ -87,6 +75,8 @@ impl HistoryRepo {
         Ok(n > 0)
     }
 
+    /// Case-insensitive substring match on the SQL (Unicode case folding, so
+    /// `đức` finds `Đức`), newest first. Empty `text` matches everything.
     pub fn search(db: &ProfileDb, text: &str, limit: u32) -> NcResult<Vec<HistoryEntry>> {
         Self::search_on(&db.conn(), text, limit)
     }
@@ -96,16 +86,17 @@ impl HistoryRepo {
         text: &str,
         limit: u32,
     ) -> NcResult<Vec<HistoryEntry>> {
-        let pattern = format!("%{}%", escape_like(text));
+        // `instr` takes the text literally (no LIKE wildcards to escape);
+        // `nc_lower` (see `db::register_functions`) folds non-ASCII case too.
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, database, sql, executed_at, duration_ms, ok, rows
-                 FROM query_history WHERE sql LIKE ?1 ESCAPE '\\'
+                 FROM query_history WHERE instr(nc_lower(sql), ?1) > 0
                  ORDER BY executed_at DESC, id DESC LIMIT ?2",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![pattern, limit], |r| {
+            .query_map(params![text.to_lowercase(), limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
