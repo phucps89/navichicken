@@ -18,7 +18,7 @@ const ACCOUNT_PART: &str =
 /// Rules for SQL text and log lines, all case-insensitive and compiled once. They run
 /// in order, so a later rule may rely on an earlier one having masked a literal.
 static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    let rules: [(String, &str); 6] = [
+    let rules: [(String, &str); 7] = [
         // MySQL: IDENTIFIED [WITH plugin] BY 'x'
         (
             format!(r"(?i)(\bIDENTIFIED\s+(?:WITH\s+\w+\s+)?BY\s+){QUOTED}"),
@@ -46,8 +46,16 @@ static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         // Redis AUTH [user] pass: only at the start of a line, so `SELECT auth FROM t`
         // is left alone. Everything after AUTH on that line is credentials.
         (r"(?im)^(\s*AUTH\s+)[^\r\n]+".to_owned(), "${1}'***'"),
+        // Phase 1 single-pair form, kept for its `\s+` (which may span a line
+        // break); multi-pair lines are handled by `redact_redis_commands`.
         (
             format!(r"(?i)(\bCONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(?:{QUOTED}|\S+)"),
+            "${1}'***'",
+        ),
+        // Redis HELLO [protover] … AUTH user pass [SETNAME name]: everything after
+        // the first AUTH on that line.
+        (
+            r"(?im)^([ \t]*HELLO\b[^\r\n]*?\bAUTH[ \t]+)[^\r\n]+".to_owned(),
             "${1}'***'",
         ),
     ];
@@ -78,6 +86,107 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bPASSWORD(?:\s*=\s*|\s+)(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)")
         .expect("static redaction pattern")
 });
+
+/// A Redis command line whose credentials sit at token positions a regex cannot
+/// track (several per line, or after a keyword that may also be a key name):
+/// `ACL SETUSER` and `MIGRATE` at the start of a line, `CONFIG SET` anywhere.
+static REDIS_CREDENTIAL_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)(?:^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE))|\bCONFIG\s+SET)\b(?P<args>[^\r\n]*)",
+    )
+    .expect("static redaction pattern")
+});
+
+/// One console argument: bare, or `"…"` / `'…'` quoted (an unterminated quote
+/// runs to the end of the line), or any run of these.
+static REDIS_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:"(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^\s"']+)+"#)
+        .expect("static redaction pattern")
+});
+
+#[derive(Clone, Copy)]
+enum RedisCredentialCommand {
+    AclSetUser,
+    Migrate,
+    ConfigSet,
+}
+
+/// A token without its surrounding quotes.
+fn unquoted(token: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = token.strip_prefix(q) {
+            return inner.strip_suffix(q).unwrap_or(inner);
+        }
+    }
+    token
+}
+
+/// Masks the credentials in the arguments of one command, keeping the text
+/// between tokens as it is: `ACL SETUSER` rules `>pass` / `<pass` / `#hash` /
+/// `!hash` become `>***` …; the token after each `MIGRATE` `AUTH`, the two after
+/// each `AUTH2`, and the value after each `CONFIG SET` `requirepass` /
+/// `masterauth` become `'***'`.
+fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
+    let mut out = String::with_capacity(args.len());
+    let mut pos = 0;
+    // How many of the following tokens are credentials.
+    let mut mask_next = 0;
+    for token in REDIS_TOKEN.find_iter(args) {
+        out.push_str(&args[pos..token.start()]);
+        pos = token.end();
+        if mask_next > 0 {
+            mask_next -= 1;
+            out.push_str("'***'");
+            continue;
+        }
+        let text = unquoted(token.as_str());
+        let is = |word: &str| text.eq_ignore_ascii_case(word);
+        match command {
+            RedisCredentialCommand::AclSetUser => {
+                if let Some(c @ ('>' | '<' | '#' | '!')) = text.chars().next() {
+                    out.push(c);
+                    out.push_str("***");
+                    continue;
+                }
+            }
+            RedisCredentialCommand::Migrate if is("AUTH") => mask_next = 1,
+            RedisCredentialCommand::Migrate if is("AUTH2") => mask_next = 2,
+            RedisCredentialCommand::ConfigSet if is("requirepass") || is("masterauth") => {
+                mask_next = 1;
+            }
+            _ => {}
+        }
+        out.push_str(token.as_str());
+    }
+    out.push_str(&args[pos..]);
+    out
+}
+
+/// Masks the credentials of `ACL SETUSER`, `MIGRATE … AUTH/AUTH2` and multi-pair
+/// `CONFIG SET` lines. The `regex` crate cannot mask a variable number of tokens
+/// per line, so each matching line is walked token by token.
+fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !REDIS_CREDENTIAL_COMMAND.is_match(&text) {
+        return text;
+    }
+    let out = REDIS_CREDENTIAL_COMMAND.replace_all(&text, |caps: &regex::Captures<'_>| {
+        let command = if caps.name("acl").is_some() {
+            RedisCredentialCommand::AclSetUser
+        } else if caps.name("migrate").is_some() {
+            RedisCredentialCommand::Migrate
+        } else {
+            RedisCredentialCommand::ConfigSet
+        };
+        let whole = caps.get(0).expect("group 0 always participates");
+        let args = caps.name("args").expect("group args always participates");
+        let head = &whole.as_str()[..args.start() - whole.start()];
+        format!("{head}{}", mask_redis_args(command, args.as_str()))
+    });
+    if out == text {
+        return text;
+    }
+    Cow::Owned(out.into_owned())
+}
 
 fn compile<const N: usize>(rules: [(String, &'static str); N]) -> Vec<(Regex, &'static str)> {
     rules
@@ -125,6 +234,7 @@ fn redact_dollar_quoted(text: Cow<'_, str>) -> Cow<'_, str> {
 /// (`Cow::Borrowed`) when nothing matched.
 pub fn redact_sql(sql: &str) -> Cow<'_, str> {
     let text = redact_dollar_quoted(Cow::Borrowed(sql));
+    let text = redact_redis_commands(text);
     let text = apply(&SQL_RULES, text);
     apply(&URI_RULES, text)
 }
@@ -328,6 +438,113 @@ mod tests {
             redact_sql("config set requirepass \"hunter2\""),
             "config set requirepass '***'"
         );
+    }
+
+    #[test]
+    fn redact_mongo_multi_host_uri() {
+        let out = redact_uri("mongodb://u:s3cr3t@h1:1,h2:2/x");
+        assert!(!out.contains("s3cr3t"), "{out}");
+        assert_eq!(out, "mongodb://u:***@h1:1,h2:2/x");
+        let out = redact_sql("connect mongodb+srv://u:s3cr3t@cluster0.example.net/?w=1 failed");
+        assert!(!out.contains("s3cr3t"), "{out}");
+    }
+
+    #[test]
+    fn redact_redis_hello_acl_migrate_config() {
+        for line in [
+            "HELLO 3 AUTH alice s3cr3t",
+            "acl setuser bob on >s3cr3t ~* +@all",
+            "MIGRATE h 6379 k 0 5000 AUTH s3cr3t",
+            "MIGRATE h 6379 k 0 5000 AUTH2 bob s3cr3t",
+            "CONFIG SET maxmemory 1gb requirepass s3cr3t",
+        ] {
+            assert!(!redact_sql(line).contains("s3cr3t"), "{line}");
+        }
+        assert_eq!(redact_sql("HGET user:1 auth"), "HGET user:1 auth"); // not a credential
+    }
+
+    #[test]
+    fn redact_redis_credential_commands_exact() {
+        for (line, want) in [
+            ("HELLO 3 AUTH alice s3cr3t", "HELLO 3 AUTH '***'"),
+            (
+                "hello 3 auth alice s3cr3t setname app",
+                "hello 3 auth '***'",
+            ),
+            ("HELLO 3", "HELLO 3"),
+            ("HELLO 3 AUTH\nPING", "HELLO 3 AUTH\nPING"),
+            (
+                "PING\nHELLO 3 AUTH alice s3cr3t\nPING",
+                "PING\nHELLO 3 AUTH '***'\nPING",
+            ),
+            (
+                "acl setuser bob on >s3cr3t ~* +@all",
+                "acl setuser bob on >*** ~* +@all",
+            ),
+            (
+                "ACL SETUSER bob reset <old1 >new1 #a1b2 !c3d4 nopass",
+                "ACL SETUSER bob reset <*** >*** #*** !*** nopass",
+            ),
+            (
+                "ACL SETUSER bob on \">s3cr3t with spaces\" '>s3cr3t2' +get",
+                "ACL SETUSER bob on >*** >*** +get",
+            ),
+            (
+                "ACL SETUSER bob on \">unterminated s3cr3t",
+                "ACL SETUSER bob on >***",
+            ),
+            ("ACL GETUSER bob", "ACL GETUSER bob"),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH s3cr3t",
+                "MIGRATE h 6379 k 0 5000 AUTH '***'",
+            ),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH2 bob s3cr3t",
+                "MIGRATE h 6379 k 0 5000 AUTH2 '***' '***'",
+            ),
+            (
+                "migrate h 6379 \"\" 0 5000 COPY auth \"s3 cr3t\" KEYS a b",
+                "migrate h 6379 \"\" 0 5000 COPY auth '***' KEYS a b",
+            ),
+            // A key named `auth` must not shield the real AUTH clause.
+            (
+                "MIGRATE h 6379 auth 0 5000 AUTH s3cr3t",
+                "MIGRATE h 6379 auth '***' 5000 AUTH '***'",
+            ),
+            (
+                "CONFIG SET maxmemory 1gb requirepass s3cr3t",
+                "CONFIG SET maxmemory 1gb requirepass '***'",
+            ),
+            (
+                "config set requirepass s3cr3t masterauth \"s3cr3t2\" maxmemory 1gb",
+                "config set requirepass '***' masterauth '***' maxmemory 1gb",
+            ),
+            (
+                "CONFIG SET masterauth requirepass maxmemory 1gb",
+                "CONFIG SET masterauth '***' maxmemory 1gb",
+            ),
+            ("CONFIG SET maxmemory 1gb", "CONFIG SET maxmemory 1gb"),
+        ] {
+            let out = redact_sql(line);
+            assert_eq!(out, want, "{line}");
+            assert!(!out.contains("s3"), "{line}");
+        }
+    }
+
+    #[test]
+    fn redact_redis_lookalikes_left_alone() {
+        for sql in [
+            "HGET user:1 auth",
+            "SELECT hello, auth FROM t",
+            "SELECT migrate, auth FROM t",
+            "SET k \"ACL SETUSER bob >x\"",
+            "GET hello",
+        ] {
+            assert!(
+                matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
