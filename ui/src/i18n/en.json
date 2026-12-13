@@ -186,6 +186,7 @@
       "result_not_found": "This result is no longer available. Run the query again.",
       "cell_not_found": "That cell is outside the result.",
       "cell_too_large": "The value is too large to open ({{len}} bytes; the limit is 64 MB).",
+      "result_reordered": "The rows were sorted again before this finished. Nothing was copied or opened: try again on the rows shown now.",
       "unsafe_client_charset": "The session's client character set is {{charset}}, in which a character can hide a quote or backslash from the safety check. Run SET NAMES utf8mb4 (MySQL) or SET client_encoding = 'UTF8' (PostgreSQL) on its own, or reconnect. Nothing was executed.",
       "timeout_outcome_unknown": "The statement ran longer than {{secs}} s and could not be stopped in time. It may have completed: check the data before running it again.",
       "local_infile_unsupported": "LOAD DATA LOCAL INFILE (sending a file from this computer to the server) is not supported. The tab's session was closed; the next run opens a new one."
@@ -585,6 +586,7 @@
     "apply_title": "Apply changes",
     "apply_description": "These statements run in one transaction. If any of them fails or changes another number of rows than expected, everything is rolled back.",
     "preparing": "Preparing the statements…",
+    "applying": "Applying the changes…",
     "apply_one": "Apply {{count}} statement",
     "apply_other": "Apply {{count}} statements",
     "read_only": "Read-only: {{reason}}",

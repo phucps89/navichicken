@@ -377,6 +377,8 @@ fn tabs_save_all_replaces_previous() {
         content: "select 'é'".into(),
         cursor: 4,
         saved_query_id: (id == "c").then(|| "q-1".to_owned()),
+        missing_database: (id == "c").then(|| "gone".to_owned()),
+        missing_dismissed: id == "c",
     };
     TabRepo::save_all(&db, &[tab("a", 1), tab("b", 0)]).unwrap();
     let ids: Vec<_> = TabRepo::load_all(&db)

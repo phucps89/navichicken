@@ -11,8 +11,9 @@ import { useSessions } from "@/features/connections/sessionStore";
 import { explorerKeys } from "@/features/explorer/queries";
 import { I18nextProvider } from "react-i18next";
 import { i18n } from "@/i18n";
-import type { ConnectionView_Serialize, RunMode, RunOutcome_Serialize, SavedQuery_Serialize } from "@/ipc/bindings";
+import type { ConnectionView_Serialize, EditorTab_Serialize, RunMode, RunOutcome_Serialize, SavedQuery_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
+import { fromEditorTab, toEditorTabs } from "./autosave";
 import { SqlEditorTab } from "./SqlEditorTab";
 
 const t = i18n.getFixedT("en");
@@ -642,6 +643,28 @@ describe("SqlEditorTab", () => {
       const view = await mounted();
       await screen.findByRole("status");
       // The tab runs on the default database meanwhile, but ⌘S does not move the query there.
+      press(view, { key: "s", ctrlKey: true });
+      await waitFor(() => expect(savedQueries[0]!.sql).toBe(SCRIPT));
+      expect(savedQueries[0]!.database).toBe("gone");
+    });
+
+    it("after a restart, re-saving a query whose database was missing still keeps that database", async () => {
+      savedQueries = [
+        { id: "q-1", name: "Cũ", connection_id: "c1", database: "gone", sql: "SELECT 1", updated_at: "2026-12-12T10:00:00Z" },
+      ];
+      useTabs.getState().restore("p1", [{ ...tab(), database: "gone", verifyDatabase: true, savedQueryId: "q-1" }]);
+      const first = renderWithProviders(<Harness />);
+      await screen.findByRole("status");
+      // What autosave stores, read back after the app restarts.
+      const stored = JSON.parse(JSON.stringify(toEditorTabs(useTabs.getState().tabs))) as EditorTab_Serialize[];
+      first.unmount();
+      useTabs.getState().restore("p1", stored.map(fromEditorTab));
+      expect(useTabs.getState().tabs[0]).toMatchObject({ database: null, missingDatabase: "gone" });
+
+      const view = await mounted();
+      // Still on the default database, still warned about.
+      expect(screen.getByRole("status")).toHaveTextContent(t("editor.database_missing", { db: "gone" }));
+      expect(sessionsOpened.at(-1)?.database).not.toBe("gone");
       press(view, { key: "s", ctrlKey: true });
       await waitFor(() => expect(savedQueries[0]!.sql).toBe(SCRIPT));
       expect(savedQueries[0]!.database).toBe("gone");

@@ -187,7 +187,7 @@ describe("copying full values through the backend", () => {
   });
 
   function renderCopyGrid(insertTable?: GridSource["insertTable"], editing: GridEditing | null = null) {
-    const parts = (rows: number[]) => [{ result_id: "r1", rows }];
+    const parts = (rows: number[]) => [{ result_id: "r1", rows, generation: 0 }];
     renderWithProviders(
       <ResultGrid source={source(false, parts, insertTable)} kind="Postgres" tableName="`users`" editing={editing} label="grid" />,
     );
@@ -203,7 +203,7 @@ describe("copying full values through the backend", () => {
     fireEvent.contextMenu(marker(5));
     await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_csv", { count: 2 }) }));
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("formatted Csv"));
-    expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4] }], columns: null, format: "Csv", header: false, target: null });
+    expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4], generation: 0 }], columns: null, format: "Csv", header: false, target: null });
 
     fireEvent.contextMenu(marker(2));
     await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_rows_json", { count: 2 }) }));
@@ -215,7 +215,7 @@ describe("copying full values through the backend", () => {
 
     fireEvent.keyDown(grid, { key: "c", ctrlKey: true });
     await waitFor(() =>
-      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4] }], columns: null, format: "Tsv", header: false, target: null }),
+      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [1, 4], generation: 0 }], columns: null, format: "Tsv", header: false, target: null }),
     );
     expect(writeText).toHaveBeenLastCalledWith("formatted Tsv");
   });
@@ -227,7 +227,7 @@ describe("copying full values through the backend", () => {
     fireEvent.contextMenu(screen.getByRole("cell", { name: "tên 3" }));
     await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_range_csv") }));
     await waitFor(() =>
-      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [2] }], columns: [1], format: "Csv", header: false, target: null }),
+      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [2], generation: 0 }], columns: [1], format: "Csv", header: false, target: null }),
     );
     expect(writeText).toHaveBeenLastCalledWith("formatted Csv");
   });
@@ -253,14 +253,14 @@ describe("copying full values through the backend", () => {
     // The grid's own (preview) copy does not run.
     expect(copyKey.defaultPrevented).toBe(true);
     await waitFor(() =>
-      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [0, 1, 2] }], columns: [0, 1], format: "Tsv", header: false, target: null }),
+      expect(calls.at(-1)).toEqual({ parts: [{ result_id: "r1", rows: [0, 1, 2], generation: 0 }], columns: [0, 1], format: "Tsv", header: false, target: null }),
     );
     expect(writeText).toHaveBeenLastCalledWith("formatted Tsv");
 
     // One cell: the same path, that cell only.
     fireEvent.click(within(grid).getByRole("cell", { name: "tên 5" }));
     fireEvent.keyDown(grid, { key: "c", ctrlKey: true });
-    await waitFor(() => expect(calls.at(-1)).toMatchObject({ parts: [{ result_id: "r1", rows: [4] }], columns: [1] }));
+    await waitFor(() => expect(calls.at(-1)).toMatchObject({ parts: [{ result_id: "r1", rows: [4], generation: 0 }], columns: [1] }));
   });
 
   it("a range over a pending change keeps the grid's own copy", () => {
@@ -306,7 +306,7 @@ describe("copying full values through the backend", () => {
     // Rows without changes: full values from copy_rows as before.
     fireEvent.click(marker(1));
     expect(ctrlC()).toBe(true);
-    await waitFor(() => expect(calls.at(-1)).toMatchObject({ parts: [{ result_id: "r1", rows: [0] }], columns: null, format: "Tsv" }));
+    await waitFor(() => expect(calls.at(-1)).toMatchObject({ parts: [{ result_id: "r1", rows: [0], generation: 0 }], columns: null, format: "Tsv" }));
   });
 
   it("Copy as INSERT goes through copy_rows with the table and dialect; an unknown table says so", async () => {
@@ -317,7 +317,7 @@ describe("copying full values through the backend", () => {
     fireEvent.keyDown(grid, { key: "C", ctrlKey: true, shiftKey: true });
     await waitFor(() =>
       expect(calls.at(-1)).toEqual({
-        parts: [{ result_id: "r1", rows: [0, 1] }],
+        parts: [{ result_id: "r1", rows: [0, 1], generation: 0 }],
         columns: null,
         format: "Insert",
         header: false,
@@ -334,7 +334,7 @@ describe("copying full values through the backend", () => {
     renderCopyGrid(null);
     fireEvent.contextMenu(screen.getByRole("cell", { name: "tên 2" }));
     await user.click(await screen.findByRole("menuitem", { name: t("grid.copy_row_insert") }));
-    await waitFor(() => expect(calls.at(-1)).toMatchObject({ format: "Insert", parts: [{ result_id: "r1", rows: [1] }], target: { kind: "Postgres", table: null } }));
+    await waitFor(() => expect(calls.at(-1)).toMatchObject({ format: "Insert", parts: [{ result_id: "r1", rows: [1], generation: 0 }], target: { kind: "Postgres", table: null } }));
     expect(await screen.findByRole("note")).toHaveTextContent(t("grid.insert_placeholder"));
   });
 });

@@ -186,6 +186,7 @@
       "result_not_found": "Kết quả này không còn nữa. Hãy chạy lại query.",
       "cell_not_found": "Ô này nằm ngoài kết quả.",
       "cell_too_large": "Giá trị quá lớn để mở ({{len}} byte; giới hạn là 64 MB).",
+      "result_reordered": "Các dòng vừa được sắp xếp lại trước khi thao tác xong. Chưa có gì được copy hay mở: hãy thử lại trên các dòng đang hiển thị.",
       "unsafe_client_charset": "Bảng mã ký tự phía client của session là {{charset}}, trong đó một ký tự có thể che dấu nháy hoặc dấu gạch chéo ngược khỏi bước kiểm tra an toàn. Hãy chạy riêng SET NAMES utf8mb4 (MySQL) hoặc SET client_encoding = 'UTF8' (PostgreSQL), hoặc kết nối lại. Chưa có gì được thực thi.",
       "timeout_outcome_unknown": "Câu lệnh chạy quá {{secs}} giây và không dừng kịp. Có thể nó đã chạy xong: hãy kiểm tra dữ liệu trước khi chạy lại.",
       "local_infile_unsupported": "Ứng dụng không hỗ trợ LOAD DATA LOCAL INFILE (gửi file từ máy này lên máy chủ). Session của tab đã đóng; lần chạy sau sẽ mở session mới."
@@ -585,6 +586,7 @@
     "apply_title": "Áp dụng thay đổi",
     "apply_description": "Các câu lệnh này chạy trong một transaction. Nếu có câu nào lỗi hoặc làm thay đổi số dòng khác với dự kiến thì toàn bộ sẽ được rollback.",
     "preparing": "Đang chuẩn bị câu lệnh…",
+    "applying": "Đang áp dụng các thay đổi…",
     "apply_one": "Áp dụng {{count}} câu lệnh",
     "apply_other": "Áp dụng {{count}} câu lệnh",
     "read_only": "Chỉ đọc: {{reason}}",

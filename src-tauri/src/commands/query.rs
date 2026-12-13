@@ -56,14 +56,18 @@ pub async fn sort_result(
     Ok(state.engine.sort_result(result_id, sorts).await?)
 }
 
+/// One cell in full. `row` is a position in the order `generation` (the
+/// one the grid shows: 0, or the last `sort_result`'s); a result sorted
+/// again since is refused with `run.result_reordered`.
 #[tauri::command]
 pub async fn fetch_cell(
     state: State<'_, AppState>,
     result_id: ResultId,
     row: u64,
     col: u32,
+    generation: u64,
 ) -> Result<IpcFullValue, IpcError> {
-    Ok(state.engine.fetch_cell(result_id, row, col)?)
+    Ok(state.engine.fetch_cell(result_id, row, col, generation)?)
 }
 
 #[tauri::command]

@@ -313,7 +313,7 @@ describe("TableDataTab", () => {
       await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
       expect(copies).toEqual([
         {
-          parts: [{ result_id: "page-1", rows: [0, 1] }],
+          parts: [{ result_id: "page-1", rows: [0, 1], generation: 0 }],
           columns: null,
           format: "Insert",
           header: false,

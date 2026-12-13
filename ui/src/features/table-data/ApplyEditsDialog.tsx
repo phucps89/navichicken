@@ -20,6 +20,14 @@ export interface ApplyRequest {
 }
 
 /**
+ * Where an apply stands, for an owner that outlives the dialog: `applying`
+ * while `apply_edits` runs, then `failed` (nothing applied, rolled back or
+ * blocked) or `idle` (the safety gate asks to confirm first). Success is
+ * `onApplied`.
+ */
+export type ApplyProgress = { kind: "applying" } | { kind: "failed"; error: unknown } | { kind: "idle" };
+
+/**
  * Applying grid edits: first the SQL that will run (`preview_edits`), then
  * `apply_edits`. When the safety gate asks (Prod, dangerous statements), the
  * confirm dialog opens over this one: confirming applies the same edits again
@@ -31,10 +39,14 @@ export function ApplyEditsDialog({
   request,
   onApplied,
   onClose,
+  onProgress,
 }: {
   request: ApplyRequest | null;
+  /** Also called when the dialog was closed (or unmounted) while applying. */
   onApplied: (statements: number) => void;
   onClose: () => void;
+  /** Also called when the dialog was closed (or unmounted) while applying. */
+  onProgress?: (progress: ApplyProgress) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -44,7 +56,7 @@ export function ApplyEditsDialog({
           <DialogTitle>{t("edit.apply_title")}</DialogTitle>
           <DialogDescription>{t("edit.apply_description")}</DialogDescription>
         </DialogHeader>
-        {request ? <ApplyFlow key={request.id} request={request} onApplied={onApplied} onClose={onClose} /> : null}
+        {request ? <ApplyFlow key={request.id} request={request} onApplied={onApplied} onClose={onClose} onProgress={onProgress} /> : null}
       </DialogContent>
     </Dialog>
   );
@@ -56,7 +68,17 @@ type Phase =
   | { kind: "confirm"; token: string; items: ConfirmItem_Serialize[] }
   | { kind: "error"; error: unknown };
 
-function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onApplied: (n: number) => void; onClose: () => void }) {
+function ApplyFlow({
+  request,
+  onApplied,
+  onClose,
+  onProgress,
+}: {
+  request: ApplyRequest;
+  onApplied: (n: number) => void;
+  onClose: () => void;
+  onProgress?: (progress: ApplyProgress) => void;
+}) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const [phase, setPhase] = useState<Phase>({ kind: "preview" });
@@ -71,6 +93,7 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
 
   const apply = async (token: string | null) => {
     setPhase({ kind: "applying" });
+    onProgress?.({ kind: "applying" });
     try {
       const outcome = await call(commands.applyEdits(request.connId, request.table, request.edits, request.only, token));
       switch (outcome.kind) {
@@ -78,13 +101,18 @@ function ApplyFlow({ request, onApplied, onClose }: { request: ApplyRequest; onA
           onApplied(outcome.statements);
           break;
         case "needs_confirmation":
+          onProgress?.({ kind: "idle" });
           setPhase({ kind: "confirm", token: outcome.token, items: outcome.items });
           break;
-        case "blocked":
-          setPhase({ kind: "error", error: { code: outcome.code, params: {}, detail: null } });
+        case "blocked": {
+          const error = { code: outcome.code, params: {}, detail: null };
+          onProgress?.({ kind: "failed", error });
+          setPhase({ kind: "error", error });
           break;
+        }
       }
     } catch (error) {
+      onProgress?.({ kind: "failed", error });
       setPhase({ kind: "error", error });
     }
   };

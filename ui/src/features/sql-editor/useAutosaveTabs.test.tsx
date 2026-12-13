@@ -42,6 +42,8 @@ const stored: EditorTab_Deserialize = {
   content: "SELECT 1",
   cursor: 8,
   saved_query_id: null,
+  missing_database: null,
+  missing_dismissed: false,
 };
 
 let saves: EditorTab_Deserialize[][];

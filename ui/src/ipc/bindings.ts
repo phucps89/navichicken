@@ -50,7 +50,12 @@ export const commands = {
 	 * index; none restores the order the rows came in. Returns the first page.
 	 */
 	sortResult: (resultId: ResultId, sorts: ResultSort[], options?: InvokeOptions) => typedError<SortedResult, IpcError_Serialize>(__TAURI_INVOKE("sort_result", { resultId, sorts }, options)),
-	fetchCell: (resultId: ResultId, row: number, col: number, options?: InvokeOptions) => typedError<IpcFullValue, IpcError_Serialize>(__TAURI_INVOKE("fetch_cell", { resultId, row, col }, options)),
+	/**
+	 * One cell in full. `row` is a position in the order `generation` (the
+	 * one the grid shows: 0, or the last `sort_result`'s); a result sorted
+	 * again since is refused with `run.result_reordered`.
+	 */
+	fetchCell: (resultId: ResultId, row: number, col: number, generation: number, options?: InvokeOptions) => typedError<IpcFullValue, IpcError_Serialize>(__TAURI_INVOKE("fetch_cell", { resultId, row, col, generation }, options)),
 	releaseResult: (resultId: ResultId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("release_result", { resultId }, options)),
 	cancelQuery: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("cancel_query", { sessionId }, options)),
 	setManualTransaction: (sessionId: SessionId, on: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_manual_transaction", { sessionId, on }, options)),
@@ -84,7 +89,8 @@ export const commands = {
 	 * Rows of buffered results as text for the clipboard (TSV, CSV, JSON or
 	 * `INSERT` statements, never run; `target` names their table and
 	 * dialect), from their full values, formatted like the file export. Over
-	 * 50 MB: `copy.too_large`.
+	 * 50 MB: `copy.too_large`. Each part names the display order its rows are
+	 * positions in; a result sorted again since: `run.result_reordered`.
 	 */
 	copyRows: (parts: CopyPart[], columns: number[] | null, format: CopyFormat, header: boolean, target: CopyTarget_Deserialize | null, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("copy_rows", { parts, columns, format, header, target }, options)),
 	listDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("list_databases", { connId }, options)),
@@ -537,6 +543,12 @@ export type CopyFormat =
 export type CopyPart = {
 	result_id: ResultId,
 	rows: number[],
+	/**
+	 *  The display order `rows` are positions in: the one the grid shows
+	 *  (0, or `SortedResult::generation` of the last sort). A result sorted
+	 *  again since is refused with `run.result_reordered`.
+	 */
+	generation: number,
 };
 
 /**  The table `CopyFormat::Insert` statements name, and their dialect. */
@@ -604,6 +616,14 @@ export type EditorTab_Deserialize = {
 	cursor: number,
 	/**  The saved query this tab was saved as (its id), if any. */
 	saved_query_id?: string | null,
+	/**
+	 *  The saved query's database that no longer existed when the tab
+	 *  opened (the tab is on the connection's default instead, and a
+	 *  re-save keeps the query on this one).
+	 */
+	missing_database?: string | null,
+	/**  The warning about `missing_database` was dismissed. */
+	missing_dismissed: boolean,
 };
 
 export type EditorTab_Serialize = {
@@ -616,6 +636,14 @@ export type EditorTab_Serialize = {
 	cursor: number,
 	/**  The saved query this tab was saved as (its id), if any. */
 	saved_query_id: string | null,
+	/**
+	 *  The saved query's database that no longer existed when the tab
+	 *  opened (the tab is on the connection's default instead, and a
+	 *  re-save keeps the query on this one).
+	 */
+	missing_database: string | null,
+	/**  The warning about `missing_database` was dismissed. */
+	missing_dismissed: boolean,
 };
 
 export type Endpoint = ({ Tcp: {
@@ -1212,6 +1240,14 @@ export type SortedResult = {
 	total_buffered: number,
 	/**  The buffer's cap was hit: only the rows held were sorted. */
 	truncated: boolean,
+	/**
+	 *  Which order of the result this is: a new result's rows are in order
+	 *  0, and every sort makes a new one. `fetch_cell` and `copy_rows` take
+	 *  the order the grid shows and refuse (`run.result_reordered`) when the
+	 *  result has been sorted again since, so a row position never reads
+	 *  another row.
+	 */
+	generation: number,
 };
 
 export type SshAuth = "Password" | { PrivateKeyFile: {
