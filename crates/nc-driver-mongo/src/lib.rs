@@ -185,9 +185,8 @@ pub(crate) fn resolve(cfg: &ConnectionConfig, via_ssh: bool) -> NcResult<Resolve
         return Err(NcError::new(codes::CONFIG_TLS_MODE_UNSUPPORTED).with_param("reason", "driver"));
     }
     let direct = options.direct_connection.or(uri_direct);
-    if direct == Some(true) && (srv || hosts > 1) {
-        return Err(invalid_option("directConnection", "true"));
-    }
+    // The SSH rules come first: through a tunnel, an SRV name or a host list
+    // is `config.ssh_needs_tcp` whatever `directConnection` says.
     if via_ssh {
         // A tunnel forwards one port of one host.
         if srv || hosts > 1 {
@@ -207,6 +206,9 @@ pub(crate) fn resolve(cfg: &ConnectionConfig, via_ssh: bool) -> NcResult<Resolve
                 codes::CONFIG_MONGO_SSH_NEEDS_DIRECT_CONNECTION,
             ));
         }
+    }
+    if direct == Some(true) && (srv || hosts > 1) {
+        return Err(invalid_option("directConnection", "true"));
     }
     Ok(Resolved { target, options })
 }
@@ -408,6 +410,25 @@ mod tests {
                 "{u}"
             );
         }
+    }
+
+    #[test]
+    fn validate_rejects_ssh_srv_and_multi_host_with_direct_connection() {
+        // The form sets directConnection=true whenever SSH is on: the SSH
+        // rule still decides, as an option or in the URI.
+        for u in [
+            "mongodb+srv://cluster0.example.net/",
+            "mongodb://h1:27017,h2:27017/?replicaSet=rs0",
+        ] {
+            let c = direct(with_ssh(cfg(uri(u))));
+            assert_eq!(
+                code(&c).as_deref(),
+                Some(codes::CONFIG_SSH_NEEDS_TCP),
+                "{u}"
+            );
+        }
+        let c = with_ssh(cfg(uri("mongodb://h1,h2/?directConnection=true")));
+        assert_eq!(code(&c).as_deref(), Some(codes::CONFIG_SSH_NEEDS_TCP));
     }
 
     #[test]
