@@ -456,8 +456,9 @@ impl Browser {
         .await
     }
 
-    /// Sends `pipe` (never a transaction) as one round trip; `resend` as for
-    /// [`Browser::query`] (see [`pipeline_may_resend`]).
+    /// Sends `pipe` (a plain pipeline or a `MULTI`/`EXEC` transaction) as
+    /// one round trip; `resend` as for [`Browser::query`] (see
+    /// [`pipeline_may_resend`]; a transaction is never sent again).
     async fn query_pipeline(&self, pipe: &redis::Pipeline, resend: bool) -> NcResult<Vec<Value>> {
         self.run(resend, |mut conn| async move {
             pipe.query_async::<Vec<Value>>(&mut conn).await
@@ -609,6 +610,16 @@ impl ClusterLink {
         .await
     }
 
+    /// Sends the `MULTI`/`EXEC` transaction `pipe` to the node its keys hash
+    /// to, never sending it again after a lost connection; only a refusal
+    /// that ran nothing ([`not_run`]) is retried, as by [`ClusterLink::query`].
+    async fn transaction(&self, pipe: &redis::Pipeline) -> NcResult<Vec<Value>> {
+        self.run(false, |mut conn| async move {
+            pipe.query_async::<Vec<Value>>(&mut conn).await
+        })
+        .await
+    }
+
     /// The retry rule of [`ClusterLink::query`] around one `send`.
     async fn run<T, F, Fut>(&self, resend: bool, send: F) -> NcResult<T>
     where
@@ -755,6 +766,47 @@ impl RedisConnection {
             Link::Cluster(c) => {
                 cluster_db(db)?;
                 c.query(cmd, resend).await
+            }
+        }
+    }
+
+    /// Sends the write `cmd` in database `db`, like
+    /// [`RedisConnection::query_in`] but never again after a lost
+    /// connection, whatever `cmd` is (the typed edits, their `EVAL` scripts
+    /// included).
+    pub(crate) async fn write_in<T: FromRedisValue>(
+        &self,
+        db: u32,
+        cmd: &redis::Cmd,
+    ) -> NcResult<T> {
+        match &self.link {
+            Link::Standalone(s) => s.browser(db)?.query(cmd, false).await,
+            Link::Cluster(c) => {
+                cluster_db(db)?;
+                c.query(cmd, false).await
+            }
+        }
+    }
+
+    /// Runs `cmds` in database `db` as one `MULTI`/`EXEC` transaction and
+    /// returns the replies of `EXEC`. Never sent again after a lost
+    /// connection (`session.connection_lost`, `outcome = unknown`). In a
+    /// cluster every command must touch the same slot.
+    pub(crate) async fn transaction_in(
+        &self,
+        db: u32,
+        cmds: &[redis::Cmd],
+    ) -> NcResult<Vec<Value>> {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for c in cmds {
+            pipe.add_command(c.clone());
+        }
+        match &self.link {
+            Link::Standalone(s) => s.browser(db)?.query_pipeline(&pipe, false).await,
+            Link::Cluster(c) => {
+                cluster_db(db)?;
+                c.transaction(&pipe).await
             }
         }
     }
@@ -1021,9 +1073,8 @@ impl KeyValueConnection for RedisConnection {
         crate::browse::read_value(self, db, key, req).await
     }
 
-    // Typed edits: Task 9.
-    async fn apply(&self, _db: u32, _op: &KvOp) -> NcResult<KvReply> {
-        Err(not_implemented())
+    async fn apply(&self, db: u32, op: &KvOp) -> NcResult<KvReply> {
+        crate::write::apply(self, db, op).await
     }
 
     // Console, INFO, clients and slowlog: Task 10.

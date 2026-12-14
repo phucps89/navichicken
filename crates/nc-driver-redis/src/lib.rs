@@ -7,10 +7,13 @@
 //! * [`RedisOptions`]: the connection's `options` (`db`, `mode`,
 //!   `key_separator`).
 //! * Key browsing and value reads (`browse`): `SCAN` only, values in windows.
+//! * Typed key edits (`write`): refused on a read-only connection before
+//!   anything is sent; never sent twice.
 
 mod browse;
 mod connect;
 mod errors;
+mod write;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

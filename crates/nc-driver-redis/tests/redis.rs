@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nc_core::kv::KeyValueConnection;
 use nc_core::{
     AuthConfig, AuthMethod, ConnectParams, Connection, ConnectionConfig, ConnectionId,
     DataSourceKind, Endpoint, Environment, NcError, NcResult, ResolvedSecrets, SshAuth, SshConfig,
@@ -214,6 +215,38 @@ fn tls_params(host: &str, addr: SocketAddr, mode: TlsMode, ca_pem: &str) -> Conn
 
 fn warning_codes(c: &dyn Connection) -> Vec<String> {
     c.warnings().into_iter().map(|w| w.code).collect()
+}
+
+fn kv(c: &RedisConnection) -> &dyn KeyValueConnection {
+    c.as_key_value()
+        .expect("redis connections have the key-value API")
+}
+
+/// Runs a command with binary arguments.
+async fn raw_bin(c: &mut redis::aio::MultiplexedConnection, args: &[&[u8]]) -> redis::Value {
+    let mut cmd = redis::cmd(std::str::from_utf8(args[0]).expect("command name"));
+    for a in &args[1..] {
+        cmd.arg(*a);
+    }
+    cmd.query_async(c)
+        .await
+        .unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(args[0])))
+}
+
+/// `calls` of each command in `INFO commandstats` (`get`, `scan`, ...).
+async fn command_calls(c: &mut redis::aio::MultiplexedConnection) -> BTreeMap<String, u64> {
+    let text: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(c)
+        .await
+        .expect("info commandstats");
+    text.lines()
+        .filter_map(|l| {
+            let (name, rest) = l.trim_end().strip_prefix("cmdstat_")?.split_once(':')?;
+            let calls = rest.split(',').find_map(|f| f.strip_prefix("calls="))?;
+            Some((name.to_owned(), calls.parse().ok()?))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- connect
@@ -536,14 +569,9 @@ mod browse {
     use std::collections::HashSet;
 
     use nc_core::kv::{
-        KV_FULL_VALUE_MAX, KeyType, KeyValueConnection, KvBytes, KvDatabase, KvMode,
-        MAX_SCAN_CALLS, ScanPage, ScanRequest, ValuePage, ValueRequest,
+        KV_FULL_VALUE_MAX, KeyType, KvBytes, KvDatabase, KvMode, MAX_SCAN_CALLS, ScanPage,
+        ScanRequest, ValuePage, ValueRequest,
     };
-
-    fn kv(c: &RedisConnection) -> &dyn KeyValueConnection {
-        c.as_key_value()
-            .expect("redis connections have the key-value API")
-    }
 
     fn req(
         db: u32,
@@ -572,33 +600,6 @@ mod browse {
             .get_multiplexed_async_connection_with_config(&config)
             .await
             .expect("raw connection")
-    }
-
-    /// Runs a command with binary arguments.
-    async fn raw_bin(c: &mut redis::aio::MultiplexedConnection, args: &[&[u8]]) -> redis::Value {
-        let mut cmd = redis::cmd(std::str::from_utf8(args[0]).expect("command name"));
-        for a in &args[1..] {
-            cmd.arg(*a);
-        }
-        cmd.query_async(c)
-            .await
-            .unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(args[0])))
-    }
-
-    /// `calls` of each command in `INFO commandstats` (`get`, `scan`, ...).
-    async fn command_calls(c: &mut redis::aio::MultiplexedConnection) -> BTreeMap<String, u64> {
-        let text: String = redis::cmd("INFO")
-            .arg("commandstats")
-            .query_async(c)
-            .await
-            .expect("info commandstats");
-        text.lines()
-            .filter_map(|l| {
-                let (name, rest) = l.trim_end().strip_prefix("cmdstat_")?.split_once(':')?;
-                let calls = rest.split(',').find_map(|f| f.strip_prefix("calls="))?;
-                Some((name.to_owned(), calls.parse().ok()?))
-            })
-            .collect()
     }
 
     /// The arguments of every `SLOWLOG GET n` entry, newest first.
@@ -1672,6 +1673,911 @@ mod browse {
             .await
             .expect_err("scan of db 1 in a cluster");
         assert_eq!(err.code, codes::CONFIG_REDIS_CLUSTER_SINGLE_DB);
+        conn.close().await;
+    }
+}
+
+// ---------------------------------------------------------------- write
+
+mod write {
+    use super::*;
+
+    use nc_core::kv::{KvBytes, KvItem, KvOp, KvReply, NewKeyValue};
+    use nc_testkit::FakeKv;
+
+    type Raw = redis::aio::MultiplexedConnection;
+
+    fn b(s: &[u8]) -> KvBytes {
+        KvBytes(s.to_vec())
+    }
+
+    fn ok() -> KvReply {
+        KvReply::Simple("OK".into())
+    }
+
+    async fn apply(c: &RedisConnection, op: KvOp) -> KvReply {
+        kv(c)
+            .apply(0, &op)
+            .await
+            .unwrap_or_else(|e| panic!("{op:?}: {e:?}"))
+    }
+
+    async fn apply_err(c: &RedisConnection, op: KvOp) -> NcError {
+        match kv(c).apply(0, &op).await {
+            Ok(reply) => panic!("{op:?} should fail, got {reply:?}"),
+            Err(e) => e,
+        }
+    }
+
+    async fn get(c: &mut Raw, key: &[u8]) -> Option<Vec<u8>> {
+        redis::cmd("GET")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("GET")
+    }
+
+    async fn exists(c: &mut Raw, key: &[u8]) -> bool {
+        let n: i64 = redis::cmd("EXISTS")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("EXISTS");
+        n == 1
+    }
+
+    async fn pttl(c: &mut Raw, key: &[u8]) -> i64 {
+        redis::cmd("PTTL")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("PTTL")
+    }
+
+    async fn hash(c: &mut Raw, key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        redis::cmd("HGETALL")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("HGETALL")
+    }
+
+    async fn list(c: &mut Raw, key: &[u8]) -> Vec<Vec<u8>> {
+        redis::cmd("LRANGE")
+            .arg(key)
+            .arg(0)
+            .arg(-1)
+            .query_async(c)
+            .await
+            .expect("LRANGE")
+    }
+
+    async fn zset(c: &mut Raw, key: &[u8]) -> Vec<(Vec<u8>, String)> {
+        redis::cmd("ZRANGE")
+            .arg(key)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(c)
+            .await
+            .expect("ZRANGE")
+    }
+
+    /// `DUMP`: the whole value, to compare before and after.
+    async fn dump(c: &mut Raw, key: &[u8]) -> Option<Vec<u8>> {
+        redis::cmd("DUMP")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("DUMP")
+    }
+
+    async fn key_type(c: &mut Raw, key: &[u8]) -> String {
+        redis::cmd("TYPE")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("TYPE")
+    }
+
+    /// One op of every kind, on keys `seed` creates.
+    fn every_op() -> Vec<KvOp> {
+        let ops = vec![
+            KvOp::SetString {
+                key: b(b"s"),
+                value: b(b"new"),
+                keep_ttl: false,
+            },
+            KvOp::HashSet {
+                key: b(b"h"),
+                field: b(b"f"),
+                value: b(b"new"),
+            },
+            KvOp::HashDel {
+                key: b(b"h"),
+                fields: vec![b(b"f")],
+            },
+            KvOp::ListSet {
+                key: b(b"l"),
+                index: 0,
+                expected: b(b"a"),
+                value: b(b"new"),
+            },
+            KvOp::ListPush {
+                key: b(b"l"),
+                values: vec![b(b"new")],
+                head: true,
+            },
+            KvOp::ListRemoveAt {
+                key: b(b"l"),
+                index: 0,
+                expected: b(b"a"),
+            },
+            KvOp::SetAdd {
+                key: b(b"st"),
+                members: vec![b(b"new")],
+            },
+            KvOp::SetRem {
+                key: b(b"st"),
+                members: vec![b(b"a")],
+            },
+            KvOp::SetReplace {
+                key: b(b"st"),
+                old: b(b"a"),
+                new: b(b"new"),
+            },
+            KvOp::ZAdd {
+                key: b(b"z"),
+                member: b(b"new"),
+                score: "1".into(),
+            },
+            KvOp::ZRem {
+                key: b(b"z"),
+                members: vec![b(b"a")],
+            },
+            KvOp::ZReplace {
+                key: b(b"z"),
+                old: b(b"a"),
+                new: b(b"new"),
+                score: "2".into(),
+            },
+            KvOp::StreamAdd {
+                key: b(b"x"),
+                id: None,
+                fields: vec![(b(b"f"), b(b"v"))],
+            },
+            KvOp::StreamDel {
+                key: b(b"x"),
+                ids: vec!["1-1".into()],
+            },
+            KvOp::Expire {
+                key: b(b"s"),
+                ttl_ms: 60_000,
+            },
+            KvOp::Persist { key: b(b"s") },
+            KvOp::Rename {
+                key: b(b"s"),
+                new_key: b(b"s2"),
+            },
+            KvOp::Delete {
+                keys: vec![b(b"s"), b(b"h")],
+            },
+            KvOp::Create {
+                key: b(b"new"),
+                value: NewKeyValue::String(b(b"v")),
+                ttl_ms: None,
+            },
+            KvOp::Create {
+                key: b(b"new-h"),
+                value: NewKeyValue::Hash(vec![(b(b"f"), b(b"v"))]),
+                ttl_ms: Some(60_000),
+            },
+        ];
+        // A new op kind fails to compile here until it is added above.
+        for op in &ops {
+            match op {
+                KvOp::SetString { .. }
+                | KvOp::HashSet { .. }
+                | KvOp::HashDel { .. }
+                | KvOp::ListSet { .. }
+                | KvOp::ListPush { .. }
+                | KvOp::ListRemoveAt { .. }
+                | KvOp::SetAdd { .. }
+                | KvOp::SetRem { .. }
+                | KvOp::SetReplace { .. }
+                | KvOp::ZAdd { .. }
+                | KvOp::ZRem { .. }
+                | KvOp::ZReplace { .. }
+                | KvOp::StreamAdd { .. }
+                | KvOp::StreamDel { .. }
+                | KvOp::Expire { .. }
+                | KvOp::Persist { .. }
+                | KvOp::Rename { .. }
+                | KvOp::Delete { .. }
+                | KvOp::Create { .. } => {}
+            }
+        }
+        ops
+    }
+
+    async fn seed(c: &mut Raw) {
+        raw_cmd(c, &["SET", "s", "a"]).await;
+        raw_cmd(c, &["HSET", "h", "f", "a"]).await;
+        raw_cmd(c, &["RPUSH", "l", "a", "b"]).await;
+        raw_cmd(c, &["SADD", "st", "a", "b"]).await;
+        raw_cmd(c, &["ZADD", "z", "1", "a"]).await;
+        raw_cmd(c, &["XADD", "x", "1-1", "f", "v"]).await;
+    }
+
+    #[tokio::test]
+    async fn redis_edit_hash_and_zset() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+
+        let create = KvOp::Create {
+            key: b(b"h"),
+            value: NewKeyValue::Hash(vec![(b(b"name"), b(b"a"))]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        let set = KvOp::HashSet {
+            key: b(b"h"),
+            field: b(b"name"),
+            value: b(b"b"),
+        };
+        assert_eq!(apply(&conn, set).await, KvReply::Int(0));
+        assert_eq!(
+            hash(&mut admin, b"h").await,
+            vec![(b"name".to_vec(), b"b".to_vec())]
+        );
+        let del = KvOp::HashDel {
+            key: b(b"h"),
+            fields: vec![b(b"name"), b(b"missing")],
+        };
+        assert_eq!(apply(&conn, del).await, KvReply::Int(1));
+        assert!(hash(&mut admin, b"h").await.is_empty());
+
+        let create = KvOp::Create {
+            key: b(b"z"),
+            value: NewKeyValue::ZSet(vec![(b(b"m1"), "1".into())]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        let add = KvOp::ZAdd {
+            key: b(b"z"),
+            member: b(b"m1"),
+            score: "2.5".into(),
+        };
+        assert_eq!(apply(&conn, add).await, KvReply::Int(0));
+        assert_eq!(
+            zset(&mut admin, b"z").await,
+            vec![(b"m1".to_vec(), "2.5".to_owned())]
+        );
+        let replace = KvOp::ZReplace {
+            key: b(b"z"),
+            old: b(b"m1"),
+            new: b(b"m2"),
+            score: "3".into(),
+        };
+        assert_eq!(
+            apply(&conn, replace).await,
+            KvReply::Array(vec![KvReply::Int(1), KvReply::Int(1)])
+        );
+        assert_eq!(
+            zset(&mut admin, b"z").await,
+            vec![(b"m2".to_vec(), "3".to_owned())]
+        );
+        // A score Redis would refuse is refused before anything is removed.
+        let bad = KvOp::ZReplace {
+            key: b(b"z"),
+            old: b(b"m2"),
+            new: b(b"m3"),
+            score: "not a number".into(),
+        };
+        let err = apply_err(&conn, bad).await;
+        assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+        assert_eq!(
+            zset(&mut admin, b"z").await,
+            vec![(b"m2".to_vec(), "3".to_owned())]
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_binary_key_edit_rename_delete_roundtrip() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let k = KvBytes(b"\xff\xfe:\x00k".to_vec());
+        let v = KvBytes(b"\x00\xc3\x28".to_vec());
+        let new_key = KvBytes(b"\xffnew".to_vec());
+
+        let create = KvOp::Create {
+            key: k.clone(),
+            value: NewKeyValue::String(v.clone()),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        assert_eq!(get(&mut admin, &k.0).await, Some(v.0.clone()));
+        let expire = KvOp::Expire {
+            key: k.clone(),
+            ttl_ms: 60_000,
+        };
+        assert_eq!(apply(&conn, expire).await, KvReply::Int(1));
+        let ttl = pttl(&mut admin, &k.0).await;
+        assert!(ttl > 0 && ttl <= 60_000, "{ttl}");
+        let rename = KvOp::Rename {
+            key: k.clone(),
+            new_key: new_key.clone(),
+        };
+        assert_eq!(apply(&conn, rename).await, KvReply::Int(1));
+        assert!(!exists(&mut admin, &k.0).await);
+        assert_eq!(get(&mut admin, &new_key.0).await, Some(v.0.clone()));
+        let delete = KvOp::Delete {
+            keys: vec![new_key.clone()],
+        };
+        assert_eq!(apply(&conn, delete).await, KvReply::Int(1));
+        assert!(!exists(&mut admin, &new_key.0).await);
+
+        // Binary fields, members and list elements (through the scripts'
+        // ARGV) hit the exact bytes too.
+        let hk = KvBytes(b"\x00h\xff".to_vec());
+        let create = KvOp::Create {
+            key: hk.clone(),
+            value: NewKeyValue::Hash(vec![(b(b"\xfe\x00"), v.clone())]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        let set = KvOp::HashSet {
+            key: hk.clone(),
+            field: b(b"\xfe\x00"),
+            value: b(b"\xc3\x28\x00"),
+        };
+        assert_eq!(apply(&conn, set).await, KvReply::Int(0));
+        assert_eq!(
+            hash(&mut admin, &hk.0).await,
+            vec![(b"\xfe\x00".to_vec(), b"\xc3\x28\x00".to_vec())]
+        );
+        let lk = KvBytes(b"\x00l\xff".to_vec());
+        let create = KvOp::Create {
+            key: lk.clone(),
+            value: NewKeyValue::List(vec![v.clone(), b(b"\xff")]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        let set = KvOp::ListSet {
+            key: lk.clone(),
+            index: 0,
+            expected: v.clone(),
+            value: b(b"\x00\x01\xfe"),
+        };
+        assert_eq!(apply(&conn, set).await, ok());
+        let remove = KvOp::ListRemoveAt {
+            key: lk.clone(),
+            index: 1,
+            expected: b(b"\xff"),
+        };
+        assert_eq!(apply(&conn, remove).await, KvReply::Int(1));
+        assert_eq!(
+            list(&mut admin, &lk.0).await,
+            vec![b"\x00\x01\xfe".to_vec()]
+        );
+        let zk = KvBytes(b"\x00z\xff".to_vec());
+        let create = KvOp::Create {
+            key: zk.clone(),
+            value: NewKeyValue::ZSet(vec![(b(b"\xff\x00"), "1.5".into())]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+        assert_eq!(
+            zset(&mut admin, &zk.0).await,
+            vec![(b"\xff\x00".to_vec(), "1.5".to_owned())]
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_list_edit_detects_shifted_index() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let create = KvOp::Create {
+            key: b(b"l"),
+            value: NewKeyValue::List(vec![b(b"a"), b(b"b"), b(b"c")]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply(&conn, create).await, ok());
+
+        // The viewer showed "b" at index 1; another client pushes meanwhile.
+        raw_cmd(&mut admin, &["LPUSH", "l", "z"]).await;
+        let set = |index, expected: &[u8], value: &[u8]| KvOp::ListSet {
+            key: b(b"l"),
+            index,
+            expected: b(expected),
+            value: b(value),
+        };
+        let remove = |index, expected: &[u8]| KvOp::ListRemoveAt {
+            key: b(b"l"),
+            index,
+            expected: b(expected),
+        };
+        let shifted = vec![b"z".to_vec(), b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+        let err = apply_err(&conn, set(1, b"b", b"B")).await;
+        assert_eq!(err.code, codes::REDIS_LIST_CHANGED, "{err:?}");
+        let err = apply_err(&conn, remove(1, b"b")).await;
+        assert_eq!(err.code, codes::REDIS_LIST_CHANGED, "{err:?}");
+        let err = apply_err(&conn, set(10, b"b", b"B")).await;
+        assert_eq!(err.code, codes::REDIS_LIST_CHANGED, "{err:?}");
+        assert_eq!(list(&mut admin, b"l").await, shifted);
+
+        // At the element's current index the edits land.
+        assert_eq!(apply(&conn, set(2, b"b", b"B")).await, ok());
+        assert_eq!(apply(&conn, set(-1, b"c", b"C")).await, ok());
+        assert_eq!(apply(&conn, remove(0, b"z")).await, KvReply::Int(1));
+        assert_eq!(
+            list(&mut admin, b"l").await,
+            vec![b"a".to_vec(), b"B".to_vec(), b"C".to_vec()]
+        );
+        // The element removed is the one at the index, not an equal one
+        // elsewhere in the list.
+        raw_cmd(&mut admin, &["RPUSH", "l", "a"]).await;
+        assert_eq!(apply(&conn, remove(3, b"a")).await, KvReply::Int(1));
+        assert_eq!(
+            list(&mut admin, b"l").await,
+            vec![b"a".to_vec(), b"B".to_vec(), b"C".to_vec()]
+        );
+
+        // A missing key and a key of another type.
+        raw_cmd(&mut admin, &["SET", "s", "x"]).await;
+        let gone = KvOp::ListSet {
+            key: b(b"missing"),
+            index: 0,
+            expected: b(b"a"),
+            value: b(b"b"),
+        };
+        assert_eq!(
+            apply_err(&conn, gone).await.code,
+            codes::REDIS_KEY_NOT_FOUND
+        );
+        let other = KvOp::ListRemoveAt {
+            key: b(b"s"),
+            index: 0,
+            expected: b(b"x"),
+        };
+        assert_eq!(apply_err(&conn, other).await.code, codes::REDIS_WRONG_TYPE);
+        assert_eq!(get(&mut admin, b"s").await, Some(b"x".to_vec()));
+
+        // Check and edit are one script call.
+        let before = command_calls(&mut admin).await;
+        assert_eq!(apply(&conn, set(0, b"a", b"A")).await, ok());
+        let after = command_calls(&mut admin).await;
+        assert_eq!(after["eval"], before["eval"] + 1);
+        assert_eq!(list(&mut admin, b"l").await[0], b"A".to_vec());
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_rename_refuses_existing_target() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(&mut admin, &["SET", "a", "1"]).await;
+        raw_cmd(&mut admin, &["SET", "b", "2"]).await;
+        let rename = KvOp::Rename {
+            key: b(b"a"),
+            new_key: b(b"b"),
+        };
+        let err = apply_err(&conn, rename).await;
+        assert_eq!(err.code, codes::REDIS_KEY_EXISTS, "{err:?}");
+        assert_eq!(get(&mut admin, b"a").await, Some(b"1".to_vec()));
+        assert_eq!(get(&mut admin, b"b").await, Some(b"2".to_vec()));
+
+        let missing = KvOp::Rename {
+            key: b(b"missing"),
+            new_key: b(b"c"),
+        };
+        let err = apply_err(&conn, missing).await;
+        assert_eq!(err.code, codes::REDIS_KEY_NOT_FOUND, "{err:?}");
+        assert!(!exists(&mut admin, b"c").await);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_create_refuses_existing_key() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let values = [
+            ("string", NewKeyValue::String(b(b"v"))),
+            ("hash", NewKeyValue::Hash(vec![(b(b"f"), b(b"v"))])),
+            ("list", NewKeyValue::List(vec![b(b"a"), b(b"b")])),
+            ("set", NewKeyValue::Set(vec![b(b"a"), b(b"b")])),
+            ("zset", NewKeyValue::ZSet(vec![(b(b"a"), "1".into())])),
+            ("stream", NewKeyValue::Stream(vec![(b(b"f"), b(b"v"))])),
+        ];
+        for (name, value) in &values {
+            let key = format!("k:{name}");
+            let create = KvOp::Create {
+                key: b(key.as_bytes()),
+                value: value.clone(),
+                ttl_ms: None,
+            };
+            assert_eq!(apply(&conn, create).await, ok(), "{name}");
+            assert_eq!(key_type(&mut admin, key.as_bytes()).await, *name);
+            assert_eq!(pttl(&mut admin, key.as_bytes()).await, -1, "{name}");
+        }
+        // Creating any type over any existing key fails and changes nothing.
+        for (existing, _) in &values {
+            let key = format!("k:{existing}");
+            let before = dump(&mut admin, key.as_bytes()).await;
+            for (name, value) in &values {
+                let create = KvOp::Create {
+                    key: b(key.as_bytes()),
+                    value: value.clone(),
+                    ttl_ms: Some(60_000),
+                };
+                let err = apply_err(&conn, create).await;
+                assert_eq!(err.code, codes::REDIS_KEY_EXISTS, "{name} over {existing}");
+            }
+            assert_eq!(dump(&mut admin, key.as_bytes()).await, before, "{existing}");
+            assert_eq!(pttl(&mut admin, key.as_bytes()).await, -1, "{existing}");
+        }
+
+        // With a TTL, for the plain string and for the scripted types.
+        for (name, value) in &values {
+            let key = format!("ttl:{name}");
+            let create = KvOp::Create {
+                key: b(key.as_bytes()),
+                value: value.clone(),
+                ttl_ms: Some(60_000),
+            };
+            assert_eq!(apply(&conn, create).await, ok(), "{name}");
+            let ttl = pttl(&mut admin, key.as_bytes()).await;
+            assert!(ttl > 0 && ttl <= 60_000, "{name}: {ttl}");
+        }
+
+        // A bad score creates nothing.
+        let bad = KvOp::Create {
+            key: b(b"bad"),
+            value: NewKeyValue::ZSet(vec![(b(b"a"), "1".into()), (b(b"b"), "x".into())]),
+            ttl_ms: None,
+        };
+        assert_eq!(apply_err(&conn, bad).await.code, codes::DB_SERVER_ERROR);
+        assert!(!exists(&mut admin, b"bad").await);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_ttl_set_and_persist() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(&mut admin, &["SET", "k", "v"]).await;
+        let expire = || KvOp::Expire {
+            key: b(b"k"),
+            ttl_ms: 60_000,
+        };
+        let persist = || KvOp::Persist { key: b(b"k") };
+        let set = |keep_ttl| KvOp::SetString {
+            key: b(b"k"),
+            value: b(b"v2"),
+            keep_ttl,
+        };
+
+        assert_eq!(apply(&conn, expire()).await, KvReply::Int(1));
+        let ttl = pttl(&mut admin, b"k").await;
+        assert!(ttl > 0 && ttl <= 60_000, "{ttl}");
+        // KEEPTTL keeps it...
+        assert_eq!(apply(&conn, set(true)).await, ok());
+        assert!(pttl(&mut admin, b"k").await > 0);
+        assert_eq!(get(&mut admin, b"k").await, Some(b"v2".to_vec()));
+        assert_eq!(apply(&conn, persist()).await, KvReply::Int(1));
+        assert_eq!(pttl(&mut admin, b"k").await, -1);
+        assert_eq!(apply(&conn, persist()).await, KvReply::Int(0));
+        // ...a plain SET drops it.
+        assert_eq!(apply(&conn, expire()).await, KvReply::Int(1));
+        assert_eq!(apply(&conn, set(false)).await, ok());
+        assert_eq!(pttl(&mut admin, b"k").await, -1);
+
+        let missing = KvOp::Expire {
+            key: b(b"missing"),
+            ttl_ms: 1_000,
+        };
+        assert_eq!(apply(&conn, missing).await, KvReply::Int(0));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_delete_uses_unlink() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(&mut admin, &["SET", "a", "1"]).await;
+        raw_cmd(&mut admin, &["RPUSH", "b", "1", "2"]).await;
+        let before = command_calls(&mut admin).await;
+        let delete = KvOp::Delete {
+            keys: vec![b(b"a"), b(b"b"), b(b"missing")],
+        };
+        assert_eq!(apply(&conn, delete).await, KvReply::Int(3 - 1));
+        let after = command_calls(&mut admin).await;
+        assert_eq!(
+            after["unlink"],
+            before.get("unlink").copied().unwrap_or(0) + 1
+        );
+        assert!(!after.contains_key("del"), "{after:?}");
+        assert!(!exists(&mut admin, b"a").await);
+        assert!(!exists(&mut admin, b"b").await);
+        // Nothing to delete: nothing sent.
+        let none = KvOp::Delete { keys: vec![] };
+        assert_eq!(apply(&conn, none).await, KvReply::Int(0));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_read_only_connection_refuses_every_op() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut admin = raw(&r.host, r.port).await;
+        seed(&mut admin).await;
+        let mut p = params(&r);
+        p.config.read_only = true;
+        let conn = try_connect(p).await.expect("connect read-only");
+        assert!(conn.read_only());
+
+        let before = command_calls(&mut admin).await;
+        for op in every_op() {
+            for db in [0, 3] {
+                let err = kv(&conn)
+                    .apply(db, &op)
+                    .await
+                    .expect_err("read-only refuses every op");
+                assert_eq!(err.code, codes::SAFETY_READ_ONLY_BLOCKED, "{op:?}");
+            }
+        }
+        let after = command_calls(&mut admin).await;
+        // Only the admin's own INFO ran in between: not one command (write
+        // or otherwise) of the read-only connection reached the server.
+        let mut expected = before.clone();
+        *expected.entry("info".to_owned()).or_default() += 1;
+        assert_eq!(after, expected);
+        assert_eq!(get(&mut admin, b"s").await, Some(b"a".to_vec()));
+        assert_eq!(
+            list(&mut admin, b"l").await,
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        assert!(!exists(&mut admin, b"new").await);
+        // Reads still work.
+        assert!(kv(&conn).key_info(0, b"s").await.expect("read").is_some());
+        conn.close().await;
+    }
+
+    /// Runs the same ops on the server and on the fake driver: same replies,
+    /// same error codes.
+    async fn replies_match_the_fake(conn: &RedisConnection) {
+        let fake = FakeKv::new();
+        let pairs = |p: &[(&[u8], &[u8])]| p.iter().map(|(f, v)| (b(f), b(v))).collect::<Vec<_>>();
+        let ops = vec![
+            KvOp::Create {
+                key: b(b"s"),
+                value: NewKeyValue::String(b(b"v")),
+                ttl_ms: None,
+            },
+            KvOp::SetString {
+                key: b(b"s"),
+                value: b(b"v2"),
+                keep_ttl: true,
+            },
+            KvOp::Create {
+                key: b(b"s"),
+                value: NewKeyValue::List(vec![b(b"a")]),
+                ttl_ms: None,
+            },
+            KvOp::Create {
+                key: b(b"h"),
+                value: NewKeyValue::Hash(pairs(&[(b"f", b"1"), (b"g", b"2")])),
+                ttl_ms: Some(60_000),
+            },
+            KvOp::HashSet {
+                key: b(b"h"),
+                field: b(b"new"),
+                value: b(b"3"),
+            },
+            KvOp::HashSet {
+                key: b(b"h"),
+                field: b(b"f"),
+                value: b(b"9"),
+            },
+            KvOp::HashSet {
+                key: b(b"s"),
+                field: b(b"f"),
+                value: b(b"9"),
+            },
+            KvOp::HashDel {
+                key: b(b"h"),
+                fields: vec![b(b"g"), b(b"missing")],
+            },
+            KvOp::ListPush {
+                key: b(b"l"),
+                values: vec![b(b"a"), b(b"b")],
+                head: false,
+            },
+            KvOp::ListPush {
+                key: b(b"l"),
+                values: vec![b(b"y"), b(b"z")],
+                head: true,
+            },
+            KvOp::ListSet {
+                key: b(b"l"),
+                index: 0,
+                expected: b(b"z"),
+                value: b(b"Z"),
+            },
+            KvOp::ListSet {
+                key: b(b"l"),
+                index: 0,
+                expected: b(b"z"),
+                value: b(b"Z"),
+            },
+            KvOp::ListSet {
+                key: b(b"h"),
+                index: 0,
+                expected: b(b"z"),
+                value: b(b"Z"),
+            },
+            KvOp::ListRemoveAt {
+                key: b(b"l"),
+                index: -1,
+                expected: b(b"b"),
+            },
+            KvOp::ListRemoveAt {
+                key: b(b"nope"),
+                index: 0,
+                expected: b(b"b"),
+            },
+            KvOp::SetAdd {
+                key: b(b"st"),
+                members: vec![b(b"a"), b(b"b"), b(b"a")],
+            },
+            KvOp::SetRem {
+                key: b(b"st"),
+                members: vec![b(b"a"), b(b"x")],
+            },
+            KvOp::SetReplace {
+                key: b(b"st"),
+                old: b(b"b"),
+                new: b(b"c"),
+            },
+            KvOp::SetReplace {
+                key: b(b"st"),
+                old: b(b"missing"),
+                new: b(b"c"),
+            },
+            KvOp::ZAdd {
+                key: b(b"z"),
+                member: b(b"m"),
+                score: "1".into(),
+            },
+            KvOp::ZAdd {
+                key: b(b"z"),
+                member: b(b"n"),
+                score: "-inf".into(),
+            },
+            KvOp::ZAdd {
+                key: b(b"z"),
+                member: b(b"m"),
+                score: "nan".into(),
+            },
+            KvOp::ZRem {
+                key: b(b"z"),
+                members: vec![b(b"n"), b(b"x")],
+            },
+            KvOp::ZReplace {
+                key: b(b"z"),
+                old: b(b"m"),
+                new: b(b"o"),
+                score: "+inf".into(),
+            },
+            KvOp::StreamAdd {
+                key: b(b"x"),
+                id: Some("5-1".into()),
+                fields: pairs(&[(b"f", b"v")]),
+            },
+            KvOp::StreamAdd {
+                key: b(b"x"),
+                id: Some("5-1".into()),
+                fields: pairs(&[(b"f", b"v")]),
+            },
+            KvOp::StreamDel {
+                key: b(b"x"),
+                ids: vec!["5-1".into(), "9-9".into()],
+            },
+            KvOp::Expire {
+                key: b(b"s"),
+                ttl_ms: 60_000,
+            },
+            KvOp::Persist { key: b(b"s") },
+            KvOp::Persist { key: b(b"s") },
+            KvOp::Expire {
+                key: b(b"missing"),
+                ttl_ms: 60_000,
+            },
+            KvOp::Rename {
+                key: b(b"s"),
+                new_key: b(b"s2"),
+            },
+            KvOp::Rename {
+                key: b(b"s2"),
+                new_key: b(b"h"),
+            },
+            KvOp::Rename {
+                key: b(b"s"),
+                new_key: b(b"s3"),
+            },
+            KvOp::Delete {
+                keys: vec![b(b"s2"), b(b"missing"), b(b"l")],
+            },
+        ];
+        for op in &ops {
+            let real = kv(conn).apply(0, op).await;
+            let fake = fake.apply(0, op).await;
+            match (real, fake) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{op:?}"),
+                (Err(a), Err(b)) => assert_eq!(a.code, b.code, "{op:?}: {a:?}"),
+                (a, b) => panic!("{op:?}: server {a:?}, fake {b:?}"),
+            }
+        }
+        // A stream id picked by the server is its bulk reply.
+        let add = KvOp::StreamAdd {
+            key: b(b"x"),
+            id: None,
+            fields: pairs(&[(b"f", b"v")]),
+        };
+        match kv(conn).apply(0, &add).await.expect("XADD *") {
+            KvReply::Bulk(KvItem { bytes, .. }) => {
+                let id = String::from_utf8(bytes.0).expect("id");
+                assert!(id.contains('-'), "{id}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_apply_replies_match_the_fake_driver() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        replies_match_the_fake(&conn).await;
+        // Another database: its own connection, the same edits.
+        let err = kv(&conn)
+            .apply(
+                1,
+                &KvOp::SetString {
+                    key: b(b"db1"),
+                    value: b(b"v"),
+                    keep_ttl: false,
+                },
+            )
+            .await;
+        assert_eq!(err.expect("db 1"), ok());
+        let mut db1 = redis::Client::open(format!("redis://{}:{}/1", r.host, r.port))
+            .expect("raw client")
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw db 1");
+        assert_eq!(get(&mut db1, b"db1").await, Some(b"v".to_vec()));
+        let mut admin = raw(&r.host, r.port).await;
+        assert!(!exists(&mut admin, b"db1").await);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_edits_on_6_2() {
+        let r = containers::redis(RedisOpts {
+            version: "6.2",
+            ..RedisOpts::default()
+        })
+        .await;
+        let conn = try_connect(params(&r)).await.expect("connect to 6.2");
+        replies_match_the_fake(&conn).await;
         conn.close().await;
     }
 }

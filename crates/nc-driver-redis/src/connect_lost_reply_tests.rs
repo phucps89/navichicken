@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use nc_core::kv::{KeyValueConnection, KvBytes, KvOp, KvReply};
 use nc_core::{
     AuthConfig, AuthMethod, ConnectParams, Connection, ConnectionConfig, ConnectionId,
     DataSourceKind, Endpoint, Environment, ResolvedSecrets, Timeouts, TlsConfig, TlsMode, codes,
@@ -163,6 +164,70 @@ async fn standalone_lost_read_is_sent_again() {
         .await
         .expect("read re-sent on a new connection");
     assert_eq!(n, Some(7));
+    conn.close().await;
+}
+
+async fn strings(c: &mut redis::aio::MultiplexedConnection, args: &[&str]) -> Vec<String> {
+    redis::FromRedisValue::from_redis_value(raw_cmd(c, args).await).expect("strings")
+}
+
+/// The typed edits sent as a `MULTI`/`EXEC` transaction (`SetReplace`) or
+/// as a Lua script (`ListSet`) are writes: a lost connection fails them with
+/// an unknown outcome, and they are not sent again on the new connection.
+#[tokio::test]
+async fn standalone_lost_transaction_and_script_are_not_sent_again() {
+    let r = containers::redis(RedisOpts::default()).await;
+    let mut admin = raw(&r.host, r.port).await;
+    raw_cmd(&mut admin, &["SADD", "{t}s", "a"]).await;
+    raw_cmd(&mut admin, &["RPUSH", "{t}l", "x"]).await;
+    let conn = RedisConnection::connect(params(&r.host, r.port, "standalone"))
+        .await
+        .expect("connect");
+    let b = |s: &str| KvBytes(s.as_bytes().to_vec());
+    let replace = KvOp::SetReplace {
+        key: b("{t}s"),
+        old: b("a"),
+        new: b("b"),
+    };
+    let list_set = KvOp::ListSet {
+        key: b("{t}l"),
+        index: 0,
+        expected: b("x"),
+        value: b("y"),
+    };
+    for op in [&replace, &list_set] {
+        raw_cmd(&mut admin, KILL_OTHERS).await;
+        let err = conn.apply(0, op).await.expect_err("connection killed");
+        assert_eq!(err.code, codes::SESSION_CONNECTION_LOST, "{op:?}: {err:?}");
+        assert_eq!(err.params["outcome"], "unknown", "{op:?}");
+    }
+    // Neither ran on the re-dialled connection.
+    assert_eq!(
+        strings(&mut admin, &["SMEMBERS", "{t}s"]).await,
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        strings(&mut admin, &["LRANGE", "{t}l", "0", "-1"]).await,
+        vec!["x".to_owned()]
+    );
+
+    // The next calls just work.
+    assert_eq!(
+        conn.apply(0, &replace).await.expect("SetReplace"),
+        KvReply::Array(vec![KvReply::Int(1), KvReply::Int(1)])
+    );
+    assert_eq!(
+        conn.apply(0, &list_set).await.expect("ListSet"),
+        KvReply::Simple("OK".into())
+    );
+    assert_eq!(
+        strings(&mut admin, &["SMEMBERS", "{t}s"]).await,
+        vec!["b".to_owned()]
+    );
+    assert_eq!(
+        strings(&mut admin, &["LRANGE", "{t}l", "0", "-1"]).await,
+        vec!["y".to_owned()]
+    );
     conn.close().await;
 }
 
