@@ -1,0 +1,961 @@
+//! Key browsing and value reads (spec §15): keys are listed with `SCAN` only
+//! (never `KEYS`), in bounded batches; collections are read in windows
+//! (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never
+//! whole; every item reaches the UI through [`KvItem::from_prefix`] with its
+//! full length. Every command here is a read, sent through
+//! [`RedisConnection`]'s command path (a lost connection re-sends reads).
+
+use std::collections::{BTreeMap, HashSet};
+
+use nc_core::kv::{
+    KV_BYTES_PREVIEW, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo, KeyType, KvBytes,
+    KvDatabase, KvItem, KvMode, KvNode, KvOverview, MAX_SCAN_CALLS, MAX_SCAN_LIMIT, SCAN_COUNT,
+    ScanPage, ScanRequest, StreamEntry, StreamGroup, ValuePage, ValueRequest, ZItem,
+};
+use nc_core::{NcError, NcResult, codes};
+use redis::Value;
+use redis::cluster_routing::{
+    AggregateOp, MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo,
+};
+
+use crate::RedisMode;
+use crate::connect::{RedisConnection, cluster_db, convert};
+
+/// Items in a hash or set window when the request asks for 0.
+const DEFAULT_WINDOW: u32 = 100;
+/// Databases shown when `CONFIG GET databases` is denied (Redis's default).
+const DEFAULT_DATABASES: u32 = 16;
+
+fn cmd(name: &str, key: &[u8]) -> redis::Cmd {
+    let mut c = redis::cmd(name);
+    c.arg(key);
+    c
+}
+
+fn invalid_cursor() -> NcError {
+    NcError::new(codes::DB_SERVER_ERROR)
+        .with_param("prefix", "ERR")
+        .with_detail("ERR invalid cursor")
+}
+
+/// A reply of another shape than the command returns.
+fn unexpected(what: &str) -> NcError {
+    NcError::new(codes::DB_SERVER_ERROR)
+        .with_param("prefix", "type error")
+        .with_detail(format!("unexpected reply to {what}"))
+}
+
+fn is_denied(e: &NcError) -> bool {
+    // NOPERM (ACL), or any other error reply (a renamed or disabled command).
+    e.code == codes::REDIS_NOPERM || e.code == codes::DB_SERVER_ERROR
+}
+
+/// `None` when the server refused the command (ACL, renamed command);
+/// connection errors still fail.
+fn unless_denied<T>(res: NcResult<T>) -> NcResult<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_denied(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn key_type(name: &str) -> KeyType {
+    match name {
+        "string" => KeyType::String,
+        "hash" => KeyType::Hash,
+        "list" => KeyType::List,
+        "set" => KeyType::Set,
+        "zset" => KeyType::ZSet,
+        "stream" => KeyType::Stream,
+        other => KeyType::Other(other.to_owned()),
+    }
+}
+
+fn type_name(t: &KeyType) -> &str {
+    match t {
+        KeyType::String => "string",
+        KeyType::Hash => "hash",
+        KeyType::List => "list",
+        KeyType::Set => "set",
+        KeyType::ZSet => "zset",
+        KeyType::Stream => "stream",
+        KeyType::Other(name) => name,
+    }
+}
+
+/// A whole item as the UI gets it: cut to a preview when long.
+fn item(bytes: Vec<u8>) -> KvItem {
+    let len = bytes.len() as u64;
+    KvItem::from_prefix(bytes, len)
+}
+
+// ---------------------------------------------------------------- overview
+
+pub(crate) async fn overview(conn: &RedisConnection) -> NcResult<KvOverview> {
+    let separator = conn.key_separator().to_owned();
+    match conn.mode() {
+        RedisMode::Standalone => {
+            let mut config = redis::cmd("CONFIG");
+            config.arg("GET").arg("databases");
+            let count = unless_denied(conn.query::<Vec<String>>(&config).await)?
+                .and_then(|pair| pair.get(1).and_then(|n| n.parse::<u32>().ok()))
+                .filter(|n| *n > 0)
+                .unwrap_or(DEFAULT_DATABASES);
+            let mut info = redis::cmd("INFO");
+            info.arg("keyspace");
+            let keys = parse_keyspace(&conn.query::<String>(&info).await?);
+            Ok(KvOverview {
+                mode: KvMode::Standalone,
+                nodes: vec![KvNode {
+                    id: conn.addr().to_owned(),
+                    addr: conn.addr().to_owned(),
+                    primary: true,
+                }],
+                databases: (0..count)
+                    .map(|index| KvDatabase {
+                        index,
+                        keys: keys.get(&index).copied().unwrap_or(0),
+                    })
+                    .collect(),
+                separator,
+            })
+        }
+        RedisMode::Cluster => {
+            let keys: u64 = conn
+                .query_routed(
+                    &redis::cmd("DBSIZE"),
+                    &RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllMasters,
+                        Some(ResponsePolicy::Aggregate(AggregateOp::Sum)),
+                    )),
+                )
+                .await?;
+            let mut nodes = redis::cmd("CLUSTER");
+            nodes.arg("NODES");
+            let text: String = conn
+                .query_routed(
+                    &nodes,
+                    &RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                )
+                .await?;
+            Ok(KvOverview {
+                mode: KvMode::Cluster,
+                nodes: parse_cluster_nodes(&text),
+                databases: vec![KvDatabase { index: 0, keys }],
+                separator,
+            })
+        }
+    }
+}
+
+/// `INFO keyspace` → keys per database (`db3:keys=12,expires=0,...`).
+fn parse_keyspace(info: &str) -> BTreeMap<u32, u64> {
+    info.lines()
+        .filter_map(|line| {
+            let (db, fields) = line.trim_end().strip_prefix("db")?.split_once(':')?;
+            let keys = fields.split(',').find_map(|f| f.strip_prefix("keys="))?;
+            Some((db.parse().ok()?, keys.parse().ok()?))
+        })
+        .collect()
+}
+
+/// `CLUSTER NODES` → every node with an address, sorted by address.
+/// A line is `<id> <ip:port@cport[,hostname]> <flags> ...`.
+fn parse_cluster_nodes(text: &str) -> Vec<KvNode> {
+    let mut nodes: Vec<KvNode> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            let addr = fields.next()?.split(['@', ',']).next()?;
+            let flags: Vec<&str> = fields.next()?.split(',').collect();
+            if flags.iter().any(|f| matches!(*f, "noaddr" | "handshake")) {
+                return None;
+            }
+            Some(KvNode {
+                id: id.to_owned(),
+                addr: addr.to_owned(),
+                primary: flags.contains(&"master"),
+            })
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.addr.cmp(&b.addr));
+    nodes
+}
+
+// ---------------------------------------------------------------- scan
+
+/// Where one scan step runs: the database's connection, or one cluster
+/// primary (by the address the cluster client knows it by).
+enum ScanNode {
+    Standalone,
+    Primary(SingleNodeRoutingInfo),
+}
+
+/// Cluster primaries, sorted by address. The addresses are the cluster
+/// client's own (a `PING` to every primary answers per address), so routing
+/// by address reaches them.
+async fn cluster_primaries(conn: &RedisConnection) -> NcResult<Vec<ScanNode>> {
+    let reply: Value = conn
+        .query_routed(
+            &redis::cmd("PING"),
+            &RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
+        )
+        .await?;
+    let Value::Map(per_node) = reply else {
+        return Err(unexpected("PING"));
+    };
+    let mut addrs: Vec<(String, u16)> = per_node
+        .into_iter()
+        .map(|(addr, _)| {
+            let addr: String = convert(addr)?;
+            let (host, port) = addr.rsplit_once(':').ok_or_else(|| unexpected("PING"))?;
+            let port = port.parse().map_err(|_| unexpected("PING"))?;
+            Ok((host.to_owned(), port))
+        })
+        .collect::<NcResult<_>>()?;
+    addrs.sort();
+    Ok(addrs
+        .into_iter()
+        .map(|(host, port)| ScanNode::Primary(SingleNodeRoutingInfo::ByAddress { host, port }))
+        .collect())
+}
+
+/// Where a scan resumes: node index and `SCAN` cursor. Standalone cursors
+/// are the server's (`"1234"`), cluster ones `"<primary index>:<cursor>"`.
+fn parse_scan_cursor(
+    cursor: Option<&str>,
+    mode: RedisMode,
+    nodes: usize,
+) -> NcResult<(usize, u64)> {
+    let Some(cursor) = cursor else {
+        return Ok((0, 0));
+    };
+    let (node, c) = match mode {
+        RedisMode::Standalone => (0, cursor),
+        RedisMode::Cluster => {
+            let (node, c) = cursor.split_once(':').ok_or_else(invalid_cursor)?;
+            (node.parse().map_err(|_| invalid_cursor())?, c)
+        }
+    };
+    let c = c.parse().map_err(|_| invalid_cursor())?;
+    if node >= nodes {
+        return Err(invalid_cursor());
+    }
+    Ok((node, c))
+}
+
+fn scan_cursor(mode: RedisMode, node: usize, cursor: u64) -> String {
+    match mode {
+        RedisMode::Standalone => cursor.to_string(),
+        RedisMode::Cluster => format!("{node}:{cursor}"),
+    }
+}
+
+/// One `SCAN <cursor> [MATCH p] COUNT 1000 [TYPE t]` → next cursor, keys.
+async fn scan_once(
+    conn: &RedisConnection,
+    db: u32,
+    node: &ScanNode,
+    cursor: u64,
+    req: &ScanRequest,
+) -> NcResult<(u64, Vec<Vec<u8>>)> {
+    let mut scan = redis::cmd("SCAN");
+    scan.arg(cursor);
+    if let Some(p) = &req.pattern {
+        scan.arg("MATCH").arg(&p.0);
+    }
+    scan.arg("COUNT").arg(SCAN_COUNT);
+    if let Some(t) = &req.key_type {
+        scan.arg("TYPE").arg(type_name(t));
+    }
+    match node {
+        ScanNode::Standalone => conn.query_in(db, &scan).await,
+        ScanNode::Primary(addr) => {
+            conn.query_routed(&scan, &RoutingInfo::SingleNode(addr.clone()))
+                .await
+        }
+    }
+}
+
+/// One page of keys. `SCAN` batches until `limit` keys (clamped to
+/// `1..=MAX_SCAN_LIMIT`; the last batch is kept whole, so a page may hold a
+/// few more), the end of the keyspace (cursor `None`), or `MAX_SCAN_CALLS`
+/// calls (cursor where it stopped, so a sparse pattern returns early).
+/// Key types come from one pipelined `TYPE` per key unless the request
+/// filters by type; a key deleted meanwhile (`none`) is left out.
+pub(crate) async fn scan(conn: &RedisConnection, req: &ScanRequest) -> NcResult<ScanPage> {
+    let limit = req.limit.clamp(1, MAX_SCAN_LIMIT) as usize;
+    let mode = conn.mode();
+    let nodes = match mode {
+        RedisMode::Standalone => vec![ScanNode::Standalone],
+        RedisMode::Cluster => {
+            // Routed by address, the SCANs below would not check it.
+            cluster_db(req.db)?;
+            cluster_primaries(conn).await?
+        }
+    };
+    let (mut node, mut cursor) = parse_scan_cursor(req.cursor.as_deref(), mode, nodes.len())?;
+    let mut seen = HashSet::new();
+    // (node index, key)
+    let mut found: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut calls = 0;
+    let next = loop {
+        let (next_cursor, keys) = scan_once(conn, req.db, &nodes[node], cursor, req).await?;
+        calls += 1;
+        for key in keys {
+            if seen.insert(key.clone()) {
+                found.push((node, key));
+            }
+        }
+        cursor = next_cursor;
+        if cursor == 0 {
+            node += 1;
+            if node == nodes.len() {
+                break None;
+            }
+        }
+        if found.len() >= limit || calls >= MAX_SCAN_CALLS {
+            break Some(scan_cursor(mode, node, cursor));
+        }
+    };
+    let keys = match &req.key_type {
+        Some(t) => found
+            .into_iter()
+            .map(|(_, key)| KeyEntry {
+                key: KvBytes(key),
+                key_type: t.clone(),
+            })
+            .collect(),
+        None => with_types(conn, req.db, &nodes, found).await?,
+    };
+    Ok(ScanPage { keys, cursor: next })
+}
+
+/// The type of each key: one pipeline of `TYPE`s per node the keys came
+/// from (all reads, so the pipeline may be re-sent).
+async fn with_types(
+    conn: &RedisConnection,
+    db: u32,
+    nodes: &[ScanNode],
+    found: Vec<(usize, Vec<u8>)>,
+) -> NcResult<Vec<KeyEntry>> {
+    let mut types: Vec<Option<KeyType>> = vec![None; found.len()];
+    for (n, node) in nodes.iter().enumerate() {
+        let positions: Vec<usize> = (0..found.len()).filter(|&i| found[i].0 == n).collect();
+        if positions.is_empty() {
+            continue;
+        }
+        let cmds: Vec<redis::Cmd> = positions
+            .iter()
+            .map(|&i| cmd("TYPE", &found[i].1))
+            .collect();
+        let route = match node {
+            ScanNode::Standalone => None,
+            ScanNode::Primary(addr) => Some(addr),
+        };
+        let replies = conn.query_pipeline(db, route, &cmds).await?;
+        if replies.len() != positions.len() {
+            return Err(unexpected("TYPE"));
+        }
+        for (&i, reply) in positions.iter().zip(replies) {
+            let name: String = convert(reply)?;
+            types[i] = (name != "none").then(|| key_type(&name));
+        }
+    }
+    Ok(found
+        .into_iter()
+        .zip(types)
+        .filter_map(|((_, key), t)| {
+            Some(KeyEntry {
+                key: KvBytes(key),
+                key_type: t?,
+            })
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------- key info
+
+/// `TYPE`, `PTTL`, the length for the type, `OBJECT ENCODING` and
+/// `MEMORY USAGE` (`None` when the server refuses them).
+pub(crate) async fn key_info(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+) -> NcResult<Option<KeyInfo>> {
+    let name: String = conn.query_in(db, &cmd("TYPE", key)).await?;
+    if name == "none" {
+        return Ok(None);
+    }
+    let key_type = key_type(&name);
+    let pttl: i64 = conn.query_in(db, &cmd("PTTL", key)).await?;
+    if pttl == -2 {
+        return Ok(None);
+    }
+    let length_cmd = match key_type {
+        KeyType::String => Some("STRLEN"),
+        KeyType::Hash => Some("HLEN"),
+        KeyType::List => Some("LLEN"),
+        KeyType::Set => Some("SCARD"),
+        KeyType::ZSet => Some("ZCARD"),
+        KeyType::Stream => Some("XLEN"),
+        KeyType::Other(_) => None,
+    };
+    let length = match length_cmd {
+        Some(name) => conn.query_in(db, &cmd(name, key)).await?,
+        None => 0,
+    };
+    let mut encoding = redis::cmd("OBJECT");
+    encoding.arg("ENCODING").arg(key);
+    let encoding = unless_denied(conn.query_in::<Option<String>>(db, &encoding).await)?.flatten();
+    let mut memory = redis::cmd("MEMORY");
+    memory.arg("USAGE").arg(key);
+    let memory_bytes = unless_denied(conn.query_in::<Option<u64>>(db, &memory).await)?.flatten();
+    Ok(Some(KeyInfo {
+        key: KvBytes(key.to_vec()),
+        key_type,
+        ttl_ms: (pttl >= 0).then_some(pttl),
+        length,
+        encoding,
+        memory_bytes,
+    }))
+}
+
+// ---------------------------------------------------------------- values
+
+/// `redis.key_not_found` unless `key` exists (asked only when a read came
+/// back empty: an empty string or stream exists, a missing key does not).
+async fn ensure_exists(conn: &RedisConnection, db: u32, key: &[u8]) -> NcResult<()> {
+    let n: i64 = conn.query_in(db, &cmd("EXISTS", key)).await?;
+    if n == 0 {
+        Err(NcError::new(codes::REDIS_KEY_NOT_FOUND))
+    } else {
+        Ok(())
+    }
+}
+
+fn too_large(len: u64) -> NcError {
+    NcError::new(codes::RUN_CELL_TOO_LARGE).with_param("len", len)
+}
+
+/// A window size: hash and set windows of 0 become [`DEFAULT_WINDOW`];
+/// every window stays within [`MAX_SCAN_LIMIT`] items.
+fn window(count: u32, default_when_zero: bool) -> u32 {
+    match count {
+        0 if default_when_zero => DEFAULT_WINDOW,
+        n => n.min(MAX_SCAN_LIMIT),
+    }
+}
+
+/// `SCAN`-style cursor in a request (`None` starts over) → the server's.
+fn parse_window_cursor(cursor: Option<&str>) -> NcResult<u64> {
+    cursor.map_or(Ok(0), |c| c.parse().map_err(|_| invalid_cursor()))
+}
+
+/// Reads one window of `key` (see [`ValueRequest`]). Another type than the
+/// request's gives `redis.wrong_type`; a missing key (or hash field)
+/// `redis.key_not_found`.
+pub(crate) async fn read_value(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    req: &ValueRequest,
+) -> NcResult<ValuePage> {
+    match req {
+        ValueRequest::String { full } => read_string(conn, db, key, *full).await,
+        ValueRequest::HashField { field } => read_hash_field(conn, db, key, &field.0).await,
+        ValueRequest::Hash {
+            cursor,
+            count,
+            pattern,
+        } => {
+            let (entries, cursor) = scan_window(
+                conn,
+                db,
+                key,
+                "HSCAN",
+                cursor.as_deref(),
+                *count,
+                pattern.as_ref(),
+            )
+            .await?;
+            let mut items = entries.into_iter();
+            let mut pairs = Vec::new();
+            while let (Some(f), Some(v)) = (items.next(), items.next()) {
+                pairs.push((item(f), item(v)));
+            }
+            Ok(ValuePage::Hash {
+                entries: pairs,
+                cursor,
+            })
+        }
+        ValueRequest::Set {
+            cursor,
+            count,
+            pattern,
+        } => {
+            let (members, cursor) = scan_window(
+                conn,
+                db,
+                key,
+                "SSCAN",
+                cursor.as_deref(),
+                *count,
+                pattern.as_ref(),
+            )
+            .await?;
+            Ok(ValuePage::Set {
+                members: members.into_iter().map(item).collect(),
+                cursor,
+            })
+        }
+        ValueRequest::List { start, count } => read_list(conn, db, key, *start, *count).await,
+        ValueRequest::ZSet { start, count, rev } => {
+            read_zset(conn, db, key, *start, *count, *rev).await
+        }
+        ValueRequest::Stream { from, count, rev } => {
+            read_stream(conn, db, key, from.as_deref(), *count, *rev).await
+        }
+    }
+}
+
+/// `STRLEN`, then `GETRANGE 0 65535` for a preview of a value longer than
+/// [`KV_BYTES_PREVIEW`] (a shorter one is read with `GET`). `full` reads the
+/// whole value, refused over [`KV_FULL_VALUE_MAX`] (`run.cell_too_large`).
+async fn read_string(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    full: bool,
+) -> NcResult<ValuePage> {
+    let len: u64 = conn.query_in(db, &cmd("STRLEN", key)).await?;
+    if len == 0 {
+        ensure_exists(conn, db, key).await?;
+        return Ok(ValuePage::String {
+            value: item(Vec::new()),
+        });
+    }
+    if full {
+        if len > KV_FULL_VALUE_MAX as u64 {
+            return Err(too_large(len));
+        }
+        let bytes: Vec<u8> = conn
+            .query_in::<Option<Vec<u8>>>(db, &cmd("GET", key))
+            .await?
+            .ok_or_else(|| NcError::new(codes::REDIS_KEY_NOT_FOUND))?;
+        // It may have grown since STRLEN.
+        if bytes.len() > KV_FULL_VALUE_MAX {
+            return Err(too_large(bytes.len() as u64));
+        }
+        let len = bytes.len() as u64;
+        return Ok(ValuePage::String {
+            value: KvItem {
+                bytes: KvBytes(bytes),
+                len,
+            },
+        });
+    }
+    let value = if len > KV_BYTES_PREVIEW as u64 {
+        let mut range = cmd("GETRANGE", key);
+        range.arg(0).arg(KV_TEXT_PREVIEW - 1);
+        let prefix: Vec<u8> = conn.query_in(db, &range).await?;
+        let len = len.max(prefix.len() as u64);
+        KvItem::from_prefix(prefix, len)
+    } else {
+        let bytes: Vec<u8> = conn
+            .query_in::<Option<Vec<u8>>>(db, &cmd("GET", key))
+            .await?
+            .ok_or_else(|| NcError::new(codes::REDIS_KEY_NOT_FOUND))?;
+        item(bytes)
+    };
+    Ok(ValuePage::String { value })
+}
+
+/// `HSTRLEN` (refused over [`KV_FULL_VALUE_MAX`]), then `HGET`, cut to a
+/// preview.
+async fn read_hash_field(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    field: &[u8],
+) -> NcResult<ValuePage> {
+    let mut strlen = cmd("HSTRLEN", key);
+    strlen.arg(field);
+    let len: u64 = conn.query_in(db, &strlen).await?;
+    if len > KV_FULL_VALUE_MAX as u64 {
+        return Err(too_large(len));
+    }
+    let mut hget = cmd("HGET", key);
+    hget.arg(field);
+    let bytes: Vec<u8> = conn
+        .query_in::<Option<Vec<u8>>>(db, &hget)
+        .await?
+        .ok_or_else(|| NcError::new(codes::REDIS_KEY_NOT_FOUND))?;
+    Ok(ValuePage::Field { value: item(bytes) })
+}
+
+/// One `HSCAN` / `SSCAN` window: the flat reply and the next cursor (`None`
+/// when done).
+async fn scan_window(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    command: &str,
+    cursor: Option<&str>,
+    count: u32,
+    pattern: Option<&KvBytes>,
+) -> NcResult<(Vec<Vec<u8>>, Option<String>)> {
+    let start = parse_window_cursor(cursor)?;
+    let mut scan = cmd(command, key);
+    scan.arg(start);
+    if let Some(p) = pattern {
+        scan.arg("MATCH").arg(&p.0);
+    }
+    scan.arg("COUNT").arg(window(count, true));
+    let (next, items): (u64, Vec<Vec<u8>>) = conn.query_in(db, &scan).await?;
+    if items.is_empty() && next == 0 && start == 0 {
+        ensure_exists(conn, db, key).await?;
+    }
+    Ok((items, (next != 0).then(|| next.to_string())))
+}
+
+/// `LLEN`, then `LRANGE from from+count-1` (a negative `start` counts from
+/// the end).
+async fn read_list(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    start: i64,
+    count: u32,
+) -> NcResult<ValuePage> {
+    let total: u64 = conn.query_in(db, &cmd("LLEN", key)).await?;
+    if total == 0 {
+        ensure_exists(conn, db, key).await?;
+    }
+    let len = i64::try_from(total).unwrap_or(i64::MAX);
+    let from = if start < 0 {
+        (len + start).max(0)
+    } else {
+        start
+    };
+    let count = window(count, false);
+    let items = if count == 0 || from >= len {
+        Vec::new()
+    } else {
+        let mut range = cmd("LRANGE", key);
+        range.arg(from).arg(from + i64::from(count) - 1);
+        conn.query_in::<Vec<Vec<u8>>>(db, &range)
+            .await?
+            .into_iter()
+            .map(item)
+            .collect()
+    };
+    Ok(ValuePage::List {
+        start: from,
+        items,
+        total,
+    })
+}
+
+/// `ZCARD`, then `ZRANGE` / `ZREVRANGE start start+count-1 WITHSCORES`.
+async fn read_zset(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    start: u64,
+    count: u32,
+    rev: bool,
+) -> NcResult<ValuePage> {
+    let total: u64 = conn.query_in(db, &cmd("ZCARD", key)).await?;
+    if total == 0 {
+        ensure_exists(conn, db, key).await?;
+    }
+    let count = window(count, false);
+    let items = if count == 0 || start >= total {
+        Vec::new()
+    } else {
+        let mut range = cmd(if rev { "ZREVRANGE" } else { "ZRANGE" }, key);
+        range
+            .arg(start)
+            .arg(start + u64::from(count) - 1)
+            .arg("WITHSCORES");
+        // RESP2: member, score, member, score...; scores stay Redis's text.
+        let flat: Vec<Vec<u8>> = conn.query_in(db, &range).await?;
+        let mut flat = flat.into_iter();
+        let mut items = Vec::new();
+        while let (Some(member), Some(score)) = (flat.next(), flat.next()) {
+            items.push(ZItem {
+                member: item(member),
+                score: String::from_utf8_lossy(&score).into_owned(),
+            });
+        }
+        items
+    };
+    Ok(ValuePage::ZSet {
+        start,
+        items,
+        total,
+    })
+}
+
+/// `XLEN`, `XRANGE from + COUNT count+1` (`XREVRANGE from - ...` when
+/// `rev`; the extra entry gives `next`), and `XINFO GROUPS`.
+async fn read_stream(
+    conn: &RedisConnection,
+    db: u32,
+    key: &[u8],
+    from: Option<&str>,
+    count: u32,
+    rev: bool,
+) -> NcResult<ValuePage> {
+    let total: u64 = conn.query_in(db, &cmd("XLEN", key)).await?;
+    if total == 0 {
+        ensure_exists(conn, db, key).await?;
+    }
+    let count = window(count, false) as usize;
+    let mut range = if rev {
+        let mut c = cmd("XREVRANGE", key);
+        c.arg(from.unwrap_or("+")).arg("-");
+        c
+    } else {
+        let mut c = cmd("XRANGE", key);
+        c.arg(from.unwrap_or("-")).arg("+");
+        c
+    };
+    range.arg("COUNT").arg(count + 1);
+    let reply: Value = conn.query_in(db, &range).await?;
+    let mut entries = parse_stream_entries(reply)?;
+    let next = (entries.len() > count).then(|| entries[count].id.clone());
+    entries.truncate(count);
+    let mut groups = redis::cmd("XINFO");
+    groups.arg("GROUPS").arg(key);
+    let groups = parse_stream_groups(conn.query_in(db, &groups).await?)?;
+    Ok(ValuePage::Stream {
+        entries,
+        next,
+        total,
+        groups,
+    })
+}
+
+/// `[[id, [field, value, ...]], ...]`.
+fn parse_stream_entries(reply: Value) -> NcResult<Vec<StreamEntry>> {
+    let entries: Vec<Value> = convert(reply)?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let (id, fields): (String, Vec<Vec<u8>>) = convert(entry)?;
+            let mut flat = fields.into_iter();
+            let mut pairs = Vec::new();
+            while let (Some(f), Some(v)) = (flat.next(), flat.next()) {
+                pairs.push((item(f), item(v)));
+            }
+            Ok(StreamEntry { id, fields: pairs })
+        })
+        .collect()
+}
+
+/// `XINFO GROUPS` (RESP2: one flat `name value ...` array per group).
+fn parse_stream_groups(reply: Value) -> NcResult<Vec<StreamGroup>> {
+    let groups: Vec<Value> = convert(reply)?;
+    groups
+        .into_iter()
+        .map(|group| {
+            let flat: Vec<Value> = convert(group)?;
+            let mut out = StreamGroup {
+                name: String::new(),
+                consumers: 0,
+                pending: 0,
+                last_delivered_id: String::new(),
+            };
+            let mut flat = flat.into_iter();
+            while let (Some(name), Some(value)) = (flat.next(), flat.next()) {
+                match convert::<String>(name)?.as_str() {
+                    "name" => out.name = convert(value)?,
+                    "consumers" => out.consumers = convert(value)?,
+                    "pending" => out.pending = convert(value)?,
+                    "last-delivered-id" => out.last_delivered_id = convert(value)?,
+                    _ => {}
+                }
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyspace_counts_per_database() {
+        let info =
+            "# Keyspace\r\ndb0:keys=3,expires=1,avg_ttl=0\r\ndb5:keys=2,expires=0,avg_ttl=0\r\n";
+        assert_eq!(parse_keyspace(info), BTreeMap::from([(0, 3), (5, 2)]));
+        assert!(parse_keyspace("# Keyspace\r\n").is_empty());
+    }
+
+    #[test]
+    fn cluster_nodes_lines() {
+        let text = "\
+07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30004@31004,host4 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 4 connected
+67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1 127.0.0.1:30002@31002 master - 0 1426238316232 2 connected 5461-10922
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001 myself,master - 0 0 1 connected 0-5460
+6ec23923021cf3ffec47632106199cb7f496ce01 :0@0 master,noaddr - 1426238316232 1426238316232 0 disconnected
+";
+        assert_eq!(
+            parse_cluster_nodes(text),
+            vec![
+                KvNode {
+                    id: "e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca".into(),
+                    addr: "127.0.0.1:30001".into(),
+                    primary: true,
+                },
+                KvNode {
+                    id: "67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1".into(),
+                    addr: "127.0.0.1:30002".into(),
+                    primary: true,
+                },
+                KvNode {
+                    id: "07c37dfeb235213a872192d90877d0cd55635b91".into(),
+                    addr: "127.0.0.1:30004".into(),
+                    primary: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_cursors() {
+        use RedisMode::{Cluster, Standalone};
+        assert_eq!(parse_scan_cursor(None, Standalone, 1).unwrap(), (0, 0));
+        assert_eq!(
+            parse_scan_cursor(Some("1234"), Standalone, 1).unwrap(),
+            (0, 1234)
+        );
+        assert_eq!(
+            parse_scan_cursor(Some("2:77"), Cluster, 3).unwrap(),
+            (2, 77)
+        );
+        for (bad, mode) in [
+            ("x", Standalone),
+            ("-1", Standalone),
+            ("1:2", Standalone),
+            ("77", Cluster),
+            ("3:0", Cluster),
+            ("a:0", Cluster),
+            ("0:b", Cluster),
+        ] {
+            let err = parse_scan_cursor(Some(bad), mode, 3).expect_err(bad);
+            assert_eq!(err.code, codes::DB_SERVER_ERROR, "{bad}");
+        }
+        assert_eq!(scan_cursor(Standalone, 0, 99), "99");
+        assert_eq!(scan_cursor(Cluster, 1, 99), "1:99");
+    }
+
+    #[test]
+    fn type_names_round_trip() {
+        for name in [
+            "string",
+            "hash",
+            "list",
+            "set",
+            "zset",
+            "stream",
+            "ReJSON-RL",
+        ] {
+            assert_eq!(type_name(&key_type(name)), name);
+        }
+        assert_eq!(key_type("zset"), KeyType::ZSet);
+    }
+
+    #[test]
+    fn windows_default_and_cap() {
+        assert_eq!(window(0, true), DEFAULT_WINDOW);
+        assert_eq!(window(0, false), 0);
+        assert_eq!(window(25, true), 25);
+        assert_eq!(window(u32::MAX, false), MAX_SCAN_LIMIT);
+    }
+
+    #[test]
+    fn stream_replies() {
+        let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let entries = Value::Array(vec![Value::Array(vec![
+            bulk("1-1"),
+            Value::Array(vec![bulk("f"), bulk("v"), bulk("g"), bulk("w")]),
+        ])]);
+        let parsed = parse_stream_entries(entries).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "1-1");
+        assert_eq!(parsed[0].fields.len(), 2);
+        assert_eq!(parsed[0].fields[1].1.bytes.0, b"w");
+
+        let groups = Value::Array(vec![Value::Array(vec![
+            bulk("name"),
+            bulk("g1"),
+            bulk("consumers"),
+            Value::Int(2),
+            bulk("pending"),
+            Value::Int(5),
+            bulk("last-delivered-id"),
+            bulk("3-0"),
+            bulk("entries-read"),
+            Value::Nil,
+        ])]);
+        assert_eq!(
+            parse_stream_groups(groups).unwrap(),
+            vec![StreamGroup {
+                name: "g1".into(),
+                consumers: 2,
+                pending: 5,
+                last_delivered_id: "3-0".into(),
+            }]
+        );
+    }
+
+    /// Every command the browser sends may be sent again after a lost
+    /// connection (they are all reads).
+    #[test]
+    fn browse_commands_are_reads() {
+        let all: &[&[&str]] = &[
+            &["SCAN", "0", "MATCH", "*", "COUNT", "1000", "TYPE", "hash"],
+            &["TYPE", "k"],
+            &["PTTL", "k"],
+            &["STRLEN", "k"],
+            &["HLEN", "k"],
+            &["LLEN", "k"],
+            &["SCARD", "k"],
+            &["ZCARD", "k"],
+            &["XLEN", "k"],
+            &["OBJECT", "ENCODING", "k"],
+            &["MEMORY", "USAGE", "k"],
+            &["EXISTS", "k"],
+            &["GET", "k"],
+            &["GETRANGE", "k", "0", "65535"],
+            &["HSTRLEN", "k", "f"],
+            &["HGET", "k", "f"],
+            &["HSCAN", "k", "0", "COUNT", "100"],
+            &["SSCAN", "k", "0", "COUNT", "100"],
+            &["LRANGE", "k", "0", "99"],
+            &["ZRANGE", "k", "0", "99", "WITHSCORES"],
+            &["ZREVRANGE", "k", "0", "99", "WITHSCORES"],
+            &["XRANGE", "k", "-", "+", "COUNT", "101"],
+            &["XREVRANGE", "k", "+", "-", "COUNT", "101"],
+            &["XINFO", "GROUPS", "k"],
+            &["CONFIG", "GET", "databases"],
+            &["INFO", "keyspace"],
+            &["DBSIZE"],
+            &["CLUSTER", "NODES"],
+            &["PING"],
+        ];
+        for args in all {
+            let mut c = redis::cmd(args[0]);
+            for a in &args[1..] {
+                c.arg(*a);
+            }
+            assert!(crate::connect::may_resend(&c, 0), "{args:?}");
+        }
+    }
+}

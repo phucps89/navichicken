@@ -6,7 +6,9 @@
 //!   SSH tunnel) or a Redis Cluster (redis-rs cluster client, never tunnelled).
 //! * [`RedisOptions`]: the connection's `options` (`db`, `mode`,
 //!   `key_separator`).
+//! * Key browsing and value reads (`browse`): `SCAN` only, values in windows.
 
+mod browse;
 mod connect;
 mod errors;
 

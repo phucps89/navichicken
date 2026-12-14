@@ -528,3 +528,1139 @@ mod connect {
         conn.close().await;
     }
 }
+
+// ---------------------------------------------------------------- browse
+
+mod browse {
+    use super::*;
+    use std::collections::HashSet;
+
+    use nc_core::kv::{
+        KV_FULL_VALUE_MAX, KeyType, KeyValueConnection, KvBytes, KvDatabase, KvMode,
+        MAX_SCAN_CALLS, ScanPage, ScanRequest, ValuePage, ValueRequest,
+    };
+
+    fn kv(c: &RedisConnection) -> &dyn KeyValueConnection {
+        c.as_key_value()
+            .expect("redis connections have the key-value API")
+    }
+
+    fn req(
+        db: u32,
+        cursor: Option<String>,
+        pattern: Option<&[u8]>,
+        key_type: Option<KeyType>,
+        limit: u32,
+    ) -> ScanRequest {
+        ScanRequest {
+            db,
+            cursor,
+            pattern: pattern.map(|p| KvBytes(p.to_vec())),
+            key_type,
+            limit,
+        }
+    }
+
+    /// A raw client on database `db` that waits up to two minutes for a
+    /// reply (seeding huge values and 1M keys takes longer than redis-rs's
+    /// default 500 ms).
+    async fn raw_db(r: &TestRedis, db: u32) -> redis::aio::MultiplexedConnection {
+        let config = redis::AsyncConnectionConfig::new()
+            .set_response_timeout(Some(Duration::from_secs(120)));
+        redis::Client::open(format!("redis://{}:{}/{db}", r.host, r.port))
+            .expect("raw client")
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+            .expect("raw connection")
+    }
+
+    /// Runs a command with binary arguments.
+    async fn raw_bin(c: &mut redis::aio::MultiplexedConnection, args: &[&[u8]]) -> redis::Value {
+        let mut cmd = redis::cmd(std::str::from_utf8(args[0]).expect("command name"));
+        for a in &args[1..] {
+            cmd.arg(*a);
+        }
+        cmd.query_async(c)
+            .await
+            .unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(args[0])))
+    }
+
+    /// `calls` of each command in `INFO commandstats` (`get`, `scan`, ...).
+    async fn command_calls(c: &mut redis::aio::MultiplexedConnection) -> BTreeMap<String, u64> {
+        let text: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(c)
+            .await
+            .expect("info commandstats");
+        text.lines()
+            .filter_map(|l| {
+                let (name, rest) = l.trim_end().strip_prefix("cmdstat_")?.split_once(':')?;
+                let calls = rest.split(',').find_map(|f| f.strip_prefix("calls="))?;
+                Some((name.to_owned(), calls.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// The arguments of every `SLOWLOG GET n` entry, newest first.
+    async fn slowlog_args(c: &mut redis::aio::MultiplexedConnection, n: u32) -> Vec<Vec<Vec<u8>>> {
+        let entries: Vec<redis::Value> = redis::cmd("SLOWLOG")
+            .arg("GET")
+            .arg(n)
+            .query_async(c)
+            .await
+            .expect("slowlog get");
+        entries
+            .into_iter()
+            .map(|e| match e {
+                redis::Value::Array(fields) => match &fields[3] {
+                    redis::Value::Array(args) => args
+                        .iter()
+                        .map(|a| match a {
+                            redis::Value::BulkString(b) => b.clone(),
+                            redis::Value::SimpleString(s) => s.clone().into_bytes(),
+                            other => panic!("slowlog arg {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("slowlog args {other:?}"),
+                },
+                other => panic!("slowlog entry {other:?}"),
+            })
+            .collect()
+    }
+
+    fn is_cmd(args: &[Vec<u8>], name: &str) -> bool {
+        args.first()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()))
+    }
+
+    async fn populate_1m(r: &TestRedis) -> redis::aio::MultiplexedConnection {
+        let mut admin = raw_db(r, 0).await;
+        raw_cmd(&mut admin, &["DEBUG", "POPULATE", "1000000", "key"]).await;
+        admin
+    }
+
+    async fn value(kv: &dyn KeyValueConnection, db: u32, key: &[u8], r: ValueRequest) -> ValuePage {
+        kv.read_value(db, key, &r)
+            .await
+            .unwrap_or_else(|e| panic!("{:?} {r:?}: {e:?}", String::from_utf8_lossy(key)))
+    }
+
+    async fn value_err(kv: &dyn KeyValueConnection, key: &[u8], r: ValueRequest) -> NcError {
+        kv.read_value(0, key, &r)
+            .await
+            .expect_err("read_value should fail")
+    }
+
+    /// Every key of database `db` matching `pattern` / `key_type`, paging
+    /// with `limit` until the scan is finished.
+    async fn scan_all(
+        kv: &dyn KeyValueConnection,
+        db: u32,
+        pattern: Option<&[u8]>,
+        key_type: Option<KeyType>,
+        limit: u32,
+    ) -> (BTreeMap<Vec<u8>, KeyType>, Vec<ScanPage>) {
+        let mut keys = BTreeMap::new();
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = kv
+                .scan(&req(db, cursor, pattern, key_type.clone(), limit))
+                .await
+                .expect("scan");
+            for k in &page.keys {
+                keys.insert(k.key.0.clone(), k.key_type.clone());
+            }
+            cursor = page.cursor.clone();
+            pages.push(page);
+            if cursor.is_none() {
+                return (keys, pages);
+            }
+            assert!(pages.len() < 10_000, "scan does not end");
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_scan_1m_keys_never_blocks_server() {
+        let r = containers::redis(RedisOpts {
+            debug_command: true,
+            ..RedisOpts::default()
+        })
+        .await;
+        let mut admin = populate_1m(&r).await;
+        raw_cmd(
+            &mut admin,
+            &["CONFIG", "SET", "slowlog-log-slower-than", "5000"],
+        )
+        .await;
+        raw_cmd(&mut admin, &["SLOWLOG", "RESET"]).await;
+        raw_cmd(&mut admin, &["CONFIG", "RESETSTAT"]).await;
+
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+        let mut all = HashSet::new();
+        let mut cursor = None;
+        for _ in 0..20 {
+            let page = kv
+                .scan(&req(0, cursor, None, None, 1000))
+                .await
+                .expect("scan");
+            assert!(page.keys.len() >= 1000, "{} keys", page.keys.len());
+            assert!(page.keys.iter().all(|k| k.key_type == KeyType::String));
+            let before = all.len();
+            all.extend(page.keys.iter().map(|k| k.key.0.clone()));
+            assert_eq!(all.len() - before, page.keys.len(), "no key twice");
+            cursor = page.cursor;
+            assert!(cursor.is_some(), "1M keys are not done after 20 pages");
+        }
+        assert!(all.len() >= 20_000, "{}", all.len());
+
+        let stats = command_calls(&mut admin).await;
+        assert!(!stats.contains_key("keys"), "{stats:?}");
+        assert!(stats.get("scan").copied().unwrap_or(0) >= 20, "{stats:?}");
+        for args in slowlog_args(&mut admin, 128).await {
+            assert!(
+                !is_cmd(&args, "SCAN") && !is_cmd(&args, "TYPE") && !is_cmd(&args, "KEYS"),
+                "slow command: {:?}",
+                String::from_utf8_lossy(&args[0])
+            );
+        }
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_scan_sparse_pattern_is_bounded() {
+        let r = containers::redis(RedisOpts {
+            debug_command: true,
+            ..RedisOpts::default()
+        })
+        .await;
+        let mut admin = populate_1m(&r).await;
+        raw_cmd(&mut admin, &["CONFIG", "RESETSTAT"]).await;
+
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+        let page = kv
+            .scan(&req(0, None, Some(b"nomatch:*"), None, 1000))
+            .await
+            .expect("scan");
+        assert!(page.keys.is_empty(), "{:?}", page.keys.len());
+        let cursor = page.cursor.expect("1M keys are not walked in one request");
+        let scans = command_calls(&mut admin).await["scan"];
+        assert!(
+            scans <= u64::from(MAX_SCAN_CALLS),
+            "{scans} SCAN calls for one page"
+        );
+        assert!(
+            !command_calls(&mut admin).await.contains_key("type"),
+            "no TYPE without keys"
+        );
+
+        // The page's cursor continues the walk, bounded the same way.
+        let next = kv
+            .scan(&req(
+                0,
+                Some(cursor.clone()),
+                Some(b"nomatch:*"),
+                None,
+                1000,
+            ))
+            .await
+            .expect("next page");
+        assert!(next.keys.is_empty());
+        assert!(next.cursor.is_some_and(|c| c != cursor));
+        assert!(command_calls(&mut admin).await["scan"] <= 2 * u64::from(MAX_SCAN_CALLS));
+        conn.close().await;
+    }
+
+    async fn seed_each_type(c: &mut redis::aio::MultiplexedConnection) {
+        raw_cmd(c, &["SET", "s1", "a"]).await;
+        raw_cmd(c, &["SET", "s2", "b"]).await;
+        raw_bin(c, &[b"SET", b"\xff\xfe:\x00k", b"\x00\xc3\x28"]).await;
+        raw_cmd(c, &["HSET", "h1", "f", "v"]).await;
+        raw_cmd(c, &["RPUSH", "l1", "a", "b"]).await;
+        raw_cmd(c, &["SADD", "set1", "m"]).await;
+        raw_cmd(c, &["ZADD", "z1", "1", "m"]).await;
+        raw_cmd(c, &["XADD", "x1", "*", "f", "v"]).await;
+    }
+
+    #[tokio::test]
+    async fn redis_scan_type_filter() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut admin = raw(&r.host, r.port).await;
+        seed_each_type(&mut admin).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+
+        let (all, _) = scan_all(kv, 0, None, None, 100).await;
+        let expected: BTreeMap<Vec<u8>, KeyType> = [
+            (&b"s1"[..], KeyType::String),
+            (b"s2", KeyType::String),
+            (b"\xff\xfe:\x00k", KeyType::String),
+            (b"h1", KeyType::Hash),
+            (b"l1", KeyType::List),
+            (b"set1", KeyType::Set),
+            (b"z1", KeyType::ZSet),
+            (b"x1", KeyType::Stream),
+        ]
+        .into_iter()
+        .map(|(k, t)| (k.to_vec(), t))
+        .collect();
+        assert_eq!(all, expected);
+
+        for (t, keys) in [
+            (KeyType::Hash, vec![&b"h1"[..]]),
+            (KeyType::List, vec![b"l1"]),
+            (KeyType::Set, vec![b"set1"]),
+            (KeyType::ZSet, vec![b"z1"]),
+            (KeyType::Stream, vec![b"x1"]),
+            (KeyType::String, vec![b"s1", b"s2", b"\xff\xfe:\x00k"]),
+        ] {
+            let (found, _) = scan_all(kv, 0, None, Some(t.clone()), 100).await;
+            let want: BTreeMap<Vec<u8>, KeyType> =
+                keys.iter().map(|k| (k.to_vec(), t.clone())).collect();
+            assert_eq!(found, want, "{t:?}");
+        }
+        // Pattern and type together: `s*` also matches the set `set1`.
+        let (found, _) = scan_all(kv, 0, Some(b"s*"), Some(KeyType::String), 100).await;
+        assert_eq!(
+            found.keys().cloned().collect::<Vec<_>>(),
+            vec![b"s1".to_vec(), b"s2".to_vec()]
+        );
+        // A limit of 0 counts as 1; one SCAN call already finishes this db.
+        let page = kv
+            .scan(&req(0, None, None, None, 0))
+            .await
+            .expect("limit 0");
+        assert!(!page.keys.is_empty());
+        let err = kv
+            .scan(&req(0, Some("not-a-cursor".into()), None, None, 10))
+            .await
+            .expect_err("bad cursor");
+        assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_read_each_type_pages() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut c = raw(&r.host, r.port).await;
+        raw_cmd(&mut c, &["SET", "str", "hello"]).await;
+        raw_cmd(&mut c, &["PEXPIRE", "str", "100000"]).await;
+        raw_bin(&mut c, &[b"SET", b"bin", b"\x00\xc3\x28"]).await;
+        raw_cmd(&mut c, &["SET", "empty", ""]).await;
+        // More fields / members than fit a listpack (512 / 128 by default):
+        // real hash tables, read by cursor.
+        for i in 0..600 {
+            raw_cmd(
+                &mut c,
+                &["HSET", "hash", &format!("f{i:03}"), &format!("v{i}")],
+            )
+            .await;
+        }
+        for i in 0..300 {
+            raw_cmd(&mut c, &["RPUSH", "list", &format!("e{i}")]).await;
+        }
+        for i in 0..200 {
+            raw_cmd(&mut c, &["SADD", "set", &format!("m{i:03}")]).await;
+        }
+        raw_cmd(
+            &mut c,
+            &[
+                "ZADD", "zset", "1", "one", "2.5", "two", "inf", "top", "-inf", "bottom", "3",
+                "three",
+            ],
+        )
+        .await;
+        for i in 1..=5 {
+            raw_cmd(
+                &mut c,
+                &["XADD", "stream", &format!("{i}-1"), "f", &format!("v{i}")],
+            )
+            .await;
+        }
+        raw_cmd(&mut c, &["XGROUP", "CREATE", "stream", "g1", "0"]).await;
+
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+
+        // Strings.
+        for full in [false, true] {
+            match value(kv, 0, b"str", ValueRequest::String { full }).await {
+                ValuePage::String { value } => {
+                    assert_eq!(value.bytes.0, b"hello");
+                    assert_eq!(value.len, 5);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match value(kv, 0, b"bin", ValueRequest::String { full: false }).await {
+            ValuePage::String { value } => {
+                assert_eq!(value.bytes.0, b"\x00\xc3\x28");
+                assert_eq!(value.len, 3);
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(kv, 0, b"empty", ValueRequest::String { full: false }).await {
+            ValuePage::String { value } => assert_eq!((value.bytes.0.len(), value.len), (0, 0)),
+            other => panic!("{other:?}"),
+        }
+
+        // Hash: windows by cursor until done, then a pattern, then one field.
+        let mut fields = BTreeMap::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let page = value(
+                kv,
+                0,
+                b"hash",
+                ValueRequest::Hash {
+                    cursor: cursor.clone(),
+                    count: 100,
+                    pattern: None,
+                },
+            )
+            .await;
+            let ValuePage::Hash {
+                entries,
+                cursor: next,
+            } = page
+            else {
+                panic!("hash page")
+            };
+            assert!(entries.len() <= 150, "{} entries", entries.len());
+            for (f, v) in entries {
+                assert_eq!(f.len, f.bytes.0.len() as u64);
+                fields.insert(f.bytes.0, v.bytes.0);
+            }
+            pages += 1;
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages >= 2, "600 fields take more than one window of 100");
+        assert_eq!(fields.len(), 600);
+        assert_eq!(fields[&b"f007".to_vec()], b"v7");
+        let mut matched = BTreeMap::new();
+        let mut cursor = None;
+        loop {
+            let ValuePage::Hash {
+                entries,
+                cursor: next,
+            } = value(
+                kv,
+                0,
+                b"hash",
+                ValueRequest::Hash {
+                    cursor: cursor.clone(),
+                    count: 0,
+                    pattern: Some(KvBytes(b"f00*".to_vec())),
+                },
+            )
+            .await
+            else {
+                panic!("hash page")
+            };
+            matched.extend(entries.into_iter().map(|(f, v)| (f.bytes.0, v.bytes.0)));
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(matched.len(), 10, "f000..f009");
+        match value(
+            kv,
+            0,
+            b"hash",
+            ValueRequest::HashField {
+                field: KvBytes(b"f001".to_vec()),
+            },
+        )
+        .await
+        {
+            ValuePage::Field { value } => assert_eq!(value.bytes.0, b"v1"),
+            other => panic!("{other:?}"),
+        }
+        let err = value_err(
+            kv,
+            b"hash",
+            ValueRequest::HashField {
+                field: KvBytes(b"nope".to_vec()),
+            },
+        )
+        .await;
+        assert_eq!(err.code, codes::REDIS_KEY_NOT_FOUND, "{err:?}");
+
+        // List: from the start, from the end, past the end.
+        match value(
+            kv,
+            0,
+            b"list",
+            ValueRequest::List {
+                start: 0,
+                count: 10,
+            },
+        )
+        .await
+        {
+            ValuePage::List {
+                start,
+                items,
+                total,
+            } => {
+                assert_eq!((start, total), (0, 300));
+                let items: Vec<Vec<u8>> = items.into_iter().map(|i| i.bytes.0).collect();
+                assert_eq!(
+                    items,
+                    (0..10)
+                        .map(|i| format!("e{i}").into_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(
+            kv,
+            0,
+            b"list",
+            ValueRequest::List {
+                start: -5,
+                count: 10,
+            },
+        )
+        .await
+        {
+            ValuePage::List {
+                start,
+                items,
+                total,
+            } => {
+                assert_eq!((start, total), (295, 300));
+                assert_eq!(items.len(), 5);
+                assert_eq!(items[0].bytes.0, b"e295");
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(
+            kv,
+            0,
+            b"list",
+            ValueRequest::List {
+                start: 1000,
+                count: 10,
+            },
+        )
+        .await
+        {
+            ValuePage::List { items, total, .. } => assert_eq!((items.len(), total), (0, 300)),
+            other => panic!("{other:?}"),
+        }
+        // A window of 0 is empty (never `LRANGE 0 -1`).
+        match value(kv, 0, b"list", ValueRequest::List { start: 0, count: 0 }).await {
+            ValuePage::List { items, total, .. } => assert_eq!((items.len(), total), (0, 300)),
+            other => panic!("{other:?}"),
+        }
+
+        // Set: windows by cursor until done.
+        let mut members = HashSet::new();
+        let mut cursor = None;
+        loop {
+            let ValuePage::Set {
+                members: m,
+                cursor: next,
+            } = value(
+                kv,
+                0,
+                b"set",
+                ValueRequest::Set {
+                    cursor: cursor.clone(),
+                    count: 50,
+                    pattern: None,
+                },
+            )
+            .await
+            else {
+                panic!("set page")
+            };
+            members.extend(m.into_iter().map(|i| i.bytes.0));
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(members.len(), 200);
+
+        // Sorted set: scores are the server's own text.
+        let zpage = |start, count, rev| ValueRequest::ZSet { start, count, rev };
+        match value(kv, 0, b"zset", zpage(0, 2, false)).await {
+            ValuePage::ZSet {
+                start,
+                items,
+                total,
+            } => {
+                assert_eq!((start, total), (0, 5));
+                let got: Vec<(Vec<u8>, String)> = items
+                    .into_iter()
+                    .map(|z| (z.member.bytes.0, z.score))
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        (b"bottom".to_vec(), "-inf".into()),
+                        (b"one".to_vec(), "1".into())
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(kv, 0, b"zset", zpage(1, 2, true)).await {
+            ValuePage::ZSet { items, .. } => {
+                let got: Vec<(Vec<u8>, String)> = items
+                    .into_iter()
+                    .map(|z| (z.member.bytes.0, z.score))
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        (b"three".to_vec(), "3".into()),
+                        (b"two".to_vec(), "2.5".into())
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(kv, 0, b"zset", zpage(0, 0, false)).await {
+            ValuePage::ZSet { items, total, .. } => assert_eq!((items.len(), total), (0, 5)),
+            other => panic!("{other:?}"),
+        }
+
+        // Stream: windows from an id, both directions, `next`, groups.
+        let spage = |from: Option<&str>, count, rev| ValueRequest::Stream {
+            from: from.map(str::to_owned),
+            count,
+            rev,
+        };
+        let ids = |page: ValuePage| match page {
+            ValuePage::Stream {
+                entries,
+                next,
+                total,
+                groups,
+            } => {
+                assert_eq!(total, 5);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].name, "g1");
+                assert_eq!(groups[0].consumers, 0);
+                assert_eq!(groups[0].pending, 0);
+                assert_eq!(groups[0].last_delivered_id, "0-0");
+                for e in &entries {
+                    assert_eq!(e.fields.len(), 1);
+                    assert_eq!(e.fields[0].0.bytes.0, b"f");
+                }
+                (entries.into_iter().map(|e| e.id).collect::<Vec<_>>(), next)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            ids(value(kv, 0, b"stream", spage(None, 2, false)).await),
+            (vec!["1-1".into(), "2-1".into()], Some("3-1".into()))
+        );
+        assert_eq!(
+            ids(value(kv, 0, b"stream", spage(Some("3-1"), 2, false)).await),
+            (vec!["3-1".into(), "4-1".into()], Some("5-1".into()))
+        );
+        assert_eq!(
+            ids(value(kv, 0, b"stream", spage(Some("5-1"), 2, false)).await),
+            (vec!["5-1".into()], None)
+        );
+        assert_eq!(
+            ids(value(kv, 0, b"stream", spage(None, 2, true)).await),
+            (vec!["5-1".into(), "4-1".into()], Some("3-1".into()))
+        );
+
+        // Another type than asked for, and a missing key.
+        for (key, r) in [
+            (&b"hash"[..], ValueRequest::String { full: false }),
+            (
+                b"str",
+                ValueRequest::Hash {
+                    cursor: None,
+                    count: 10,
+                    pattern: None,
+                },
+            ),
+            (
+                b"zset",
+                ValueRequest::List {
+                    start: 0,
+                    count: 10,
+                },
+            ),
+            (
+                b"list",
+                ValueRequest::Set {
+                    cursor: None,
+                    count: 10,
+                    pattern: None,
+                },
+            ),
+            (
+                b"set",
+                ValueRequest::ZSet {
+                    start: 0,
+                    count: 10,
+                    rev: false,
+                },
+            ),
+            (
+                b"list",
+                ValueRequest::Stream {
+                    from: None,
+                    count: 10,
+                    rev: false,
+                },
+            ),
+            (
+                b"str",
+                ValueRequest::HashField {
+                    field: KvBytes(b"f".to_vec()),
+                },
+            ),
+        ] {
+            let err = value_err(kv, key, r.clone()).await;
+            assert_eq!(err.code, codes::REDIS_WRONG_TYPE, "{r:?}: {err:?}");
+        }
+        for r in [
+            ValueRequest::String { full: false },
+            ValueRequest::String { full: true },
+            ValueRequest::HashField {
+                field: KvBytes(b"f".to_vec()),
+            },
+            ValueRequest::Hash {
+                cursor: None,
+                count: 10,
+                pattern: None,
+            },
+            ValueRequest::List {
+                start: 0,
+                count: 10,
+            },
+            ValueRequest::Set {
+                cursor: None,
+                count: 10,
+                pattern: None,
+            },
+            ValueRequest::ZSet {
+                start: 0,
+                count: 10,
+                rev: false,
+            },
+            ValueRequest::Stream {
+                from: None,
+                count: 10,
+                rev: false,
+            },
+        ] {
+            let err = value_err(kv, b"missing", r.clone()).await;
+            assert_eq!(err.code, codes::REDIS_KEY_NOT_FOUND, "{r:?}: {err:?}");
+        }
+
+        // Key info.
+        let info = kv.key_info(0, b"str").await.expect("info").expect("exists");
+        assert_eq!(info.key.0, b"str");
+        assert_eq!(info.key_type, KeyType::String);
+        assert!(
+            info.ttl_ms.is_some_and(|t| t > 0 && t <= 100_000),
+            "{info:?}"
+        );
+        assert_eq!(info.length, 5);
+        assert_eq!(info.encoding.as_deref(), Some("embstr"));
+        assert!(info.memory_bytes.is_some_and(|m| m > 0), "{info:?}");
+        for (key, t, len) in [
+            (&b"hash"[..], KeyType::Hash, 600),
+            (b"list", KeyType::List, 300),
+            (b"set", KeyType::Set, 200),
+            (b"zset", KeyType::ZSet, 5),
+            (b"stream", KeyType::Stream, 5),
+        ] {
+            let info = kv.key_info(0, key).await.expect("info").expect("exists");
+            assert_eq!((info.key_type, info.length, info.ttl_ms), (t, len, None));
+            assert!(info.encoding.is_some());
+        }
+        assert_eq!(kv.key_info(0, b"missing").await.expect("info"), None);
+
+        // Another database than the configured one.
+        let mut d3 = raw_db(&r, 3).await;
+        raw_cmd(&mut d3, &["SET", "only-in-3", "x"]).await;
+        match value(kv, 3, b"only-in-3", ValueRequest::String { full: false }).await {
+            ValuePage::String { value } => assert_eq!(value.bytes.0, b"x"),
+            other => panic!("{other:?}"),
+        }
+        let (keys, _) = scan_all(kv, 3, None, None, 100).await;
+        assert_eq!(
+            keys.keys().cloned().collect::<Vec<_>>(),
+            vec![b"only-in-3".to_vec()]
+        );
+        assert!(kv.key_info(3, b"only-in-3").await.expect("info").is_some());
+        assert_eq!(kv.key_info(0, b"only-in-3").await.expect("info"), None);
+        let err = kv.key_info(99, b"k").await.expect_err("db 99");
+        assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+
+        conn.close().await;
+        let err = kv.key_info(3, b"only-in-3").await.expect_err("closed");
+        assert_eq!(err.code, codes::DB_CONNECT_FAILED, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn redis_huge_values_are_paged_and_previewed() {
+        const MB: usize = 1024 * 1024;
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut c = raw_db(&r, 0).await;
+        raw_bin(&mut c, &[b"SET", b"big", &vec![b'a'; 100 * MB]]).await;
+        raw_bin(&mut c, &[b"SET", b"bin2k", &[0xff; 2048]]).await;
+        raw_bin(&mut c, &[b"HSET", b"bigval", b"f", &vec![b'b'; 10 * MB]]).await;
+        // 1M fields, in pipelined batches of HSET with 1000 fields each.
+        for batch in 0..20 {
+            let mut pipe = redis::pipe();
+            for cmd in 0..50 {
+                let mut hset = redis::cmd("HSET");
+                hset.arg("wide");
+                for f in 0..1000 {
+                    let n = (batch * 50 + cmd) * 1000 + f;
+                    hset.arg(format!("field:{n}")).arg(n);
+                }
+                pipe.add_command(hset).ignore();
+            }
+            let () = pipe.query_async(&mut c).await.expect("hset batch");
+        }
+        for batch in 0..20 {
+            let mut rpush = redis::cmd("RPUSH");
+            rpush.arg("long");
+            for i in 0..10_000 {
+                rpush.arg(batch * 10_000 + i);
+            }
+            let _: i64 = rpush.query_async(&mut c).await.expect("rpush batch");
+        }
+        assert_eq!(
+            redis::cmd("HLEN")
+                .arg("wide")
+                .query_async::<u64>(&mut c)
+                .await
+                .unwrap(),
+            1_000_000
+        );
+        // From here on, every command the server runs is logged with its
+        // arguments.
+        raw_cmd(&mut c, &["CONFIG", "SET", "slowlog-max-len", "10000"]).await;
+        raw_cmd(&mut c, &["CONFIG", "SET", "slowlog-log-slower-than", "0"]).await;
+        raw_cmd(&mut c, &["SLOWLOG", "RESET"]).await;
+        raw_cmd(&mut c, &["CONFIG", "RESETSTAT"]).await;
+
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+
+        match value(kv, 0, b"big", ValueRequest::String { full: false }).await {
+            ValuePage::String { value } => {
+                assert_eq!(value.bytes.0.len(), 65_536);
+                assert_eq!(value.len, 104_857_600);
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = value_err(kv, b"big", ValueRequest::String { full: true }).await;
+        assert_eq!(err.code, codes::RUN_CELL_TOO_LARGE, "{err:?}");
+        assert_eq!(err.params["len"], "104857600");
+        const { assert!(100 * MB > KV_FULL_VALUE_MAX) };
+
+        match value(kv, 0, b"bin2k", ValueRequest::String { full: false }).await {
+            ValuePage::String { value } => {
+                assert_eq!(value.bytes.0.len(), 1_024);
+                assert_eq!(value.len, 2_048);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        match value(
+            kv,
+            0,
+            b"wide",
+            ValueRequest::Hash {
+                cursor: None,
+                count: 100,
+                pattern: None,
+            },
+        )
+        .await
+        {
+            ValuePage::Hash { entries, cursor } => {
+                assert!(
+                    !entries.is_empty() && entries.len() <= 150,
+                    "{} entries",
+                    entries.len()
+                );
+                assert!(cursor.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(
+            kv,
+            0,
+            b"bigval",
+            ValueRequest::Hash {
+                cursor: None,
+                count: 100,
+                pattern: None,
+            },
+        )
+        .await
+        {
+            ValuePage::Hash { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].1.bytes.0.len(), 65_536);
+                assert_eq!(entries[0].1.len, 10_485_760);
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(
+            kv,
+            0,
+            b"bigval",
+            ValueRequest::HashField {
+                field: KvBytes(b"f".to_vec()),
+            },
+        )
+        .await
+        {
+            ValuePage::Field { value } => {
+                assert_eq!(value.bytes.0.len(), 65_536);
+                assert_eq!(value.len, 10_485_760);
+            }
+            other => panic!("{other:?}"),
+        }
+        match value(
+            kv,
+            0,
+            b"long",
+            ValueRequest::List {
+                start: 100_000,
+                count: 100,
+            },
+        )
+        .await
+        {
+            ValuePage::List {
+                start,
+                items,
+                total,
+            } => {
+                assert_eq!((start, total, items.len()), (100_000, 200_000, 100));
+                assert_eq!(items[0].bytes.0, b"100000");
+            }
+            other => panic!("{other:?}"),
+        }
+        let info = kv
+            .key_info(0, b"wide")
+            .await
+            .expect("info")
+            .expect("exists");
+        assert_eq!(info.length, 1_000_000);
+
+        let stats = command_calls(&mut c).await;
+        for whole in ["hgetall", "hkeys", "hvals", "smembers", "keys"] {
+            assert!(!stats.contains_key(whole), "{whole}: {stats:?}");
+        }
+        let log = slowlog_args(&mut c, 10_000).await;
+        assert!(
+            log.iter().any(|a| is_cmd(a, "GETRANGE")),
+            "the preview is a GETRANGE"
+        );
+        for args in &log {
+            let text: Vec<String> = args
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into())
+                .collect();
+            assert!(
+                !(is_cmd(args, "GET") && args.get(1).is_some_and(|k| k == b"big")),
+                "whole 100 MB string read: {text:?}"
+            );
+            assert!(
+                !(is_cmd(args, "LRANGE") && args.get(3).is_some_and(|s| s == b"-1")),
+                "whole list read: {text:?}"
+            );
+            if is_cmd(args, "HSCAN") || is_cmd(args, "LRANGE") {
+                assert!(
+                    text.iter().any(|t| t == "100" || t == "100099"),
+                    "window without a count: {text:?}"
+                );
+            }
+        }
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_overview_on_6_2() {
+        let r = containers::redis(RedisOpts {
+            version: "6.2",
+            ..RedisOpts::default()
+        })
+        .await;
+        let mut d0 = raw_db(&r, 0).await;
+        for k in ["a", "b", "c"] {
+            raw_cmd(&mut d0, &["SET", k, "1"]).await;
+        }
+        let mut d5 = raw_db(&r, 5).await;
+        raw_cmd(&mut d5, &["SET", "x", "1"]).await;
+        raw_cmd(&mut d5, &["HSET", "y", "f", "v"]).await;
+
+        let conn = try_connect(with_option(params(&r), "key_separator", "::"))
+            .await
+            .expect("connect to 6.2");
+        let kv = kv(&conn);
+        let o = kv.overview().await.expect("overview");
+        assert_eq!(o.mode, KvMode::Standalone);
+        assert_eq!(o.separator, "::");
+        assert_eq!(o.nodes.len(), 1);
+        assert!(o.nodes[0].primary);
+        assert_eq!(o.nodes[0].addr, format!("{}:{}", r.host, r.port));
+        let expected: Vec<KvDatabase> = (0..16)
+            .map(|index| KvDatabase {
+                index,
+                keys: match index {
+                    0 => 3,
+                    5 => 2,
+                    _ => 0,
+                },
+            })
+            .collect();
+        assert_eq!(o.databases, expected);
+
+        // SCAN ... TYPE exists since 6.0.
+        let (found, _) = scan_all(kv, 5, None, Some(KeyType::Hash), 10).await;
+        assert_eq!(
+            found.keys().cloned().collect::<Vec<_>>(),
+            vec![b"y".to_vec()]
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn redis_overview_and_key_info_when_config_and_memory_denied() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(
+            &mut admin,
+            &[
+                "ACL",
+                "SETUSER",
+                "bob",
+                "on",
+                ">bob-pass",
+                "~*",
+                "&*",
+                "+@all",
+                "-config",
+                "-memory",
+            ],
+        )
+        .await;
+        raw_cmd(&mut admin, &["SET", "k", "v"]).await;
+        let conn = try_connect(with_auth(params(&r), Some("bob"), "bob-pass"))
+            .await
+            .expect("bob connects");
+        let kv = kv(&conn);
+        let o = kv.overview().await.expect("overview without CONFIG");
+        assert_eq!(o.databases.len(), 16);
+        assert_eq!(o.databases[0].keys, 1);
+        let info = kv.key_info(0, b"k").await.expect("info").expect("exists");
+        assert_eq!(info.memory_bytes, None);
+        assert_eq!(info.length, 1);
+        conn.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn redis_cluster_scan_covers_all_masters() {
+        let cluster = containers::redis_cluster().await;
+        let (host, port) = cluster.seeds[0].clone();
+        cluster_scan_covers_all_masters(&host, port).await;
+    }
+
+    /// The cluster check, also run by hand against a cluster that announces
+    /// addresses the host can reach.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    async fn cluster_scan_covers_all_masters(host: &str, port: u16) {
+        let seed = format!("redis://{host}:{port}/");
+        let client = redis::cluster::ClusterClient::new(vec![seed]).expect("cluster client");
+        let mut raw = client
+            .get_async_connection()
+            .await
+            .expect("raw cluster connection");
+        for i in 0..300 {
+            let () = redis::cmd("SET")
+                .arg(format!("k:{i}"))
+                .arg(i)
+                .query_async(&mut raw)
+                .await
+                .expect("set");
+        }
+
+        let p = ConnectParams {
+            config: config(host, port),
+            tcp_override: None,
+            secrets: ResolvedSecrets::default(),
+            tls: None,
+        };
+        let conn = try_connect(with_option(p, "mode", "cluster"))
+            .await
+            .expect("cluster connect");
+        let kv = kv(&conn);
+        let o = kv.overview().await.expect("overview");
+        assert_eq!(o.mode, KvMode::Cluster);
+        assert_eq!(o.nodes.iter().filter(|n| n.primary).count(), 3, "{o:?}");
+        assert_eq!(
+            o.databases,
+            vec![KvDatabase {
+                index: 0,
+                keys: 300
+            }]
+        );
+
+        let (keys, pages) = scan_all(kv, 0, None, None, 50).await;
+        assert_eq!(keys.len(), 300);
+        assert!(keys.values().all(|t| *t == KeyType::String));
+        for page in &pages[..pages.len() - 1] {
+            let cursor = page.cursor.as_deref().expect("cursor");
+            let (node, c) = cursor.split_once(':').expect("<primary>:<cursor>");
+            assert!(node.parse::<usize>().is_ok_and(|n| n < 3), "{cursor}");
+            assert!(c.parse::<u64>().is_ok(), "{cursor}");
+        }
+        let (strings, _) = scan_all(kv, 0, Some(b"k:1*"), Some(KeyType::String), 7).await;
+        assert_eq!(strings.len(), 111, "k:1, k:10-19, k:100-199");
+        match kv
+            .read_value(0, b"k:42", &ValueRequest::String { full: false })
+            .await
+            .expect("read routed by key")
+        {
+            ValuePage::String { value } => assert_eq!(value.bytes.0, b"42"),
+            other => panic!("{other:?}"),
+        }
+        let info = kv
+            .key_info(0, b"k:42")
+            .await
+            .expect("info")
+            .expect("exists");
+        assert_eq!(info.key_type, KeyType::String);
+        let err = kv
+            .key_info(1, b"k:42")
+            .await
+            .expect_err("db 1 in a cluster");
+        assert_eq!(err.code, codes::CONFIG_REDIS_CLUSTER_SINGLE_DB);
+        let err = kv
+            .scan(&req(1, None, None, None, 10))
+            .await
+            .expect_err("scan of db 1 in a cluster");
+        assert_eq!(err.code, codes::CONFIG_REDIS_CLUSTER_SINGLE_DB);
+        conn.close().await;
+    }
+}

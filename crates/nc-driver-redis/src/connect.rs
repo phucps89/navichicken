@@ -11,13 +11,17 @@
 //!   client connects with TLS `Secure` (`VerifyFull`) or `Insecure`
 //!   (`Require`, `Prefer`). Never tunnelled.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nc_core::kv::{Classified, classify_command};
+use nc_core::kv::{
+    Classified, ClientEntry, InfoSection, KeyInfo, KeyValueConnection, KvConsole, KvOp, KvOverview,
+    KvReply, ScanPage, ScanRequest, SlowlogEntry, ValuePage, ValueRequest, classify_command,
+};
 use nc_core::{
     AuthMethod, ConnectParams, Connection, NcError, NcResult, ServerInfo, StatementKind,
     TlsMaterial, TlsMode, codes,
@@ -29,7 +33,7 @@ use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::io::tcp::TcpSettings;
 use redis::{
     AsyncConnectionConfig, ClientTlsConfig, ConnectionAddr, FromRedisValue, ProtocolVersion,
-    RedisConnectionInfo, TlsCertificates,
+    RedisConnectionInfo, TlsCertificates, Value,
 };
 use rustls::pki_types::ServerName;
 use secrecy::ExposeSecret;
@@ -80,6 +84,20 @@ pub(crate) fn may_resend(cmd: &redis::Cmd, db: u32) -> bool {
             classify_command(&argv, db, ""),
             Classified::Kind(StatementKind::Read)
         )
+}
+
+/// Whether a pipeline may be sent again after its connection was lost: only
+/// when every command in it may ([`may_resend`]). One write, `MULTI`, `EXEC`
+/// or unknown command makes the whole pipeline a send-once.
+pub(crate) fn pipeline_may_resend(cmds: &[redis::Cmd], db: u32) -> bool {
+    cmds.iter().all(|c| may_resend(c, db))
+}
+
+/// A reply as `T`; an error reply (also one nested in an array) as its
+/// [`NcError`].
+pub(crate) fn convert<T: FromRedisValue>(v: Value) -> NcResult<T> {
+    let v = v.extract_error().map_err(|e| map_err(&e))?;
+    T::from_redis_value(v).map_err(|e| map_err(&e.into()))
 }
 
 /// A lost connection after a command that is not resent: the server may or
@@ -262,6 +280,13 @@ impl Target {
         })
     }
 
+    /// The same server, user and TLS settings for database `db`.
+    fn with_db(&self, db: u32) -> Self {
+        let mut t = self.clone();
+        t.info = t.info.set_db(i64::from(db));
+        t
+    }
+
     fn prefers_tls(&self) -> bool {
         self.tls.as_ref().is_some_and(|t| t.prefer)
     }
@@ -378,11 +403,11 @@ struct BrowserState {
 }
 
 impl Browser {
-    fn new(target: Target, live: Live) -> Self {
+    fn new(target: Target, live: Option<Live>) -> Self {
         Self {
             target,
             state: Mutex::new(BrowserState {
-                live: Some(live),
+                live,
                 generation: 0,
                 closed: false,
             }),
@@ -425,8 +450,29 @@ impl Browser {
     /// when `resend` (a read). Otherwise the call fails with
     /// `session.connection_lost` and `outcome = unknown`.
     async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd, resend: bool) -> NcResult<T> {
-        let (mut conn, generation) = self.current().await?;
-        let err = match cmd.query_async::<T>(&mut conn).await {
+        self.run(resend, |mut conn| async move {
+            cmd.query_async::<T>(&mut conn).await
+        })
+        .await
+    }
+
+    /// Sends `pipe` (never a transaction) as one round trip; `resend` as for
+    /// [`Browser::query`] (see [`pipeline_may_resend`]).
+    async fn query_pipeline(&self, pipe: &redis::Pipeline, resend: bool) -> NcResult<Vec<Value>> {
+        self.run(resend, |mut conn| async move {
+            pipe.query_async::<Vec<Value>>(&mut conn).await
+        })
+        .await
+    }
+
+    /// The lost-connection rule of [`Browser::query`] around one `send`.
+    async fn run<T, F, Fut>(&self, resend: bool, send: F) -> NcResult<T>
+    where
+        F: Fn(MultiplexedConnection) -> Fut,
+        Fut: Future<Output = redis::RedisResult<T>>,
+    {
+        let (conn, generation) = self.current().await?;
+        let err = match send(conn).await {
             Ok(v) => return Ok(v),
             Err(e) => map_err(&e),
         };
@@ -438,10 +484,8 @@ impl Browser {
             let _ = self.redial(generation).await;
             return Err(outcome_unknown(err));
         }
-        let mut conn = self.redial(generation).await?;
-        cmd.query_async::<T>(&mut conn)
-            .await
-            .map_err(|e| map_err(&e))
+        let conn = self.redial(generation).await?;
+        send(conn).await.map_err(|e| map_err(&e))
     }
 
     async fn close(&self) {
@@ -449,6 +493,60 @@ impl Browser {
         st.closed = true;
         if let Some(live) = st.live.take() {
             live.task.abort();
+        }
+    }
+}
+
+/// A standalone server: one browser connection per database. The configured
+/// database's connection is opened by `connect`; another database's on its
+/// first call (the key browser can show every database).
+struct Standalone {
+    db: u32,
+    main: Arc<Browser>,
+    others: StdMutex<OtherDbs>,
+}
+
+#[derive(Default)]
+struct OtherDbs {
+    closed: bool,
+    by_db: HashMap<u32, Arc<Browser>>,
+}
+
+impl Standalone {
+    fn new(db: u32, main: Browser) -> Self {
+        Self {
+            db,
+            main: Arc::new(main),
+            others: StdMutex::default(),
+        }
+    }
+
+    /// The browser connection of database `db` (not dialled yet when new;
+    /// an unknown database fails its first call with `db.unknown_database`).
+    fn browser(&self, db: u32) -> NcResult<Arc<Browser>> {
+        if db == self.db {
+            return Ok(self.main.clone());
+        }
+        let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
+        if others.closed {
+            return Err(closed_error());
+        }
+        Ok(others
+            .by_db
+            .entry(db)
+            .or_insert_with(|| Arc::new(Browser::new(self.main.target.with_db(db), None)))
+            .clone())
+    }
+
+    async fn close(&self) {
+        self.main.close().await;
+        let others: Vec<Arc<Browser>> = {
+            let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
+            others.closed = true;
+            others.by_db.drain().map(|(_, b)| b).collect()
+        };
+        for b in others {
+            b.close().await;
         }
     }
 }
@@ -476,10 +574,51 @@ impl ClusterLink {
     /// the connection was lost under a `resend` command (a read). A lost
     /// write fails with `session.connection_lost`, `outcome = unknown`.
     async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd, resend: bool) -> NcResult<T> {
-        let mut conn = self.conn()?;
+        self.run(resend, |mut conn| async move {
+            cmd.query_async::<T>(&mut conn).await
+        })
+        .await
+    }
+
+    /// Like [`ClusterLink::query`], sent where `routing` says.
+    async fn route(
+        &self,
+        cmd: &redis::Cmd,
+        routing: &RoutingInfo,
+        resend: bool,
+    ) -> NcResult<Value> {
+        self.run(resend, |mut conn| async move {
+            conn.route_command(cmd.clone(), routing.clone()).await
+        })
+        .await
+    }
+
+    /// Sends `pipe` (never a transaction) to one node as one round trip;
+    /// `resend` as for [`ClusterLink::query`] (see [`pipeline_may_resend`]).
+    async fn route_pipeline(
+        &self,
+        pipe: &redis::Pipeline,
+        count: usize,
+        node: &SingleNodeRoutingInfo,
+        resend: bool,
+    ) -> NcResult<Vec<Value>> {
+        self.run(resend, |mut conn| async move {
+            conn.route_pipeline(pipe.clone(), 0, count, node.clone())
+                .await
+        })
+        .await
+    }
+
+    /// The retry rule of [`ClusterLink::query`] around one `send`.
+    async fn run<T, F, Fut>(&self, resend: bool, send: F) -> NcResult<T>
+    where
+        F: Fn(ClusterConnection) -> Fut,
+        Fut: Future<Output = redis::RedisResult<T>>,
+    {
+        let conn = self.conn()?;
         let mut attempt = 1;
         loop {
-            let e = match cmd.query_async::<T>(&mut conn).await {
+            let e = match send(conn.clone()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
@@ -499,7 +638,7 @@ impl ClusterLink {
 }
 
 enum Link {
-    Standalone(Box<Browser>),
+    Standalone(Box<Standalone>),
     Cluster(ClusterLink),
 }
 
@@ -510,6 +649,8 @@ pub struct RedisConnection {
     read_only: bool,
     db: u32,
     key_separator: String,
+    /// The configured `host:port` (IPv6 hosts in brackets).
+    addr: String,
     /// Bounds `ping` and `server_info` (the connect timeout).
     timeout: Duration,
 }
@@ -518,7 +659,7 @@ impl fmt::Debug for RedisConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("RedisConnection");
         match &self.link {
-            Link::Standalone(b) => d.field("target", &b.target),
+            Link::Standalone(s) => d.field("target", &s.main.target),
             Link::Cluster(_) => d.field("mode", &RedisMode::Cluster),
         };
         d.field("db", &self.db)
@@ -545,7 +686,10 @@ impl RedisConnection {
             RedisMode::Standalone => {
                 let mut target = Target::new(&params, &resolved, &settings, resolved.db)?;
                 let live = target.open_first(&mut warnings).await?;
-                Link::Standalone(Box::new(Browser::new(target, live)))
+                Link::Standalone(Box::new(Standalone::new(
+                    resolved.db,
+                    Browser::new(target, Some(live)),
+                )))
             }
             RedisMode::Cluster => {
                 Link::Cluster(connect_cluster(&params, &resolved, &settings, &mut warnings).await?)
@@ -556,6 +700,11 @@ impl RedisConnection {
             warnings,
             read_only: params.config.read_only,
             db: resolved.db,
+            addr: if resolved.host.contains(':') {
+                format!("[{}]:{}", resolved.host, resolved.port)
+            } else {
+                format!("{}:{}", resolved.host, resolved.port)
+            },
             key_separator: resolved.key_separator,
             timeout: settings.connect_timeout,
         })
@@ -590,17 +739,97 @@ impl RedisConnection {
     /// ([`may_resend`]); a write fails with `session.connection_lost` and
     /// `params.outcome = unknown`, and the next call gets a new connection.
     pub(crate) async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd) -> NcResult<T> {
-        let resend = may_resend(cmd, self.db);
+        self.query_in(self.db, cmd).await
+    }
+
+    /// [`RedisConnection::query`] in database `db`: on that database's
+    /// browser connection, or routed by key in a cluster (database 0 only).
+    pub(crate) async fn query_in<T: FromRedisValue>(
+        &self,
+        db: u32,
+        cmd: &redis::Cmd,
+    ) -> NcResult<T> {
+        let resend = may_resend(cmd, db);
         match &self.link {
-            Link::Standalone(b) => b.query(cmd, resend).await,
-            Link::Cluster(c) => c.query(cmd, resend).await,
+            Link::Standalone(s) => s.browser(db)?.query(cmd, resend).await,
+            Link::Cluster(c) => {
+                cluster_db(db)?;
+                c.query(cmd, resend).await
+            }
         }
+    }
+
+    /// Cluster only: runs `cmd` where `routing` says (one node by address, a
+    /// random node, every primary...), with the retry and lost-connection
+    /// rules of [`RedisConnection::query`].
+    pub(crate) async fn query_routed<T: FromRedisValue>(
+        &self,
+        cmd: &redis::Cmd,
+        routing: &RoutingInfo,
+    ) -> NcResult<T> {
+        match &self.link {
+            Link::Cluster(c) => convert(c.route(cmd, routing, may_resend(cmd, 0)).await?),
+            Link::Standalone(_) => Err(NcError::new(codes::APP_INTERNAL)
+                .with_detail("routed command on a standalone connection")),
+        }
+    }
+
+    /// Sends `cmds` in database `db` as one pipeline (one round trip, never
+    /// a `MULTI`/`EXEC` transaction): standalone on the database's browser
+    /// connection, cluster to `node` (required there). Each reply is
+    /// returned as is, error replies included.
+    ///
+    /// After a lost connection the pipeline is sent again only when every
+    /// command in it is a read ([`pipeline_may_resend`]); otherwise it fails
+    /// with `session.connection_lost`, `outcome = unknown`. Writes and
+    /// transactions must keep that rule (they are never sent twice).
+    pub(crate) async fn query_pipeline(
+        &self,
+        db: u32,
+        node: Option<&SingleNodeRoutingInfo>,
+        cmds: &[redis::Cmd],
+    ) -> NcResult<Vec<Value>> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pipe = redis::pipe();
+        for c in cmds {
+            pipe.add_command(c.clone());
+        }
+        // The replies are checked one by one by the caller.
+        pipe.ignore_errors();
+        let resend = pipeline_may_resend(cmds, db);
+        match (&self.link, node) {
+            (Link::Standalone(s), _) => s.browser(db)?.query_pipeline(&pipe, resend).await,
+            (Link::Cluster(c), Some(node)) => {
+                cluster_db(db)?;
+                c.route_pipeline(&pipe, cmds.len(), node, resend).await
+            }
+            (Link::Cluster(_), None) => {
+                Err(NcError::new(codes::APP_INTERNAL)
+                    .with_detail("cluster pipeline without a node"))
+            }
+        }
+    }
+
+    /// The configured `host:port`.
+    pub(crate) fn addr(&self) -> &str {
+        &self.addr
     }
 
     async fn bounded<T>(&self, fut: impl Future<Output = NcResult<T>>) -> NcResult<T> {
         tokio::time::timeout(self.timeout, fut)
             .await
             .map_err(|_| timeout_error(self.timeout))?
+    }
+}
+
+/// A Redis Cluster has database 0 only (`config.redis_cluster_single_db`).
+pub(crate) fn cluster_db(db: u32) -> NcResult<()> {
+    if db == 0 {
+        Ok(())
+    } else {
+        Err(NcError::new(codes::CONFIG_REDIS_CLUSTER_SINGLE_DB))
     }
 }
 
@@ -753,7 +982,7 @@ impl Connection for RedisConnection {
 
     async fn close(&self) {
         match &self.link {
-            Link::Standalone(b) => b.close().await,
+            Link::Standalone(s) => s.close().await,
             Link::Cluster(c) => {
                 c.conn.lock().unwrap_or_else(PoisonError::into_inner).take();
             }
@@ -762,6 +991,60 @@ impl Connection for RedisConnection {
 
     fn warnings(&self) -> Vec<NcError> {
         self.warnings.clone()
+    }
+
+    fn as_key_value(&self) -> Option<&dyn KeyValueConnection> {
+        Some(self)
+    }
+}
+
+/// What a later task implements (`db.not_implemented` until then).
+fn not_implemented() -> NcError {
+    NcError::new(codes::DB_NOT_IMPLEMENTED)
+}
+
+#[async_trait]
+impl KeyValueConnection for RedisConnection {
+    async fn overview(&self) -> NcResult<KvOverview> {
+        crate::browse::overview(self).await
+    }
+
+    async fn scan(&self, req: &ScanRequest) -> NcResult<ScanPage> {
+        crate::browse::scan(self, req).await
+    }
+
+    async fn key_info(&self, db: u32, key: &[u8]) -> NcResult<Option<KeyInfo>> {
+        crate::browse::key_info(self, db, key).await
+    }
+
+    async fn read_value(&self, db: u32, key: &[u8], req: &ValueRequest) -> NcResult<ValuePage> {
+        crate::browse::read_value(self, db, key, req).await
+    }
+
+    // Typed edits: Task 9.
+    async fn apply(&self, _db: u32, _op: &KvOp) -> NcResult<KvReply> {
+        Err(not_implemented())
+    }
+
+    // Console, INFO, clients and slowlog: Task 10.
+    async fn classify(&self, _db: u32, _argv: &[Vec<u8>]) -> NcResult<StatementKind> {
+        Err(not_implemented())
+    }
+
+    async fn open_console(&self, _db: u32) -> NcResult<Box<dyn KvConsole>> {
+        Err(not_implemented())
+    }
+
+    async fn info(&self, _node: Option<&str>) -> NcResult<Vec<InfoSection>> {
+        Err(not_implemented())
+    }
+
+    async fn client_list(&self, _node: Option<&str>) -> NcResult<Vec<ClientEntry>> {
+        Err(not_implemented())
+    }
+
+    async fn slowlog(&self, _node: Option<&str>, _count: u32) -> NcResult<Vec<SlowlogEntry>> {
+        Err(not_implemented())
     }
 }
 
@@ -807,6 +1090,23 @@ mod tests {
             &["FLUSHDB"],
         ] {
             assert!(!may_resend(&cmd(write), 0), "{write:?}");
+        }
+    }
+
+    #[test]
+    fn pipeline_resent_only_when_every_command_is_a_read() {
+        let reads = [cmd(&["TYPE", "a"]), cmd(&["TYPE", "b"]), cmd(&["GET", "c"])];
+        assert!(pipeline_may_resend(&reads, 0));
+        assert!(pipeline_may_resend(&[], 0));
+        for odd in [
+            cmd(&["SET", "k", "v"]),
+            cmd(&["MULTI"]),
+            cmd(&["EXEC"]),
+            cmd(&["NOSUCHCOMMAND"]),
+        ] {
+            let mut cmds = reads.to_vec();
+            cmds.insert(1, odd);
+            assert!(!pipeline_may_resend(&cmds, 0), "{cmds:?}");
         }
     }
 
