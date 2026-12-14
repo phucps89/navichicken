@@ -46,6 +46,8 @@ let scans: ScanRequest_Serialize[];
 let infoCalls: { db: number; key: IpcBytes }[];
 let ops: { db: number; op: KvOp_Serialize }[];
 let reads: { db: number; key: IpcBytes; req: ValueRequest_Serialize }[];
+let consoles: { opened: { connId: string; db: number }[]; closed: string[] };
+let serverReads: string[];
 
 /** A small value of each key's type. */
 function valuePage(req: ValueRequest_Serialize): ValuePage_Serialize {
@@ -73,6 +75,8 @@ beforeEach(async () => {
   infoCalls = [];
   ops = [];
   reads = [];
+  consoles = { opened: [], closed: [] };
+  serverReads = [];
   mockIPC((cmd, args) => {
     const a = args as Record<string, unknown>;
     switch (cmd) {
@@ -96,6 +100,19 @@ beforeEach(async () => {
       case "redis_apply":
         ops.push({ db: a.db as number, op: a.op as KvOp_Serialize });
         return { kind: "done", value: { t: "int", v: 1 } };
+      case "search_history":
+        return [];
+      case "redis_open_console":
+        consoles.opened.push({ connId: a.connId as string, db: a.db as number });
+        return `console${consoles.opened.length}`;
+      case "redis_close_console":
+        consoles.closed.push(a.sessionId as string);
+        return null;
+      case "redis_server_info":
+      case "redis_client_list":
+      case "redis_slowlog":
+        serverReads.push(cmd);
+        return [];
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
@@ -104,7 +121,7 @@ beforeEach(async () => {
 
 function setup(redisDb = 0) {
   const tab: Tab = { id: "t1", kind: "redis", title: `db${redisDb}`, connId: "r1", redisDb };
-  renderWithProviders(
+  return renderWithProviders(
     <>
       <RedisTab tab={tab} />
       <GatedCallHost />
@@ -219,5 +236,31 @@ describe("RedisTab keys view", () => {
     expect(await screen.findByText(t("redis.keys.loaded_of", { loaded: 3, total: 99 }))).toBeInTheDocument();
     await user.click(row("\\xff"));
     await waitFor(() => expect(infoCalls).toEqual([{ db: 0, key: lookalikeKey }]));
+  });
+});
+
+describe("RedisTab console and server views", () => {
+  it("opens the console when first shown, keeps it across sub-tabs and closes it with the tab", async () => {
+    overview = { ...overview, databases: [{ index: 2, keys: 3 }] };
+    const user = userEvent.setup();
+    const { unmount } = setup(2);
+    await screen.findByText(t("redis.keys.total", { total: 3 }));
+    // Nothing is opened or read before the sub-tab is shown.
+    expect(consoles.opened).toEqual([]);
+    expect(serverReads).toEqual([]);
+
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.console") }));
+    await waitFor(() => expect(consoles.opened).toEqual([{ connId: "r1", db: 2 }]));
+    expect(screen.getByRole("textbox", { name: t("redis.console.input") })).toHaveAccessibleDescription(t("redis.console.prompt", { db: 2 }));
+
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.server") }));
+    await waitFor(() => expect(new Set(serverReads)).toEqual(new Set(["redis_server_info", "redis_client_list", "redis_slowlog"])));
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.keys") }));
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.console") }));
+    expect(consoles.opened).toHaveLength(1);
+    expect(consoles.closed).toEqual([]);
+
+    unmount();
+    expect(consoles.closed).toEqual(["console1"]);
   });
 });

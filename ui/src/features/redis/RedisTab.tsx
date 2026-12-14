@@ -6,10 +6,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConnections } from "@/features/connections/queries";
 import type { KeyEntry } from "@/ipc/bindings";
 import { bytesId } from "./bytes";
+import { Console } from "./Console";
 import { KeyBrowser, useKeyScan } from "./KeyBrowser";
 import { KeyHeader } from "./KeyHeader";
 import { NewKeyDialog } from "./NewKeyDialog";
 import { redisKeys, useRedisOverview } from "./queries";
+import { ServerPanel } from "./ServerPanel";
 import { ValueEditor } from "./ValueEditor";
 
 /** The sub-views of a Redis tab. */
@@ -21,14 +23,21 @@ const VIEWS: RedisView[] = ["keys", "console", "server"];
  * A Redis tab: one database (`tab.redisDb`) of a connection, with its key
  * browser, console and server panel as sub-tabs. A cluster has only
  * database 0, whatever the tab says.
+ *
+ * The console and the server panel are mounted when first shown (the
+ * console opens its backend session then) and stay mounted until the tab
+ * closes, which closes the console.
  */
 export function RedisTab({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
   const [view, setView] = useState<RedisView>("keys");
+  const [shown, setShown] = useState<ReadonlySet<RedisView>>(() => new Set(["keys"]));
   const connId = tab.connId ?? "";
   const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
   const overview = useRedisOverview(tab.connId);
   const db = overview.data?.mode === "cluster" ? 0 : (tab.redisDb ?? 0);
+  // The overview says whether this is a cluster (database 0 only).
+  const ready = overview.data !== undefined || overview.isError;
   const scan = useKeyScan(connId, db);
   const [selected, setSelected] = useState<KeyEntry | null>(null);
   const [creating, setCreating] = useState(false);
@@ -37,7 +46,14 @@ export function RedisTab({ tab }: { tab: Tab }) {
   const countsChanged = () => void client.invalidateQueries({ queryKey: redisKeys.overview(connId) });
 
   return (
-    <Tabs value={view} onValueChange={(v) => setView(v as RedisView)} className="h-full gap-0">
+    <Tabs
+      value={view}
+      onValueChange={(v) => {
+        setView(v as RedisView);
+        setShown((s) => (s.has(v as RedisView) ? s : new Set([...s, v as RedisView])));
+      }}
+      className="h-full gap-0"
+    >
       <TabsList aria-label={t("redis.tab.views", { db: tab.redisDb ?? 0 })} className="m-1">
         {VIEWS.map((v) => (
           <TabsTrigger key={v} value={v}>
@@ -54,8 +70,7 @@ export function RedisTab({ tab }: { tab: Tab }) {
                 scan={scan}
                 overview={overview.data}
                 db={db}
-                // The overview says whether this is a cluster (database 0 only).
-                ready={overview.data !== undefined || overview.isError}
+                ready={ready}
                 selected={selected?.key ?? null}
                 onSelect={setSelected}
                 onNewKey={() => setCreating(true)}
@@ -101,9 +116,12 @@ export function RedisTab({ tab }: { tab: Tab }) {
           />
         ) : null}
       </TabsContent>
-      {VIEWS.filter((v) => v !== "keys").map((v) => (
-        <TabsContent key={v} value={v} className="min-h-0 border-t" />
-      ))}
+      <TabsContent value="console" forceMount className="min-h-0 border-t data-[state=inactive]:hidden">
+        {shown.has("console") && connection && ready ? <Console key={db} connection={connection} db={db} /> : null}
+      </TabsContent>
+      <TabsContent value="server" forceMount className="min-h-0 border-t data-[state=inactive]:hidden">
+        {shown.has("server") && tab.connId && ready ? <ServerPanel connId={tab.connId} overview={overview.data} /> : null}
+      </TabsContent>
     </Tabs>
   );
 }

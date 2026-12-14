@@ -143,6 +143,16 @@ export function Failure({ error, children }: { error: unknown; children?: ReactN
 const MAX_SHOWN = 1000;
 
 /**
+ * The text an item is shown as: the bytes rule ([`bytesToDisplay`]) on its
+ * head, cut past [`MAX_SHOWN`] characters with `…`. Only the head is
+ * escaped: a value loaded in full may be 64 MiB.
+ */
+export function itemShownText(item: KvItem): string {
+  const { text, cut } = displayHead(item.bytes, MAX_SHOWN);
+  return cut || text.length > MAX_SHOWN ? `${Array.from(text).slice(0, MAX_SHOWN).join("")}…` : text;
+}
+
+/**
  * An item (field, member, element, value) shown by the bytes rule
  * ([`bytesToDisplay`]: hidden characters or a leading quote → escaped in
  * quotes), cut on screen past [`MAX_SHOWN`] characters, and marked when it
@@ -150,9 +160,7 @@ const MAX_SHOWN = 1000;
  */
 export function ItemText({ item }: { item: KvItem }) {
   const { t } = useTranslation();
-  // Only the head is escaped: a value loaded in full may be 64 MiB.
-  const { text, cut } = displayHead(item.bytes, MAX_SHOWN);
-  const shown = cut || text.length > MAX_SHOWN ? `${Array.from(text).slice(0, MAX_SHOWN).join("")}…` : text;
+  const shown = itemShownText(item);
   return (
     <span className="font-mono break-all whitespace-pre-wrap">
       {shown}

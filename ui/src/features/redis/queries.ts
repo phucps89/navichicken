@@ -14,6 +14,10 @@ export const redisKeys = {
   keyInfo: (connId: string, db: number, key: IpcBytes) => ["explorer", connId, "redis_key_info", db, bytesId(key)] as const,
   /** Every window read of one key's value (the key by its bytes); viewers add what they read. */
   value: (connId: string, db: number, key: IpcBytes) => ["explorer", connId, "redis_value", db, bytesId(key)] as const,
+  /** `INFO`, `CLIENT LIST` and `SLOWLOG GET` of one node (`null`: the default node). */
+  serverInfo: (connId: string, node: string | null) => ["explorer", connId, "redis_server_info", node] as const,
+  clientList: (connId: string, node: string | null) => ["explorer", connId, "redis_client_list", node] as const,
+  slowlog: (connId: string, node: string | null, count: number) => ["explorer", connId, "redis_slowlog", node, count] as const,
 };
 
 /** Mode, nodes, databases with their key counts, and the key separator. */
