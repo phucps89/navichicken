@@ -11,7 +11,7 @@ use nc_core::{
     ExecOptions, ExecSink, NcError, SecretKind, SshAuth, SshConfig, Timeouts, TlsConfig, codes,
 };
 use nc_profile::ConnectionRepo;
-use nc_testkit::FakeDriver;
+use nc_testkit::{FakeDocs, FakeDriver, FakeKv};
 use secrecy::{ExposeSecret, SecretString};
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -75,6 +75,8 @@ fn harness() -> Harness {
     let fake = FakeDriver::new();
     let mut registry = nc_core::DriverRegistry::new();
     registry.register(Arc::new(fake.clone()));
+    registry.register(Arc::new(FakeKv::new()));
+    registry.register(Arc::new(FakeDocs::new()));
     let status = Arc::new(RecordingStatus::default());
     let engine = Engine::new(Arc::new(FakeVerifierSink::default()), status.clone());
     let ctx = engine.context(
@@ -674,3 +676,196 @@ async fn close_all_drops_pending_host_key_prompts() {
 }
 
 use nc_tunnel::HostKeyVerifier as _;
+
+fn kv_config() -> ConnectionConfig {
+    ConnectionConfig {
+        name: "cache".into(),
+        kind: DataSourceKind::Redis,
+        endpoint: Endpoint::Tcp {
+            host: "cache.internal".into(),
+            port: 6379,
+        },
+        auth: AuthConfig {
+            username: None,
+            method: AuthMethod::Password,
+        },
+        ..config()
+    }
+}
+
+fn doc_config() -> ConnectionConfig {
+    ConnectionConfig {
+        name: "docs".into(),
+        kind: DataSourceKind::Mongo,
+        endpoint: Endpoint::Uri {
+            uri: "mongodb://app@h1:27017,h2:27017/shop".into(),
+        },
+        ..config()
+    }
+}
+
+fn paradigm_error(e: &NcError) -> (&str, &str) {
+    (e.code.as_str(), e.params["expected"].as_str())
+}
+
+#[tokio::test]
+async fn open_and_test_fake_kv_connection_reports_steps() {
+    let h = harness();
+    let cfg = kv_config();
+    let report = h
+        .engine
+        .test(&h.ctx, cfg.clone(), SecretsUpdate::default())
+        .await
+        .unwrap();
+    let steps: Vec<_> = report.steps.iter().map(|s| (s.step, s.ok)).collect();
+    assert_eq!(
+        steps,
+        [
+            (TestStepKind::Tls, true),
+            (TestStepKind::DbAuth, true),
+            (TestStepKind::Ping, true)
+        ]
+    );
+    assert_eq!(report.server.unwrap().product, "Redis");
+
+    let view = h.open_saved(&cfg).await;
+    assert_eq!(view.server.product, "Redis");
+    let conn = h.engine.connection(cfg.id).unwrap();
+    assert!(conn.kv().is_ok());
+    let sql = conn.sql().err().unwrap();
+    assert_eq!(paradigm_error(&sql), (codes::SESSION_WRONG_PARADIGM, "sql"));
+    let doc = conn.doc().err().unwrap();
+    assert_eq!(
+        paradigm_error(&doc),
+        (codes::SESSION_WRONG_PARADIGM, "document")
+    );
+    // The key-value API answers.
+    let overview = conn.kv().unwrap().overview().await.unwrap();
+    assert_eq!(overview.separator, ":");
+
+    // A document connection gives only the document API.
+    let cfg = doc_config();
+    let view = h.open_saved(&cfg).await;
+    assert_eq!(view.server.product, "MongoDB");
+    let conn = h.engine.connection(cfg.id).unwrap();
+    assert!(conn.doc().unwrap().list_databases().await.is_ok());
+    let kv = conn.kv().err().unwrap();
+    assert_eq!(
+        paradigm_error(&kv),
+        (codes::SESSION_WRONG_PARADIGM, "key_value")
+    );
+}
+
+#[tokio::test]
+async fn sql_commands_on_kv_connection_return_wrong_paradigm() {
+    use crate::commands::explorer;
+    use crate::ipc::error::IpcError;
+    use nc_core::{ObjectKind, ObjectScope, PageRequest, TableRef};
+
+    let h = harness();
+    for cfg in [kv_config(), doc_config()] {
+        h.open_saved(&cfg).await;
+        let id = cfg.id;
+        let wrong =
+            |e: NcError| assert_eq!(paradigm_error(&e), (codes::SESSION_WRONG_PARADIGM, "sql"));
+        let wrong_ipc = |e: IpcError| {
+            assert_eq!(
+                (e.code.as_str(), e.params["expected"].as_str()),
+                (codes::SESSION_WRONG_PARADIGM, "sql")
+            );
+        };
+
+        // Editor session.
+        wrong(h.engine.open_editor_session(id, None).await.unwrap_err());
+
+        // Explorer.
+        let table = TableRef {
+            database: "db".into(),
+            schema: None,
+            name: "t".into(),
+        };
+        wrong_ipc(explorer::databases(&h.engine, id).await.unwrap_err());
+        wrong_ipc(explorer::schemas(&h.engine, id, "db").await.unwrap_err());
+        let scope = ObjectScope {
+            database: "db".into(),
+            schema: None,
+            kind: ObjectKind::Table,
+        };
+        wrong_ipc(explorer::objects(&h.engine, id, &scope).await.unwrap_err());
+        wrong_ipc(explorer::columns(&h.engine, id, &table).await.unwrap_err());
+        wrong_ipc(
+            explorer::completion(&h.engine, id, "db", None)
+                .await
+                .unwrap_err(),
+        );
+
+        // Table data.
+        let page = PageRequest {
+            offset: 0,
+            limit: 10,
+            sort: Vec::new(),
+            filters: Vec::new(),
+            raw_where: None,
+        };
+        wrong(
+            h.engine
+                .open_table_page(id, &table, page)
+                .await
+                .unwrap_err(),
+        );
+        wrong(
+            h.engine
+                .count_rows(id, &table, &[], None)
+                .await
+                .unwrap_err(),
+        );
+        wrong(
+            h.engine
+                .preview_edits(id, &table, &[], false)
+                .await
+                .unwrap_err(),
+        );
+        wrong(
+            h.engine
+                .apply_edits(id, &table, &[], false, None)
+                .await
+                .unwrap_err(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_password_left_in_a_stored_uri_is_refused_not_dropped() {
+    let h = harness();
+    for uri in [
+        "redis://:hunter2@cache.internal/0",
+        "mongodb://app:hunter2@h1,h2/shop",
+        "mysql://app@db.internal/shop?password=hunter2",
+    ] {
+        let kind = match uri.split_once(':').unwrap().0 {
+            "redis" => DataSourceKind::Redis,
+            "mongodb" => DataSourceKind::Mongo,
+            _ => DataSourceKind::MySql,
+        };
+        // Written straight to the profile (as an imported file could), past
+        // `save_connection`, which would have moved the password out.
+        let cfg = ConnectionConfig {
+            kind,
+            endpoint: Endpoint::Uri { uri: uri.into() },
+            ..config()
+        };
+        h.save(&cfg);
+        let e = h.engine.open(&h.ctx, cfg.id).await.unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
+        assert_eq!(e.params["reason"], "password_in_uri", "{uri}");
+        assert!(!format!("{e:?}").contains("hunter2"), "{uri}");
+        let e = h
+            .engine
+            .test(&h.ctx, cfg.clone(), SecretsUpdate::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
+    }
+    // Nothing reached a driver.
+    assert!(h.fake.connect_params().is_empty());
+}

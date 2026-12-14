@@ -17,10 +17,12 @@ use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
 use crate::commands::connections::SecretsUpdate;
 use crate::ipc::error::IpcError;
 use async_trait::async_trait;
+use nc_core::document::DocumentConnection;
+use nc_core::kv::KeyValueConnection;
 use nc_core::{
     Connection, ConnectionConfig, ConnectionId, DriverRegistry, ExecOptions, ExecSink, LexerMode,
-    NcError, NcResult, QueryCanceller, ServerInfo, SessionId, SessionOptions, SqlConnection,
-    SqlFlavor, SqlSession, codes,
+    NcError, NcResult, Paradigm, QueryCanceller, ServerInfo, SessionId, SessionOptions,
+    SqlConnection, SqlFlavor, SqlSession, codes,
 };
 use nc_profile::{ConnectionRepo, OpenProfile};
 use nc_tunnel::{Tunnel, TunnelStatus};
@@ -65,6 +67,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `session.wrong_paradigm`: the operation needs a connection of the
+/// `expected` paradigm.
+fn wrong_paradigm(expected: Paradigm) -> NcError {
+    let name = match expected {
+        Paradigm::Sql => "sql",
+        Paradigm::KeyValue => "key_value",
+        Paradigm::Document => "document",
+    };
+    NcError::new(codes::SESSION_WRONG_PARADIGM).with_param("expected", name)
+}
+
 impl OpenConnection {
     fn new(config: ConnectionConfig, est: Established, server: ServerInfo) -> Self {
         let warnings = est.conn.warnings();
@@ -81,6 +94,30 @@ impl OpenConnection {
 
     pub fn via_tunnel(&self) -> bool {
         self.tunnel_status.is_some()
+    }
+
+    /// The SQL API (`session.wrong_paradigm`, `expected = sql`, on another
+    /// kind of connection).
+    pub fn sql(&self) -> NcResult<&dyn SqlConnection> {
+        self.conn
+            .as_sql()
+            .ok_or_else(|| wrong_paradigm(Paradigm::Sql))
+    }
+
+    /// The key-value (Redis) API (`session.wrong_paradigm`, `expected =
+    /// key_value`, on another kind of connection).
+    pub fn kv(&self) -> NcResult<&dyn KeyValueConnection> {
+        self.conn
+            .as_key_value()
+            .ok_or_else(|| wrong_paradigm(Paradigm::KeyValue))
+    }
+
+    /// The document (MongoDB) API (`session.wrong_paradigm`, `expected =
+    /// document`, on another kind of connection).
+    pub fn doc(&self) -> NcResult<&dyn DocumentConnection> {
+        self.conn
+            .as_document()
+            .ok_or_else(|| wrong_paradigm(Paradigm::Document))
     }
 
     /// The tunnel gave up reconnecting: nothing can go through any more.
@@ -209,10 +246,7 @@ impl EditorSession {
     }
 
     pub(super) fn sql_connection(&self) -> NcResult<&dyn SqlConnection> {
-        self.conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))
+        self.conn.sql()
     }
 
     pub fn flavor(&self) -> SqlFlavor {
@@ -255,11 +289,7 @@ impl EditorSession {
         let Health::Dead { transaction_lost } = self.health else {
             return Ok(Vec::new());
         };
-        let sql = self
-            .conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql = self.conn.sql()?;
         let session = sql.open_session(self.options()).await?;
         self.swap.replace(session.canceller());
         self.session = session;
@@ -755,10 +785,7 @@ impl Engine {
         let not_open =
             || NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id);
         let conn = self.connection(conn_id).ok_or_else(not_open)?;
-        let sql = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql = conn.sql()?;
         let session = sql
             .open_session(SessionOptions {
                 database: database.clone(),

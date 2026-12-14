@@ -8,8 +8,8 @@ use super::{blocking, profile::current, uri};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
 use nc_core::{
-    ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, GroupId, NcError, NcResult,
-    SecretKey, SecretKind, codes, redact_uri, split_uri_password,
+    AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, GroupId, NcError,
+    NcResult, SecretKey, SecretKind, codes, redact_uri, split_uri_password,
 };
 use nc_profile::{ConnectionRepo, Group, GroupRepo, ProfileDb, ProfileDbSecretStore};
 use nc_secrets::SecretStore;
@@ -119,7 +119,9 @@ impl fmt::Debug for ParsedUri {
 }
 
 /// Takes a password typed inside a URI endpoint out of the URI and makes it
-/// the DB password update (unless the input already sets that password).
+/// the DB password update (unless the input already sets that password). A
+/// URI with a password means password authentication, so the method becomes
+/// [`AuthMethod::Password`] and the password actually reaches the server.
 pub(crate) fn move_uri_password(
     config: &mut ConnectionConfig,
     secrets: &mut SecretsUpdate,
@@ -127,10 +129,11 @@ pub(crate) fn move_uri_password(
     if let Endpoint::Uri { uri } = &mut config.endpoint {
         let (clean, password) = split_uri_password(uri)?;
         *uri = clean;
-        if let Some(pw) = password
-            && matches!(secrets.db_password, SecretUpdate::Keep)
-        {
-            secrets.db_password = SecretUpdate::Set(pw);
+        if let Some(pw) = password {
+            config.auth.method = AuthMethod::Password;
+            if matches!(secrets.db_password, SecretUpdate::Keep) {
+                secrets.db_password = SecretUpdate::Set(pw);
+            }
         }
     }
     Ok(())
@@ -629,6 +632,60 @@ mod tests {
             stored(&st, cfg.id, SecretKind::DbPassword).as_deref(),
             Some("from-field")
         );
+    }
+
+    #[test]
+    fn mongo_uri_password_is_stored_as_a_secret_and_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = open_state(dir.path());
+        let mut cfg = config("docs");
+        cfg.kind = DataSourceKind::Mongo;
+        cfg.ssh = None;
+        cfg.tls = TlsConfig::default();
+        cfg.options = BTreeMap::new();
+        cfg.auth = AuthConfig {
+            username: None,
+            method: AuthMethod::None,
+        };
+        cfg.endpoint = Endpoint::Uri {
+            uri: "mongodb://app:p%40ss@h1:27017,h2:27017/shop?replicaSet=rs0".into(),
+        };
+        let v = save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v.config.endpoint,
+            Endpoint::Uri {
+                uri: "mongodb://app@h1:27017,h2:27017/shop?replicaSet=rs0".into()
+            }
+        );
+        // The engine supplies the stored password only with password auth.
+        assert_eq!(v.config.auth.method, AuthMethod::Password);
+        assert_eq!(
+            stored(&st, cfg.id, SecretKind::DbPassword).as_deref(),
+            Some("p@ss")
+        );
+
+        // A SOCKS5 proxy password has no place to go: refused, nothing saved.
+        cfg.id = ConnectionId::new();
+        cfg.endpoint = Endpoint::Uri {
+            uri: "mongodb://h/?proxyHost=p&proxyPassword=k3y".into(),
+        };
+        let e = save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+        assert_eq!(list(&st).unwrap().len(), 1);
     }
 
     #[test]

@@ -40,13 +40,16 @@ impl AppState {
         Self::new(paths, os_vault, rds_ca)
     }
 
-    /// Registers the MySQL and Postgres drivers and reads `app.json`. A broken
+    /// Registers the MySQL, Postgres, Redis and MongoDB drivers (in that
+    /// order) and reads `app.json`. A broken
     /// `app.json` is logged and replaced by defaults in memory only (never saved
     /// over), so the profile registry it holds is not lost.
     pub fn new(paths: AppPaths, os_vault: Option<Arc<dyn KeyVault>>, rds_ca: Vec<u8>) -> Self {
         let mut registry = DriverRegistry::new();
         registry.register(nc_driver_mysql::driver());
         registry.register(nc_driver_postgres::driver());
+        registry.register(nc_driver_redis::driver());
+        registry.register(nc_driver_mongo::driver());
         let settings = AppSettings::load(&paths).unwrap_or_else(|e| {
             tracing::error!(code = %e.code, detail = ?e.detail, "cannot read app.json; using defaults");
             AppSettings::default()
@@ -87,14 +90,32 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nc_core::DataSourceKind;
+    use nc_core::{DataSourceKind, Paradigm};
 
     #[test]
-    fn new_state_registers_mysql_and_postgres() {
+    fn new_state_registers_four_drivers() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(AppPaths::new(dir.path()), None, b"pem".to_vec());
         let kinds: Vec<_> = state.registry.infos().iter().map(|i| i.kind).collect();
-        assert_eq!(kinds, [DataSourceKind::MySql, DataSourceKind::Postgres]);
+        assert_eq!(
+            kinds,
+            [
+                DataSourceKind::MySql,
+                DataSourceKind::Postgres,
+                DataSourceKind::Redis,
+                DataSourceKind::Mongo
+            ]
+        );
+        let paradigms: Vec<_> = state.registry.infos().iter().map(|i| i.paradigm).collect();
+        assert_eq!(
+            paradigms,
+            [
+                Paradigm::Sql,
+                Paradigm::Sql,
+                Paradigm::KeyValue,
+                Paradigm::Document
+            ]
+        );
         assert_eq!(state.rds_ca.as_slice(), b"pem");
         assert!(state.open_profile.read().unwrap().is_none());
     }

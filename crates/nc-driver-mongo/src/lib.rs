@@ -159,12 +159,17 @@ pub(crate) fn resolve(cfg: &ConnectionConfig, via_ssh: bool) -> NcResult<Resolve
             if parts.hosts.iter().any(|h| h.ends_with(".sock")) {
                 return Err(NcError::new(codes::CONFIG_UNIX_SOCKET_UNSUPPORTED));
             }
-            for (key, value) in &parts.query {
-                let key = key.to_ascii_lowercase();
+            for (name, value) in &parts.query {
+                let key = name.to_ascii_lowercase();
                 // The driver would read the client certificate's key from a
                 // plain file (spec §2).
                 if key == "tlscertificatekeyfile" {
                     return Err(NcError::new(codes::CONFIG_MONGO_CLIENT_CERT_UNSUPPORTED));
+                }
+                // A SOCKS5 proxy would bypass the app's SSH and TLS settings
+                // (its password is refused by `split_mongo_uri`).
+                if matches!(key.as_str(), "proxyhost" | "proxyport" | "proxyusername") {
+                    return Err(invalid_option(name, value));
                 }
                 if key == "directconnection" {
                     uri_direct = Some(value.eq_ignore_ascii_case("true"));
@@ -371,6 +376,26 @@ mod tests {
             code(&c).as_deref(),
             Some(codes::CONFIG_MONGO_CLIENT_CERT_UNSUPPORTED)
         );
+    }
+
+    #[test]
+    fn validate_rejects_proxy_options() {
+        for (u, key) in [
+            ("mongodb://docs/?proxyHost=p.example", "proxyHost"),
+            ("mongodb://a,b/?PROXYPORT=1080", "PROXYPORT"),
+            (
+                "mongodb+srv://c.example/?proxyUsername=bob",
+                "proxyUsername",
+            ),
+        ] {
+            let err = driver().validate(&cfg(uri(u))).expect_err(u);
+            assert_eq!(err.code, codes::CONFIG_INVALID_OPTION, "{u}");
+            assert_eq!(err.params["key"], key, "{u}");
+        }
+        let err = driver()
+            .validate(&cfg(uri("mongodb://docs/?proxyPassword=x")))
+            .expect_err("proxyPassword");
+        assert_eq!(err.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
     }
 
     #[test]

@@ -31,6 +31,8 @@ nc-secrets = { path = "../crates/nc-secrets" }
 nc-profile = { path = "../crates/nc-profile", features = ["specta"] }
 nc-driver-mysql = { path = "../crates/nc-driver-mysql" }
 nc-driver-postgres = { path = "../crates/nc-driver-postgres" }
+nc-driver-redis = { path = "../crates/nc-driver-redis" }
+nc-driver-mongo = { path = "../crates/nc-driver-mongo" }
 nc-tunnel = { path = "../crates/nc-tunnel" }
 async-trait.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }

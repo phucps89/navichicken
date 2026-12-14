@@ -133,8 +133,13 @@ pub struct ConnectionConfig {
 
 /// Query parameters that carry a secret the app has no place for (no matching
 /// [`crate::SecretKind`]): a URI holding one is refused rather than stored.
-/// Names are compared ASCII case-insensitively.
-const UNSUPPORTED_SECRET_PARAMS: &[&str] = &["sslpassword", "tlsCertificateKeyFilePassword"];
+/// Names are compared ASCII case-insensitively. (`proxyPassword`: MongoDB's
+/// SOCKS5 proxy, which the app does not support.)
+const UNSUPPORTED_SECRET_PARAMS: &[&str] = &[
+    "sslpassword",
+    "tlsCertificateKeyFilePassword",
+    "proxyPassword",
+];
 
 /// The raw `key=value` segments of the query, each with its key
 /// percent-decoded (for comparison only).
@@ -187,8 +192,8 @@ fn unsupported_secret_param(name: &str) -> NcError {
 /// `password=` query parameter (any case) are removed, the rest of the URI is
 /// kept as written. Returns that URI and the percent-decoded password, if any
 /// (the user-info one wins; an empty value counts as none). A URI carrying
-/// another secret parameter (`sslpassword`, `tlsCertificateKeyFilePassword`) is
-/// refused with `config.uri_secret_param_unsupported`. `mongodb://` and
+/// another secret parameter (`sslpassword`, `tlsCertificateKeyFilePassword`,
+/// `proxyPassword`) is refused with `config.uri_secret_param_unsupported`. `mongodb://` and
 /// `mongodb+srv://` URIs go through [`split_mongo_uri`], since the `url` crate
 /// rejects their multi-host form.
 pub fn split_uri_password(uri: &str) -> NcResult<(String, Option<SecretString>)> {
@@ -322,11 +327,19 @@ fn valid_mongo_host(host: &str, srv: bool) -> bool {
 /// place for is refused with `config.uri_secret_param_unsupported`; bad syntax
 /// (no host, an empty or malformed host, a port on or several hosts in a `+srv`
 /// URI, a query segment without `=`, a raw `@` after the hosts) with
-/// `config.invalid_uri`. Error details never quote the URI.
+/// `config.invalid_uri`, whose `params.reason` names the cause: `scheme`,
+/// `unencoded_char` (with `params.at` = `%40` and `params.slash` = `%2F`, how
+/// to write `@` and `/` in the user info), `host`, `srv_hosts`,
+/// `option_without_value` or `password_encoding`. Neither params nor details
+/// ever quote the URI.
 pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
-    let invalid = |why: &str| NcError::new(codes::CONFIG_INVALID_URI).with_detail(why);
-    let (srv, rest) =
-        mongo_scheme(uri).ok_or_else(|| invalid("not a mongodb:// or mongodb+srv:// URI"))?;
+    let invalid = |reason: &str, why: &str| {
+        NcError::new(codes::CONFIG_INVALID_URI)
+            .with_param("reason", reason)
+            .with_detail(why)
+    };
+    let (srv, rest) = mongo_scheme(uri)
+        .ok_or_else(|| invalid("scheme", "not a mongodb:// or mongodb+srv:// URI"))?;
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
     let (user_info, host_list) = match authority.rfind('@') {
@@ -342,23 +355,29 @@ pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
     // of it in the stored URI. A raw `@` in a query value must be `%40`.
     if tail.contains('@') {
         return Err(invalid(
-            "'@' after the host list; percent-encode '@' in the user info or options (%40)",
-        ));
+            "unencoded_char",
+            "'@' after the host list; percent-encode '@' (%40) and a slash (%2F) in the user info, '@' in options",
+        )
+        .with_param("at", "%40")
+        .with_param("slash", "%2F"));
     }
 
     let hosts: Vec<String> = host_list.split(',').map(str::to_owned).collect();
     if hosts.iter().any(|h| !valid_mongo_host(h, srv)) {
-        return Err(invalid("missing or malformed host"));
+        return Err(invalid("host", "missing or malformed host"));
     }
     if srv && hosts.len() != 1 {
-        return Err(invalid("a mongodb+srv:// URI names exactly one host"));
+        return Err(invalid(
+            "srv_hosts",
+            "a mongodb+srv:// URI names exactly one host",
+        ));
     }
 
     let mut pairs = Vec::new();
     for seg in query.split('&').filter(|seg| !seg.is_empty()) {
         let (k, v) = seg
             .split_once('=')
-            .ok_or_else(|| invalid("query option without '='"))?;
+            .ok_or_else(|| invalid("option_without_value", "query option without '='"))?;
         pairs.push((k.to_owned(), v.to_owned()));
     }
     let key_is = |k: &str, name: &str| {
@@ -387,9 +406,12 @@ pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
         .into_iter()
         .chain(in_query.iter().map(|(_, v)| v.as_str()))
     {
-        let decoded = percent_decode_str(raw)
-            .decode_utf8()
-            .map_err(|_| invalid("the password is not valid percent-encoded UTF-8"))?;
+        let decoded = percent_decode_str(raw).decode_utf8().map_err(|_| {
+            invalid(
+                "password_encoding",
+                "the password is not valid percent-encoded UTF-8",
+            )
+        })?;
         if !decoded.is_empty() {
             password = Some(SecretString::from(decoded.into_owned()));
             break;
@@ -701,6 +723,7 @@ mod tests {
                 "tlsCertificateKeyFilePassword",
             ),
             ("mongodb://u@h/?sslPassword=x", "sslpassword"),
+            ("mongodb://h/?proxyHost=p&ProxyPassword=x", "proxyPassword"),
             (
                 "mongodb://u:p@h1,h2/?tls=true&TLSCERTIFICATEKEYFILEPASSWORD=x",
                 "tlsCertificateKeyFilePassword",
@@ -718,6 +741,27 @@ mod tests {
         let e =
             split_uri_password("postgres://u@h/db?tlscertificatekeyfilepassword=x").unwrap_err();
         assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+    }
+
+    #[test]
+    fn split_mongo_uri_errors_name_their_cause() {
+        for (uri, reason) in [
+            ("postgres://h/", "scheme"),
+            ("mongodb://u:pa/ss@h/", "unencoded_char"),
+            ("mongodb://h/?appName=a@b", "unencoded_char"),
+            ("mongodb://h1,,h2/", "host"),
+            ("mongodb+srv://h1,h2/", "srv_hosts"),
+            ("mongodb://h/?ssl", "option_without_value"),
+            ("mongodb://u:p%ff@h/", "password_encoding"),
+        ] {
+            let e = split_mongo_uri(uri).unwrap_err();
+            assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
+            assert_eq!(e.params["reason"], reason, "{uri}");
+            if reason == "unencoded_char" {
+                assert_eq!(e.params["at"], "%40");
+                assert_eq!(e.params["slash"], "%2F");
+            }
+        }
     }
 
     #[test]

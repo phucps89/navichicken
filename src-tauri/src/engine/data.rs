@@ -293,15 +293,13 @@ enum ReadEnd {
 }
 
 impl Engine {
-    /// An open SQL connection (`session.connection_not_open`,
-    /// `db.not_implemented`).
+    /// An open SQL connection (`session.connection_not_open`;
+    /// `session.wrong_paradigm` with `expected = sql` on another kind).
     fn sql_conn(&self, conn_id: ConnectionId) -> NcResult<Arc<OpenConnection>> {
         let conn = self.connection(conn_id).ok_or_else(|| {
             NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id)
         })?;
-        if conn.conn.as_sql().is_none() {
-            return Err(NcError::new(codes::DB_NOT_IMPLEMENTED));
-        }
+        conn.sql()?;
         Ok(conn)
     }
 
@@ -315,10 +313,7 @@ impl Engine {
         database: Option<String>,
         sql: &str,
     ) -> NcResult<BufferedResult> {
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let mut sessions = conn.data.sessions.lock().await;
         let session = match sessions.entry(database.clone()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -406,10 +401,7 @@ impl Engine {
         mut req: PageRequest,
     ) -> NcResult<TablePage> {
         let conn = self.sql_conn(conn_id)?;
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let dialect = sql_conn.dialect();
         let introspector = sql_conn.introspector();
         let (keys, edit) =
@@ -458,11 +450,7 @@ impl Engine {
         raw_where: Option<&str>,
     ) -> NcResult<u64> {
         let conn = self.sql_conn(conn_id)?;
-        let dialect = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?
-            .dialect();
+        let dialect = conn.sql()?.dialect();
         let sql = build_count_select(dialect.as_ref(), table, filters, raw_where)?;
         let result = self.data_read(&conn, session_database(table), &sql).await?;
         let count = result.rows.first().and_then(|r| r.first());
@@ -484,10 +472,7 @@ impl Engine {
         only: bool,
     ) -> NcResult<Vec<String>> {
         let conn = self.sql_conn(conn_id)?;
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let planned = plan_checked(sql_conn, table, edits, only).await?;
         Ok(planned.into_iter().map(|p| p.sql).collect())
     }
@@ -514,10 +499,7 @@ impl Engine {
     ) -> NcResult<ApplyOutcome> {
         let conn = self.sql_conn(conn_id)?;
         let issued = conn.data.take_confirm();
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let planned = plan_checked(sql_conn, table, edits, only).await?;
         if planned.is_empty() {
             return Err(NcError::new(codes::EDIT_NO_CHANGES));

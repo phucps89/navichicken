@@ -22,8 +22,8 @@ const info: AppInfo = {
   version: "0.1.0",
   os: "macos",
   drivers: [
-    { kind: "MySql", display_name: "MySQL", default_port: 3306, capabilities: ["query"] },
-    { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, capabilities: ["query"] },
+    { kind: "MySql", display_name: "MySQL", default_port: 3306, paradigm: "sql", capabilities: ["query"] },
+    { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, paradigm: "sql", capabilities: ["query"] },
   ],
 };
 

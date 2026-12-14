@@ -627,12 +627,14 @@ export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
 /**
  *  A registered driver as the UI sees it. Capabilities are lower-case names
  *  (`query`, `browse`, `edit_data`, ...), so the UI can enable features by
- *  capability instead of by database kind.
+ *  capability instead of by database kind; `paradigm` (`sql`, `key_value`,
+ *  `document`) says which kind of workspace its connections open.
  */
 export type DriverInfoView = {
 	kind: DataSourceKind,
 	display_name: string,
 	default_port: number,
+	paradigm: Paradigm,
 	capabilities: string[],
 };
 
@@ -1112,6 +1114,8 @@ export type PageRequestInput_Serialize = {
 	/**  A `WHERE` body typed by the user (must keep the query a plain read). */
 	raw_where: string | null,
 };
+
+export type Paradigm = "sql" | "key_value" | "document";
 
 /**
  *  Result of `parse_connection_uri`. `password` is returned only so the form
