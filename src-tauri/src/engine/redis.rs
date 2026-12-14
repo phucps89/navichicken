@@ -45,9 +45,11 @@ const APPLY_PURPOSE: &str = "redis_apply";
 /// `purpose` of the confirmation token of a console line.
 const CONSOLE_PURPOSE: &str = "redis_console";
 
-/// Most bytes of one console reply sent to the UI; the elements past it
-/// become [`KvReply::Omitted`] and the reply carries the warning
-/// `redis.reply_truncated`.
+/// Most bytes of JSON one console reply (the whole `ConsoleReply` a run
+/// returns) is sent to the UI as; the elements past it become
+/// [`KvReply::Omitted`] and the reply carries the warning
+/// `redis.reply_truncated`. Counted as serialized (see [`cap_reply`]):
+/// escaped text, base64, and each element's JSON envelope.
 ///
 /// 64 MiB is the largest payload the result-size rules let one IPC call
 /// carry: the same cap as a full value load ([`KV_FULL_VALUE_MAX`],
@@ -57,9 +59,15 @@ const CONSOLE_PURPOSE: &str = "redis_console";
 /// of megabytes.
 pub const CONSOLE_REPLY_MAX_BYTES: usize = KV_FULL_VALUE_MAX;
 
-/// What each element of a reply counts for besides its text, so a reply of
-/// millions of tiny (or nested empty) elements is bounded too.
-const REPLY_ELEMENT_OVERHEAD: usize = 16;
+/// Room kept out of [`CONSOLE_REPLY_MAX_BYTES`] for what wraps the reply
+/// (`{"kind":"done","value":{..}}`, `db`, `in_multi`, `elapsed_ms` and the
+/// warnings, a few hundred bytes at most).
+const CONSOLE_REPLY_ENVELOPE: usize = 4096;
+
+/// Room a container keeps for the markers it may end with when it is cut:
+/// a `(Omitted, Nil)` pair (or `Omitted` element) and, in a map, an
+/// `Omitted` value. At most 115 bytes of JSON (counts of 20 digits).
+const MARKER_RESERVE: usize = 128;
 
 /// What one console line returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
@@ -238,13 +246,93 @@ fn session_not_found(id: SessionId) -> NcError {
     NcError::new(codes::SESSION_NOT_FOUND).with_param("id", id)
 }
 
-/// Cuts `reply` to about `max_bytes` (text and bytes of every element,
-/// plus [`REPLY_ELEMENT_OVERHEAD`] each): the elements past it become one
-/// [`KvReply::Omitted`] per container (`(Omitted, Nil)` in a map), counting
-/// what was left out. Returns whether anything was cut.
+/// Decimal digits of `n`.
+fn digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+/// Bytes of `bytes` (valid UTF-8) as a serde_json string: quotes, `\"` and
+/// `\\`, the short escapes of `\b \t \n \f \r`, `\u00XX` for the other
+/// control bytes; everything else (multi-byte UTF-8 included) as is.
+fn json_str_len(bytes: &[u8]) -> usize {
+    2 + bytes
+        .iter()
+        .map(|&b| match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// `{"t":"<name>","v":` and the closing `}` of a tagged enum value (a
+/// variant without content, such as `nil`, is shorter).
+fn envelope(name: &str) -> usize {
+    13 + name.len()
+}
+
+/// Bytes of JSON `r` serializes to without its elements (for a container:
+/// the envelope and brackets). Never less than serde_json writes.
+fn own_json_cost(r: &KvReply) -> usize {
+    let str_cost = |name: &str, s: &str| envelope(name) + json_str_len(s.as_bytes());
+    match r {
+        KvReply::Nil => envelope("nil"),
+        KvReply::Int(i) => envelope("int") + digits(i.unsigned_abs()) + usize::from(*i < 0),
+        KvReply::Bool(_) => envelope("bool") + "false".len(),
+        KvReply::Simple(s) => str_cost("simple", s),
+        KvReply::Double(s) => str_cost("double", s),
+        KvReply::Error(s) => str_cost("error", s),
+        KvReply::Bulk(item) => {
+            let bytes = &item.bytes.0;
+            // `KvBytes` crosses as `IpcBytes`: text when UTF-8, else base64.
+            let ipc = if std::str::from_utf8(bytes).is_ok() {
+                envelope("utf8") + json_str_len(bytes)
+            } else {
+                envelope("base64") + 2 + bytes.len().div_ceil(3) * 4
+            };
+            // {"bytes":<ipc>,"len":<len>}
+            envelope("bulk")
+                + r#"{"bytes":"#.len()
+                + ipc
+                + r#","len":"#.len()
+                + digits(item.len)
+                + 1
+        }
+        // {"count":<count>}
+        KvReply::Omitted { count } => {
+            envelope("omitted") + r#"{"count":"#.len() + digits(*count) + 1
+        }
+        KvReply::Array(_) => envelope("array") + 2,
+        KvReply::Set(_) => envelope("set") + 2,
+        KvReply::Map(_) => envelope("map") + 2,
+    }
+}
+
+/// Bytes of JSON `r` serializes to, counted as [`cap_reply`] does (a comma
+/// after every element, `[k,v]` around every map pair): never less than
+/// serde_json writes. The tests check it against serde_json.
+#[cfg(test)]
+pub(super) fn json_cost(r: &KvReply) -> usize {
+    own_json_cost(r)
+        + match r {
+            KvReply::Array(v) | KvReply::Set(v) => v.iter().map(|e| 1 + json_cost(e)).sum(),
+            KvReply::Map(pairs) => pairs
+                .iter()
+                .map(|(k, v)| 4 + json_cost(k) + json_cost(v))
+                .sum(),
+            _ => 0,
+        }
+}
+
+/// Cuts `reply` so it serializes to at most `max_bytes` of JSON (each
+/// element counted by `own_json_cost`, plus a comma after every element and
+/// `[k,v]` around every map pair): the elements past it become one [`KvReply::Omitted`] per
+/// container (`(Omitted, Nil)` in a map), counting what was left out.
+/// Returns whether anything was cut.
 pub(super) fn cap_reply(reply: KvReply, max_bytes: usize) -> (KvReply, bool) {
     let mut cap = ReplyCap {
-        left: max_bytes,
+        // What a reply that does not fit at all becomes is paid from this.
+        left: max_bytes.saturating_sub(MARKER_RESERVE),
         cut: false,
     };
     let reply = cap.reply(reply).unwrap_or_else(|omitted| {
@@ -276,63 +364,96 @@ impl ReplyCap {
         true
     }
 
-    /// `r` within what is left, or `Err(count)` when not even its start fits.
+    /// `r` within what is left, or `Err(count)` when not even its start
+    /// fits. A container also takes [`MARKER_RESERVE`], which pays for the
+    /// markers it ends with if it is cut, and gets it back if it is not.
     fn reply(&mut self, r: KvReply) -> Result<KvReply, u64> {
-        let text = match &r {
-            KvReply::Bulk(item) => item.bytes.0.len(),
-            KvReply::Simple(s) | KvReply::Double(s) | KvReply::Error(s) => s.len(),
-            _ => 0,
-        };
-        if !self.take(REPLY_ELEMENT_OVERHEAD.saturating_add(text)) {
+        let container = matches!(r, KvReply::Array(_) | KvReply::Set(_) | KvReply::Map(_));
+        let cost = own_json_cost(&r) + if container { MARKER_RESERVE } else { 0 };
+        if !self.take(cost) {
             return Err(Self::count(&r));
         }
-        Ok(match r {
-            KvReply::Array(v) => KvReply::Array(self.seq(v)),
-            KvReply::Set(v) => KvReply::Set(self.seq(v)),
-            KvReply::Map(pairs) => KvReply::Map(self.map(pairs)),
-            other => other,
-        })
+        let (r, cut) = match r {
+            KvReply::Array(v) => {
+                let (v, cut) = self.seq(v);
+                (KvReply::Array(v), cut)
+            }
+            KvReply::Set(v) => {
+                let (v, cut) = self.seq(v);
+                (KvReply::Set(v), cut)
+            }
+            KvReply::Map(pairs) => {
+                let (pairs, cut) = self.map(pairs);
+                (KvReply::Map(pairs), cut)
+            }
+            other => (other, false),
+        };
+        if container && !cut {
+            self.left += MARKER_RESERVE;
+        }
+        Ok(r)
     }
 
-    fn seq(&mut self, items: Vec<KvReply>) -> Vec<KvReply> {
+    /// The elements that fit (each followed by a comma), then an `Omitted`
+    /// for the rest; and whether any were left out.
+    fn seq(&mut self, items: Vec<KvReply>) -> (Vec<KvReply>, bool) {
         let mut out = Vec::with_capacity(items.len());
         let mut rest = items.into_iter();
         while let Some(item) = rest.next() {
-            match self.reply(item) {
+            let res = if self.take(1) {
+                self.reply(item)
+            } else {
+                Err(Self::count(&item))
+            };
+            match res {
                 Ok(item) => out.push(item),
                 Err(count) => {
                     self.cut = true;
                     let count = count + rest.map(|r| Self::count(&r)).sum::<u64>();
                     out.push(KvReply::Omitted { count });
-                    break;
+                    return (out, true);
                 }
             }
         }
-        out
+        (out, false)
     }
 
-    fn map(&mut self, pairs: Vec<(KvReply, KvReply)>) -> Vec<(KvReply, KvReply)> {
+    /// The pairs that fit (each `[k,v]` followed by a comma), then a
+    /// `(Omitted, Nil)` for the rest; a value that does not fit after its
+    /// key becomes `Omitted` and ends the map. Also whether any were left
+    /// out.
+    fn map(&mut self, pairs: Vec<(KvReply, KvReply)>) -> (Vec<(KvReply, KvReply)>, bool) {
         let mut out = Vec::with_capacity(pairs.len());
         let mut rest = pairs.into_iter();
         while let Some((k, v)) = rest.next() {
-            let pair = self.reply(k).map(|k| {
-                let v = self.reply(v).unwrap_or_else(|count| {
-                    self.cut = true;
-                    KvReply::Omitted { count }
-                });
-                (k, v)
-            });
-            match pair {
-                Ok(pair) => out.push(pair),
+            let key = if self.take(4) {
+                self.reply(k)
+            } else {
+                Err(Self::count(&k))
+            };
+            let k = match key {
+                Ok(k) => k,
                 Err(count) => {
                     self.cut = true;
                     let count = count + rest.map(|(k, _)| Self::count(&k)).sum::<u64>();
                     out.push((KvReply::Omitted { count }, KvReply::Nil));
-                    break;
+                    return (out, true);
+                }
+            };
+            match self.reply(v) {
+                Ok(v) => out.push((k, v)),
+                Err(count) => {
+                    self.cut = true;
+                    out.push((k, KvReply::Omitted { count }));
+                    let count = rest.map(|(k, _)| Self::count(&k)).sum::<u64>();
+                    if count > 0 {
+                        out.push((KvReply::Omitted { count }, KvReply::Nil));
+                    }
+                    return (out, true);
                 }
             }
         }
-        out
+        (out, false)
     }
 }
 
@@ -553,7 +674,8 @@ impl Engine {
                 if let Err(e) = blocking(move || HistoryRepo::record(&profile_db, entry)).await {
                     tracing::warn!(code = %e.code, "cannot record query history");
                 }
-                let (reply, cut) = cap_reply(res?, CONSOLE_REPLY_MAX_BYTES);
+                let (reply, cut) =
+                    cap_reply(res?, CONSOLE_REPLY_MAX_BYTES - CONSOLE_REPLY_ENVELOPE);
                 let mut warnings: Vec<IpcError> = console
                     .pending_warnings
                     .drain(..)

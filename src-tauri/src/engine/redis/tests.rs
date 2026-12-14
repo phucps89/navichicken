@@ -641,13 +641,96 @@ fn cap_reply_keeps_small_replies_whole() {
     assert_eq!(cap_reply(reply.clone(), 1024), (reply, false));
 }
 
+/// What one element of a sequence counts for: its JSON and a comma.
+fn elem(r: &KvReply) -> usize {
+    1 + json_cost(r)
+}
+
+/// A container's own JSON (envelope, brackets) plus its marker reserve.
+fn opened(r: &KvReply) -> usize {
+    own_json_cost(r) + MARKER_RESERVE
+}
+
+#[test]
+fn json_cost_never_below_serde_json() {
+    let item = |bytes: &[u8], len: u64| {
+        KvReply::Bulk(KvItem {
+            bytes: KvBytes(bytes.to_vec()),
+            len,
+        })
+    };
+    let mut scalars = vec![
+        KvReply::Nil,
+        KvReply::Int(0),
+        KvReply::Int(-1),
+        KvReply::Int(i64::MIN),
+        KvReply::Int(i64::MAX),
+        KvReply::Bool(true),
+        KvReply::Bool(false),
+        KvReply::Simple("OK".into()),
+        KvReply::Simple("\u{0}\u{1}\u{1f}\u{7f}\u{8}\t\n\u{c}\r\"\\".into()),
+        KvReply::Double("-inf".into()),
+        KvReply::Error("ERR \"quoted\" héllo ✓ \u{1b}[0m".into()),
+        item(b"", 0),
+        item(b"plain text", u64::MAX),
+        item(&[0x00, 0x01, 0x1f, b'"', b'\\', b'\n'], 6),
+        item("ünïcödé ✓".as_bytes(), 13),
+        KvReply::Omitted { count: 0 },
+        KvReply::Omitted { count: u64::MAX },
+    ];
+    // Binary (base64), each padding length.
+    scalars.extend((0..6).map(|n| item(&vec![0xff; n], n as u64)));
+    for r in &scalars {
+        let actual = wire_len(r);
+        let cost = json_cost(r);
+        assert!(
+            cost >= actual,
+            "{r:?}: counted {cost}, serializes to {actual}"
+        );
+        assert!(
+            cost <= actual + 5,
+            "{r:?}: counted {cost}, serializes to {actual}"
+        );
+    }
+    let pairs: Vec<(KvReply, KvReply)> = scalars
+        .iter()
+        .zip(scalars.iter().rev())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let containers = [
+        KvReply::Array(vec![]),
+        KvReply::Set(vec![]),
+        KvReply::Map(vec![]),
+        KvReply::Array(scalars.clone()),
+        KvReply::Set(scalars.clone()),
+        KvReply::Map(pairs.clone()),
+        KvReply::Array(vec![
+            KvReply::Map(pairs),
+            KvReply::Set(vec![KvReply::Array(scalars.clone())]),
+            KvReply::Array(vec![KvReply::Array(vec![])]),
+        ]),
+    ];
+    for r in &containers {
+        let (actual, cost) = (wire_len(r), json_cost(r));
+        assert!(
+            cost >= actual,
+            "{r:?}: counted {cost}, serializes to {actual}"
+        );
+    }
+    // The markers a cut container ends with fit in its reserve.
+    let marker_pair = (KvReply::Omitted { count: u64::MAX }, KvReply::Nil);
+    let markers = wire_len(&marker_pair) + 1 + wire_len(&KvReply::Omitted { count: u64::MAX }) + 1;
+    assert!(markers <= MARKER_RESERVE, "{markers}");
+}
+
 #[test]
 fn cap_reply_omits_elements_past_the_cap() {
-    // Each element costs its bytes plus the overhead.
-    let each = 100 + REPLY_ELEMENT_OVERHEAD;
-    let reply = KvReply::Array((0..10).map(|_| bulk(100)).collect());
-    let (capped, cut) = cap_reply(reply, REPLY_ELEMENT_OVERHEAD + 3 * each + 50);
+    let b100 = bulk(100);
+    let reply = KvReply::Array(vec![b100.clone(); 10]);
+    let budget = MARKER_RESERVE + opened(&reply) + 3 * elem(&b100) + 50;
+    let (capped, cut) = cap_reply(reply, budget);
     assert!(cut);
+    assert!(wire_len(&capped) <= budget);
     let KvReply::Array(items) = capped else {
         panic!("still an array")
     };
@@ -657,13 +740,12 @@ fn cap_reply_omits_elements_past_the_cap() {
 
     // Nested: the inner array is cut, then the outer one; a driver's
     // `Omitted` left out counts all it stood for.
-    let reply = KvReply::Array(vec![
-        KvReply::Array(vec![bulk(100), bulk(100), bulk(100)]),
-        bulk(1),
-        KvReply::Omitted { count: 40 },
-    ]);
-    let (capped, cut) = cap_reply(reply, 2 * REPLY_ELEMENT_OVERHEAD + each + 10);
+    let inner = KvReply::Array(vec![bulk(100), bulk(100), bulk(100)]);
+    let reply = KvReply::Array(vec![inner.clone(), bulk(1), KvReply::Omitted { count: 40 }]);
+    let budget = MARKER_RESERVE + opened(&reply) + 1 + opened(&inner) + elem(&b100) + 10;
+    let (capped, cut) = cap_reply(reply, budget);
     assert!(cut);
+    assert!(wire_len(&capped) <= budget);
     assert_eq!(
         capped,
         KvReply::Array(vec![
@@ -680,12 +762,11 @@ fn cap_reply_omits_elements_past_the_cap() {
         (bulk(10), bulk(10)),
         (bulk(10), bulk(10)),
     ]);
-    let pair = 2 * (10 + REPLY_ELEMENT_OVERHEAD);
-    let (capped, cut) = cap_reply(
-        reply,
-        REPLY_ELEMENT_OVERHEAD + pair + 10 + REPLY_ELEMENT_OVERHEAD,
-    );
+    let b10 = json_cost(&bulk(10));
+    let budget = MARKER_RESERVE + opened(&reply) + (4 + 2 * b10) + (4 + b10) + 10;
+    let (capped, cut) = cap_reply(reply, budget);
     assert!(cut);
+    assert!(wire_len(&capped) <= budget);
     assert_eq!(
         capped,
         KvReply::Map(vec![
@@ -695,14 +776,15 @@ fn cap_reply_omits_elements_past_the_cap() {
         ])
     );
 
-    // Millions of empty elements are bounded too.
+    // Many empty elements are bounded too.
     let reply = KvReply::Array(vec![KvReply::Nil; 100_000]);
+    let kept = (1000 - MARKER_RESERVE - opened(&reply)) / elem(&KvReply::Nil);
     let (capped, cut) = cap_reply(reply, 1000);
     assert!(cut);
+    assert!(wire_len(&capped) <= 1000);
     let KvReply::Array(items) = capped else {
         panic!("still an array")
     };
-    let kept = (1000 - REPLY_ELEMENT_OVERHEAD) / REPLY_ELEMENT_OVERHEAD;
     assert_eq!(items.len(), kept + 1);
     assert_eq!(
         items.last(),
@@ -710,13 +792,17 @@ fn cap_reply_omits_elements_past_the_cap() {
             count: (100_000 - kept) as u64
         })
     );
+
+    // Even a cap too small for anything gives valid JSON within it.
+    let (capped, cut) = cap_reply(bulk(10), 100);
+    assert_eq!((capped, cut), (KvReply::Omitted { count: 1 }, true));
 }
 
 #[tokio::test]
 async fn console_reply_capped_for_ipc() {
     // EXEC of 1100 GETs of a 64 KiB value: about 70 MB of reply.
     let value = vec![b'x'; nc_core::kv::KV_TEXT_PREVIEW];
-    let kv = FakeKv::new().with_key(0, "big", NewKeyValue::String(KvBytes(value)));
+    let kv = FakeKv::new().with_key(0, "big", NewKeyValue::String(KvBytes(value.clone())));
     let h = harness(&kv);
     // 1100 lines: spare the history writes.
     ProfileSettingsRepo::set_history_enabled(&h.ctx.profile.db, false).unwrap();
@@ -725,15 +811,28 @@ async fn console_reply_capped_for_ipc() {
     for _ in 0..1100 {
         h.ok(sid, "GET big").await;
     }
-    let reply = h.ok(sid, "EXEC").await;
+    let out = h.line(sid, "EXEC", None).await.unwrap();
+    assert!(wire_len(&out) <= CONSOLE_REPLY_MAX_BYTES);
+    let reply = done(out);
     assert_eq!(warning_codes(&reply), [codes::REDIS_REPLY_TRUNCATED]);
     assert_eq!(reply.warnings[0].params["limit_mb"], "64");
     let KvReply::Array(items) = &reply.reply else {
         panic!("EXEC answers an array: {:?}", reply.reply)
     };
-    let per_item = nc_core::kv::KV_TEXT_PREVIEW + REPLY_ELEMENT_OVERHEAD;
-    let kept = (CONSOLE_REPLY_MAX_BYTES - REPLY_ELEMENT_OVERHEAD) / per_item;
+    let per_item = elem(&KvReply::Bulk(KvItem {
+        bytes: KvBytes(value),
+        len: 65_536,
+    }));
+    let kept = (CONSOLE_REPLY_MAX_BYTES
+        - CONSOLE_REPLY_ENVELOPE
+        - MARKER_RESERVE
+        - opened(&KvReply::Array(vec![])))
+        / per_item;
     assert_eq!(items.len(), kept + 1);
+    assert!(
+        kept > 1000,
+        "plain text is counted close to its size: {kept}"
+    );
     assert!(matches!(&items[0], KvReply::Bulk(item) if item.len == 65_536));
     assert_eq!(
         items.last(),
@@ -743,4 +842,105 @@ async fn console_reply_capped_for_ipc() {
     );
     // A small reply carries no warning.
     assert!(h.ok(sid, "PING").await.warnings.is_empty());
+}
+
+// ------------------------------------------- reply cap: serialized IPC size
+
+/// Bytes of `value` as the UI receives it (Tauri sends a command's value as
+/// serde_json).
+fn wire_len(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).unwrap().len()
+}
+
+#[test]
+fn cap_reply_bounds_serialized_size_of_tiny_elements() {
+    // An empty bulk is about 50 bytes of JSON: 1.5 million of them are over
+    // 64 MiB on the wire.
+    let reply = KvReply::Array(vec![bulk(0); 1_500_000]);
+    assert!(wire_len(&reply) > CONSOLE_REPLY_MAX_BYTES);
+    let (capped, cut) = cap_reply(reply, CONSOLE_REPLY_MAX_BYTES);
+    assert!(cut);
+    assert!(wire_len(&capped) <= CONSOLE_REPLY_MAX_BYTES);
+    let KvReply::Array(items) = capped else {
+        panic!("still an array")
+    };
+    let kept = items.len() - 1;
+    assert_eq!(
+        items.last(),
+        Some(&KvReply::Omitted {
+            count: (1_500_000 - kept) as u64
+        })
+    );
+}
+
+#[test]
+fn cap_reply_bounds_serialized_size_of_escaped_and_binary_text() {
+    let item = |bytes: Vec<u8>| {
+        KvReply::Bulk(KvItem {
+            len: bytes.len() as u64,
+            bytes: KvBytes(bytes),
+        })
+    };
+    // Control bytes (6 bytes each as \u00XX), quotes and backslashes (2),
+    // multi-byte UTF-8, and binary sent as base64.
+    let control = item(vec![0x01; 300]);
+    let quotes = item(b"\"\\\"\\\n\t".repeat(40));
+    let unicode = item("héllo wörld ✓ ".repeat(20).into_bytes());
+    let binary = item(vec![0xff; 301]);
+    let reply = KvReply::Array(vec![
+        control.clone(),
+        KvReply::Map(vec![
+            (quotes.clone(), binary.clone()),
+            (unicode.clone(), control.clone()),
+        ]),
+        KvReply::Set(vec![binary.clone(), quotes.clone()]),
+        KvReply::Error("ERR \u{1}\u{2} \"bad\"".repeat(30)),
+        KvReply::Simple("\u{0}".repeat(100)),
+        control,
+        quotes,
+        unicode,
+        binary,
+    ]);
+    let full = wire_len(&reply);
+    for max in (100..full).step_by(97) {
+        let (capped, cut) = cap_reply(reply.clone(), max);
+        assert!(cut, "cap {max} below the {full} bytes of JSON cuts");
+        let len = wire_len(&capped);
+        assert!(len <= max, "cap {max}: {len} bytes of JSON");
+    }
+    assert_eq!(cap_reply(reply.clone(), full + 1000), (reply, false));
+}
+
+#[tokio::test]
+async fn console_control_heavy_reply_capped_by_serialized_size() {
+    // 64 KiB of 0x01 is valid UTF-8, sent as text with each byte escaped
+    // (\u0001): 250 of them are about 96 MB of JSON.
+    let value = vec![0x01; nc_core::kv::KV_TEXT_PREVIEW];
+    let kv = FakeKv::new().with_key(0, "ctl", NewKeyValue::String(KvBytes(value)));
+    let h = harness(&kv);
+    ProfileSettingsRepo::set_history_enabled(&h.ctx.profile.db, false).unwrap();
+    let (_, sid) = console(&h, Environment::Dev).await;
+    h.ok(sid, "MULTI").await;
+    for _ in 0..250 {
+        h.ok(sid, "GET ctl").await;
+    }
+    let out = h.line(sid, "EXEC", None).await.unwrap();
+    assert!(
+        wire_len(&out) <= CONSOLE_REPLY_MAX_BYTES,
+        "{} bytes",
+        wire_len(&out)
+    );
+    let reply = done(out);
+    assert_eq!(warning_codes(&reply), [codes::REDIS_REPLY_TRUNCATED]);
+    let KvReply::Array(items) = &reply.reply else {
+        panic!("EXEC answers an array: {:?}", reply.reply)
+    };
+    let kept = items.len() - 1;
+    assert!(kept > 0 && kept < 250);
+    assert_eq!(
+        items.last(),
+        Some(&KvReply::Omitted {
+            count: (250 - kept) as u64
+        })
+    );
 }
