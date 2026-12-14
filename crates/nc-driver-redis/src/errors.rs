@@ -13,8 +13,27 @@ use std::sync::Arc;
 use nc_core::{NcError, codes};
 use redis::{ErrorKind, RedisError, ServerErrorKind};
 
-/// Maps an error from a call (or from setting a connection up).
+/// Maps an error from a call (or from setting a connection up). A pipeline
+/// or `MULTI`/`EXEC` transaction whose commands failed is mapped as its first
+/// failed command (`WRONGTYPE` → `redis.wrong_type`, `NOPERM` →
+/// `redis.noperm`...).
 pub(crate) fn map_err(e: &RedisError) -> NcError {
+    match first_server_error(e) {
+        Some(first) => map_one(&first),
+        None => map_one(e),
+    }
+}
+
+/// The first error reply inside a pipeline's replies, `EXEC`'s replies or
+/// an aborted `EXEC`, as an error of its own (redis-rs reports those as one
+/// error with neither the code nor the kind of the replies). A plain error
+/// reply comes back as itself; anything else (I/O, client side) as `None`.
+fn first_server_error(e: &RedisError) -> Option<RedisError> {
+    let errors = e.clone().into_server_errors()?;
+    errors.first().map(|(_, err)| RedisError::from(err.clone()))
+}
+
+fn map_one(e: &RedisError) -> NcError {
     let detail = detail(e);
     if has_rustls_error(e) {
         return NcError::new(codes::TLS_HANDSHAKE_FAILED).with_detail(detail);
@@ -317,6 +336,86 @@ mod tests {
         assert!(!not_run(&RedisError::from(io::Error::from(
             io::ErrorKind::ConnectionReset
         ))));
+    }
+
+    /// A connection that answers every pipeline with `replies` (RESP).
+    struct Canned(&'static [u8]);
+
+    impl redis::ConnectionLike for Canned {
+        fn req_packed_command(&mut self, _cmd: &[u8]) -> redis::RedisResult<redis::Value> {
+            redis::parse_redis_value(self.0)
+        }
+
+        fn req_packed_commands(
+            &mut self,
+            _cmd: &[u8],
+            _offset: usize,
+            _count: usize,
+        ) -> redis::RedisResult<Vec<redis::Value>> {
+            match redis::parse_redis_value(self.0)? {
+                redis::Value::Array(items) => Ok(items),
+                other => Ok(vec![other]),
+            }
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn check_connection(&mut self) -> bool {
+            true
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn pipeline_err(transaction: bool, replies: &'static [u8]) -> RedisError {
+        let mut pipe = redis::pipe();
+        if transaction {
+            pipe.atomic();
+        }
+        pipe.cmd("SREM")
+            .arg("k")
+            .arg("a")
+            .cmd("SADD")
+            .arg("k")
+            .arg("b");
+        pipe.query::<Vec<redis::Value>>(&mut Canned(replies))
+            .expect_err("a command failed")
+    }
+
+    #[test]
+    fn errors_inside_a_transaction_or_pipeline_keep_their_code() {
+        // EXEC answering two error replies (the key holds a string).
+        let e = pipeline_err(
+            true,
+            b"*1\r\n*2\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+        );
+        let mapped = map_err(&e);
+        assert_eq!(mapped.code, codes::REDIS_WRONG_TYPE, "{mapped:?}");
+        assert_eq!(
+            mapped.detail.as_deref(),
+            Some("WRONGTYPE Operation against a key holding the wrong kind of value")
+        );
+        // A plain pipeline: the first failed command decides.
+        let e = pipeline_err(
+            false,
+            b"*2\r\n:1\r\n-NOPERM User alice has no permissions to run the 'sadd' command\r\n",
+        );
+        assert_eq!(map_err(&e).code, codes::REDIS_NOPERM);
+        let e = pipeline_err(
+            false,
+            b"*2\r\n-ERR value is not an integer\r\n-WRONGTYPE Operation against a key\r\n",
+        );
+        let mapped = map_err(&e);
+        assert_eq!(mapped.code, codes::DB_SERVER_ERROR);
+        assert_eq!(mapped.params["prefix"], "ERR");
+        assert_eq!(
+            mapped.detail.as_deref(),
+            Some("ERR value is not an integer")
+        );
     }
 
     #[test]

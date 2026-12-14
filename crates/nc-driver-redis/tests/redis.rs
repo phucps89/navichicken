@@ -2477,6 +2477,18 @@ mod write {
                 new: b(b"o"),
                 score: "+inf".into(),
             },
+            // A transaction on a key of another type: EXEC answers errors.
+            KvOp::SetReplace {
+                key: b(b"s"),
+                old: b(b"a"),
+                new: b(b"b"),
+            },
+            KvOp::ZReplace {
+                key: b(b"s"),
+                old: b(b"a"),
+                new: b(b"b"),
+                score: "1".into(),
+            },
             KvOp::StreamAdd {
                 key: b(b"x"),
                 id: Some("5-1".into()),
