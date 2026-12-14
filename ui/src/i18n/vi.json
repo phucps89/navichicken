@@ -1206,5 +1206,92 @@
       "command": "Lệnh",
       "client": "Client"
     }
+  },
+  "mongo": {
+    "query": {
+      "filter": "Bộ lọc",
+      "projection": "Projection",
+      "sort": "Sắp xếp",
+      "filter_placeholder": "Bộ lọc, ví dụ {status: \"paid\"}",
+      "projection_placeholder": "Projection, ví dụ {name: 1}",
+      "sort_placeholder": "Sắp xếp, ví dụ {created: -1}",
+      "skip": "Bỏ qua",
+      "limit": "Giới hạn",
+      "limit_placeholder": "Giới hạn (không)",
+      "run": "Chạy",
+      "run_hint": "Chạy (⌘/Ctrl+Enter)",
+      "cancel": "Huỷ",
+      "count": "Đếm",
+      "counted_one": "{{count}} document khớp",
+      "counted_other": "{{count}} document khớp"
+    },
+    "result": {
+      "view": "Chế độ xem",
+      "table": "Bảng",
+      "json": "JSON",
+      "range": "Document {{from}}–{{to}}",
+      "empty": "Không có document",
+      "previous": "Trang trước",
+      "next": "Trang sau",
+      "elapsed": "{{ms}} ms",
+      "truncated": "Chỉ đọc được một phần kết quả: đã chạm giới hạn bộ đệm.",
+      "documents": "Document",
+      "loading": "Đang tải document…"
+    },
+    "doc": {
+      "insert": "Thêm",
+      "edit": "Sửa",
+      "delete": "Xoá",
+      "edit_title": "Sửa document",
+      "insert_title": "Thêm document",
+      "editor": "Document (shell JSON)",
+      "loading": "Đang tải document…",
+      "not_editable_as_text": "Không thể sửa document này dưới dạng văn bản: dạng văn bản của nó không ghi lại nguyên vẹn được (nó có sub-document trông như một giá trị Extended JSON, chẳng hạn {$oid: …} hoặc {$date: …}). Chưa có gì bị thay đổi. Vẫn có thể sửa từng trường của nó trong bảng."
+    },
+    "write": {
+      "review": "Xem lại",
+      "review_hint": "Thao tác sau sẽ được chạy:",
+      "preview": "Xem trước thao tác",
+      "save": "Lưu",
+      "back": "Quay lại",
+      "reloaded": "Đã đọc lại các document.",
+      "saved": "Đã lưu.",
+      "inserted_one": "Đã thêm {{count}} document.",
+      "inserted_other": "Đã thêm {{count}} document.",
+      "deleted_one": "Đã xoá {{count}} document.",
+      "deleted_other": "Đã xoá {{count}} document."
+    },
+    "grid": {
+      "value": "Giá trị",
+      "edit_title": "Sửa trường {{field}}",
+      "cannot_replace": "Không đọc được văn bản của document đã lưu để đổi trường này. Chưa có gì bị thay đổi. Hãy dùng Sửa để đổi cả document.",
+      "invalid": {
+        "bool": "Hãy nhập true hoặc false.",
+        "int32": "Hãy nhập số nguyên từ -2147483648 đến 2147483647 (trường là Int32). Muốn đổi kiểu, hãy sửa document.",
+        "int64": "Hãy nhập số nguyên từ -9223372036854775808 đến 9223372036854775807 (trường là Int64). Muốn đổi kiểu, hãy sửa document.",
+        "double": "Hãy nhập một số, NaN, Infinity hoặc -Infinity (trường là Double). Muốn đổi kiểu, hãy sửa document.",
+        "decimal": "Hãy nhập số thập phân (trường là Decimal128). Muốn đổi kiểu, hãy sửa document.",
+        "date": "Hãy nhập ngày giờ kèm múi giờ, ví dụ 2024-01-02T03:04:05.006Z."
+      }
+    },
+    "json": {
+      "tree": "Document dạng JSON",
+      "document": "Document {{n}}",
+      "expand": "Mở rộng",
+      "collapse": "Thu gọn",
+      "no_id": "(không có _id)",
+      "unreadable": "Không đọc được document này."
+    },
+    "export": {
+      "button": "Xuất",
+      "json": "JSON (Extended JSON)…",
+      "csv": "CSV (Excel)…",
+      "json_filter": "Tệp JSON",
+      "csv_filter": "Tệp CSV",
+      "running": "Đang xuất…",
+      "done_one": "Đã xuất {{count}} document",
+      "done_other": "Đã xuất {{count}} document",
+      "truncated": "chỉ gồm các document trong bộ đệm: kết quả đã chạm giới hạn bộ đệm"
+    }
   }
 }

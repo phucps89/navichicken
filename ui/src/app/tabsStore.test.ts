@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { defaultTabState } from "@/features/mongo/mongoTabState";
 import { useTabs } from "./tabsStore";
 
 const users = { database: "shop", schema: null, name: "users" };
@@ -137,5 +138,30 @@ describe("closing several tabs", () => {
     s().closeAll();
     expect(s().tabs).toEqual([]);
     expect(s().activeId).toBeNull();
+  });
+  it("a Mongo tab's target is kept in one place: tab.target and mongoState.target never drift", () => {
+    const s = () => useTabs.getState();
+    const orders = { database: "shop", collection: "orders" };
+    const items = { database: "crm", collection: "items" };
+    const id = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", database: "shop", target: orders, mongoState: defaultTabState(orders) });
+    const tab = () => s().tabs.find((t) => t.id === id)!;
+
+    // Query bar edits: only the texts change.
+    s().updateMongoState(id, { filter: "{a: 1}", skip: 5 });
+    expect(tab().mongoState).toMatchObject({ filter: "{a: 1}", skip: 5, target: orders });
+    expect(tab().target).toEqual(orders);
+
+    // A new target, however it is set, lands in both (and the tab's database follows).
+    s().updateMongoState(id, { target: items });
+    expect(tab()).toMatchObject({ target: items, database: "crm", mongoState: { target: items, filter: "{a: 1}" } });
+    s().update(id, { mongoState: { ...tab().mongoState!, target: orders } });
+    expect(tab()).toMatchObject({ target: orders, database: "shop", mongoState: { target: orders } });
+    s().update(id, { target: items });
+    expect(tab()).toMatchObject({ target: items, database: "crm", mongoState: { target: items } });
+
+    // A tab opened with only a target gets a state on it.
+    const bare = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: orders });
+    s().updateMongoState(bare, { filter: "{b: 2}" });
+    expect(s().tabs.find((t) => t.id === bare)!.mongoState).toEqual({ ...defaultTabState(orders), filter: "{b: 2}" });
   });
 });

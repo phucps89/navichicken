@@ -138,7 +138,7 @@ function subscribeDark(onChange: () => void) {
 }
 
 /** Follows the app theme (`dark` class on `<html>`). */
-function useDark(): boolean {
+export function useDark(): boolean {
   return useSyncExternalStore(subscribeDark, () => document.documentElement.classList.contains("dark"));
 }
 

@@ -1206,5 +1206,92 @@
       "command": "Command",
       "client": "Client"
     }
+  },
+  "mongo": {
+    "query": {
+      "filter": "Filter",
+      "projection": "Projection",
+      "sort": "Sort",
+      "filter_placeholder": "Filter, e.g. {status: \"paid\"}",
+      "projection_placeholder": "Projection, e.g. {name: 1}",
+      "sort_placeholder": "Sort, e.g. {created: -1}",
+      "skip": "Skip",
+      "limit": "Limit",
+      "limit_placeholder": "Limit (none)",
+      "run": "Run",
+      "run_hint": "Run (⌘/Ctrl+Enter)",
+      "cancel": "Cancel",
+      "count": "Count",
+      "counted_one": "{{count}} document matches",
+      "counted_other": "{{count}} documents match"
+    },
+    "result": {
+      "view": "View",
+      "table": "Table",
+      "json": "JSON",
+      "range": "Documents {{from}}–{{to}}",
+      "empty": "No documents",
+      "previous": "Previous page",
+      "next": "Next page",
+      "elapsed": "{{ms}} ms",
+      "truncated": "Only part of the result was read: it reached the buffer limit.",
+      "documents": "Documents",
+      "loading": "Loading documents…"
+    },
+    "doc": {
+      "insert": "Insert",
+      "edit": "Edit",
+      "delete": "Delete",
+      "edit_title": "Edit document",
+      "insert_title": "Insert documents",
+      "editor": "Document (shell JSON)",
+      "loading": "Loading the document…",
+      "not_editable_as_text": "This document cannot be edited as text: its text form would not save it back unchanged (it holds a sub-document shaped like an Extended JSON value, such as {$oid: …} or {$date: …}). Nothing was changed. Its individual fields can still be edited in the table."
+    },
+    "write": {
+      "review": "Review",
+      "review_hint": "This operation will run:",
+      "preview": "Operation preview",
+      "save": "Save",
+      "back": "Back",
+      "reloaded": "The documents were read again.",
+      "saved": "Saved.",
+      "inserted_one": "Inserted {{count}} document.",
+      "inserted_other": "Inserted {{count}} documents.",
+      "deleted_one": "Deleted {{count}} document.",
+      "deleted_other": "Deleted {{count}} documents."
+    },
+    "grid": {
+      "value": "Value",
+      "edit_title": "Edit field {{field}}",
+      "cannot_replace": "The stored document's text could not be read to change this field. Nothing was changed. Use Edit to change the whole document.",
+      "invalid": {
+        "bool": "Enter true or false.",
+        "int32": "Enter a whole number from -2147483648 to 2147483647 (the field is an Int32). To change its type, edit the document.",
+        "int64": "Enter a whole number from -9223372036854775808 to 9223372036854775807 (the field is an Int64). To change its type, edit the document.",
+        "double": "Enter a number, NaN, Infinity or -Infinity (the field is a Double). To change its type, edit the document.",
+        "decimal": "Enter a decimal number (the field is a Decimal128). To change its type, edit the document.",
+        "date": "Enter a date and time with its time zone, e.g. 2024-01-02T03:04:05.006Z."
+      }
+    },
+    "json": {
+      "tree": "Documents as JSON",
+      "document": "Document {{n}}",
+      "expand": "Expand",
+      "collapse": "Collapse",
+      "no_id": "(no _id)",
+      "unreadable": "This document could not be read."
+    },
+    "export": {
+      "button": "Export",
+      "json": "JSON (Extended JSON)…",
+      "csv": "CSV (Excel)…",
+      "json_filter": "JSON file",
+      "csv_filter": "CSV file",
+      "running": "Exporting…",
+      "done_one": "Exported {{count}} document",
+      "done_other": "Exported {{count}} documents",
+      "truncated": "only the buffered documents: the result had reached the buffer limit"
+    }
   }
 }

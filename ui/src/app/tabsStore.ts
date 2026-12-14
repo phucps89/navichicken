@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { MongoTabState } from "@/features/mongo/mongoTabState";
+import { defaultTabState, type MongoTabState } from "@/features/mongo/mongoTabState";
 import type { DocTarget, ObjectRef_Serialize, TableRef_Serialize } from "@/ipc/bindings";
 
 export type TabKind = "sql" | "table" | "ddl" | "redis" | "mongo_collection" | "mongo_query";
@@ -40,7 +40,12 @@ export interface Tab {
   object?: ObjectRef_Serialize;
   /** The database a `redis` tab browses. */
   redisDb?: number;
-  /** The collection a `mongo_collection` tab shows (a `mongo_query` tab's first one). */
+  /**
+   * The collection a `mongo_collection` tab shows (a `mongo_query` tab's
+   * current one). Always equal to `mongoState.target` when both are set:
+   * `update` and `updateMongoState` change them together (`mongoTarget`
+   * reads it).
+   */
   target?: DocTarget;
   /** What a Mongo tab is asking (query bar / editor texts); autosaved with it. */
   mongoState?: MongoTabState;
@@ -69,9 +74,36 @@ interface TabsState {
   /** Moves tab `id` so that it ends up at position `toIndex` (clamped). */
   move: (id: string, toIndex: number) => void;
   activate: (id: string) => void;
+  /**
+   * Changes tab `id`. A Mongo tab's target lives in `target` and
+   * `mongoState.target`: a patch setting either sets both (and `database`).
+   */
   update: (id: string, patch: Partial<Omit<Tab, "id" | "kind">>) => void;
+  /**
+   * Changes part of a Mongo tab's `mongoState` (a new target goes to
+   * `target` too); a tab with only a `target` gets a state from it.
+   */
+  updateMongoState: (id: string, patch: Partial<MongoTabState>) => void;
   /** Replaces every tab (start-up, profile switch). */
   restore: (profileId: string | null, tabs: Tab[]) => void;
+}
+
+/** The collection a Mongo tab is on (`mongoState.target`, else `target`). */
+export function mongoTarget(tab: Tab): DocTarget | undefined {
+  return tab.mongoState?.target ?? tab.target;
+}
+
+/** `tab` with `patch` applied, its two copies of the Mongo target kept equal. */
+function patched(tab: Tab, patch: Partial<Omit<Tab, "id" | "kind">>): Tab {
+  const next = { ...tab, ...patch };
+  const target = patch.mongoState?.target ?? patch.target;
+  if (!target) return next;
+  return {
+    ...next,
+    target,
+    database: target.database,
+    ...(next.mongoState ? { mongoState: { ...next.mongoState, target } } : {}),
+  };
 }
 
 function sameRef(a: object | undefined, b: object | undefined): boolean {
@@ -166,6 +198,15 @@ export const useTabs = create<TabsState>((set, get) => ({
       return { tabs };
     }),
   activate: (id) => set((s) => (s.tabs.some((t) => t.id === id) ? { activeId: id } : {})),
-  update: (id, patch) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)) })),
+  update: (id, patch) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? patched(t, patch) : t)) })),
+  updateMongoState: (id, patch) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== id) return t;
+        // A Mongo tab made without a state starts from the defaults on its target.
+        const base = t.mongoState ?? (t.target ? defaultTabState(t.target) : null);
+        return base ? patched(t, { mongoState: { ...base, ...patch } }) : t;
+      }),
+    })),
   restore: (profileId, tabs) => set({ profileId, tabs, activeId: tabs[0]?.id ?? null }),
 }));
