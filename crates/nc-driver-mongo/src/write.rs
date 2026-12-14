@@ -8,7 +8,7 @@
 //!   sent.
 //! * Document, value and index-key texts are shell-JSON, ids canonical
 //!   Extended JSON; a bad one is `mongo.json_invalid` before anything is
-//!   sent.
+//!   written (`ReplaceById` reads the stored document first, see below).
 //! * `ReplaceById` and `SetFields` address one document by its exact `_id`:
 //!   same BSON type and same value (`{_id: {$eq: id, $type: <type>}}`), so
 //!   `NumberLong(1)` does not address the document whose `_id` is the Int32
@@ -17,6 +17,13 @@
 //! * `ReplaceById` replaces with the update pipeline `[{$replaceWith:
 //!   {$literal: doc}}]`, so top-level keys containing `.` or starting with
 //!   `$` are written as they are (a plain replacement refuses `$` keys).
+//! * Before its text is even parsed, the stored document is read (raw,
+//!   element by element) and must survive shell-JSON unchanged
+//!   ([`shell_json::round_trips`]); one holding a sub-document shaped like
+//!   an Extended JSON wrapper (`{"$oid": …}`, or with such a key among
+//!   others) is refused with `mongo.document_not_editable`, as its text,
+//!   saved unchanged, would alter it. `SetFields` still edits its other
+//!   fields.
 //! * A replacement whose own `_id` differs from the id (type, value and,
 //!   for a document `_id`, field order) is `mongo.id_changed`; one without
 //!   `_id` keeps the stored one.
@@ -29,7 +36,7 @@
 use std::time::Duration;
 
 use bson::spec::ElementType;
-use bson::{Bson, Document, doc};
+use bson::{Bson, Document, RawDocumentBuf, doc};
 use mongodb::error::ErrorKind;
 use mongodb::options::IndexOptions as MongoIndexOptions;
 use mongodb::{Collection, IndexModel};
@@ -62,6 +69,9 @@ pub(crate) async fn write(
         DocWrite::Insert { documents } => insert(&coll, documents).await,
         DocWrite::ReplaceById { id, document } => {
             let id = parse_id(id)?;
+            // First, so the text of such a document (which may not even
+            // parse) is refused for what it is.
+            check_editable(&coll, &id).await?;
             let replacement = replacement(&id, document)?;
             let res = coll
                 .update_one(by_id(&id), replace_with(replacement))
@@ -111,6 +121,29 @@ pub(crate) async fn write(
             Ok(DocWriteResult::IndexDropped)
         }
     }
+}
+
+/// Refuses to replace a stored document that shell-JSON cannot spell
+/// (`mongo.document_not_editable`): its text, saved unchanged, would turn a
+/// sub-document holding an Extended JSON wrapper key into the wrapped value
+/// (and drop that sub-document's other keys). The document is read raw and
+/// converted element by element, never through serde, which would make the
+/// same mistake. A document that is not there is left to the replace
+/// (`edit.affected_rows_mismatch`).
+async fn check_editable(coll: &Collection<Document>, id: &Bson) -> NcResult<()> {
+    let stored = coll
+        .clone_with_type::<RawDocumentBuf>()
+        .find_one(by_id(id))
+        .await
+        .map_err(|e| map_err(&e))?;
+    let Some(raw) = stored else {
+        return Ok(());
+    };
+    let doc = Document::try_from(raw).map_err(|e| map_err(&e.into()))?;
+    if !shell_json::round_trips(&Bson::Document(doc)) {
+        return Err(NcError::new(codes::MONGO_DOCUMENT_NOT_EDITABLE));
+    }
+    Ok(())
 }
 
 /// `insert_many` of the one or more documents of `text`.

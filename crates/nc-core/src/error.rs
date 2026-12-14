@@ -278,6 +278,11 @@ pub mod codes {
     /// Warning: fewer documents were deleted than selected (the others were
     /// already gone); `params.expected`, `params.actual`.
     pub const MONGO_DOCUMENTS_MISSING: &str = "mongo.documents_missing";
+    /// The stored document holds a sub-document shell-JSON cannot spell (one
+    /// with an Extended JSON wrapper key such as `$oid` or `$date`): saving
+    /// its text would change it, so it is not replaced; nothing was changed.
+    /// Its other fields can still be edited one by one. No params.
+    pub const MONGO_DOCUMENT_NOT_EDITABLE: &str = "mongo.document_not_editable";
     /// A view's documents cannot be edited. No params.
     pub const MONGO_VIEW_READ_ONLY: &str = "mongo.view_read_only";
     /// The server refused a command the MongoDB user is not authorized to

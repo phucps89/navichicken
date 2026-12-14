@@ -253,6 +253,7 @@
       "id_changed": "Không được đổi _id của document. Chưa có gì được lưu.",
       "cannot_drop_id_index": "Không thể xoá index _id.",
       "documents_missing": "Đã xoá {{actual}} trên {{expected}} document; số còn lại không còn tồn tại.",
+      "document_not_editable": "Document này có sub-document chứa key Extended JSON (như $oid hoặc $date) mà trình soạn thảo không ghi lại nguyên vẹn được, nên không thể lưu cả document. Chưa có gì bị thay đổi. Hãy sửa từng field khác thay vào đó.",
       "view_read_only": "Không sửa được document của view.",
       "unauthorized": "User MongoDB không có quyền thực hiện thao tác này, hoặc kết nối chưa có thông tin đăng nhập. Hãy kiểm tra tên đăng nhập, mật khẩu và database xác thực."
     }

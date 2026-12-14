@@ -1433,24 +1433,179 @@ mod write {
         conn.close().await;
     }
 
-    /// The hazard Task 11 documents: a stored sub-document shaped exactly
-    /// like an Extended JSON wrapper cannot be spelled in shell-JSON (it
-    /// reads back as the wrapped type), and `round_trips` says so, so the
-    /// editor can open such a document read-only.
+    const WRAPPED_HEX: &str = "65a1b2c3d4e5f60718293a4b";
+
+    /// Stores, with the plain client and byte for byte, two documents with a
+    /// sub-document shaped like an Extended JSON wrapper: exactly one
+    /// (`v: {"$oid": …}`) and with the wrapper key among others
+    /// (`w: {a: 1, "$oid": …, b: 2}`). Returns them with their bytes.
+    async fn store_wrapper_shaped(
+        seed: &mongodb::Client,
+        t: &DocTarget,
+    ) -> Vec<(ObjectId, RawDocumentBuf)> {
+        let docs = [
+            doc! { "_id": ObjectId::new(), "v": { "$oid": WRAPPED_HEX }, "n": 1 },
+            doc! { "_id": ObjectId::new(), "w": { "a": 1, "$oid": WRAPPED_HEX, "b": 2 }, "n": 1 },
+        ];
+        let raws: Vec<RawDocumentBuf> = docs
+            .iter()
+            .map(|d| RawDocumentBuf::from_document(d).unwrap())
+            .collect();
+        seed.database(&t.database)
+            .collection::<RawDocumentBuf>(&t.collection)
+            .insert_many(raws.clone())
+            .await
+            .expect("insert");
+        let mut out = Vec::new();
+        for (d, raw) in docs.iter().zip(raws) {
+            let oid = d.get_object_id("_id").unwrap();
+            assert_eq!(
+                stored_bytes(seed, t, oid.into()).await,
+                raw.as_bytes(),
+                "stored as sent"
+            );
+            out.push((oid, raw));
+        }
+        out
+    }
+
+    /// The canonical Extended JSON the driver streams for `_id` `oid`, by
+    /// `find` and by `aggregate`.
+    async fn driver_reads(api: &dyn DocumentConnection, t: &DocTarget, oid: ObjectId) -> [Json; 2] {
+        let mut found = Collect::default();
+        api.find(
+            &find_req(t, &format!(r#"{{_id: ObjectId("{oid}")}}"#)),
+            &ExecOptions::default(),
+            &mut found,
+            "nc-wrap-find",
+        )
+        .await
+        .expect("find");
+        let mut aggregated = Collect::default();
+        let agg = AggregateRequest {
+            target: t.clone(),
+            pipeline: format!(r#"[{{$match: {{_id: ObjectId("{oid}")}}}}]"#),
+        };
+        api.aggregate(
+            &agg,
+            &ExecOptions::default(),
+            &mut aggregated,
+            "nc-wrap-agg",
+        )
+        .await
+        .expect("aggregate");
+        let one = |sink: Collect| {
+            let mut docs = sink.docs();
+            assert_eq!(docs.len(), 1, "{docs:?}");
+            docs.pop().unwrap()
+        };
+        [one(found), one(aggregated)]
+    }
+
+    /// A sub-document holding an Extended JSON wrapper key is read with
+    /// every key, by `find` and `aggregate` alike: what the driver streams
+    /// is the canonical Extended JSON of the stored bytes (converted
+    /// element by element). That text alone cannot tell `{"$oid": …}` from
+    /// an ObjectId: the inherent Extended JSON ambiguity.
     #[tokio::test]
-    async fn mongo_wrapper_shaped_subdocument_does_not_round_trip() {
+    async fn mongo_wrapper_shaped_subdocuments_read_with_every_key() {
         let m = containers::mongo(MongoOpts::default()).await;
         let seed = seed_client(&m).await;
         let t = target("shop", "wrappers");
-        let oid = ObjectId::new();
-        let hex = "65a1b2c3d4e5f60718293a4b";
-        coll(&seed, &t)
-            .insert_one(doc! { "_id": oid, "v": { "$oid": hex } })
-            .await
-            .expect("insert");
-        let doc = stored(&seed, &t, oid).await;
-        assert_eq!(doc.get_document("v").unwrap(), &doc! { "$oid": hex });
-        assert!(!shell_json::round_trips(&Bson::Document(doc)));
+        let stored_docs = store_wrapper_shaped(&seed, &t).await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        for (oid, raw) in &stored_docs {
+            let doc = Document::try_from(raw.clone()).unwrap();
+            let expected = shell_json::to_canonical(&Bson::Document(doc));
+            let [found, aggregated] = driver_reads(api, &t, *oid).await;
+            assert_eq!(found, expected);
+            assert_eq!(aggregated, expected);
+        }
+        let [found, _] = driver_reads(api, &t, stored_docs[1].0).await;
+        assert_eq!(
+            found["w"],
+            json!({"a": {"$numberInt": "1"}, "$oid": WRAPPED_HEX, "b": {"$numberInt": "2"}}),
+            "every key of the mixed sub-document is kept"
+        );
+        let [found, _] = driver_reads(api, &t, stored_docs[0].0).await;
+        assert_eq!(found["v"], json!({"$oid": WRAPPED_HEX}));
+        conn.close().await;
+    }
+
+    /// Replacing such a document from its text would change it (the
+    /// sub-document would come back as an ObjectId, or lose keys), so the
+    /// driver refuses it and writes nothing; `SetFields` still edits its
+    /// other fields and leaves the sub-document byte-identical.
+    #[tokio::test]
+    async fn mongo_wrapper_shaped_document_is_not_replaced_but_fields_are_set() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "wrappers");
+        let stored_docs = store_wrapper_shaped(&seed, &t).await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        for ((oid, raw), key) in stored_docs.iter().zip(["v", "w"]) {
+            let [found, _] = driver_reads(api, &t, *oid).await;
+            // The text of the document. `v` renders (and reads back as an
+            // ObjectId); `w` streams as Extended JSON that does not read
+            // back at all (a wrapper key beside other keys), so its text is
+            // the stored document formatted directly (it does not parse).
+            let text = if key == "v" {
+                api.render_document(&found).expect("render")
+            } else {
+                let err = api.render_document(&found).expect_err("not Extended JSON");
+                assert_eq!(err.code, codes::MONGO_JSON_INVALID);
+                let doc = Document::try_from(raw.clone()).unwrap();
+                shell_json::format(&Bson::Document(doc), true)
+            };
+            let err = write_err(
+                api,
+                &t,
+                &DocWrite::ReplaceById {
+                    id: found["_id"].to_string(),
+                    document: text,
+                },
+            )
+            .await;
+            assert_eq!(
+                err.code,
+                codes::MONGO_DOCUMENT_NOT_EDITABLE,
+                "{key}: {err:?}"
+            );
+            assert_eq!(
+                stored_bytes(&seed, &t, (*oid).into()).await,
+                raw.as_bytes(),
+                "{key}: nothing written"
+            );
+
+            let done = api
+                .write(
+                    &t,
+                    &DocWrite::SetFields {
+                        id: found["_id"].to_string(),
+                        set: vec![("n".into(), "2".into())],
+                        unset: vec![],
+                    },
+                )
+                .await
+                .expect("set another field");
+            assert_eq!(
+                done,
+                DocWriteResult::Updated {
+                    matched: 1,
+                    modified: 1
+                }
+            );
+            let after = stored_raw(&seed, &t, (*oid).into()).await;
+            assert_eq!(after.get_i32("n"), Ok(2), "{key}");
+            assert_eq!(
+                after.get_document(key).unwrap().as_bytes(),
+                raw.get_document(key).unwrap().as_bytes(),
+                "{key}: the sub-document is untouched"
+            );
+        }
+        conn.close().await;
     }
 
     #[tokio::test]
@@ -1696,7 +1851,7 @@ mod write {
             Ok("doc")
         );
 
-        // Bad texts are refused before anything is sent.
+        // Bad texts are refused before anything is written.
         let err = write_err(
             api,
             &t,

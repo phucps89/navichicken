@@ -253,6 +253,7 @@
       "id_changed": "The document's _id cannot be changed. Nothing was saved.",
       "cannot_drop_id_index": "The _id index cannot be dropped.",
       "documents_missing": "{{actual}} of {{expected}} documents were deleted; the others no longer existed.",
+      "document_not_editable": "This document contains a sub-document with an Extended JSON key (such as $oid or $date) that the editor cannot write back unchanged, so it cannot be saved as a whole. Nothing was changed. Edit its other fields one by one instead.",
       "view_read_only": "Documents of a view cannot be edited.",
       "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database."
     }

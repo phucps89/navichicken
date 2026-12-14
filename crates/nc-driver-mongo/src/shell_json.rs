@@ -130,9 +130,14 @@ pub fn from_canonical(v: &Json) -> NcResult<Bson> {
 /// It is false for the documents shell-JSON cannot spell: a sub-document
 /// shaped exactly like an Extended JSON wrapper (`{"$oid": "…"}`,
 /// `{"$numberLong": "5"}`, `{"$date": …}`) reads back as that type, and one
-/// with a wrapper key beside other keys does not read back at all. Task 15
-/// opens a document for which this is false read-only, so an unchanged save
-/// can never alter it.
+/// with a wrapper key beside other keys does not read back at all (or not
+/// as itself). The driver's `ReplaceById` reads the stored document raw and
+/// refuses to replace one for which this is false
+/// (`mongo.document_not_editable`), so an unchanged save can never alter
+/// it; the editor saves changed fields with `SetFields`, which never
+/// rewrites the fields it does not name. The canonical Extended JSON the
+/// driver streams cannot tell such a sub-document from the wrapped value,
+/// so this check belongs on the BSON, in the driver.
 pub fn round_trips(v: &Bson) -> bool {
     parse(&format(v, true), JsonInput::Value).is_ok_and(|back| same_value(v, &back))
 }

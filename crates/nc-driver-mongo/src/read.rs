@@ -4,6 +4,12 @@
 //!
 //! * Query texts are shell-JSON ([`shell_json::parse`]); a bad one is
 //!   `mongo.json_invalid` before anything is sent.
+//! * Documents read from a cursor are converted from their bytes element
+//!   by element, never through serde, which would read a sub-document
+//!   holding an Extended JSON wrapper key as the wrapped value
+//!   ([`current_document`]). Command replies (`explain`) are converted the
+//!   same way by the driver (`run_command` returns `RawDocumentBuf` →
+//!   `Document`).
 //! * `find` and `aggregate` stream each document as canonical Extended JSON
 //!   in one [`doc_column`] column, [`ExecOptions::fetch_batch`] rows per
 //!   [`ExecEvent::Rows`] (also the server's batch size). A sink `Break` drops
@@ -261,11 +267,20 @@ fn index_info(spec: &Document) -> Option<IndexInfo> {
     })
 }
 
+/// The cursor's current document, converted from its bytes element by
+/// element. Never through serde (`deserialize_current`): the bson crate's
+/// serde reader takes any sub-document holding an Extended JSON wrapper key
+/// (`$oid`, `$date`, `$numberLong`, ...) for the wrapped value and drops its
+/// other keys, so `{v: {a: 1, "$oid": "…"}}` would read as `{v: ObjectId}`.
+fn current_document(cursor: &Cursor<Document>) -> Result<Document, mongodb::error::Error> {
+    Ok(Document::try_from(cursor.current())?)
+}
+
 /// Reads every document of a (short) cursor.
 async fn collect(mut cursor: Cursor<Document>) -> Result<Vec<Document>, mongodb::error::Error> {
     let mut out = Vec::new();
     while cursor.advance().await? {
-        out.push(cursor.deserialize_current()?);
+        out.push(current_document(&cursor)?);
     }
     Ok(out)
 }
@@ -292,7 +307,7 @@ async fn stream(
         if !cursor.advance().await.map_err(|e| run.error(&e))? {
             break;
         }
-        let doc = cursor.deserialize_current().map_err(mongo_err)?;
+        let doc = current_document(&cursor).map_err(mongo_err)?;
         batch.push(vec![Value::Json(shell_json::to_canonical(
             &Bson::Document(doc),
         ))]);
