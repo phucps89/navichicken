@@ -14,9 +14,7 @@ use nc_core::kv::{
 };
 use nc_core::{NcError, NcResult, codes};
 use redis::Value;
-use redis::cluster_routing::{
-    AggregateOp, MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo,
-};
+use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 
 use crate::RedisMode;
 use crate::connect::{RedisConnection, cluster_db, convert};
@@ -122,23 +120,20 @@ pub(crate) async fn overview(conn: &RedisConnection) -> NcResult<KvOverview> {
             })
         }
         RedisMode::Cluster => {
-            let keys: u64 = conn
-                .query_routed(
-                    &redis::cmd("DBSIZE"),
-                    &RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllMasters,
-                        Some(ResponsePolicy::Aggregate(AggregateOp::Sum)),
-                    )),
-                )
-                .await?;
-            let mut nodes = redis::cmd("CLUSTER");
-            nodes.arg("NODES");
-            let text: String = conn
-                .query_routed(
-                    &nodes,
-                    &RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-                )
-                .await?;
+            let text = cluster_nodes_text(conn).await?;
+            // One DBSIZE per slot-owning primary, by address: a primary that
+            // does not answer fails the overview instead of being left out
+            // of the sum.
+            let mut keys = 0u64;
+            for addr in slot_owning_primaries(&text)? {
+                let n: u64 = conn
+                    .query_routed(
+                        &redis::cmd("DBSIZE"),
+                        &RoutingInfo::SingleNode(by_address(&addr)?),
+                    )
+                    .await?;
+                keys += n;
+            }
             Ok(KvOverview {
                 mode: KvMode::Cluster,
                 nodes: parse_cluster_nodes(&text),
@@ -160,96 +155,142 @@ fn parse_keyspace(info: &str) -> BTreeMap<u32, u64> {
         .collect()
 }
 
+/// `CLUSTER NODES`, asked of any node.
+async fn cluster_nodes_text(conn: &RedisConnection) -> NcResult<String> {
+    let mut nodes = redis::cmd("CLUSTER");
+    nodes.arg("NODES");
+    conn.query_routed(
+        &nodes,
+        &RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+    )
+    .await
+}
+
+/// One `CLUSTER NODES` line: `<id> <ip:port@cport[,hostname]> <flags>
+/// <primary> <ping> <pong> <epoch> <link> <slot> <slot> ...`.
+struct NodeLine<'a> {
+    id: &'a str,
+    /// `ip:port`.
+    addr: &'a str,
+    primary: bool,
+    /// Owns at least one slot (`0-5460`, `5461`; `[...]` migration marks
+    /// do not count).
+    owns_slots: bool,
+}
+
+/// The nodes of `CLUSTER NODES` that have an address (`noaddr` and
+/// `handshake` nodes are left out).
+fn node_lines(text: &str) -> impl Iterator<Item = NodeLine<'_>> {
+    text.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (id, addr, flags) = (*fields.first()?, *fields.get(1)?, *fields.get(2)?);
+        let addr = addr.split(['@', ',']).next()?;
+        let flags: Vec<&str> = flags.split(',').collect();
+        if addr.is_empty() || flags.iter().any(|f| matches!(*f, "noaddr" | "handshake")) {
+            return None;
+        }
+        let owns_slots = fields
+            .iter()
+            .skip(8)
+            .any(|slot| !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        Some(NodeLine {
+            id,
+            addr,
+            primary: flags.contains(&"master"),
+            owns_slots,
+        })
+    })
+}
+
 /// `CLUSTER NODES` → every node with an address, sorted by address.
-/// A line is `<id> <ip:port@cport[,hostname]> <flags> ...`.
 fn parse_cluster_nodes(text: &str) -> Vec<KvNode> {
-    let mut nodes: Vec<KvNode> = text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let id = fields.next()?;
-            let addr = fields.next()?.split(['@', ',']).next()?;
-            let flags: Vec<&str> = fields.next()?.split(',').collect();
-            if flags.iter().any(|f| matches!(*f, "noaddr" | "handshake")) {
-                return None;
-            }
-            Some(KvNode {
-                id: id.to_owned(),
-                addr: addr.to_owned(),
-                primary: flags.contains(&"master"),
-            })
+    let mut nodes: Vec<KvNode> = node_lines(text)
+        .map(|n| KvNode {
+            id: n.id.to_owned(),
+            addr: n.addr.to_owned(),
+            primary: n.primary,
         })
         .collect();
     nodes.sort_by(|a, b| a.addr.cmp(&b.addr));
     nodes
 }
 
+/// The primaries that own at least one slot (`ip:port`), sorted by address:
+/// every node a scan or a key count must cover. A failing primary stays in
+/// the list, so reaching it fails rather than its keys being skipped.
+fn slot_owning_primaries(text: &str) -> NcResult<Vec<String>> {
+    let mut addrs: Vec<String> = node_lines(text)
+        .filter(|n| n.primary && n.owns_slots)
+        .map(|n| n.addr.to_owned())
+        .collect();
+    if addrs.is_empty() {
+        return Err(NcError::new(codes::DB_SERVER_ERROR)
+            .with_param("prefix", "CLUSTERDOWN")
+            .with_detail("CLUSTERDOWN no primary owns a slot"));
+    }
+    addrs.sort();
+    addrs.dedup();
+    Ok(addrs)
+}
+
+/// `ip:port` → routing to that node.
+fn by_address(addr: &str) -> NcResult<SingleNodeRoutingInfo> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| unexpected("CLUSTER NODES"))?;
+    Ok(SingleNodeRoutingInfo::ByAddress {
+        host: host.to_owned(),
+        port: port.parse().map_err(|_| unexpected("CLUSTER NODES"))?,
+    })
+}
+
 // ---------------------------------------------------------------- scan
 
 /// Where one scan step runs: the database's connection, or one cluster
-/// primary (by the address the cluster client knows it by).
+/// primary (`ip:port`).
 enum ScanNode {
     Standalone,
-    Primary(SingleNodeRoutingInfo),
-}
-
-/// Cluster primaries, sorted by address. The addresses are the cluster
-/// client's own (a `PING` to every primary answers per address), so routing
-/// by address reaches them.
-async fn cluster_primaries(conn: &RedisConnection) -> NcResult<Vec<ScanNode>> {
-    let reply: Value = conn
-        .query_routed(
-            &redis::cmd("PING"),
-            &RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
-        )
-        .await?;
-    let Value::Map(per_node) = reply else {
-        return Err(unexpected("PING"));
-    };
-    let mut addrs: Vec<(String, u16)> = per_node
-        .into_iter()
-        .map(|(addr, _)| {
-            let addr: String = convert(addr)?;
-            let (host, port) = addr.rsplit_once(':').ok_or_else(|| unexpected("PING"))?;
-            let port = port.parse().map_err(|_| unexpected("PING"))?;
-            Ok((host.to_owned(), port))
-        })
-        .collect::<NcResult<_>>()?;
-    addrs.sort();
-    Ok(addrs
-        .into_iter()
-        .map(|(host, port)| ScanNode::Primary(SingleNodeRoutingInfo::ByAddress { host, port }))
-        .collect())
+    Primary(String),
 }
 
 /// Where a scan resumes: node index and `SCAN` cursor. Standalone cursors
-/// are the server's (`"1234"`), cluster ones `"<primary index>:<cursor>"`.
-fn parse_scan_cursor(
-    cursor: Option<&str>,
-    mode: RedisMode,
-    nodes: usize,
-) -> NcResult<(usize, u64)> {
+/// are the server's (`"1234"`, `primaries` is `None`); cluster ones are
+/// `"<primary ip:port>:<cursor>"` and must name one of `primaries` (the
+/// slot-owning primaries now): a primary that left or lost its slots fails
+/// the scan (`db.server_error`, `reason = node_not_primary`) instead of the
+/// scan moving on without its keys.
+fn parse_scan_cursor(cursor: Option<&str>, primaries: Option<&[String]>) -> NcResult<(usize, u64)> {
     let Some(cursor) = cursor else {
         return Ok((0, 0));
     };
-    let (node, c) = match mode {
-        RedisMode::Standalone => (0, cursor),
-        RedisMode::Cluster => {
-            let (node, c) = cursor.split_once(':').ok_or_else(invalid_cursor)?;
-            (node.parse().map_err(|_| invalid_cursor())?, c)
-        }
+    let Some(primaries) = primaries else {
+        return Ok((0, cursor.parse().map_err(|_| invalid_cursor())?));
     };
+    let (addr, c) = cursor.rsplit_once(':').ok_or_else(invalid_cursor)?;
     let c = c.parse().map_err(|_| invalid_cursor())?;
-    if node >= nodes {
+    // `ip:port` itself.
+    let valid_addr = addr
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+    if !valid_addr {
         return Err(invalid_cursor());
     }
+    let node = primaries.iter().position(|p| p == addr).ok_or_else(|| {
+        NcError::new(codes::DB_SERVER_ERROR)
+            .with_param("prefix", "ERR")
+            .with_param("reason", "node_not_primary")
+            .with_param("node", addr)
+            .with_detail(format!(
+                "ERR invalid cursor: {addr} is not a primary that owns slots"
+            ))
+    })?;
     Ok((node, c))
 }
 
-fn scan_cursor(mode: RedisMode, node: usize, cursor: u64) -> String {
-    match mode {
-        RedisMode::Standalone => cursor.to_string(),
-        RedisMode::Cluster => format!("{node}:{cursor}"),
+fn scan_cursor(node: &ScanNode, cursor: u64) -> String {
+    match node {
+        ScanNode::Standalone => cursor.to_string(),
+        ScanNode::Primary(addr) => format!("{addr}:{cursor}"),
     }
 }
 
@@ -273,7 +314,7 @@ async fn scan_once(
     match node {
         ScanNode::Standalone => conn.query_in(db, &scan).await,
         ScanNode::Primary(addr) => {
-            conn.query_routed(&scan, &RoutingInfo::SingleNode(addr.clone()))
+            conn.query_routed(&scan, &RoutingInfo::SingleNode(by_address(addr)?))
                 .await
         }
     }
@@ -288,15 +329,19 @@ async fn scan_once(
 pub(crate) async fn scan(conn: &RedisConnection, req: &ScanRequest) -> NcResult<ScanPage> {
     let limit = req.limit.clamp(1, MAX_SCAN_LIMIT) as usize;
     let mode = conn.mode();
-    let nodes = match mode {
-        RedisMode::Standalone => vec![ScanNode::Standalone],
+    let (nodes, (mut node, mut cursor)) = match mode {
+        RedisMode::Standalone => (
+            vec![ScanNode::Standalone],
+            parse_scan_cursor(req.cursor.as_deref(), None)?,
+        ),
         RedisMode::Cluster => {
             // Routed by address, the SCANs below would not check it.
             cluster_db(req.db)?;
-            cluster_primaries(conn).await?
+            let primaries = slot_owning_primaries(&cluster_nodes_text(conn).await?)?;
+            let at = parse_scan_cursor(req.cursor.as_deref(), Some(&primaries))?;
+            (primaries.into_iter().map(ScanNode::Primary).collect(), at)
         }
     };
-    let (mut node, mut cursor) = parse_scan_cursor(req.cursor.as_deref(), mode, nodes.len())?;
     let mut seen = HashSet::new();
     // (node index, key)
     let mut found: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -317,7 +362,7 @@ pub(crate) async fn scan(conn: &RedisConnection, req: &ScanRequest) -> NcResult<
             }
         }
         if found.len() >= limit || calls >= MAX_SCAN_CALLS {
-            break Some(scan_cursor(mode, node, cursor));
+            break Some(scan_cursor(&nodes[node], cursor));
         }
     };
     let keys = match &req.key_type {
@@ -353,9 +398,9 @@ async fn with_types(
             .collect();
         let route = match node {
             ScanNode::Standalone => None,
-            ScanNode::Primary(addr) => Some(addr),
+            ScanNode::Primary(addr) => Some(by_address(addr)?),
         };
-        let replies = conn.query_pipeline(db, route, &cmds).await?;
+        let replies = conn.query_pipeline(db, route.as_ref(), &cmds).await?;
         if replies.len() != positions.len() {
             return Err(unexpected("TYPE"));
         }
@@ -828,31 +873,77 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001 myself,master - 0
     }
 
     #[test]
+    fn slot_owning_primaries_from_cluster_nodes() {
+        let text = "\
+r1 10.0.0.4:7003@17003 slave p1 0 1426238317239 4 connected
+p2 10.0.0.2:7001@17001 master - 0 1426238316232 2 connected 5461-10922
+p1 10.0.0.1:7000@17000,host1 myself,master - 0 0 1 connected 0-5460 [5460->-p2]
+empty 10.0.0.5:7004@17004 master - 0 0 5 connected
+gone 10.0.0.3:7002@17002 master,fail - 0 0 3 connected 10923 10924-16383
+migrating 10.0.0.6:7005@17005 master - 0 0 6 connected [100-<-p1]
+new 10.0.0.7:7006@17006 master,handshake - 0 0 0 connected 7
+lost :0@0 master,noaddr - 0 0 0 disconnected 8
+";
+        // Replicas, slot-less primaries (a migration mark is not a slot),
+        // handshake and noaddr nodes are left out; a failing primary stays,
+        // so scanning it fails instead of skipping its keys.
+        assert_eq!(
+            slot_owning_primaries(text).unwrap(),
+            vec!["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"]
+        );
+        let err = slot_owning_primaries("r1 10.0.0.4:7003@17003 slave p1 0 0 4 connected\n")
+            .expect_err("no primary owns a slot");
+        assert_eq!(err.params["prefix"], "CLUSTERDOWN");
+        assert_eq!(
+            by_address("10.0.0.1:7000").unwrap(),
+            SingleNodeRoutingInfo::ByAddress {
+                host: "10.0.0.1".into(),
+                port: 7000
+            }
+        );
+        assert!(by_address("nohost").is_err());
+    }
+
+    #[test]
     fn scan_cursors() {
-        use RedisMode::{Cluster, Standalone};
-        assert_eq!(parse_scan_cursor(None, Standalone, 1).unwrap(), (0, 0));
-        assert_eq!(
-            parse_scan_cursor(Some("1234"), Standalone, 1).unwrap(),
-            (0, 1234)
-        );
-        assert_eq!(
-            parse_scan_cursor(Some("2:77"), Cluster, 3).unwrap(),
-            (2, 77)
-        );
-        for (bad, mode) in [
-            ("x", Standalone),
-            ("-1", Standalone),
-            ("1:2", Standalone),
-            ("77", Cluster),
-            ("3:0", Cluster),
-            ("a:0", Cluster),
-            ("0:b", Cluster),
-        ] {
-            let err = parse_scan_cursor(Some(bad), mode, 3).expect_err(bad);
+        // Standalone: the server's own cursor.
+        assert_eq!(parse_scan_cursor(None, None).unwrap(), (0, 0));
+        assert_eq!(parse_scan_cursor(Some("1234"), None).unwrap(), (0, 1234));
+        for bad in ["x", "-1", "1:2"] {
+            let err = parse_scan_cursor(Some(bad), None).expect_err(bad);
             assert_eq!(err.code, codes::DB_SERVER_ERROR, "{bad}");
         }
-        assert_eq!(scan_cursor(Standalone, 0, 99), "99");
-        assert_eq!(scan_cursor(Cluster, 1, 99), "1:99");
+        assert_eq!(scan_cursor(&ScanNode::Standalone, 99), "99");
+
+        // Cluster: "<primary ip:port>:<cursor>".
+        let primaries = vec!["10.0.0.1:7000".to_owned(), "10.0.0.2:7001".to_owned()];
+        let p = Some(primaries.as_slice());
+        assert_eq!(parse_scan_cursor(None, p).unwrap(), (0, 0));
+        assert_eq!(
+            parse_scan_cursor(Some("10.0.0.2:7001:77"), p).unwrap(),
+            (1, 77)
+        );
+        let encoded = scan_cursor(&ScanNode::Primary(primaries[1].clone()), 77);
+        assert_eq!(encoded, "10.0.0.2:7001:77");
+        assert_eq!(parse_scan_cursor(Some(&encoded), p).unwrap(), (1, 77));
+        for bad in [
+            "77",
+            "1:77",
+            "10.0.0.1:77",
+            ":7000:0",
+            "10.0.0.1:x:0",
+            "10.0.0.1:7000:b",
+        ] {
+            let err = parse_scan_cursor(Some(bad), p).expect_err(bad);
+            assert_eq!(err.code, codes::DB_SERVER_ERROR, "{bad}");
+            assert!(!err.params.contains_key("reason"), "{bad}: {err:?}");
+        }
+        // A well-formed address that is not a slot-owning primary (any more)
+        // is an explicit error, never a silent move to another node.
+        let err = parse_scan_cursor(Some("10.0.0.9:7009:5"), p).expect_err("unknown node");
+        assert_eq!(err.code, codes::DB_SERVER_ERROR);
+        assert_eq!(err.params["reason"], "node_not_primary");
+        assert_eq!(err.params["node"], "10.0.0.9:7009");
     }
 
     #[test]

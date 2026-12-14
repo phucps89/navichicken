@@ -1631,10 +1631,21 @@ mod browse {
         assert!(keys.values().all(|t| *t == KeyType::String));
         for page in &pages[..pages.len() - 1] {
             let cursor = page.cursor.as_deref().expect("cursor");
-            let (node, c) = cursor.split_once(':').expect("<primary>:<cursor>");
-            assert!(node.parse::<usize>().is_ok_and(|n| n < 3), "{cursor}");
+            let (node, c) = cursor.rsplit_once(':').expect("<primary ip:port>:<cursor>");
+            assert!(
+                o.nodes.iter().any(|n| n.primary && n.addr == node),
+                "{cursor} names a primary of {:?}",
+                o.nodes
+            );
             assert!(c.parse::<u64>().is_ok(), "{cursor}");
         }
+        // A cursor naming a node that is not a slot-owning primary fails
+        // instead of moving on to another node.
+        let err = kv
+            .scan(&req(0, Some("127.0.0.1:1:0".into()), None, None, 10))
+            .await
+            .expect_err("unknown primary");
+        assert_eq!(err.params["reason"], "node_not_primary", "{err:?}");
         let (strings, _) = scan_all(kv, 0, Some(b"k:1*"), Some(KeyType::String), 7).await;
         assert_eq!(strings.len(), 111, "k:1, k:10-19, k:100-199");
         match kv
