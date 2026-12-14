@@ -92,10 +92,10 @@ beforeEach(async () => {
   });
 });
 
-function setup(env: "Dev" | "Prod" = "Dev") {
+function setup(env: "Dev" | "Prod" = "Dev", db = 0) {
   return renderWithProviders(
     <>
-      <Console connection={connection(env)} db={0} />
+      <Console connection={connection(env)} db={db} />
       <GatedCallHost />
     </>,
   );
@@ -103,6 +103,8 @@ function setup(env: "Dev" | "Prod" = "Dev") {
 
 const input = () => screen.getByRole("textbox", { name: t("redis.console.input") });
 const lastTree = () => screen.getAllByRole("tree").at(-1)!;
+/** The text of each transcript entry, oldest first (an entry starts with its echoed prompt and line). */
+const entryTexts = () => Array.from(screen.getByRole("log").querySelectorAll(":scope > ol > li")).map((li) => li.textContent ?? "");
 
 async function runLine(user: ReturnType<typeof userEvent.setup>, line: string) {
   await user.type(input(), line);
@@ -342,7 +344,7 @@ describe("Console", () => {
     await waitFor(() => expect(opens).toHaveLength(1));
     await runLine(user, "GET k");
     expect(await screen.findByText(errorText(t, { code: "session.not_found", params: {}, detail: null }))).toBeInTheDocument();
-    expect(screen.getByText(t("redis.console.reopen_hint"))).toBeInTheDocument();
+    expect(screen.getByText(t("redis.console.reopened", { db: 0 }))).toBeInTheDocument();
     // Not re-run on its own.
     expect(runs).toHaveLength(1);
     await runLine(user, "GET k");
@@ -350,6 +352,52 @@ describe("Console", () => {
     expect(opens).toHaveLength(2);
     expect(runs[1]!.sessionId).toBe("s2");
     expect(await within(lastTree()).findByRole("treeitem", { name: "back" })).toBeInTheDocument();
+  });
+
+  it("console gone after SELECT: the prompt goes back to the tab's database and the next line runs and echoes there", async () => {
+    answer = (run) => {
+      if (run.sessionId === "s2") return done({ t: "int", v: 1 }, { db: 2 });
+      if (run.line === "SELECT 3") return done({ t: "simple", v: "OK" }, { db: 3 });
+      return Promise.reject({ code: "session.not_found", params: { id: "s1" }, detail: null });
+    };
+    const user = userEvent.setup();
+    setup("Dev", 2);
+    await waitFor(() => expect(opens).toEqual([{ connId: "r1", db: 2 }]));
+    await runLine(user, "SELECT 3");
+    await waitFor(() => expect(input()).toHaveAccessibleDescription(t("redis.console.prompt", { db: 3 })));
+
+    await runLine(user, "DEL k");
+    await screen.findByText(errorText(t, { code: "session.not_found", params: {}, detail: null }));
+    // The user sees where the next line runs before typing it; nothing ran again.
+    expect(input()).toHaveAccessibleDescription(t("redis.console.prompt", { db: 2 }));
+    expect(screen.getByText(t("redis.console.reopened", { db: 2 }))).toBeInTheDocument();
+    expect(runs).toHaveLength(2);
+    // The failed line is echoed with the prompt it was typed under.
+    expect(entryTexts().at(-2)).toMatch(/^db3>DEL k/);
+
+    await runLine(user, "DEL k");
+    await waitFor(() => expect(runs).toHaveLength(3));
+    expect(runs[2]).toEqual({ sessionId: "s2", line: "DEL k", confirmToken: null });
+    expect(opens.at(-1)).toEqual({ connId: "r1", db: 2 });
+    await within(lastTree()).findByRole("treeitem", { name: t("redis.reply.int", { v: 1 }) });
+    expect(entryTexts().at(-1)).toMatch(/^db2>DEL k/);
+  });
+
+  it("console gone inside MULTI: the prompt leaves (TX) and the notice says the transaction was lost", async () => {
+    answer = (run) => {
+      if (run.line === "MULTI") return done({ t: "simple", v: "OK" }, { in_multi: true });
+      return Promise.reject({ code: "session.not_found", params: { id: "s1" }, detail: null });
+    };
+    const user = userEvent.setup();
+    setup();
+    await runLine(user, "MULTI");
+    await waitFor(() => expect(input()).toHaveAccessibleDescription(t("redis.console.prompt_multi", { db: 0 })));
+    await runLine(user, "DEL k");
+    await screen.findByText(errorText(t, { code: "session.not_found", params: {}, detail: null }));
+    expect(input()).toHaveAccessibleDescription(t("redis.console.prompt", { db: 0 }));
+    expect(screen.getByText(t("redis.console.reopened_tx_lost", { db: 0 }))).toBeInTheDocument();
+    expect(screen.queryByText(t("redis.console.reopened", { db: 0 }))).toBeNull();
+    expect(runs).toHaveLength(2);
   });
 
   it("Enter runs one line; Shift+Enter does nothing; a multi-line paste keeps the first line", async () => {

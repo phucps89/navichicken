@@ -1159,9 +1159,10 @@
       "elapsed": "{{ms}} ms",
       "not_run": "Not run.",
       "at_column": "At column {{column}}.",
-      "reopen_hint": "The next command opens a new console.",
       "one_line_paste": "One command per run: only the first line was pasted.",
-      "reply": "Reply"
+      "reply": "Reply",
+      "reopened": "The console's session is gone: the next command runs in a new console session in db{{db}}.",
+      "reopened_tx_lost": "The console's session is gone: the next command runs in a new console session in db{{db}}. The open transaction was lost."
     },
     "reply": {
       "nil": "(nil)",

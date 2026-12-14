@@ -1159,9 +1159,10 @@
       "elapsed": "{{ms}} ms",
       "not_run": "Không chạy.",
       "at_column": "Tại cột {{column}}.",
-      "reopen_hint": "Lệnh tiếp theo sẽ mở một console mới.",
       "one_line_paste": "Mỗi lần chạy một lệnh: chỉ dòng đầu tiên được dán.",
-      "reply": "Kết quả"
+      "reply": "Kết quả",
+      "reopened": "Session của console đã mất: lệnh tiếp theo chạy trong một session console mới ở db{{db}}.",
+      "reopened_tx_lost": "Session của console đã mất: lệnh tiếp theo chạy trong một session console mới ở db{{db}}. Transaction đang mở đã bị mất."
     },
     "reply": {
       "nil": "(nil)",

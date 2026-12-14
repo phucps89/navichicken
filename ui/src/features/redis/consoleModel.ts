@@ -10,7 +10,12 @@ export type ConsoleOutcome =
   /** It failed (parse error, lost connection, timeout...): the IPC error. */
   | { kind: "error"; error: unknown }
   /** The user cancelled the confirmation, or the safety gate blocked it: nothing was sent. */
-  | { kind: "not_run" };
+  | { kind: "not_run" }
+  /**
+   * A notice, not a line: the backend console is gone, so the next line runs in a new console in
+   * database `db`; `lostTransaction` when a `MULTI` was open.
+   */
+  | { kind: "reopened"; db: number; lostTransaction: boolean };
 
 /** One line run in the console and how it ended. */
 export interface ConsoleEntry {

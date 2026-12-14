@@ -47,7 +47,13 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
   const env = envStyles(connection.config.environment);
   const [model] = useState(() => new ConsoleModel());
   const [entries, setEntries] = useState(model.entries);
-  const [prompt, setPrompt] = useState({ db, inMulti: false });
+  const [prompt, setPromptState] = useState({ db, inMulti: false });
+  /** The prompt as last set (state lags a render): what a line is echoed with once its console is open. */
+  const promptRef = useRef(prompt);
+  const setPrompt = useCallback((p: { db: number; inMulti: boolean }) => {
+    promptRef.current = p;
+    setPromptState(p);
+  }, []);
   /** The database outside any transaction: where a console reopened after a lost connection starts. */
   const committedDb = useRef(db);
   const [text, setText] = useState("");
@@ -89,7 +95,7 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
       opening.current = p;
     }
     return opening.current;
-  }, [connId, db]);
+  }, [connId, db, setPrompt]);
 
   useEffect(() => {
     alive.current = true;
@@ -123,11 +129,14 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
     setPasteNote(false);
     setFailure(null);
     setRunning(true);
-    const at = prompt;
+    // Echoed with the prompt it runs under: read again once the console is open (a new one starts in `db`).
+    let at = promptRef.current;
     let entry: Omit<ConsoleEntry, "id">;
+    let notice: Omit<ConsoleEntry, "id"> | null = null;
     let sessionId: string | null = null;
     try {
       sessionId = await openSession();
+      at = promptRef.current;
       const value = await runGated(sessionId, line);
       if (value === null) {
         entry = { line, db: at.db, inMulti: at.inMulti, elapsedMs: null, outcome: { kind: "not_run" } };
@@ -137,9 +146,17 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
         entry = { line, db: at.db, inMulti: at.inMulti, elapsedMs: value.elapsed_ms, outcome: { kind: "reply", reply: value.reply, warnings: value.warnings } };
       }
     } catch (error) {
-      // The backend no longer has this console: the next run opens a new one.
       const code = errorCode(error);
-      if (code === "session.not_found" && session.current === sessionId) session.current = null;
+      if (code === "session.not_found" && session.current === sessionId) {
+        // The backend no longer has this console (its connection was closed): the next run opens
+        // a new one in `db`, outside any transaction. The prompt says so before the next line is
+        // typed, and nothing is run again.
+        session.current = null;
+        const lostTransaction = promptRef.current.inMulti;
+        committedDb.current = db;
+        setPrompt({ db, inMulti: false });
+        notice = { line: "", db, inMulti: false, elapsedMs: null, outcome: { kind: "reopened", db, lostTransaction } };
+      }
       // The console's connection was dropped (stopped, lost, timed out): the next line runs in a
       // reopened console, in the database outside the transaction, which is gone.
       if (code === "session.connection_lost" || code === "run.timeout") setPrompt({ db: committedDb.current, inMulti: false });
@@ -149,6 +166,7 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
       setRunning(false);
     }
     model.addEntry(entry);
+    if (notice) model.addEntry(notice);
     setEntries(model.entries);
   };
 
@@ -278,6 +296,13 @@ function EntryView({ entry }: { entry: ConsoleEntry }) {
   const errorText = useErrorText();
   const { outcome } = entry;
   const position = outcome.kind === "error" ? parsePosition(outcome.error) : null;
+  if (outcome.kind === "reopened") {
+    return (
+      <li className="border-b border-dashed py-1 font-sans text-muted-foreground last:border-b-0">
+        {t(outcome.lostTransaction ? "redis.console.reopened_tx_lost" : "redis.console.reopened", { db: outcome.db })}
+      </li>
+    );
+  }
   return (
     <li className="border-b border-dashed py-1 last:border-b-0">
       <div className="flex gap-2">
@@ -298,7 +323,6 @@ function EntryView({ entry }: { entry: ConsoleEntry }) {
         <div className="font-sans text-destructive">
           <p>{errorText(outcome.error)}</p>
           {position !== null ? <p>{t("redis.console.at_column", { column: position + 1 })}</p> : null}
-          {errorCode(outcome.error) === "session.not_found" ? <p className="text-muted-foreground">{t("redis.console.reopen_hint")}</p> : null}
         </div>
       ) : (
         <p className="font-sans text-muted-foreground">{t("redis.console.not_run")}</p>
