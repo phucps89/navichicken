@@ -206,11 +206,16 @@ fn uri_bool(key: &str, value: &str) -> NcResult<bool> {
 
 /// `mongodb://` / `mongodb+srv://`, taken apart by [`split_mongo_uri`] (the
 /// `url` crate rejects a host list). `authSource`, `replicaSet` and
-/// `directConnection` become options; `tls`/`ssl` (and every `+srv` URI) make
-/// TLS `VerifyFull`, `tlsInsecure`/`tlsAllowInvalidCertificates`/
-/// `tlsAllowInvalidHostnames` make it `Require`, no TLS option makes it
-/// `Disable`; `tlsCAFile` is the CA file. All of these leave the URI: the form
-/// fields are their source of truth afterwards. `tlsCertificateKeyFile` is
+/// `directConnection` become options. The TLS mode follows what the MongoDB
+/// client would do with the URI, which turns TLS on for any `tls*` option:
+/// `tlsInsecure`, `tlsAllowInvalidCertificates` or `tlsAllowInvalidHostnames`
+/// set to true make it `Require`; `tls`/`ssl=true`, every `+srv` URI or any
+/// other `tls*` option make it `VerifyFull`; an explicit `tls`/`ssl=false`
+/// makes it `Disable`; no TLS parameter at all leaves the default `Prefer`.
+/// `tls=false` with any other `tls*` option, or `tls`/`ssl` both true and
+/// false, is `config.invalid_uri` with `params.reason = tls_conflict`.
+/// `tlsCAFile` is the CA file. The TLS parameters the form has fields for
+/// leave the URI: the form fields are their source of truth afterwards. `tlsCertificateKeyFile` is
 /// refused (`config.mongo_client_cert_unsupported`), and so are the SOCKS5
 /// proxy parameters (`config.invalid_option`; `proxyPassword` is refused by
 /// `split_mongo_uri`). One host without `+srv` and with no other parameter
@@ -242,7 +247,10 @@ fn parse_mongo(default_port: u16, uri: &str) -> NcResult<Parsed> {
     let database = non_empty(decode(parts.path.trim_start_matches('/'))?);
 
     let mut options = BTreeMap::new();
-    let mut tls_flag = None;
+    // Values of `tls` / `ssl`, whether any other `tls*` option is present, and
+    // whether one of them skips certificate checks.
+    let mut tls_flags = Vec::new();
+    let mut other_tls = false;
     let mut insecure = false;
     let mut ca_cert_path = None;
     let mut kept = Vec::new();
@@ -261,13 +269,23 @@ fn parse_mongo(default_port: u16, uri: &str) -> NcResult<Parsed> {
                 let direct = uri_bool(&key, &value()?)?;
                 options.insert("directConnection".to_owned(), direct.to_string());
             }
-            "tls" | "ssl" => tls_flag = Some(uri_bool(&key, &value()?)?),
+            "tls" | "ssl" => tls_flags.push(uri_bool(&key, &value()?)?),
             "tlsinsecure" | "tlsallowinvalidcertificates" | "tlsallowinvalidhostnames" => {
+                other_tls = true;
                 insecure |= uri_bool(&key, &value()?)?;
             }
-            "tlscafile" => ca_cert_path = Some(value()?.into()),
+            "tlscafile" => {
+                other_tls = true;
+                ca_cert_path = Some(value()?.into());
+            }
             "tlscertificatekeyfile" => {
                 return Err(NcError::new(codes::CONFIG_MONGO_CLIENT_CERT_UNSUPPORTED));
+            }
+            // Another TLS option (`tlsDisableOCSPEndpointCheck`, ...): the
+            // client turns TLS on for it; it stays in the URI.
+            k if k.starts_with("tls") => {
+                other_tls = true;
+                kept.push((raw_key, raw_value));
             }
             "proxyhost" | "proxyport" | "proxyusername" => {
                 return Err(NcError::new(codes::CONFIG_INVALID_OPTION)
@@ -277,13 +295,22 @@ fn parse_mongo(default_port: u16, uri: &str) -> NcResult<Parsed> {
             _ => kept.push((raw_key, raw_value)),
         }
     }
-    let wants_tls = parts.srv || tls_flag.unwrap_or(insecure);
+    let tls_on = tls_flags.contains(&true);
+    let tls_off = tls_flags.contains(&false);
+    if tls_off && (tls_on || other_tls) {
+        return Err(invalid().with_param("reason", "tls_conflict"));
+    }
+    let mode = if insecure {
+        TlsMode::Require
+    } else if tls_on || other_tls || parts.srv {
+        TlsMode::VerifyFull
+    } else if tls_off {
+        TlsMode::Disable
+    } else {
+        TlsMode::Prefer
+    };
     let tls = TlsConfig {
-        mode: match (wants_tls, insecure) {
-            (false, _) => TlsMode::Disable,
-            (true, true) => TlsMode::Require,
-            (true, false) => TlsMode::VerifyFull,
-        },
+        mode,
         ca_cert_path,
         ..TlsConfig::default()
     };
@@ -675,7 +702,7 @@ mod tests {
         assert_eq!(kept_uri(&p), "mongodb://u@h1:27017,h2:27017/db");
         assert_eq!(p.password.as_deref(), Some("p@ss"));
         assert_eq!(p.config.options["authSource"], "admin");
-        assert_eq!(p.config.tls.mode, TlsMode::Disable);
+        assert_eq!(p.config.tls.mode, TlsMode::Prefer);
     }
 
     #[test]
@@ -723,7 +750,7 @@ mod tests {
                 port: 27017
             }
         );
-        assert_eq!(p.config.tls.mode, TlsMode::Disable);
+        assert_eq!(p.config.tls.mode, TlsMode::Prefer);
         assert_eq!(p.config.default_database, None);
         assert_eq!(p.config.name, "::1");
 
@@ -735,6 +762,99 @@ mod tests {
         let p = mongo("mongodb://h/?tls=false");
         assert_eq!(p.config.tls.mode, TlsMode::Disable);
         assert!(matches!(p.config.endpoint, Endpoint::Tcp { .. }));
+    }
+
+    fn mongo_tls(uri: &str) -> TlsMode {
+        mongo(uri).config.tls.mode
+    }
+
+    #[test]
+    fn parse_mongo_tls_options_without_tls_true_are_not_plaintext() {
+        // Review finding I1: the MongoDB client turns TLS on for any `tls*`
+        // option, so the stored settings must not say `Disable`.
+        let p = mongo("mongodb://h/?tlsCAFile=%2Fetc%2Fca.pem");
+        assert_eq!(p.config.tls.mode, TlsMode::VerifyFull);
+        assert_eq!(
+            p.config.tls.ca_cert_path.as_deref(),
+            Some(std::path::Path::new("/etc/ca.pem"))
+        );
+        assert!(matches!(p.config.endpoint, Endpoint::Tcp { .. }));
+        let p = mongo("mongodb://h1,h2/?tlsAllowInvalidCertificates=false");
+        assert_eq!(p.config.tls.mode, TlsMode::VerifyFull);
+        assert_eq!(kept_uri(&p), "mongodb://h1,h2/");
+    }
+
+    #[test]
+    fn parse_mongo_tls_rule_a_explicit_false_is_disable() {
+        for uri in ["mongodb://h/?tls=false", "mongodb://h1,h2/?SSL=False&w=1"] {
+            assert_eq!(mongo_tls(uri), TlsMode::Disable, "{uri}");
+        }
+        // Every `+srv` URI is TLS (the brief); an explicit `tls=false` does not
+        // change that.
+        let p = mongo("mongodb+srv://c.example/?tls=false");
+        assert_eq!(p.config.tls.mode, TlsMode::VerifyFull);
+        assert_eq!(kept_uri(&p), "mongodb+srv://c.example/");
+    }
+
+    #[test]
+    fn parse_mongo_tls_rule_b_insecure_is_require() {
+        for uri in [
+            "mongodb://h/?tlsInsecure=true",
+            "mongodb://h/?TLSALLOWINVALIDCERTIFICATES=TRUE",
+            "mongodb://h/?tlsAllowInvalidHostnames=true",
+            "mongodb://h/?tls=true&tlsInsecure=true",
+            "mongodb+srv://c.example/?tlsAllowInvalidCertificates=true",
+        ] {
+            assert_eq!(mongo_tls(uri), TlsMode::Require, "{uri}");
+        }
+    }
+
+    #[test]
+    fn parse_mongo_tls_rule_c_tls_on_is_verify_full() {
+        for uri in [
+            "mongodb://h/?tls=true",
+            "mongodb://h/?Ssl=TRUE",
+            "mongodb+srv://c.example/",
+            "mongodb://h/?TLSCAFILE=ca.pem",
+            "mongodb://h/?tlsAllowInvalidCertificates=false",
+            "mongodb://h/?tlsAllowInvalidHostnames=false",
+            "mongodb://h/?tlsInsecure=false",
+            "mongodb://h/?tlsDisableOCSPEndpointCheck=true",
+        ] {
+            assert_eq!(mongo_tls(uri), TlsMode::VerifyFull, "{uri}");
+        }
+        // A `tls*` option the form has no field for stays in the URI.
+        let p = mongo("mongodb://h/?tlsDisableOCSPEndpointCheck=true");
+        assert_eq!(
+            kept_uri(&p),
+            "mongodb://h/?tlsDisableOCSPEndpointCheck=true"
+        );
+    }
+
+    #[test]
+    fn parse_mongo_tls_rule_d_no_tls_parameter_is_prefer() {
+        for uri in [
+            "mongodb://h/",
+            "mongodb://u:p@h:27018/db?authSource=admin",
+            "mongodb://h1,h2/?replicaSet=rs0&w=majority",
+        ] {
+            assert_eq!(mongo_tls(uri), TlsMode::Prefer, "{uri}");
+        }
+    }
+
+    #[test]
+    fn parse_mongo_tls_rule_e_conflicts_are_invalid() {
+        for uri in [
+            "mongodb://h/?tls=false&tlsCAFile=ca.pem",
+            "mongodb://h/?tls=false&tlsInsecure=true",
+            "mongodb://h/?tls=true&ssl=false",
+            "mongodb://h/?SSL=false&tlsAllowInvalidCertificates=false",
+            "mongodb+srv://c.example/?tls=false&tlsCAFile=ca.pem",
+        ] {
+            let e = mongo_err(uri);
+            assert_eq!(e.code, codes::CONFIG_INVALID_URI, "{uri}");
+            assert_eq!(e.params["reason"], "tls_conflict", "{uri}");
+        }
     }
 
     #[test]
