@@ -19,7 +19,8 @@
     "compare": "Compare",
     "clone": "Clone",
     "settings": "Settings",
-    "new_query_hint": "New query on the selected connection"
+    "new_query_hint": "New query on the selected connection",
+    "new_query_unavailable": "Open a SQL connection, or a MongoDB collection, to start a new query."
   },
   "tree": {
     "title": "Connections",

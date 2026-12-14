@@ -19,7 +19,8 @@
     "compare": "So sánh",
     "clone": "Nhân bản",
     "settings": "Cài đặt",
-    "new_query_hint": "Query mới trên kết nối đang chọn"
+    "new_query_hint": "Query mới trên kết nối đang chọn",
+    "new_query_unavailable": "Hãy mở một kết nối SQL hoặc một collection MongoDB để tạo query mới."
   },
   "tree": {
     "title": "Kết nối",
