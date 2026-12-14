@@ -114,8 +114,11 @@ interface CellEdit {
  * value). A top-level key containing `.` or starting with `$` cannot be a
  * field path: that edit replaces the whole document (`ReplaceById`) built
  * from the stored document (`ejson`, or `mongo_document_text` when it did
- * not come inline) with only that key's value changed. Every edit is
- * reviewed (the operation text) before `onWrite` sends it.
+ * not come inline) with only that key's value changed, and sent with that
+ * stored document as `expected`: the server replaces it only if nobody
+ * changed it since (else `edit.affected_rows_mismatch`, and the page is read
+ * again). Every edit is reviewed (the operation text) before `onWrite`
+ * sends it.
  */
 export function DocGrid({
   page,
@@ -240,7 +243,8 @@ function CellEditDialog({
     if (inline instanceof Map) {
       const replaced = new Map(inline);
       replaced.set(edit.key, value as EjsonValue);
-      return { t: "replace_by_id", v: { id, document: ejsonToShell(replaced, true) } };
+      // Replaced only while the stored document is still the one shown (`ejson`).
+      return { t: "replace_by_id", v: { id, document: ejsonToShell(replaced, true), expected: row.ejson } };
     }
     let stored: string;
     try {
@@ -252,7 +256,7 @@ function CellEditDialog({
       return null;
     }
     try {
-      return { t: "replace_by_id", v: { id, document: replaceTopLevelValue(stored, edit.key, valueText) } };
+      return { t: "replace_by_id", v: { id, document: replaceTopLevelValue(stored, edit.key, valueText), expected: stored } };
     } catch {
       setProblem({ message: t("mongo.grid.cannot_replace"), final: true });
       return null;

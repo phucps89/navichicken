@@ -1291,7 +1291,11 @@
       "running": "Đang xuất…",
       "done_one": "Đã xuất {{count}} document",
       "done_other": "Đã xuất {{count}} document",
-      "truncated": "chỉ gồm các document trong bộ đệm: kết quả đã chạm giới hạn bộ đệm"
+      "truncated": "chỉ gồm các document trong bộ đệm: kết quả đã chạm giới hạn bộ đệm",
+      "json_page": "Xuất trang này (JSON)…",
+      "csv_page": "Xuất trang này (CSV)…",
+      "done_page_one": "Đã xuất {{count}} document (trang này)",
+      "done_page_other": "Đã xuất {{count}} document (trang này)"
     }
   }
 }

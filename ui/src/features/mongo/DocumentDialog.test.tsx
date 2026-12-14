@@ -78,10 +78,11 @@ describe("DocumentDialog", () => {
     // Prod: the safety gate asks too.
     const gate = await screen.findByRole("alertdialog");
     expect(gate).toHaveTextContent("db.orders.replaceOne(…)");
-    expect(calls.writes).toEqual([{ op: { t: "replace_by_id", v: { id: OID1, document: edited } }, confirmToken: null }]);
+    // The stored document the edit started from goes along: a document changed meanwhile is not replaced.
+    expect(calls.writes).toEqual([{ op: { t: "replace_by_id", v: { id: OID1, document: edited, expected: DOC1_TEXT } }, confirmToken: null }]);
     await user.click(within(gate).getByRole("button", { name: t("safety.confirm.confirm") }));
     await waitFor(() => expect(calls.writes).toHaveLength(2));
-    expect(calls.writes[1]).toEqual({ op: { t: "replace_by_id", v: { id: OID1, document: edited } }, confirmToken: "tok" });
+    expect(calls.writes[1]).toEqual({ op: { t: "replace_by_id", v: { id: OID1, document: edited, expected: DOC1_TEXT } }, confirmToken: "tok" });
     // Saved: the dialog closes and the page is read again (the old result released).
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(calls.finds).toHaveLength(2));

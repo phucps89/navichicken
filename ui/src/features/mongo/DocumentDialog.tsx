@@ -102,7 +102,9 @@ const INSERT_TEMPLATE = "{\n  \n}";
  *
  * Review checks the text (`mongo_check_json`, errors at their line and
  * column) and shows the operation (`replaceOne` / `insertMany`); Save sends
- * it through `onWrite` (the safety gate confirms on Prod). The dialog
+ * it through `onWrite` (the safety gate confirms on Prod). An edit carries
+ * the loaded text as `expected`, so a document changed by anyone since it
+ * was loaded is not replaced (`edit.affected_rows_mismatch`, then a reload). The dialog
  * closes when it ran; a cancelled confirmation goes back to the review.
  */
 export function DocumentDialog({
@@ -176,7 +178,8 @@ function EditDocument({
       what="document"
       connId={connId}
       target={target}
-      toOp={(document) => ({ t: "replace_by_id", v: { id: request.id, document } })}
+      // Replaced only while the stored document is still the text the edit started from.
+      toOp={(document) => ({ t: "replace_by_id", v: { id: request.id, document, expected: text.data } })}
       onWrite={onWrite}
       onClose={onClose}
     />

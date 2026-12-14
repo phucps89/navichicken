@@ -1291,7 +1291,11 @@
       "running": "Exporting…",
       "done_one": "Exported {{count}} document",
       "done_other": "Exported {{count}} documents",
-      "truncated": "only the buffered documents: the result had reached the buffer limit"
+      "truncated": "only the buffered documents: the result had reached the buffer limit",
+      "json_page": "Export this page (JSON)…",
+      "csv_page": "Export this page (CSV)…",
+      "done_page_one": "Exported {{count}} document (this page)",
+      "done_page_other": "Exported {{count}} documents (this page)"
     }
   }
 }

@@ -56,6 +56,10 @@ type Notice = { tone: "info" | "error"; text: string };
  * After a write the page is read again; `mongo.document_not_editable`,
  * `mongo.id_changed` and `edit.affected_rows_mismatch` are shown and the
  * page is read again, never retried.
+ *
+ * What is drawn from the documents (grid, tree, selection, export status)
+ * is made again for each result (`result_id`); the view mode and the last
+ * write's outcome carry over.
  */
 export function DocResultView({
   view,
@@ -64,6 +68,7 @@ export function DocResultView({
   busy,
   writes,
   exportName,
+  exportPageOnly = false,
 }: {
   view: DocResultView_Serialize;
   /** Buffer index of the page's first document (0 for a collection page). */
@@ -74,18 +79,16 @@ export function DocResultView({
   writes: DocWrites | null;
   /** The default export file name, without extension. */
   exportName: string;
+  /** The result holds only the shown page (a collection tab): export says it writes this page. */
+  exportPageOnly?: boolean;
 }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
-  const [mode, setMode] = useState<"table" | "json">("table");
-  // The selection belongs to the result it was made in.
-  const [selection, setSelection] = useState<{ resultId: string; rows: number[] }>({ resultId: view.result_id, rows: [] });
-  const selected = selection.resultId === view.result_id ? selection.rows : [];
-  const setSelected = (rows: number[]) => setSelection({ resultId: view.result_id, rows });
+  // Kept across results: the view, the outcome of the last write (shown after the reload it causes) and an open dialog.
+  const [mode, setMode] = useState<ViewMode>("table");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [dialog, setDialog] = useState<DocumentRequest | null>(null);
   const editable = writes !== null && !view.read_only_reason;
-  const reason = view.read_only_reason ? errorText({ code: view.read_only_reason, params: {}, detail: null }) : null;
 
   const gated = useMongoWrite(
     writes?.connection ?? PLACEHOLDER_CONNECTION,
@@ -124,6 +127,79 @@ export function DocResultView({
       return { kind: "done" };
     }
   };
+
+  return (
+    <>
+      {/* Everything drawn from the documents is made again for each result (paging, running again, a reload after a write). */}
+      <ResultBody
+        key={view.result_id}
+        view={view}
+        rowOffset={rowOffset}
+        pager={pager}
+        busy={busy}
+        writes={writes}
+        editable={editable}
+        exportName={exportName}
+        exportPageOnly={exportPageOnly}
+        mode={mode}
+        onMode={setMode}
+        notice={notice}
+        onNotice={setNotice}
+        onWrite={runWrite}
+        onDialog={setDialog}
+      />
+      {dialog && writes && editable ? (
+        <DocumentDialog
+          request={dialog}
+          connId={writes.connId}
+          target={writes.target}
+          resultId={view.result_id}
+          onWrite={runWrite}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+type ViewMode = "table" | "json";
+
+/** One result's toolbar, notes and documents; its selection belongs to that result. */
+function ResultBody({
+  view,
+  rowOffset,
+  pager,
+  busy,
+  writes,
+  editable,
+  exportName,
+  exportPageOnly,
+  mode,
+  onMode: setMode,
+  notice,
+  onNotice: setNotice,
+  onWrite: runWrite,
+  onDialog: setDialog,
+}: {
+  view: DocResultView_Serialize;
+  rowOffset: number;
+  pager: DocPager | null;
+  busy: boolean;
+  writes: DocWrites | null;
+  editable: boolean;
+  exportName: string;
+  exportPageOnly: boolean;
+  mode: ViewMode;
+  onMode: (mode: ViewMode) => void;
+  notice: Notice | null;
+  onNotice: (notice: Notice | null) => void;
+  onWrite: (op: DocWrite_Deserialize) => Promise<WriteResult>;
+  onDialog: (request: DocumentRequest) => void;
+}) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const [selected, setSelected] = useState<number[]>([]);
+  const reason = view.read_only_reason ? errorText({ code: view.read_only_reason, params: {}, detail: null }) : null;
 
   const deleteSelected = async () => {
     const ids = selected.map((i) => view.page.rows[i]?.id ?? null);
@@ -174,7 +250,7 @@ export function DocResultView({
             </Button>
           </>
         ) : null}
-        <DocExportMenu resultId={view.result_id} baseName={exportName} />
+        <DocExportMenu resultId={view.result_id} baseName={exportName} pageOnly={exportPageOnly} />
         <span className="ml-auto flex items-center gap-1 text-muted-foreground">
           {pager ? (
             <>
@@ -240,19 +316,10 @@ export function DocResultView({
           <JsonTree page={view.page} resultId={view.result_id} rowOffset={rowOffset} selected={selected} onSelectedChange={setSelected} />
         )}
       </div>
-      {dialog && writes && editable ? (
-        <DocumentDialog
-          request={dialog}
-          connId={writes.connId}
-          target={writes.target}
-          resultId={view.result_id}
-          onWrite={runWrite}
-          onClose={() => setDialog(null)}
-        />
-      ) : null}
     </div>
   );
 }
+
 
 /** Stands in for the connection when the result is not written to (no call is ever made with it). */
 const PLACEHOLDER_CONNECTION: ConnectionView_Serialize = {
@@ -292,8 +359,10 @@ type ExportStatus = { kind: "idle" } | { kind: "running" } | { kind: "done"; row
 /**
  * Export of the result's buffered documents: JSON (canonical Extended JSON,
  * lossless) or CSV, to the file chosen in the save dialog (`mongo_export`).
+ * With `pageOnly` (a collection tab, whose result is the shown page) the
+ * menu and the status say it is this page.
  */
-function DocExportMenu({ resultId, baseName }: { resultId: string; baseName: string }) {
+function DocExportMenu({ resultId, baseName, pageOnly }: { resultId: string; baseName: string; pageOnly: boolean }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const [status, setStatus] = useState<ExportStatus>({ kind: "idle" });
@@ -325,14 +394,14 @@ function DocExportMenu({ resultId, baseName }: { resultId: string; baseName: str
           {t("mongo.export.button")}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
-          <DropdownMenuItem onSelect={() => void run("json")}>{t("mongo.export.json")}</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => void run("csv")}>{t("mongo.export.csv")}</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void run("json")}>{t(pageOnly ? "mongo.export.json_page" : "mongo.export.json")}</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void run("csv")}>{t(pageOnly ? "mongo.export.csv_page" : "mongo.export.csv")}</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       {status.kind === "running" ? <span className="text-muted-foreground">{t("mongo.export.running")}</span> : null}
       {status.kind === "done" ? (
         <span role="status" className="text-muted-foreground">
-          {t("mongo.export.done", { count: status.rows })}
+          {t(pageOnly ? "mongo.export.done_page" : "mongo.export.done", { count: status.rows })}
           {status.truncated ? ` · ${t("mongo.export.truncated")}` : null}
         </span>
       ) : null}

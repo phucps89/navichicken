@@ -6,7 +6,7 @@ import type { DocWrite_Deserialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { DocGrid } from "./DocGrid";
 import type { WriteResult } from "./DocumentDialog";
-import { COLUMNS, DOC3_TEXT, OID1, OID3, mockMongo, page, t, target } from "./testing";
+import { COLUMNS, DOC1, DOC3_TEXT, OID1, OID3, mockMongo, page, t, target } from "./testing";
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
@@ -104,6 +104,8 @@ describe("DocGrid", () => {
     expect(first.t).toBe("replace_by_id");
     if (first.t !== "replace_by_id") throw new Error("unreachable");
     expect(first.v.id).toBe(OID1);
+    // Replaced only if the stored document is still the one the edit started from.
+    expect(first.v.expected).toBe(DOC1);
     expect(first.v.document).toBe(
       [
         "{",
@@ -134,7 +136,10 @@ describe("DocGrid", () => {
     await editCell(2, "a.b", "y");
     await waitFor(() => expect(onWrite).toHaveBeenCalledTimes(3));
     expect(calls.texts).toEqual([{ resultId: "r1", index: 2 }]);
-    expect(onWrite.mock.calls[2]![0]).toEqual({ t: "replace_by_id", v: { id: OID3, document: DOC3_TEXT.replace('"a.b": "x"', '"a.b": "y"') } });
+    expect(onWrite.mock.calls[2]![0]).toEqual({
+      t: "replace_by_id",
+      v: { id: OID3, document: DOC3_TEXT.replace('"a.b": "x"', '"a.b": "y"'), expected: DOC3_TEXT },
+    });
     // Never a dotted SetFields path.
     expect(onWrite.mock.calls.every(([op]) => op.t === "replace_by_id")).toBe(true);
   });

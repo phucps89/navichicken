@@ -188,6 +188,7 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
             }}
             writes={writes}
             exportName={target.collection}
+            exportPageOnly
           />
         ) : pages.running ? (
           <p className="p-3 text-sm text-muted-foreground">{t("mongo.result.loading")}</p>

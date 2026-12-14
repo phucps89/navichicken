@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import { type MouseEvent, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { commands, type DocPage_Serialize, type DocRow_Serialize } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -98,16 +98,16 @@ function DocumentText({ resultId, index }: { resultId: string; index: number }) 
   return <pre className="ml-6 overflow-auto font-mono text-xs whitespace-pre">{text.data}</pre>;
 }
 
-/** The fields of an inline document, read when it is first opened. */
+/** The fields of an inline document, read when it is opened (and again whenever its text changes). */
 function InlineDocument({ ejson }: { ejson: string }) {
   const { t } = useTranslation();
-  const [parsed] = useState(() => {
+  const parsed = useMemo(() => {
     try {
       return { ok: true as const, value: parseEjson(ejson) };
     } catch {
       return { ok: false as const };
     }
-  });
+  }, [ejson]);
   if (!parsed.ok) return <p className="ml-6 text-xs text-destructive">{t("mongo.json.unreadable")}</p>;
   return <Fields entries={childrenOf(parsed.value)} />;
 }
@@ -177,7 +177,8 @@ export function JsonTree({
     <ul role="tree" aria-label={t("mongo.json.tree")} aria-multiselectable className="h-full overflow-auto p-2">
       {page.rows.map((row, i) => (
         <DocumentNode
-          key={i}
+          // By `_id`: a node (and whether it is open) never passes to another document.
+          key={row.id ?? `#${i}`}
           row={row}
           n={rowOffset + i + 1}
           index={rowOffset + i}
