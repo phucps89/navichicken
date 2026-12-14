@@ -774,14 +774,7 @@ mod read {
         // The dropped cursor is killed on the server.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let status = run(&seed, "admin", doc! { "serverStatus": 1 }).await;
-            let open = status
-                .get_document("metrics")
-                .and_then(|m| m.get_document("cursor"))
-                .and_then(|c| c.get_document("open"))
-                .map(|o| o.get("total").cloned())
-                .expect("metrics.cursor.open");
-            let open = open.and_then(|v| v.as_i64().or(v.as_i32().map(i64::from)));
+            let open = open_cursors(&seed).await;
             if open == Some(0) {
                 break;
             }
@@ -993,6 +986,123 @@ mod read {
 
         // The connection stays usable; a later cancel of the tag is a no-op.
         api.canceller("nc-cancel-1")
+            .cancel()
+            .await
+            .expect("late cancel");
+        assert_eq!(api.count(&t, "").await.expect("count"), 1_000);
+        conn.close().await;
+    }
+
+    /// Holds the first `Rows` event until another thread has run the
+    /// cancel: meanwhile the server-side cursor sits idle.
+    struct BlockingSink {
+        first: Option<std::sync::mpsc::Sender<()>>,
+        cancelled: std::sync::mpsc::Receiver<()>,
+        rows: usize,
+    }
+
+    impl ExecSink for BlockingSink {
+        fn on_event(&mut self, ev: ExecEvent) -> ControlFlow<()> {
+            if let ExecEvent::Rows(rows) = &ev {
+                self.rows += rows.len();
+                if let Some(first) = self.first.take() {
+                    first.send(()).expect("signal the first batch");
+                    self.cancelled
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the cancel ran");
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    async fn open_cursors(seed: &mongodb::Client) -> Option<i64> {
+        let status = run(seed, "admin", doc! { "serverStatus": 1 }).await;
+        let total = status
+            .get_document("metrics")
+            .and_then(|m| m.get_document("cursor"))
+            .and_then(|c| c.get_document("open"))
+            .map(|o| o.get("total").cloned())
+            .expect("metrics.cursor.open")?;
+        total.as_i64().or(total.as_i32().map(i64::from))
+    }
+
+    /// Runs `op` with a sink that blocks after the first batch while the
+    /// canceller of `tag` runs on another thread; returns the operation's
+    /// result and the rows it delivered.
+    async fn cancel_while_idle<F>(
+        api: &dyn DocumentConnection,
+        tag: &str,
+        op: F,
+    ) -> (NcResult<()>, usize)
+    where
+        F: AsyncFnOnce(&mut BlockingSink) -> NcResult<()>,
+    {
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let canceller = api.canceller(tag);
+        let cancel = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || first_rx.recv())
+                .await
+                .unwrap()
+                .expect("the first batch arrived");
+            let res = canceller.cancel().await;
+            done_tx.send(()).unwrap();
+            res
+        });
+        let mut sink = BlockingSink {
+            first: Some(first_tx),
+            cancelled: done_rx,
+            rows: 0,
+        };
+        let res = op(&mut sink).await;
+        cancel.await.unwrap().expect("cancel");
+        (res, sink.rows)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mongo_cancel_between_batches() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "batches");
+        let docs = (0..1_000).map(|i| doc! { "_id": i }).collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let opts = ExecOptions { fetch_batch: 100 };
+
+        let req = find_req(&t, "");
+        let (res, rows) =
+            cancel_while_idle(api, "nc-idle-find", async |sink: &mut BlockingSink| {
+                api.find(&req, &opts, sink, "nc-idle-find").await
+            })
+            .await;
+        let err = res.expect_err("cancelled between batches");
+        assert_eq!(err.code, codes::QUERY_CANCELED, "{err:?}");
+        assert_eq!(rows, 100, "nothing after the cancel");
+
+        let agg = AggregateRequest {
+            target: t.clone(),
+            pipeline: "[{$match: {}}]".into(),
+        };
+        let (res, rows) = cancel_while_idle(api, "nc-idle-agg", async |sink: &mut BlockingSink| {
+            api.aggregate(&agg, &opts, sink, "nc-idle-agg").await
+        })
+        .await;
+        let err = res.expect_err("cancelled between batches");
+        assert_eq!(err.code, codes::QUERY_CANCELED, "{err:?}");
+        assert_eq!(rows, 100, "nothing after the cancel");
+
+        // Both server-side cursors were killed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while open_cursors(&seed).await != Some(0) {
+            assert!(Instant::now() < deadline, "cursors still open");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The tags are done: cancelling them again is a no-op, and the
+        // connection works.
+        api.canceller("nc-idle-find")
             .cancel()
             .await
             .expect("late cancel");

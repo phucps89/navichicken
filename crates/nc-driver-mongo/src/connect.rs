@@ -43,6 +43,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tempfile::NamedTempFile;
 
 use crate::errors::{is_tls_error, map_err};
+use crate::read::Running;
 use crate::{Resolved, Target};
 
 /// The longest a `Prefer` connection waits for a TLS server before it tries
@@ -64,6 +65,8 @@ pub struct MongoConnection {
     server_info: ServerInfo,
     warnings: Vec<NcError>,
     closed: AtomicBool,
+    /// The tagged `find` / `aggregate` operations running now.
+    running: Running,
     /// The CA roots file the driver reads; deleted when the connection goes.
     _ca_file: Option<NamedTempFile>,
 }
@@ -161,6 +164,7 @@ impl MongoConnection {
             server_info: checked,
             warnings,
             closed: AtomicBool::new(false),
+            running: Running::default(),
             _ca_file: ca_file,
         })
     }
@@ -183,6 +187,11 @@ impl MongoConnection {
     /// connection (a canceller); `None` once the connection is closed.
     pub(crate) fn client_handle(&self) -> Option<Client> {
         self.client().ok().cloned()
+    }
+
+    /// The registry of running tagged operations.
+    pub(crate) fn running(&self) -> &Running {
+        &self.running
     }
 }
 

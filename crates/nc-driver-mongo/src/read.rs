@@ -10,15 +10,22 @@
 //!   the cursor (the driver then sends `killCursors`) and returns `Ok(())`.
 //!   The result caps (rows, bytes) are the sink's: the result buffer answers
 //!   `Break` once full, as with every Phase 1 driver.
-//! * Both are tagged with `comment = op_tag`; [`DocumentConnection::canceller`]
-//!   finds the tagged operation in `$currentOp` and stops it with `killOp`
-//!   (the operation then fails with `db.query_canceled`).
+//! * Both are tagged with `comment = op_tag` and registered under the tag
+//!   ([`Running`]) before the command is sent. [`DocumentConnection::canceller`]
+//!   marks the registered operation cancelled, then finds it in
+//!   `$currentOp` and stops it with `killOp`. The mark covers what `killOp`
+//!   cannot reach: an operation the server has not registered yet, and a
+//!   cursor idle between two `getMore`s. The stream checks it after the
+//!   first command and before each read, and the operation fails with
+//!   `db.query_canceled` (its cursor is dropped and killed, as on `Break`).
 //! * On a read-only connection a pipeline holding a write stage (`$out`,
 //!   `$merge`, or a stage the guard cannot classify) is refused with
 //!   `safety.read_only_blocked` (`params.stage`) before anything is sent, by
 //!   `aggregate` and `explain` alike.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bson::{Bson, Document, doc};
@@ -44,6 +51,88 @@ use crate::shell_json;
 const COMMAND_NOT_SUPPORTED_ON_VIEW: i32 = 166;
 /// Server error code of a collection that does not exist (`NamespaceNotFound`).
 const NAMESPACE_NOT_FOUND: i32 = 26;
+
+/// The tagged `find` / `aggregate` operations running on one connection,
+/// each with its cancelled flag. Shared with the connection's cancellers.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Running(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
+
+impl Running {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers the operation tagged `tag` until the guard is dropped.
+    fn begin(&self, tag: &str) -> RunGuard {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.lock().insert(tag.to_owned(), Arc::clone(&cancelled));
+        RunGuard {
+            running: self.clone(),
+            tag: tag.to_owned(),
+            cancelled,
+        }
+    }
+
+    /// Marks the operation tagged `tag` cancelled; `false` when none runs
+    /// (nothing is recorded then).
+    fn cancel(&self, tag: &str) -> bool {
+        match self.lock().get(tag) {
+            Some(flag) => {
+                flag.store(true, Ordering::Release);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// One registered operation; unregisters it when dropped.
+struct RunGuard {
+    running: Running,
+    tag: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RunGuard {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// `db.query_canceled` once the operation was cancelled.
+    fn check(&self) -> NcResult<()> {
+        if self.is_cancelled() {
+            return Err(NcError::new(codes::QUERY_CANCELED));
+        }
+        Ok(())
+    }
+
+    /// A driver error of this operation: `db.query_canceled` when it was
+    /// cancelled (whatever the server said), else the mapped error.
+    fn error(&self, e: &mongodb::error::Error) -> NcError {
+        if self.is_cancelled() {
+            return NcError::new(codes::QUERY_CANCELED).with_detail(e.kind.to_string());
+        }
+        map_err(e)
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut map = self.running.lock();
+        // Only this operation's own entry (a reused tag may have replaced it).
+        if map
+            .get(&self.tag)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancelled))
+        {
+            map.remove(&self.tag);
+        }
+    }
+}
 
 fn internal(what: &str) -> NcError {
     NcError::new(codes::APP_INTERNAL).with_detail(format!("unexpected parse result: {what}"))
@@ -181,12 +270,15 @@ async fn collect(mut cursor: Cursor<Document>) -> Result<Vec<Document>, mongodb:
     Ok(out)
 }
 
-/// Streams `cursor` into `sink` (see the module docs).
+/// Streams `cursor` into `sink` (see the module docs). Returning drops the
+/// cursor, which kills it on the server.
 async fn stream(
     mut cursor: Cursor<Document>,
+    run: &RunGuard,
     opts: &ExecOptions,
     sink: &mut dyn ExecSink,
 ) -> NcResult<()> {
+    run.check()?;
     let start = ExecEvent::ResultStart {
         columns: vec![doc_column()],
     };
@@ -195,14 +287,17 @@ async fn stream(
     }
     let size = opts.fetch_batch.max(1);
     let mut batch: Vec<Vec<Value>> = Vec::with_capacity(size);
-    while cursor.advance().await.map_err(mongo_err)? {
+    loop {
+        run.check()?;
+        if !cursor.advance().await.map_err(|e| run.error(&e))? {
+            break;
+        }
         let doc = cursor.deserialize_current().map_err(mongo_err)?;
         batch.push(vec![Value::Json(shell_json::to_canonical(
             &Bson::Document(doc),
         ))]);
         if batch.len() >= size {
             let rows = std::mem::replace(&mut batch, Vec::with_capacity(size));
-            // Returning drops the cursor, which kills it on the server.
             if sink.on_event(ExecEvent::Rows(rows)).is_break() {
                 return Ok(());
             }
@@ -317,8 +412,9 @@ impl DocumentConnection for MongoConnection {
         if let Some(limit) = parts.limit {
             find = find.limit(limit);
         }
-        let cursor = find.await.map_err(mongo_err)?;
-        stream(cursor, opts, sink).await
+        let run = self.running().begin(op_tag);
+        let cursor = find.await.map_err(|e| run.error(&e))?;
+        stream(cursor, &run, opts, sink).await
     }
 
     async fn aggregate(
@@ -329,14 +425,15 @@ impl DocumentConnection for MongoConnection {
         op_tag: &str,
     ) -> NcResult<()> {
         let stages = checked_pipeline(&req.pipeline, self.read_only())?;
-        let cursor = self
-            .collection(&req.target)?
+        let coll = self.collection(&req.target)?;
+        let run = self.running().begin(op_tag);
+        let cursor = coll
             .aggregate(stages)
             .batch_size(batch_size(opts))
             .comment(op_tag)
             .await
-            .map_err(mongo_err)?;
-        stream(cursor, opts, sink).await
+            .map_err(|e| run.error(&e))?;
+        stream(cursor, &run, opts, sink).await
     }
 
     /// The server's explain output as relaxed Extended JSON (plain numbers
@@ -391,6 +488,7 @@ impl DocumentConnection for MongoConnection {
     fn canceller(&self, op_tag: &str) -> Arc<dyn QueryCanceller> {
         Arc::new(MongoCanceller {
             client: self.client_handle(),
+            running: self.running().clone(),
             op_tag: op_tag.to_owned(),
         })
     }
@@ -408,15 +506,21 @@ impl DocumentConnection for MongoConnection {
 struct MongoCanceller {
     /// `None` when the connection was already closed (nothing can run).
     client: Option<Client>,
+    running: Running,
     op_tag: String,
 }
 
 #[async_trait]
 impl QueryCanceller for MongoCanceller {
-    /// `$currentOp` (the session user's own operations) filtered on the
-    /// tag, then `killOp` for each; nothing running is `Ok(())`. Users may
+    /// Marks the operation cancelled (honoured at its next read), then
+    /// `$currentOp` (the session user's own operations) filtered on the tag
+    /// and `killOp` for each, to stop a command the server is running now.
+    /// A tag not running on this connection is a no-op `Ok(())`. Users may
     /// kill their own operations without the `killop` privilege.
     async fn cancel(&self) -> NcResult<()> {
+        if !self.running.cancel(&self.op_tag) {
+            return Ok(());
+        }
         let Some(client) = &self.client else {
             return Ok(());
         };
@@ -594,6 +698,70 @@ mod tests {
         assert_eq!(err.code, codes::MONGO_JSON_INVALID);
         assert_eq!(err.params["what"], "filter");
         assert!(check_json("{}", JsonInput::Pipeline).is_err());
+    }
+
+    /// What `find` / `aggregate` do with their guard: register, then end
+    /// by completing, on a sink `Break`, on an error, or cancelled.
+    fn op(running: &Running, tag: &str, outcome: &str) -> NcResult<()> {
+        let run = running.begin(tag);
+        assert_eq!(running.len(), 1, "registered while running");
+        match outcome {
+            "complete" | "break" => Ok(()),
+            "error" => Err(NcError::new(codes::DB_SERVER_ERROR)),
+            "cancel" => {
+                assert!(running.cancel(tag));
+                run.check()?;
+                unreachable!("a cancelled operation stops at its next check");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn running_registry_leaves_nothing_behind() {
+        let running = Running::default();
+        assert!(op(&running, "t", "complete").is_ok());
+        assert_eq!(running.len(), 0, "after completion");
+        assert!(op(&running, "t", "break").is_ok());
+        assert_eq!(running.len(), 0, "after Break");
+        assert!(op(&running, "t", "error").is_err());
+        assert_eq!(running.len(), 0, "after an error");
+        let err = op(&running, "t", "cancel").expect_err("cancelled");
+        assert_eq!(err.code, codes::QUERY_CANCELED);
+        assert_eq!(running.len(), 0, "after a cancel");
+
+        // Cancelling a tag that does not run records nothing and does not
+        // touch a later operation with that tag.
+        assert!(!running.cancel("idle"));
+        assert_eq!(running.len(), 0);
+        let run = running.begin("idle");
+        assert!(run.check().is_ok(), "an earlier cancel never applies");
+        drop(run);
+        assert_eq!(running.len(), 0);
+    }
+
+    #[test]
+    fn running_registry_cancels_only_its_tag() {
+        let running = Running::default();
+        let a = running.begin("a");
+        let b = running.begin("b");
+        assert!(running.cancel("a"));
+        assert_eq!(a.check().unwrap_err().code, codes::QUERY_CANCELED);
+        assert!(b.check().is_ok());
+        // After a cancel any driver error reads as the cancel.
+        let e = mongodb::error::Error::custom("connection reset".to_owned());
+        assert_eq!(a.error(&e).code, codes::QUERY_CANCELED);
+        assert_ne!(b.error(&e).code, codes::QUERY_CANCELED);
+        drop(a);
+        assert_eq!(running.len(), 1);
+        // A reused tag: the older guard leaves the newer entry alone.
+        let b2 = running.begin("b");
+        drop(b);
+        assert_eq!(running.len(), 1);
+        assert!(running.cancel("b"));
+        assert!(b2.is_cancelled());
+        drop(b2);
+        assert_eq!(running.len(), 0);
     }
 
     #[test]
