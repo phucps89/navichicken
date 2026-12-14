@@ -600,6 +600,16 @@ impl Engine {
         ))
     }
 
+    /// Stores `result` as owned by connection `conn_id` (as a MongoDB read does), for tests outside the engine.
+    #[cfg(test)]
+    pub(crate) fn insert_connection_result_for_tests(
+        &self,
+        conn_id: ConnectionId,
+        result: nc_core::BufferedResult,
+    ) -> nc_core::ResultId {
+        self.results.insert_for_connection(conn_id, result)
+    }
+
     pub fn connection(&self, id: ConnectionId) -> Option<Arc<OpenConnection>> {
         lock(&self.connections).get(&id).cloned()
     }

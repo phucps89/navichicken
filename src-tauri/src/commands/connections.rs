@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fmt;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, State};
 
 /// Which secrets are stored for a connection. Never the values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Type)]
@@ -207,9 +207,17 @@ pub fn duplicate(state: &AppState, id: ConnectionId) -> NcResult<ConnectionView>
     view_of(&p.db, copy)
 }
 
-/// Deletes a connection and its secrets.
-pub fn remove(state: &AppState, id: ConnectionId) -> NcResult<()> {
-    ConnectionRepo::delete(&current(state)?.db, id)
+/// Deletes a connection and its secrets. One that is open is closed as
+/// well: its editor sessions, Redis consoles and connection-owned results go
+/// with it, and the UI hears `connection-status` closed (nothing is left
+/// open under a deleted id).
+pub async fn delete(state: &AppState, id: ConnectionId) -> NcResult<()> {
+    let profile = current(state)?;
+    tokio::task::spawn_blocking(move || ConnectionRepo::delete(&profile.db, id))
+        .await
+        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))??;
+    state.engine.close(id).await;
+    Ok(())
 }
 
 pub fn groups(state: &AppState) -> NcResult<Vec<Group>> {
@@ -276,14 +284,13 @@ pub async fn duplicate_connection(
     blocking(app, move |s| duplicate(s, id)).await
 }
 
-/// Deletes a connection. One that is open is closed as well: its editor
-/// sessions, consoles and results go with it, and the UI hears
-/// `connection-status` closed (nothing is left open on a deleted connection).
+/// See [`delete`].
 #[tauri::command]
-pub async fn delete_connection(app: AppHandle, id: ConnectionId) -> Result<(), IpcError> {
-    blocking(app.clone(), move |s| remove(s, id)).await?;
-    app.state::<AppState>().engine.close(id).await;
-    Ok(())
+pub async fn delete_connection(
+    state: State<'_, AppState>,
+    id: ConnectionId,
+) -> Result<(), IpcError> {
+    Ok(delete(&state, id).await?)
 }
 
 #[tauri::command]
@@ -763,51 +770,71 @@ mod tests {
         let copy = duplicate(&st, cfg.id).unwrap();
         assert_eq!(copy.config.name, "a (2)");
         assert_eq!(list(&st).unwrap().len(), 2);
-        remove(&st, cfg.id).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(delete(&st, cfg.id))
+            .unwrap();
         let left = list(&st).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].config.id, copy.config.id);
         assert_eq!(stored(&st, cfg.id, SecretKind::DbPassword), None);
     }
 
-    /// What `delete_connection` does: the saved connection is removed and,
-    /// being open, closed (no connection is left open under a deleted id).
+    /// `delete_connection`: an open connection is closed with the delete;
+    /// its Redis console and the results it owns go with it.
     #[tokio::test]
     async fn deleting_an_open_connection_closes_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = open_state(dir.path());
-        let fake = nc_testkit::FakeDriver::new().with_kind(DataSourceKind::Postgres);
+        let kv = nc_testkit::FakeKv::new();
         let mut registry = nc_core::DriverRegistry::new();
-        registry.register(std::sync::Arc::new(fake.clone()));
+        registry.register(std::sync::Arc::new(kv));
         st.registry = registry;
         let cfg = ConnectionConfig {
+            kind: DataSourceKind::Redis,
+            endpoint: Endpoint::Tcp {
+                host: "cache.internal".into(),
+                port: 6379,
+            },
+            auth: nc_core::AuthConfig {
+                username: None,
+                method: AuthMethod::Password,
+            },
+            default_database: None,
             ssh: None,
-            ..config("a")
+            ..config("cache")
         };
         save(
             &st,
             ConnectionInput {
                 config: cfg.clone(),
-                secrets: SecretsUpdate {
-                    db_password: set(DB_PW),
-                    ..Default::default()
-                },
+                secrets: SecretsUpdate::default(),
             },
         )
         .unwrap();
         crate::commands::session::open(&st, cfg.id).await.unwrap();
-        let sid = st.engine.open_editor_session(cfg.id, None).await.unwrap();
-        assert!(st.engine.connection(cfg.id).is_some());
+        let console = st.engine.redis_open_console(cfg.id, 0).await.unwrap();
+        let result = st
+            .engine
+            .insert_connection_result_for_tests(cfg.id, nc_core::BufferedResult::default());
+        assert!(st.engine.redis_console_stop(console).await.is_ok());
+        assert!(st.engine.fetch_page(result, 0, 10).is_ok());
 
-        remove(&st, cfg.id).unwrap();
-        st.engine.close(cfg.id).await;
+        delete(&st, cfg.id).await.unwrap();
 
         assert!(list(&st).unwrap().is_empty());
         assert!(st.engine.connection(cfg.id).is_none());
-        assert_eq!(fake.closed_connections(), 1);
         assert_eq!(
-            st.engine.editor_session(sid).err().unwrap().code,
+            st.engine
+                .redis_console_stop(console)
+                .await
+                .unwrap_err()
+                .code,
             codes::SESSION_NOT_FOUND
+        );
+        assert_eq!(
+            st.engine.fetch_page(result, 0, 10).unwrap_err().code,
+            codes::RUN_RESULT_NOT_FOUND
         );
     }
 
