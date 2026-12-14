@@ -192,7 +192,7 @@ impl H {
             .0
     }
 
-    fn history(&self) -> Vec<nc_profile::HistoryEntry> {
+    pub(crate) fn history(&self) -> Vec<nc_profile::HistoryEntry> {
         let mut h = HistoryRepo::search(&self.ctx.profile.db, "", 100, None).unwrap();
         h.reverse();
         h
@@ -1789,7 +1789,7 @@ async fn copy_and_fetch_cell_refuse_an_order_the_result_no_longer_has() {
 // ------------------------------------------------------------ typed operations
 
 /// A harness that also knows Redis (`kv`) and MongoDB (`docs`) connections.
-fn typed_harness(kv: &FakeKv, docs: &FakeDocs) -> H {
+pub(crate) fn typed_harness(kv: &FakeKv, docs: &FakeDocs) -> H {
     let (kv, docs) = (kv.clone(), docs.clone());
     harness_on(FakeDriver::new(), None, move |r| {
         r.register(Arc::new(kv));
@@ -1798,7 +1798,7 @@ fn typed_harness(kv: &FakeKv, docs: &FakeDocs) -> H {
 }
 
 /// Opens a connection of `kind` with these settings.
-async fn open_typed(
+pub(crate) async fn open_typed(
     h: &H,
     kind: DataSourceKind,
     environment: Environment,

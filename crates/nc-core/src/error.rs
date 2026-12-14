@@ -260,6 +260,10 @@ pub mod codes {
     /// The Redis ACL user may not run this command or touch this key
     /// (`NOPERM`); `detail` keeps the server text.
     pub const REDIS_NOPERM: &str = "redis.noperm";
+    /// A Redis console reply was larger than the app sends at once (64 MB):
+    /// the elements past `params.limit_mb` megabytes were left out (shown as
+    /// omitted). A warning of a reply that was shown; the command ran.
+    pub const REDIS_REPLY_TRUNCATED: &str = "redis.reply_truncated";
     /// The SRV/TXT lookup of a `mongodb+srv://` URI failed; `detail` holds the
     /// resolver message. The UI suggests a `mongodb://` URI with a host list.
     pub const MONGO_SRV_LOOKUP_FAILED: &str = "mongo.srv_lookup_failed";

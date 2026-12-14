@@ -1040,10 +1040,6 @@ pub(super) fn confirmed(given: Option<&str>, issued: Option<&str>, token: &str) 
 /// form (`payload`), so it confirms that very operation and nothing else.
 /// A payload that cannot be serialized (none of the operation types can
 /// fail) gets a random token each time, so it can never be confirmed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-)]
 pub(super) fn op_token(conn_id: ConnectionId, purpose: &str, payload: &impl Serialize) -> String {
     let json = serde_json::to_vec(payload).unwrap_or_else(|_| {
         tracing::warn!(purpose, "operation payload cannot be serialized");
@@ -1071,13 +1067,24 @@ pub(super) fn op_token(conn_id: ConnectionId, purpose: &str, payload: &impl Seri
 /// confirmation leaves the pending token alone, so a read elsewhere does not
 /// void a confirmation in progress.
 ///
+/// Caller duties:
+/// * `payload` must fully describe what `run` will do, since the token
+///   confirms the payload and nothing else. A key-browser edit passes the
+///   connection, the database and the whole [`nc_core::kv::KvOp`]; a
+///   console line passes the console's session id, the database it runs in
+///   (`KvConsole::db`, which follows a `SELECT` queued inside `MULTI`, so a
+///   `FLUSHDB` after it names the right database), whether a `MULTI` is
+///   open, and the exact arguments.
+/// * `run` must not start anything before it is polled: build it lazily
+///   (an `async` block), so a blocked or unconfirmed operation sends
+///   nothing.
+/// * A classifier error (`redis.command_refused`,
+///   `redis.select_unverified`, ...) is returned as the caller's error;
+///   it never becomes an item.
+///
 /// Errors: `run`'s, or `app.internal` when `items` is empty (a caller bug:
 /// an operation always sends something, so nothing is let through
 /// unjudged).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-)]
 pub(super) async fn gated<T, F>(
     conn: &OpenConnection,
     purpose: &str,

@@ -245,7 +245,8 @@
       "key_not_found": "Key (hoặc field) này không còn tồn tại.",
       "list_changed": "List đã thay đổi kể từ lúc đọc. Hãy tải lại rồi thử lại.",
       "crossslot": "Các key của lệnh này nằm ở các slot khác nhau trong cluster.",
-      "noperm": "User Redis không có quyền chạy lệnh này hoặc truy cập key này."
+      "noperm": "User Redis không có quyền chạy lệnh này hoặc truy cập key này.",
+      "reply_truncated": "Kết quả trả về lớn hơn {{limit_mb}} MB nên chỉ hiển thị phần đầu; phần còn lại được đánh dấu là bị lược bỏ. Lệnh đã chạy."
     },
     "mongo": {
       "srv_lookup_failed": "Không phân giải được địa chỉ mongodb+srv://. Hãy nhập URI mongodb:// kèm danh sách host.",

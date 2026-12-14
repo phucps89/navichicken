@@ -12,6 +12,7 @@ pub mod history;
 pub mod known_hosts;
 pub mod profile;
 pub mod query;
+pub mod redis;
 pub mod saved;
 pub mod session;
 pub mod tabs;

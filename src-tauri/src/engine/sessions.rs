@@ -12,6 +12,7 @@ use super::connect::{
 };
 use super::data::DataState;
 use super::host_keys::{AppHostKeyVerifier, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompts, PromptSink};
+use super::redis::{ConsoleEntry, ConsoleStopper};
 use super::run::ResultStore;
 use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
 use crate::commands::connections::SecretsUpdate;
@@ -64,10 +65,6 @@ pub struct OpenConnection {
     /// The token handed out by the last typed (Redis / MongoDB) operation
     /// that needed confirming: one pending token per connection (see
     /// [`super::run::gated`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-    )]
     pub(super) op_confirm: Mutex<Option<String>>,
 }
 
@@ -102,19 +99,11 @@ impl OpenConnection {
     }
 
     /// Takes the pending operation token out (it is good for one use).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-    )]
     pub(super) fn take_op_confirm(&self) -> Option<String> {
         lock(&self.op_confirm).take()
     }
 
     /// Makes `token` the pending operation token, replacing any other.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-    )]
     pub(super) fn set_op_confirm(&self, token: String) {
         *lock(&self.op_confirm) = Some(token);
     }
@@ -420,14 +409,20 @@ pub(super) struct SessionEntry {
     pub(super) canceller: Arc<SessionCanceller>,
 }
 
-/// Open connections and editor sessions of the open profile.
+/// Open connections, editor sessions and Redis consoles of the open profile.
 ///
 /// Locks are std mutexes held only for map updates, taken in the order
-/// `connections` → `epoch` → `editor_sessions`. An editor session itself is
-/// behind a tokio mutex, held while a statement runs.
+/// `connections` → `epoch` → `editor_sessions` → `consoles` →
+/// `console_stoppers`. An editor session (or console) itself is behind a
+/// tokio mutex, held while a statement (or line) runs.
 pub struct Engine {
     connections: Mutex<HashMap<ConnectionId, Arc<OpenConnection>>>,
     editor_sessions: Mutex<HashMap<SessionId, SessionEntry>>,
+    /// Redis consoles (see [`super::redis`]), closed with their connection.
+    pub(super) consoles: Mutex<HashMap<SessionId, ConsoleEntry>>,
+    /// Each console's stopper, outside the console's mutex so stopping never
+    /// waits for the line it stops.
+    pub(super) console_stoppers: Mutex<HashMap<SessionId, Arc<dyn QueryCanceller>>>,
     /// Cancelled (and replaced) by [`Engine::close_all`]: connection attempts
     /// started before it are abandoned.
     epoch: Mutex<CancellationToken>,
@@ -485,17 +480,36 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))?
 }
 
-/// Cancels the sessions' running statements, drops them, then closes the
-/// connections and reports each as closed.
-async fn shutdown(
-    connections: Vec<Arc<OpenConnection>>,
+/// What closing takes out of the engine's maps: editor sessions, and Redis
+/// consoles with their stoppers.
+struct Taken {
     sessions: Vec<SessionEntry>,
-    sink: Arc<dyn StatusSink>,
-) {
+    consoles: Vec<ConsoleEntry>,
+    stoppers: Vec<Arc<dyn QueryCanceller>>,
+}
+
+impl Taken {
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.consoles.is_empty() && self.stoppers.is_empty()
+    }
+}
+
+/// Cancels the sessions' running statements and stops the consoles (their
+/// running lines end), drops them, then closes the connections and reports
+/// each as closed.
+async fn shutdown(connections: Vec<Arc<OpenConnection>>, taken: Taken, sink: Arc<dyn StatusSink>) {
+    let Taken {
+        sessions,
+        consoles,
+        stoppers,
+    } = taken;
     for s in &sessions {
         let _ = tokio::time::timeout(CANCEL_GRACE, s.canceller.cancel()).await;
     }
-    drop(sessions);
+    for stopper in &stoppers {
+        let _ = tokio::time::timeout(CANCEL_GRACE, stopper.cancel()).await;
+    }
+    drop((sessions, consoles, stoppers));
     for c in connections {
         c.shutdown().await;
         tracing::info!(conn_id = %c.config.id, "connection closed");
@@ -511,6 +525,8 @@ impl Engine {
         Self {
             connections: Mutex::default(),
             editor_sessions: Mutex::default(),
+            consoles: Mutex::default(),
+            console_stoppers: Mutex::default(),
             epoch: Mutex::new(CancellationToken::new()),
             prompts: Arc::default(),
             prompt_sink,
@@ -683,8 +699,9 @@ impl Engine {
         });
     }
 
-    /// Removes a connection and its editor sessions from the maps.
-    fn take(&self, id: ConnectionId) -> (Option<Arc<OpenConnection>>, Vec<SessionEntry>) {
+    /// Removes a connection, its editor sessions and its consoles (with
+    /// their stoppers) from the maps.
+    fn take(&self, id: ConnectionId) -> (Option<Arc<OpenConnection>>, Taken) {
         let mut conns = lock(&self.connections);
         let conn = conns.remove(&id);
         let mut sessions = lock(&self.editor_sessions);
@@ -693,26 +710,60 @@ impl Engine {
             .filter(|(_, s)| s.conn_id == id)
             .map(|(sid, _)| *sid)
             .collect();
-        let taken = ids.iter().filter_map(|sid| sessions.remove(sid)).collect();
+        let sessions = ids.iter().filter_map(|sid| sessions.remove(sid)).collect();
+        let mut consoles = lock(&self.consoles);
+        let mut stoppers = lock(&self.console_stoppers);
+        let ids: Vec<SessionId> = consoles
+            .iter()
+            .filter(|(_, c)| c.conn_id == id)
+            .map(|(sid, _)| *sid)
+            .collect();
+        let taken = Taken {
+            sessions,
+            consoles: ids.iter().filter_map(|sid| consoles.remove(sid)).collect(),
+            stoppers: ids.iter().filter_map(|sid| stoppers.remove(sid)).collect(),
+        };
         (conn, taken)
     }
 
-    /// Closes every editor session of the connection, then the connection
-    /// and its tunnel, releasing the results they own. Closing a connection
-    /// that is not open does nothing.
+    /// Adds a console opened on `conn`, unless that connection was closed
+    /// (or reopened) meanwhile: then returns `false` and keeps nothing.
+    pub(super) fn insert_console(
+        &self,
+        conn: &Arc<OpenConnection>,
+        id: SessionId,
+        entry: ConsoleEntry,
+        stopper: Arc<ConsoleStopper>,
+    ) -> bool {
+        let conns = lock(&self.connections);
+        let open = conns
+            .get(&entry.conn_id)
+            .is_some_and(|c| Arc::ptr_eq(c, conn));
+        if open {
+            lock(&self.consoles).insert(id, entry);
+            lock(&self.console_stoppers).insert(id, stopper);
+        }
+        open
+    }
+
+    /// Removes a console and returns its stopper (`None` when not open).
+    pub(super) fn remove_console(&self, id: SessionId) -> Option<Arc<dyn QueryCanceller>> {
+        let mut consoles = lock(&self.consoles);
+        consoles.remove(&id);
+        lock(&self.console_stoppers).remove(&id)
+    }
+
+    /// Closes every editor session and console of the connection, then the
+    /// connection and its tunnel, releasing the results they own. Closing a
+    /// connection that is not open does nothing.
     pub async fn close(&self, id: ConnectionId) {
-        let (conn, sessions) = self.take(id);
-        let mut ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
+        let (conn, taken) = self.take(id);
+        let mut ids: Vec<SessionId> = taken.sessions.iter().map(|s| s.id).collect();
         // Table pages read through the connection's data sessions.
         ids.extend(conn.as_ref().map(|c| c.data.tag));
         self.results.release_sessions(&ids);
         self.results.release_connection(id);
-        shutdown(
-            conn.into_iter().collect(),
-            sessions,
-            self.status_sink.clone(),
-        )
-        .await;
+        shutdown(conn.into_iter().collect(), taken, self.status_sink.clone()).await;
     }
 
     /// Closes every connection and session, and drops pending host key
@@ -728,26 +779,38 @@ impl Engine {
         self.close_all_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.prompts.clear();
-        let (connections, sessions) = {
+        let (connections, taken) = {
             let mut conns = lock(&self.connections);
             let mut epoch = lock(&self.epoch);
             epoch.cancel();
             *epoch = CancellationToken::new();
             let connections: Vec<_> = conns.drain().map(|(_, c)| c).collect();
-            let sessions: Vec<_> = lock(&self.editor_sessions)
+            let sessions = lock(&self.editor_sessions)
                 .drain()
                 .map(|(_, s)| s)
                 .collect();
-            (connections, sessions)
+            let consoles = lock(&self.consoles).drain().map(|(_, c)| c).collect();
+            let stoppers = lock(&self.console_stoppers)
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            (
+                connections,
+                Taken {
+                    sessions,
+                    consoles,
+                    stoppers,
+                },
+            )
         };
         self.results.clear();
-        if connections.is_empty() && sessions.is_empty() {
+        if connections.is_empty() && taken.is_empty() {
             return ShutdownDone(None);
         }
         let (done, rx) = std::sync::mpsc::channel();
         let sink = self.status_sink.clone();
         spawn_detached(async move {
-            shutdown(connections, sessions, sink).await;
+            shutdown(connections, taken, sink).await;
             let _ = done.send(());
         });
         ShutdownDone(Some(rx))

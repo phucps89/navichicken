@@ -245,7 +245,8 @@
       "key_not_found": "The key (or field) no longer exists.",
       "list_changed": "The list changed since it was read. Reload it and try again.",
       "crossslot": "The keys of this command are in different cluster slots.",
-      "noperm": "The Redis user is not allowed to run this command or access this key."
+      "noperm": "The Redis user is not allowed to run this command or access this key.",
+      "reply_truncated": "The reply was larger than {{limit_mb}} MB, so only its start is shown; the rest is marked as omitted. The command ran."
     },
     "mongo": {
       "srv_lookup_failed": "The mongodb+srv:// address could not be resolved. Enter a mongodb:// URI with the list of hosts instead.",

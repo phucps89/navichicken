@@ -70,6 +70,44 @@ export const commands = {
 	commit: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("commit", { sessionId }, options)),
 	rollback: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rollback", { sessionId }, options)),
 	sessionState: (sessionId: SessionId, options?: InvokeOptions) => typedError<SessionStateView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("session_state", { sessionId }, options)),
+	/** Mode, nodes, databases (with key counts) and the key separator. */
+	redisOverview: (connId: ConnectionId, options?: InvokeOptions) => typedError<KvOverview, IpcError_Serialize>(__TAURI_INVOKE("redis_overview", { connId }, options)),
+	/**
+	 * One page of keys (`SCAN` only); pass the returned cursor back for the
+	 * next page.
+	 */
+	redisScan: (connId: ConnectionId, req: ScanRequest_Deserialize, options?: InvokeOptions) => typedError<ScanPage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("redis_scan", { connId, req }, options)),
+	/**
+	 * Type, TTL, length, encoding and memory of a key; `null` when it does not
+	 * exist.
+	 */
+	redisKeyInfo: (connId: ConnectionId, db: number, key: IpcBytes, options?: InvokeOptions) => typedError<KeyInfo_Serialize | null, IpcError_Serialize>(__TAURI_INVOKE("redis_key_info", { connId, db, key }, options)),
+	/** A window of a key's value (items over 64 KiB arrive as previews). */
+	redisReadValue: (connId: ConnectionId, db: number, key: IpcBytes, req: ValueRequest_Deserialize, options?: InvokeOptions) => typedError<ValuePage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("redis_read_value", { connId, db, key, req }, options)),
+	/**
+	 * Applies one edit behind the safety gate: it runs, is blocked, or needs
+	 * the user to confirm (then call again with the returned token).
+	 */
+	redisApply: (connId: ConnectionId, db: number, op: KvOp_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<KvReply>, IpcError_Serialize>(__TAURI_INVOKE("redis_apply", { connId, db, op, confirmToken }, options)),
+	/** Opens a console (its own server connection) in database `db`. */
+	redisOpenConsole: (connId: ConnectionId, db: number, options?: InvokeOptions) => typedError<SessionId, IpcError_Serialize>(__TAURI_INVOKE("redis_open_console", { connId, db }, options)),
+	redisCloseConsole: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("redis_close_console", { sessionId }, options)),
+	/**
+	 * Runs one console line behind the safety gate (and records it in the
+	 * history); confirm like [`redis_apply`].
+	 */
+	redisConsoleRun: (sessionId: SessionId, line: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<ConsoleReply_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("redis_console_run", { sessionId, line, confirmToken }, options)),
+	/**
+	 * Stops the console's running line at once by abandoning its connection;
+	 * the next line reopens the console.
+	 */
+	redisConsoleStop: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("redis_console_stop", { sessionId }, options)),
+	/** `INFO` of `node` (`null`: the default node). */
+	redisServerInfo: (connId: ConnectionId, node: string | null, options?: InvokeOptions) => typedError<InfoSection[], IpcError_Serialize>(__TAURI_INVOKE("redis_server_info", { connId, node }, options)),
+	/** `CLIENT LIST` of `node` (`null`: the default node). */
+	redisClientList: (connId: ConnectionId, node: string | null, options?: InvokeOptions) => typedError<ClientEntry[], IpcError_Serialize>(__TAURI_INVOKE("redis_client_list", { connId, node }, options)),
+	/** The last `count` `SLOWLOG` entries of `node` (`null`: the default node). */
+	redisSlowlog: (connId: ConnectionId, node: string | null, count: number, options?: InvokeOptions) => typedError<SlowlogEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("redis_slowlog", { connId, node, count }, options)),
 	/**
 	 * One page of a table (`limit` rows from `offset`, sorted and filtered on
 	 * the server) on the connection's data session.
@@ -244,6 +282,11 @@ export type CellChangeInput = {
  *  or NULL.
  */
 export type CellInput = { t: "null" } | { t: "text"; v: string };
+
+/**  One `CLIENT LIST` line. */
+export type ClientEntry = {
+	fields: ([string, string])[],
+};
 
 export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_Deserialize;
 
@@ -542,6 +585,49 @@ export type ConnectionView_Serialize = {
 	secrets: SecretFlags,
 };
 
+/**  What one console line returned. */
+export type ConsoleReply = ConsoleReply_Serialize | ConsoleReply_Deserialize;
+
+/**  What one console line returned. */
+export type ConsoleReply_Deserialize = {
+	reply: KvReply,
+	/**
+	 *  The database the next line runs in (follows `SELECT`, also a queued
+	 *  one inside `MULTI`).
+	 */
+	db: number,
+	/**  Whether a `MULTI` is open. */
+	in_multi: boolean,
+	elapsed_ms: number,
+	/**
+	 *  E.g. `session.reopened_transaction_lost` (the console had to be
+	 *  reopened after its connection was lost inside `MULTI`) or
+	 *  `redis.reply_truncated` (the reply was cut to
+	 *  [`CONSOLE_REPLY_MAX_BYTES`]).
+	 */
+	warnings: IpcError_Deserialize[],
+};
+
+/**  What one console line returned. */
+export type ConsoleReply_Serialize = {
+	reply: KvReply,
+	/**
+	 *  The database the next line runs in (follows `SELECT`, also a queued
+	 *  one inside `MULTI`).
+	 */
+	db: number,
+	/**  Whether a `MULTI` is open. */
+	in_multi: boolean,
+	elapsed_ms: number,
+	/**
+	 *  E.g. `session.reopened_transaction_lost` (the console had to be
+	 *  reopened after its connection was lost inside `MULTI`) or
+	 *  `redis.reply_truncated` (the reply was cut to
+	 *  [`CONSOLE_REPLY_MAX_BYTES`]).
+	 */
+	warnings: IpcError_Serialize[],
+};
+
 /**  What `copy_rows` writes. */
 export type CopyFormat = 
 /**  Tab-separated, as spreadsheets paste it; optional header row. */
@@ -821,6 +907,48 @@ export type FindResult = {
 	capped: boolean,
 };
 
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome<T> = GatedOutcome_Serialize<T> | GatedOutcome_Deserialize<T>;
+
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome_Deserialize<T> = 
+/**  It ran; `value` is what it returned. */
+{ kind: "done"; value: T } | 
+/**
+ *  Confirm `items`, then send the same operation again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Deserialize[] } | 
+/**
+ *  It may not run on this connection (`safety.read_only_blocked`);
+ *  nothing was executed.
+ */
+{ kind: "blocked"; code: string };
+
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome_Serialize<T> = 
+/**  It ran; `value` is what it returned. */
+{ kind: "done"; value: T } | 
+/**
+ *  Confirm `items`, then send the same operation again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Serialize[] } | 
+/**
+ *  It may not run on this connection (`safety.read_only_blocked`);
+ *  nothing was executed.
+ */
+{ kind: "blocked"; code: string };
+
 export type Group = Group_Serialize | Group_Deserialize;
 
 export type GroupId = string;
@@ -975,6 +1103,21 @@ export type ImportTargetInput =
 /**  Merged into the open profile. */
 { kind: "current" };
 
+/**  One `INFO` section. */
+export type InfoSection = {
+	name: string,
+	entries: ([string, string])[],
+};
+
+/**
+ *  Binary-safe bytes across IPC (Redis keys, fields, members and values):
+ *  text when the bytes are valid UTF-8, base64 otherwise, so nothing is ever
+ *  decoded lossily.
+ */
+export type IpcBytes = { t: "utf8"; v: string } | 
+/**  Standard base64 with padding. */
+{ t: "base64"; v: string };
+
 /**
  *  Error returned by every command. `code` is a stable `group.name` key the UI
  *  translates (`errors.<code>`); `detail` is the original DB/SSH message, shown
@@ -1039,6 +1182,44 @@ export type IpcValue = { t: "null" } | { t: "bool"; v: boolean } | { t: "int"; v
 	text: string,
 } };
 
+export type KeyEntry = {
+	key: IpcBytes,
+	key_type: KeyType,
+};
+
+export type KeyInfo = KeyInfo_Serialize | KeyInfo_Deserialize;
+
+export type KeyInfo_Deserialize = {
+	key: IpcBytes,
+	key_type: KeyType,
+	/**  Remaining time to live; `None` when the key does not expire. */
+	ttl_ms?: number | null,
+	/**
+	 *  Bytes of a string, else the number of fields, elements, members or
+	 *  entries.
+	 */
+	length: number,
+	encoding?: string | null,
+	memory_bytes?: number | null,
+};
+
+export type KeyInfo_Serialize = {
+	key: IpcBytes,
+	key_type: KeyType,
+	/**  Remaining time to live; `None` when the key does not expire. */
+	ttl_ms: number | null,
+	/**
+	 *  Bytes of a string, else the number of fields, elements, members or
+	 *  entries.
+	 */
+	length: number,
+	encoding: string | null,
+	memory_bytes: number | null,
+};
+
+/**  The type of a key (`TYPE`). Module types keep their own name in `Other`. */
+export type KeyType = { t: "string" } | { t: "hash" } | { t: "list" } | { t: "set" } | { t: "zset" } | { t: "stream" } | { t: "other"; v: string };
+
 /**  A key column of an edited row and its value as the grid received it. */
 export type KeyValueInput = {
 	/**  The table's column name (the source column, never a display alias). */
@@ -1053,6 +1234,217 @@ export type KnownHost = {
 	fingerprint_sha256: string,
 	public_key_b64: string,
 };
+
+export type KvDatabase = {
+	index: number,
+	keys: number,
+};
+
+/**
+ *  One item of a value (a string, a field, an element, a member...), maybe
+ *  cut to a preview.
+ */
+export type KvItem = {
+	bytes: IpcBytes,
+	/**  Full length in bytes; more than `bytes` holds when this is a preview. */
+	len: number,
+};
+
+export type KvMode = "standalone" | "cluster";
+
+/**  One server of the deployment (a cluster lists every node). */
+export type KvNode = {
+	id: string,
+	/**  `host:port`. */
+	addr: string,
+	primary: boolean,
+};
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp = KvOp_Serialize | KvOp_Deserialize;
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp_Deserialize = { t: "set_string"; v: {
+	key: IpcBytes,
+	value: IpcBytes,
+	keep_ttl: boolean,
+} } | { t: "hash_set"; v: {
+	key: IpcBytes,
+	field: IpcBytes,
+	value: IpcBytes,
+} } | { t: "hash_del"; v: {
+	key: IpcBytes,
+	fields: IpcBytes[],
+} } | 
+/**  Replaces the element at `index` if it still is `expected`. */
+{ t: "list_set"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+	value: IpcBytes,
+} } | { t: "list_push"; v: {
+	key: IpcBytes,
+	values: IpcBytes[],
+	head: boolean,
+} } | 
+/**  Removes the element at `index` if it still is `expected`. */
+{ t: "list_remove_at"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+} } | { t: "set_add"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_rem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_replace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+} } | { t: "zadd"; v: {
+	key: IpcBytes,
+	member: IpcBytes,
+	score: string,
+} } | { t: "zrem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "zreplace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+	score: string,
+} } | 
+/**  `id: None` lets the server pick (`*`). */
+{ t: "stream_add"; v: {
+	key: IpcBytes,
+	id?: string | null,
+	fields: ([IpcBytes, IpcBytes])[],
+} } | { t: "stream_del"; v: {
+	key: IpcBytes,
+	ids: string[],
+} } | { t: "expire"; v: {
+	key: IpcBytes,
+	ttl_ms: number,
+} } | { t: "persist"; v: {
+	key: IpcBytes,
+} } | 
+/**  Never overwrites an existing `new_key`. */
+{ t: "rename"; v: {
+	key: IpcBytes,
+	new_key: IpcBytes,
+} } | { t: "delete"; v: {
+	keys: IpcBytes[],
+} } | 
+/**  Fails when `key` already exists. */
+{ t: "create"; v: {
+	key: IpcBytes,
+	value: NewKeyValue,
+	ttl_ms?: number | null,
+} };
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp_Serialize = { t: "set_string"; v: {
+	key: IpcBytes,
+	value: IpcBytes,
+	keep_ttl: boolean,
+} } | { t: "hash_set"; v: {
+	key: IpcBytes,
+	field: IpcBytes,
+	value: IpcBytes,
+} } | { t: "hash_del"; v: {
+	key: IpcBytes,
+	fields: IpcBytes[],
+} } | 
+/**  Replaces the element at `index` if it still is `expected`. */
+{ t: "list_set"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+	value: IpcBytes,
+} } | { t: "list_push"; v: {
+	key: IpcBytes,
+	values: IpcBytes[],
+	head: boolean,
+} } | 
+/**  Removes the element at `index` if it still is `expected`. */
+{ t: "list_remove_at"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+} } | { t: "set_add"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_rem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_replace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+} } | { t: "zadd"; v: {
+	key: IpcBytes,
+	member: IpcBytes,
+	score: string,
+} } | { t: "zrem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "zreplace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+	score: string,
+} } | 
+/**  `id: None` lets the server pick (`*`). */
+{ t: "stream_add"; v: {
+	key: IpcBytes,
+	id: string | null,
+	fields: ([IpcBytes, IpcBytes])[],
+} } | { t: "stream_del"; v: {
+	key: IpcBytes,
+	ids: string[],
+} } | { t: "expire"; v: {
+	key: IpcBytes,
+	ttl_ms: number,
+} } | { t: "persist"; v: {
+	key: IpcBytes,
+} } | 
+/**  Never overwrites an existing `new_key`. */
+{ t: "rename"; v: {
+	key: IpcBytes,
+	new_key: IpcBytes,
+} } | { t: "delete"; v: {
+	keys: IpcBytes[],
+} } | 
+/**  Fails when `key` already exists. */
+{ t: "create"; v: {
+	key: IpcBytes,
+	value: NewKeyValue,
+	ttl_ms: number | null,
+} };
+
+/**  What the key browser shows before any key is read. */
+export type KvOverview = {
+	mode: KvMode,
+	nodes: KvNode[],
+	databases: KvDatabase[],
+	/**  Key tree separator ([`DEFAULT_KEY_SEPARATOR`] unless configured). */
+	separator: string,
+};
+
+/**  A Redis reply, as the console shows it. */
+export type KvReply = { t: "nil" } | { t: "int"; v: number } | { t: "simple"; v: string } | { t: "bulk"; v: KvItem } | { t: "double"; v: string } | { t: "bool"; v: boolean } | { t: "error"; v: string } | { t: "array"; v: KvReply[] } | { t: "map"; v: ([KvReply, KvReply])[] } | { t: "set"; v: KvReply[] } | 
+/**  Elements left out past [`CONSOLE_MAX_ELEMENTS`]. */
+{ t: "omitted"; v: {
+	count: number,
+} };
+
+/**  The value of a key created from the browser. */
+export type NewKeyValue = { t: "string"; v: IpcBytes } | { t: "hash"; v: ([IpcBytes, IpcBytes])[] } | { t: "list"; v: IpcBytes[] } | { t: "set"; v: IpcBytes[] } | 
+/**  Members with their scores as typed. */
+{ t: "zset"; v: ([IpcBytes, string])[] } | 
+/**  Fields of the first entry (id `*`). */
+{ t: "stream"; v: ([IpcBytes, IpcBytes])[] };
 
 /**  How a new profile's key is protected. `Debug` never shows the passphrase. */
 export type NewProtectionInput = 
@@ -1288,6 +1680,49 @@ export type SavedQuery_Serialize = {
 	updated_at: string,
 };
 
+export type ScanPage = ScanPage_Serialize | ScanPage_Deserialize;
+
+export type ScanPage_Deserialize = {
+	keys: KeyEntry[],
+	/**  Where the next page starts; `None` when the scan is finished. */
+	cursor?: string | null,
+};
+
+export type ScanPage_Serialize = {
+	keys: KeyEntry[],
+	/**  Where the next page starts; `None` when the scan is finished. */
+	cursor: string | null,
+};
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest = ScanRequest_Serialize | ScanRequest_Deserialize;
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest_Deserialize = {
+	db: number,
+	/**  `None` starts a new scan; otherwise the cursor of the previous page. */
+	cursor?: string | null,
+	/**  `MATCH` glob pattern. */
+	pattern?: IpcBytes | null,
+	/**  `TYPE` filter. */
+	key_type?: KeyType | null,
+	/**  Keys wanted (at most [`MAX_SCAN_LIMIT`]). */
+	limit: number,
+};
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest_Serialize = {
+	db: number,
+	/**  `None` starts a new scan; otherwise the cursor of the previous page. */
+	cursor: string | null,
+	/**  `MATCH` glob pattern. */
+	pattern: IpcBytes | null,
+	/**  `TYPE` filter. */
+	key_type: KeyType | null,
+	/**  Keys wanted (at most [`MAX_SCAN_LIMIT`]). */
+	limit: number,
+};
+
 /**  Which secrets are stored for a connection. Never the values. */
 export type SecretFlags = {
 	db_password: boolean,
@@ -1355,6 +1790,31 @@ export type SessionStateView_Serialize = {
 	in_transaction: boolean,
 	manual_tx: boolean,
 	database: string | null,
+};
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry = SlowlogEntry_Serialize | SlowlogEntry_Deserialize;
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry_Deserialize = {
+	id: number,
+	/**  Unix seconds. */
+	timestamp: number,
+	duration_us: number,
+	args: string[],
+	client?: string | null,
+	client_name?: string | null,
+};
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry_Serialize = {
+	id: number,
+	/**  Unix seconds. */
+	timestamp: number,
+	duration_us: number,
+	args: string[],
+	client: string | null,
+	client_name: string | null,
 };
 
 export type SortSpec = {
@@ -1509,6 +1969,18 @@ export type StatementResults_Serialize = {
 	 *  `Error`) view.
 	 */
 	results: StatementResultView_Serialize[],
+};
+
+export type StreamEntry = {
+	id: string,
+	fields: ([KvItem, KvItem])[],
+};
+
+export type StreamGroup = {
+	name: string,
+	consumers: number,
+	pending: number,
+	last_delivered_id: string,
 };
 
 /**  Keys that identify a row: the primary key, and unique keys whose columns are all NOT NULL. */
@@ -1687,6 +2159,151 @@ export type TlsConfig_Serialize = {
 };
 
 export type TlsMode = "Disable" | "Prefer" | "Require" | "VerifyCa" | "VerifyFull";
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage = ValuePage_Serialize | ValuePage_Deserialize;
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage_Deserialize = { t: "string"; v: {
+	value: KvItem,
+} } | { t: "field"; v: {
+	value: KvItem,
+} } | { t: "hash"; v: {
+	entries: ([KvItem, KvItem])[],
+	cursor?: string | null,
+} } | { t: "list"; v: {
+	start: number,
+	items: KvItem[],
+	total: number,
+} } | { t: "set"; v: {
+	members: KvItem[],
+	cursor?: string | null,
+} } | { t: "zset"; v: {
+	start: number,
+	items: ZItem[],
+	total: number,
+} } | { t: "stream"; v: {
+	entries: StreamEntry[],
+	/**  Id of the entry after this window, if any. */
+	next?: string | null,
+	total: number,
+	groups: StreamGroup[],
+} };
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage_Serialize = { t: "string"; v: {
+	value: KvItem,
+} } | { t: "field"; v: {
+	value: KvItem,
+} } | { t: "hash"; v: {
+	entries: ([KvItem, KvItem])[],
+	cursor: string | null,
+} } | { t: "list"; v: {
+	start: number,
+	items: KvItem[],
+	total: number,
+} } | { t: "set"; v: {
+	members: KvItem[],
+	cursor: string | null,
+} } | { t: "zset"; v: {
+	start: number,
+	items: ZItem[],
+	total: number,
+} } | { t: "stream"; v: {
+	entries: StreamEntry[],
+	/**  Id of the entry after this window, if any. */
+	next: string | null,
+	total: number,
+	groups: StreamGroup[],
+} };
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest = ValueRequest_Serialize | ValueRequest_Deserialize;
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest_Deserialize = 
+/**
+ *  `full`: the whole value (up to [`KV_FULL_VALUE_MAX`]) instead of a
+ *  preview.
+ */
+{ t: "string"; v: {
+	full: boolean,
+} } | { t: "hash_field"; v: {
+	field: IpcBytes,
+} } | { t: "hash"; v: {
+	cursor?: string | null,
+	count: number,
+	pattern?: IpcBytes | null,
+} } | { t: "list"; v: {
+	start: number,
+	count: number,
+} } | { t: "set"; v: {
+	cursor?: string | null,
+	count: number,
+	pattern?: IpcBytes | null,
+} } | { t: "zset"; v: {
+	start: number,
+	count: number,
+	rev: boolean,
+} } | { t: "stream"; v: {
+	/**
+	 *  First entry id (the newest end when `rev`); `None` starts at the
+	 *  oldest (newest when `rev`) entry.
+	 */
+	from?: string | null,
+	count: number,
+	rev: boolean,
+} };
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest_Serialize = 
+/**
+ *  `full`: the whole value (up to [`KV_FULL_VALUE_MAX`]) instead of a
+ *  preview.
+ */
+{ t: "string"; v: {
+	full: boolean,
+} } | { t: "hash_field"; v: {
+	field: IpcBytes,
+} } | { t: "hash"; v: {
+	cursor: string | null,
+	count: number,
+	pattern: IpcBytes | null,
+} } | { t: "list"; v: {
+	start: number,
+	count: number,
+} } | { t: "set"; v: {
+	cursor: string | null,
+	count: number,
+	pattern: IpcBytes | null,
+} } | { t: "zset"; v: {
+	start: number,
+	count: number,
+	rev: boolean,
+} } | { t: "stream"; v: {
+	/**
+	 *  First entry id (the newest end when `rev`); `None` starts at the
+	 *  oldest (newest when `rev`) entry.
+	 */
+	from: string | null,
+	count: number,
+	rev: boolean,
+} };
+
+/**  A sorted-set member; `score` is the server's text (`inf`, `1.5`, ...). */
+export type ZItem = {
+	member: KvItem,
+	score: string,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {
