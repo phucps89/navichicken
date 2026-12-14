@@ -146,7 +146,15 @@ async fn redis_browser_and_server_panels_read_through_the_driver() {
 
     let page = h
         .engine
-        .redis_read_value(id, 1, &b("h"), &ValueRequest::HashField { field: b("f") })
+        .redis_read_value(
+            id,
+            1,
+            &b("h"),
+            &ValueRequest::HashField {
+                field: b("f"),
+                full: false,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(

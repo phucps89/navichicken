@@ -977,6 +977,7 @@ mod browse {
             b"hash",
             ValueRequest::HashField {
                 field: KvBytes(b"f001".to_vec()),
+                full: false,
             },
         )
         .await
@@ -989,6 +990,7 @@ mod browse {
             b"hash",
             ValueRequest::HashField {
                 field: KvBytes(b"nope".to_vec()),
+                full: true,
             },
         )
         .await;
@@ -1227,6 +1229,7 @@ mod browse {
                 b"str",
                 ValueRequest::HashField {
                     field: KvBytes(b"f".to_vec()),
+                    full: false,
                 },
             ),
         ] {
@@ -1238,6 +1241,11 @@ mod browse {
             ValueRequest::String { full: true },
             ValueRequest::HashField {
                 field: KvBytes(b"f".to_vec()),
+                full: false,
+            },
+            ValueRequest::HashField {
+                field: KvBytes(b"f".to_vec()),
+                full: true,
             },
             ValueRequest::Hash {
                 cursor: None,
@@ -1322,6 +1330,12 @@ mod browse {
         raw_bin(&mut c, &[b"SET", b"big", &vec![b'a'; 100 * MB]]).await;
         raw_bin(&mut c, &[b"SET", b"bin2k", &[0xff; 2048]]).await;
         raw_bin(&mut c, &[b"HSET", b"bigval", b"f", &vec![b'b'; 10 * MB]]).await;
+        // One byte over the full-read cap.
+        raw_bin(
+            &mut c,
+            &[b"HSET", b"hugeval", b"f", &vec![b'c'; 64 * MB + 1]],
+        )
+        .await;
         // 1M fields, in pipelined batches of HSET with 1000 fields each.
         for batch in 0..20 {
             let mut pipe = redis::pipe();
@@ -1429,6 +1443,7 @@ mod browse {
             b"bigval",
             ValueRequest::HashField {
                 field: KvBytes(b"f".to_vec()),
+                full: false,
             },
         )
         .await
@@ -1439,6 +1454,36 @@ mod browse {
             }
             other => panic!("{other:?}"),
         }
+        // In full: every byte, up to the 64 MiB cap.
+        match value(
+            kv,
+            0,
+            b"bigval",
+            ValueRequest::HashField {
+                field: KvBytes(b"f".to_vec()),
+                full: true,
+            },
+        )
+        .await
+        {
+            ValuePage::Field { value } => {
+                assert_eq!(value.len, 10_485_760);
+                assert_eq!(value.bytes.0.len(), 10_485_760);
+                assert!(value.bytes.0.iter().all(|&b| b == b'b'));
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = value_err(
+            kv,
+            b"hugeval",
+            ValueRequest::HashField {
+                field: KvBytes(b"f".to_vec()),
+                full: true,
+            },
+        )
+        .await;
+        assert_eq!(err.code, codes::RUN_CELL_TOO_LARGE, "{err:?}");
+        assert_eq!(err.params["len"], (64 * MB + 1).to_string());
         match value(
             kv,
             0,

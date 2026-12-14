@@ -63,7 +63,7 @@ export function HashViewer(props: ViewerProps) {
   const loadFull = async (id: string, field: KvItem) => {
     edits.setFailure(null);
     try {
-      const page = await readValue(props, { t: "hash_field", v: { field: field.bytes } });
+      const page = await readValue(props, { t: "hash_field", v: { field: field.bytes, full: true } });
       if (page.t === "field") setFulls((m) => new Map(m).set(id, page.v.value));
     } catch (e) {
       edits.setFailure(e);

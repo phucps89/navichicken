@@ -653,12 +653,23 @@ impl State {
                     ValuePage::String { value: item(s) }
                 }
             }
-            (ValueRequest::HashField { field }, Data::Hash(h)) => {
+            (ValueRequest::HashField { field, full }, Data::Hash(h)) => {
                 let (_, v) = h
                     .iter()
                     .find(|(f, _)| *f == field.0)
                     .ok_or_else(key_not_found)?;
-                ValuePage::Field { value: item(v) }
+                if v.len() > KV_FULL_VALUE_MAX {
+                    return Err(NcError::new(codes::RUN_CELL_TOO_LARGE).with_param("len", v.len()));
+                }
+                let value = if *full {
+                    KvItem {
+                        bytes: KvBytes(v.clone()),
+                        len: v.len() as u64,
+                    }
+                } else {
+                    item(v)
+                };
+                ValuePage::Field { value }
             }
             (
                 ValueRequest::Hash {

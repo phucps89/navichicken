@@ -1,6 +1,6 @@
 use nc_core::kv::{
-    KeyType, KeyValueConnection, KvBytes, KvOp, KvReply, NewKeyValue, ScanRequest, ValuePage,
-    ValueRequest,
+    KV_FULL_VALUE_MAX, KeyType, KeyValueConnection, KvBytes, KvOp, KvReply, NewKeyValue,
+    ScanRequest, ValuePage, ValueRequest,
 };
 use nc_core::{
     AuthConfig, AuthMethod, ConnectParams, ConnectionConfig, ConnectionId, DangerReason,
@@ -190,10 +190,17 @@ async fn fake_kv_read_value_windows_and_types() {
         codes::REDIS_WRONG_TYPE
     );
     assert_eq!(
-        kv.read_value(0, b"h", &ValueRequest::HashField { field: b(b"nope") })
-            .await
-            .unwrap_err()
-            .code,
+        kv.read_value(
+            0,
+            b"h",
+            &ValueRequest::HashField {
+                field: b(b"nope"),
+                full: false
+            }
+        )
+        .await
+        .unwrap_err()
+        .code,
         codes::REDIS_KEY_NOT_FOUND
     );
     // A list element changed since it was read is not overwritten.
@@ -216,6 +223,36 @@ async fn fake_kv_read_value_windows_and_types() {
         kv.apply(0, &create).await.unwrap_err().code,
         codes::REDIS_KEY_EXISTS
     );
+}
+
+#[tokio::test]
+async fn fake_kv_hash_field_full_reads_the_whole_value_up_to_the_cap() {
+    let kv = FakeKv::new()
+        .with_key(
+            0,
+            b"h",
+            NewKeyValue::Hash(vec![(b(b"f"), b(&vec![b'v'; 200_000]))]),
+        )
+        .with_key(
+            0,
+            b"huge",
+            NewKeyValue::Hash(vec![(b(b"f"), b(&vec![b'w'; KV_FULL_VALUE_MAX + 1]))]),
+        );
+    let field = |full| ValueRequest::HashField {
+        field: b(b"f"),
+        full,
+    };
+    let ValuePage::Field { value } = kv.read_value(0, b"h", &field(false)).await.unwrap() else {
+        panic!("field page");
+    };
+    assert_eq!((value.bytes.0.len(), value.len), (65_536, 200_000));
+    let ValuePage::Field { value } = kv.read_value(0, b"h", &field(true)).await.unwrap() else {
+        panic!("field page");
+    };
+    assert_eq!((value.bytes.0.len(), value.len), (200_000, 200_000));
+    let err = kv.read_value(0, b"huge", &field(true)).await.unwrap_err();
+    assert_eq!(err.code, codes::RUN_CELL_TOO_LARGE);
+    assert_eq!(err.params["len"], (KV_FULL_VALUE_MAX + 1).to_string());
 }
 
 #[tokio::test]

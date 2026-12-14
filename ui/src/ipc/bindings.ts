@@ -2604,8 +2604,14 @@ export type ValueRequest_Deserialize =
  */
 { t: "string"; v: {
 	full: boolean,
-} } | { t: "hash_field"; v: {
+} } | 
+/**
+ *  One field's value: a preview, or with `full` the whole value (up to
+ *  [`KV_FULL_VALUE_MAX`]).
+ */
+{ t: "hash_field"; v: {
 	field: IpcBytes,
+	full: boolean,
 } } | { t: "hash"; v: {
 	cursor?: string | null,
 	count: number,
@@ -2642,8 +2648,14 @@ export type ValueRequest_Serialize =
  */
 { t: "string"; v: {
 	full: boolean,
-} } | { t: "hash_field"; v: {
+} } | 
+/**
+ *  One field's value: a preview, or with `full` the whole value (up to
+ *  [`KV_FULL_VALUE_MAX`]).
+ */
+{ t: "hash_field"; v: {
 	field: IpcBytes,
+	full: boolean,
 } } | { t: "hash"; v: {
 	cursor: string | null,
 	count: number,

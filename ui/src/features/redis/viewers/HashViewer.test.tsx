@@ -78,7 +78,7 @@ describe("HashViewer", () => {
     expect(button("redis.value.edit_item", "big")).toBeDisabled();
     await user.click(button("redis.value.load_full_item", "big"));
     await waitFor(() => expect(button("redis.value.edit_item", "big")).toBeEnabled());
-    expect(calls.reads.at(-1)!.req).toEqual({ t: "hash_field", v: { field: utf8("big") } });
+    expect(calls.reads.at(-1)!.req).toEqual({ t: "hash_field", v: { field: utf8("big"), full: true } });
     expect(within(table()).getByText("abcd")).toBeInTheDocument();
 
     // Adding a field.

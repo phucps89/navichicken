@@ -510,7 +510,9 @@ pub(crate) async fn read_value(
 ) -> NcResult<ValuePage> {
     match req {
         ValueRequest::String { full } => read_string(conn, db, key, *full).await,
-        ValueRequest::HashField { field } => read_hash_field(conn, db, key, &field.0).await,
+        ValueRequest::HashField { field, full } => {
+            read_hash_field(conn, db, key, &field.0, *full).await
+        }
         ValueRequest::Hash {
             cursor,
             count,
@@ -618,13 +620,15 @@ async fn read_string(
     Ok(ValuePage::String { value })
 }
 
-/// `HSTRLEN` (refused over [`KV_FULL_VALUE_MAX`]), then `HGET`, cut to a
-/// preview.
+/// `HSTRLEN` (refused over [`KV_FULL_VALUE_MAX`]), then `HGET`: the whole
+/// value with `full` (refused if it grew past the cap meanwhile), else cut
+/// to a preview.
 async fn read_hash_field(
     conn: &RedisConnection,
     db: u32,
     key: &[u8],
     field: &[u8],
+    full: bool,
 ) -> NcResult<ValuePage> {
     let mut strlen = cmd("HSTRLEN", key);
     strlen.arg(field);
@@ -638,7 +642,20 @@ async fn read_hash_field(
         .query_in::<Option<Vec<u8>>>(db, &hget)
         .await?
         .ok_or_else(|| NcError::new(codes::REDIS_KEY_NOT_FOUND))?;
-    Ok(ValuePage::Field { value: item(bytes) })
+    if !full {
+        return Ok(ValuePage::Field { value: item(bytes) });
+    }
+    // It may have grown since HSTRLEN.
+    if bytes.len() > KV_FULL_VALUE_MAX {
+        return Err(too_large(bytes.len() as u64));
+    }
+    let len = bytes.len() as u64;
+    Ok(ValuePage::Field {
+        value: KvItem {
+            bytes: KvBytes(bytes),
+            len,
+        },
+    })
 }
 
 /// One `HSCAN` / `SSCAN` window: the flat reply and the next cursor (`None`

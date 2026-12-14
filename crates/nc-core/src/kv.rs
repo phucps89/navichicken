@@ -250,8 +250,11 @@ pub enum ValueRequest {
     String {
         full: bool,
     },
+    /// One field's value: a preview, or with `full` the whole value (up to
+    /// [`KV_FULL_VALUE_MAX`]).
     HashField {
         field: KvBytes,
+        full: bool,
     },
     Hash {
         cursor: Option<String>,
