@@ -281,3 +281,31 @@ async fn fake_docs_slow_find_honours_canceller() {
     assert!(started.elapsed() < Duration::from_secs(5));
     cancel.await.unwrap();
 }
+
+#[tokio::test]
+async fn fake_docs_views_are_listed_as_views_and_read_like_collections() {
+    use nc_core::document::{CollectionInfo, CollectionKind};
+    let view = DocTarget {
+        database: "shop".into(),
+        collection: "new_orders".into(),
+    };
+    let fake = docs().with_view(view.clone(), vec![json!({"_id": {"$numberInt": "1"}})]);
+    assert_eq!(
+        fake.list_collections("shop").await.unwrap(),
+        [
+            CollectionInfo {
+                name: "new_orders".into(),
+                kind: CollectionKind::View,
+            },
+            CollectionInfo {
+                name: "orders".into(),
+                kind: CollectionKind::Collection,
+            },
+        ]
+    );
+    let req = FindRequest {
+        target: view,
+        ..find("")
+    };
+    assert_eq!(rows(&fake, &req).await.unwrap().len(), 1);
+}

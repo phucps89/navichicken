@@ -10,6 +10,7 @@ pub mod explorer;
 pub mod export;
 pub mod history;
 pub mod known_hosts;
+pub mod mongo;
 pub mod profile;
 pub mod query;
 pub mod redis;

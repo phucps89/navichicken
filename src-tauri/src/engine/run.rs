@@ -347,10 +347,6 @@ impl ResultStore {
 
     /// Stores a result owned by an open connection: released by
     /// [`Engine::close`] (or [`Self::release`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
-    )]
     pub(super) fn insert_for_connection(
         &self,
         conn_id: ConnectionId,
@@ -380,6 +376,21 @@ impl ResultStore {
                 result: r.result.clone(),
                 order: r.order.clone(),
                 generation: r.generation,
+            })
+            .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
+    }
+
+    /// The result and what owns it (`run.result_not_found` when released).
+    pub(super) fn get_owned(&self, id: ResultId) -> NcResult<(ResultView, ResultOwner)> {
+        self.map()
+            .get(&id)
+            .map(|r| {
+                let view = ResultView {
+                    result: r.result.clone(),
+                    order: r.order.clone(),
+                    generation: r.generation,
+                };
+                (view, r.owner)
             })
             .ok_or_else(|| NcError::new(codes::RUN_RESULT_NOT_FOUND).with_param("id", id))
     }

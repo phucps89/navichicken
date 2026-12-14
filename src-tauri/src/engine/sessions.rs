@@ -12,6 +12,7 @@ use super::connect::{
 };
 use super::data::DataState;
 use super::host_keys::{AppHostKeyVerifier, HOST_KEY_PROMPT_TIMEOUT, HostKeyPrompts, PromptSink};
+use super::mongo::MongoOps;
 use super::redis::{ConsoleEntry, ConsoleStopper};
 use super::run::ResultStore;
 use super::{ConnectionState, ConnectionStatus, EngineCtx, StatusSink};
@@ -409,12 +410,14 @@ pub(super) struct SessionEntry {
     pub(super) canceller: Arc<SessionCanceller>,
 }
 
-/// Open connections, editor sessions and Redis consoles of the open profile.
+/// Open connections, editor sessions, Redis consoles and running MongoDB
+/// operations of the open profile.
 ///
 /// Locks are std mutexes held only for map updates, taken in the order
 /// `connections` → `epoch` → `editor_sessions` → `consoles` →
-/// `console_stoppers`. An editor session (or console) itself is behind a
-/// tokio mutex, held while a statement (or line) runs.
+/// `console_stoppers`; `mongo_ops` is only ever locked on its own. An
+/// editor session (or console) itself is behind a tokio mutex, held while a
+/// statement (or line) runs.
 pub struct Engine {
     connections: Mutex<HashMap<ConnectionId, Arc<OpenConnection>>>,
     editor_sessions: Mutex<HashMap<SessionId, SessionEntry>>,
@@ -423,6 +426,11 @@ pub struct Engine {
     /// Each console's stopper, outside the console's mutex so stopping never
     /// waits for the line it stops.
     pub(super) console_stoppers: Mutex<HashMap<SessionId, Arc<dyn QueryCanceller>>>,
+    /// The connection and canceller of each running MongoDB `find` /
+    /// `aggregate`, by the op id the UI chose (see [`super::mongo`]);
+    /// outside any connection lock, so cancelling never waits for the
+    /// operation. An entry is removed by the operation itself when it ends.
+    pub(super) mongo_ops: MongoOps,
     /// Cancelled (and replaced) by [`Engine::close_all`]: connection attempts
     /// started before it are abandoned.
     epoch: Mutex<CancellationToken>,
@@ -481,7 +489,9 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 /// What closing takes out of the engine's maps: editor sessions, and Redis
-/// consoles with their stoppers.
+/// consoles with their stoppers; `stoppers` also holds the cancellers of
+/// running MongoDB operations (left in their map: each removes its own
+/// entry when it ends).
 struct Taken {
     sessions: Vec<SessionEntry>,
     consoles: Vec<ConsoleEntry>,
@@ -527,6 +537,7 @@ impl Engine {
             editor_sessions: Mutex::default(),
             consoles: Mutex::default(),
             console_stoppers: Mutex::default(),
+            mongo_ops: Mutex::default(),
             epoch: Mutex::new(CancellationToken::new()),
             prompts: Arc::default(),
             prompt_sink,
@@ -746,6 +757,17 @@ impl Engine {
         open
     }
 
+    /// The cancellers of the running MongoDB operations of connection `id`
+    /// (`None`: of every connection). Their entries stay until the
+    /// operations end.
+    fn mongo_op_cancellers(&self, id: Option<ConnectionId>) -> Vec<Arc<dyn QueryCanceller>> {
+        lock(&self.mongo_ops)
+            .values()
+            .filter(|(conn_id, _)| id.is_none_or(|id| id == *conn_id))
+            .map(|(_, canceller)| canceller.clone())
+            .collect()
+    }
+
     /// Removes a console and returns its stopper (`None` when not open).
     pub(super) fn remove_console(&self, id: SessionId) -> Option<Arc<dyn QueryCanceller>> {
         let mut consoles = lock(&self.consoles);
@@ -753,11 +775,14 @@ impl Engine {
         lock(&self.console_stoppers).remove(&id)
     }
 
-    /// Closes every editor session and console of the connection, then the
-    /// connection and its tunnel, releasing the results they own. Closing a
-    /// connection that is not open does nothing.
+    /// Closes every editor session and console of the connection and stops
+    /// its running MongoDB operations, then closes the connection and its
+    /// tunnel, releasing the results they own. Closing a connection that is
+    /// not open does nothing.
     pub async fn close(&self, id: ConnectionId) {
-        let (conn, taken) = self.take(id);
+        let (conn, mut taken) = self.take(id);
+        // Running MongoDB operations are stopped with the connection.
+        taken.stoppers.extend(self.mongo_op_cancellers(Some(id)));
         let mut ids: Vec<SessionId> = taken.sessions.iter().map(|s| s.id).collect();
         // Table pages read through the connection's data sessions.
         ids.extend(conn.as_ref().map(|c| c.data.tag));
@@ -779,7 +804,7 @@ impl Engine {
         self.close_all_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.prompts.clear();
-        let (connections, taken) = {
+        let (connections, mut taken) = {
             let mut conns = lock(&self.connections);
             let mut epoch = lock(&self.epoch);
             epoch.cancel();
@@ -803,6 +828,7 @@ impl Engine {
                 },
             )
         };
+        taken.stoppers.extend(self.mongo_op_cancellers(None));
         self.results.clear();
         if connections.is_empty() && taken.is_empty() {
             return ShutdownDone(None);

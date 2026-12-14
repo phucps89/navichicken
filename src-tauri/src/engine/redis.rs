@@ -254,15 +254,18 @@ fn digits(n: u64) -> usize {
 /// Bytes of `bytes` (valid UTF-8) as a serde_json string: quotes, `\"` and
 /// `\\`, the short escapes of `\b \t \n \f \r`, `\u00XX` for the other
 /// control bytes; everything else (multi-byte UTF-8 included) as is.
-fn json_str_len(bytes: &[u8]) -> usize {
-    2 + bytes
-        .iter()
-        .map(|&b| match b {
-            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
-            0..=0x1f => 6,
-            _ => 1,
-        })
-        .sum::<usize>()
+pub(super) fn json_str_len(bytes: &[u8]) -> usize {
+    2 + bytes.iter().map(|&b| json_escaped_len(b)).sum::<usize>()
+}
+
+/// Bytes one byte of a UTF-8 string takes inside a serde_json string (see
+/// [`json_str_len`], which adds the two quotes).
+pub(super) fn json_escaped_len(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
 }
 
 /// `{"t":"<name>","v":` and the closing `}` of a tagged enum value (a

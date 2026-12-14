@@ -595,21 +595,12 @@ impl Engine {
         path: PathBuf,
     ) -> NcResult<ExportSummary> {
         let result = self.results.get(result_id)?;
-        if !path.is_absolute() || path.file_name().is_none() {
-            return Err(NcError::new(codes::EXPORT_INVALID_PATH));
-        }
+        check_export_path(&path)?;
         // In the order the grid shows (after a `sort_result`).
         let view = blocking(move || write_export(&result, format, &path).map(|()| result)).await?;
-        let warnings = if view.result.truncated {
-            vec![IpcError::from(
-                NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", view.len()),
-            )]
-        } else {
-            Vec::new()
-        };
         Ok(ExportSummary {
             rows: view.len() as u64,
-            warnings,
+            warnings: export_warnings(&view),
         })
     }
 }
@@ -649,6 +640,40 @@ fn io_error(e: &std::io::Error) -> NcError {
 /// Writes the export to a temporary file next to `path`, then renames it
 /// over `path`; the temporary file is removed on failure.
 fn write_export(result: &ResultView, format: ExportFormat, path: &Path) -> NcResult<()> {
+    write_file_atomically(path, |out| match format {
+        ExportFormat::Csv => write_csv(out, result),
+        ExportFormat::Json => write_json(out, result),
+    })
+}
+
+/// Checks an export target from the save dialog: an absolute path naming a
+/// file (`export.invalid_path` otherwise).
+pub(super) fn check_export_path(path: &Path) -> NcResult<()> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(NcError::new(codes::EXPORT_INVALID_PATH));
+    }
+    Ok(())
+}
+
+/// `export.result_truncated` (with the rows written) when the exported
+/// result had hit the buffer cap.
+pub(super) fn export_warnings(result: &ResultView) -> Vec<IpcError> {
+    if result.result.truncated {
+        vec![IpcError::from(
+            NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", result.len()),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Writes a file with `write` into a temporary file next to `path`, then
+/// renames it over `path`; the temporary file is removed on failure
+/// (`export.io`).
+pub(super) fn write_file_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> NcResult<()> {
     let name = path
         .file_name()
         .ok_or_else(|| NcError::new(codes::EXPORT_INVALID_PATH))?
@@ -657,10 +682,7 @@ fn write_export(result: &ResultView, format: ExportFormat, path: &Path) -> NcRes
     let written = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp)?;
         let mut out = std::io::BufWriter::new(file);
-        match format {
-            ExportFormat::Csv => write_csv(&mut out, result)?,
-            ExportFormat::Json => write_json(&mut out, result)?,
-        }
+        write(&mut out)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
@@ -682,7 +704,7 @@ fn csv_field(out: &mut impl Write, text: &str) -> std::io::Result<()> {
     }
 }
 
-fn csv_record<'a>(
+pub(super) fn csv_record<'a>(
     out: &mut impl Write,
     fields: impl Iterator<Item = std::borrow::Cow<'a, str>>,
 ) -> std::io::Result<()> {

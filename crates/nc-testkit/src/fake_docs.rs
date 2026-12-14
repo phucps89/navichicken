@@ -42,8 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Collection {
+    kind: CollectionKind,
     docs: Vec<Json>,
     /// Indexes other than `_id_`.
     indexes: Vec<IndexInfo>,
@@ -56,6 +57,16 @@ struct State {
     slow_find: Option<Duration>,
     cancels: HashMap<String, Arc<Notify>>,
     next_oid: u64,
+}
+
+impl Default for Collection {
+    fn default() -> Self {
+        Self {
+            kind: CollectionKind::Collection,
+            docs: Vec::new(),
+            indexes: Vec::new(),
+        }
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -229,9 +240,20 @@ impl FakeDocs {
     /// Adds (or replaces) a collection holding `docs` (canonical Extended
     /// JSON documents).
     pub fn with_collection(self, target: DocTarget, docs: Vec<Json>) -> Self {
+        self.with_kind(target, CollectionKind::Collection, docs)
+    }
+
+    /// Adds (or replaces) a view showing `docs`: listed with
+    /// [`CollectionKind::View`], read like a collection.
+    pub fn with_view(self, target: DocTarget, docs: Vec<Json>) -> Self {
+        self.with_kind(target, CollectionKind::View, docs)
+    }
+
+    fn with_kind(self, target: DocTarget, kind: CollectionKind, docs: Vec<Json>) -> Self {
         lock(&self.state).collections.insert(
             key(&target),
             Collection {
+                kind,
                 docs,
                 indexes: Vec::new(),
             },
@@ -476,11 +498,11 @@ impl DocumentConnection for FakeDocs {
     async fn list_collections(&self, db: &str) -> NcResult<Vec<CollectionInfo>> {
         Ok(lock(&self.state)
             .collections
-            .keys()
-            .filter(|(d, _)| d == db)
-            .map(|(_, name)| CollectionInfo {
+            .iter()
+            .filter(|((d, _), _)| d == db)
+            .map(|((_, name), c)| CollectionInfo {
                 name: name.clone(),
-                kind: CollectionKind::Collection,
+                kind: c.kind,
             })
             .collect())
     }

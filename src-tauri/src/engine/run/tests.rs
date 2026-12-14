@@ -1790,8 +1790,17 @@ async fn copy_and_fetch_cell_refuse_an_order_the_result_no_longer_has() {
 
 /// A harness that also knows Redis (`kv`) and MongoDB (`docs`) connections.
 pub(crate) fn typed_harness(kv: &FakeKv, docs: &FakeDocs) -> H {
+    typed_harness_with(kv, docs, None)
+}
+
+/// [`typed_harness`] with these result buffer caps (rows, bytes).
+pub(crate) fn typed_harness_with(
+    kv: &FakeKv,
+    docs: &FakeDocs,
+    limits: Option<(usize, usize)>,
+) -> H {
     let (kv, docs) = (kv.clone(), docs.clone());
-    harness_on(FakeDriver::new(), None, move |r| {
+    harness_on(FakeDriver::new(), limits, move |r| {
         r.register(Arc::new(kv));
         r.register(Arc::new(docs));
     })

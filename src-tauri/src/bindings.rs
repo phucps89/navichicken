@@ -9,7 +9,7 @@
 //! (`COMMANDS`) and grant `allow-<command>` in `capabilities/default.json`.
 
 use crate::commands::{
-    connections, data, explorer, export, history, known_hosts, profile, query, redis, saved,
+    connections, data, explorer, export, history, known_hosts, mongo, profile, query, redis, saved,
     session, tabs, transfer,
 };
 use crate::engine::{ConnectionStatus, HostKeyPrompt};
@@ -75,6 +75,19 @@ pub fn builder() -> Builder<tauri::Wry> {
             redis::redis_server_info,
             redis::redis_client_list,
             redis::redis_slowlog,
+            mongo::mongo_list_databases,
+            mongo::mongo_list_collections,
+            mongo::mongo_list_indexes,
+            mongo::mongo_find,
+            mongo::mongo_aggregate,
+            mongo::mongo_explain,
+            mongo::mongo_count,
+            mongo::mongo_fetch_docs,
+            mongo::mongo_document_text,
+            mongo::mongo_check_json,
+            mongo::mongo_cancel,
+            mongo::mongo_write,
+            mongo::mongo_export,
             data::open_table_page,
             data::count_rows,
             data::preview_edits,

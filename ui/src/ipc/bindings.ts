@@ -108,6 +108,47 @@ export const commands = {
 	redisClientList: (connId: ConnectionId, node: string | null, options?: InvokeOptions) => typedError<ClientEntry[], IpcError_Serialize>(__TAURI_INVOKE("redis_client_list", { connId, node }, options)),
 	/** The last `count` `SLOWLOG` entries of `node` (`null`: the default node). */
 	redisSlowlog: (connId: ConnectionId, node: string | null, count: number, options?: InvokeOptions) => typedError<SlowlogEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("redis_slowlog", { connId, node, count }, options)),
+	mongoListDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_databases", { connId }, options)),
+	/** Collections, views and time-series collections of `db`. */
+	mongoListCollections: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<CollectionInfo[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_collections", { connId, db }, options)),
+	mongoListIndexes: (connId: ConnectionId, target: DocTarget, options?: InvokeOptions) => typedError<IndexInfo_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_indexes", { connId, target }, options)),
+	/**
+	 * Runs a find. `op_id` (a UUID the UI makes) lets `mongo_cancel` stop it.
+	 * `collection`: one page of 500 (`has_more` says the server has more; not
+	 * recorded); `editor`: buffered up to the result caps and recorded in the
+	 * history.
+	 */
+	mongoFind: (connId: ConnectionId, req: FindRequest_Deserialize, opId: string, origin: FindOrigin, options?: InvokeOptions) => typedError<DocResultView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_find", { connId, req, opId, origin }, options)),
+	/**
+	 * Runs an aggregation behind the safety gate (a `$out` / `$merge`
+	 * pipeline is a write): it runs, is blocked, or needs the user to confirm
+	 * (then call again with the returned token). Recorded in the history.
+	 */
+	mongoAggregate: (connId: ConnectionId, req: AggregateRequest, opId: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DocResultView_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("mongo_aggregate", { connId, req, opId, confirmToken }, options)),
+	/** The query plan as pretty relaxed Extended JSON. */
+	mongoExplain: (connId: ConnectionId, target: ExplainTarget_Deserialize, verbosity: ExplainVerbosity, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("mongo_explain", { connId, target, verbosity }, options)),
+	mongoCount: (connId: ConnectionId, target: DocTarget, filter: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("mongo_count", { connId, target, filter }, options)),
+	/** Buffered documents of a find / aggregate result. */
+	mongoFetchDocs: (resultId: ResultId, offset: number, limit: number, options?: InvokeOptions) => typedError<DocPage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_fetch_docs", { resultId, offset, limit }, options)),
+	/** One buffered document, whole, as the editor's text. */
+	mongoDocumentText: (resultId: ResultId, index: number, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("mongo_document_text", { resultId, index }, options)),
+	/** Checks an editor's text without running anything. */
+	mongoCheckJson: (connId: ConnectionId, text: string, what: JsonInput, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("mongo_check_json", { connId, text, what }, options)),
+	/**
+	 * Stops the find / aggregate running under `op_id`; does nothing when none
+	 * does.
+	 */
+	mongoCancel: (opId: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("mongo_cancel", { opId }, options)),
+	/**
+	 * Applies one write behind the safety gate; confirm like
+	 * [`mongo_aggregate`].
+	 */
+	mongoWrite: (connId: ConnectionId, target: DocTarget, op: DocWrite_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DocWriteSummary_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("mongo_write", { connId, target, op, confirmToken }, options)),
+	/**
+	 * Writes every buffered document of the result to `path` (from the save
+	 * dialog): JSON as canonical Extended JSON, CSV for spreadsheets.
+	 */
+	mongoExport: (resultId: ResultId, format: ExportFormat, path: string, options?: InvokeOptions) => typedError<ExportSummary_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_export", { resultId, format, path }, options)),
 	/**
 	 * One page of a table (`limit` rows from `offset`, sorted and filtered on
 	 * the server) on the connection's data session.
@@ -203,6 +244,12 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type AggregateRequest = {
+	target: DocTarget,
+	/**  A shell-JSON array of stages. */
+	pipeline: string,
+};
+
 export type AppInfo = {
 	/**  App version from Cargo (`CARGO_PKG_VERSION`). */
 	version: string,
@@ -287,6 +334,13 @@ export type CellInput = { t: "null" } | { t: "text"; v: string };
 export type ClientEntry = {
 	fields: ([string, string])[],
 };
+
+export type CollectionInfo = {
+	name: string,
+	kind: CollectionKind,
+};
+
+export type CollectionKind = "collection" | "view" | "time_series";
 
 export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_Deserialize;
 
@@ -716,6 +770,241 @@ export type DangerReason = { t: "drop_database"; v: {
 
 export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
 
+/**  A page of documents as grid columns and rows. */
+export type DocPage = DocPage_Serialize | DocPage_Deserialize;
+
+/**  A page of documents as grid columns and rows. */
+export type DocPage_Deserialize = {
+	/**
+	 *  `_id` first (when any document of the page has one), then the other
+	 *  top-level keys in first-seen order.
+	 */
+	columns: string[],
+	rows: DocRow_Deserialize[],
+	/**
+	 *  Collection tab first page: the server has documents past this page
+	 *  (or the buffer cap cut it). Otherwise: more buffered documents
+	 *  follow this page.
+	 */
+	has_more: boolean,
+};
+
+/**  A page of documents as grid columns and rows. */
+export type DocPage_Serialize = {
+	/**
+	 *  `_id` first (when any document of the page has one), then the other
+	 *  top-level keys in first-seen order.
+	 */
+	columns: string[],
+	rows: DocRow_Serialize[],
+	/**
+	 *  Collection tab first page: the server has documents past this page
+	 *  (or the buffer cap cut it). Otherwise: more buffered documents
+	 *  follow this page.
+	 */
+	has_more: boolean,
+};
+
+/**  What a find or an aggregation returned. */
+export type DocResultView = DocResultView_Serialize | DocResultView_Deserialize;
+
+/**  What a find or an aggregation returned. */
+export type DocResultView_Deserialize = {
+	/**
+	 *  Pass to `mongo_fetch_docs` / `mongo_document_text` / `mongo_export`
+	 *  / `release_result`. Owned by the connection.
+	 */
+	result_id: ResultId,
+	/**  Up to [`DOC_PAGE_SIZE`] documents. */
+	page: DocPage_Deserialize,
+	/**  Documents held in the buffer. */
+	total_buffered: number,
+	/**  The buffer's cap was hit: the server had more documents. */
+	truncated: boolean,
+	elapsed_ms: number,
+	/**
+	 *  Why the documents cannot be edited (an error code):
+	 *  `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `edit.missing_key` when a
+	 *  document lacks `_id`; `None` when they can.
+	 */
+	read_only_reason?: string | null,
+};
+
+/**  What a find or an aggregation returned. */
+export type DocResultView_Serialize = {
+	/**
+	 *  Pass to `mongo_fetch_docs` / `mongo_document_text` / `mongo_export`
+	 *  / `release_result`. Owned by the connection.
+	 */
+	result_id: ResultId,
+	/**  Up to [`DOC_PAGE_SIZE`] documents. */
+	page: DocPage_Serialize,
+	/**  Documents held in the buffer. */
+	total_buffered: number,
+	/**  The buffer's cap was hit: the server had more documents. */
+	truncated: boolean,
+	elapsed_ms: number,
+	/**
+	 *  Why the documents cannot be edited (an error code):
+	 *  `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `edit.missing_key` when a
+	 *  document lacks `_id`; `None` when they can.
+	 */
+	read_only_reason: string | null,
+};
+
+/**  One document of a page. */
+export type DocRow = DocRow_Serialize | DocRow_Deserialize;
+
+/**  One document of a page. */
+export type DocRow_Deserialize = {
+	/**  Canonical Extended JSON of `_id`; `None` when the document has none. */
+	id?: string | null,
+	/**
+	 *  One cell per [`DocPage::columns`] entry (`missing` when the document
+	 *  lacks the field; documents and arrays as JSON previews).
+	 */
+	cells: IpcValue[],
+	/**
+	 *  The whole document as canonical Extended JSON, only when its text
+	 *  is at most [`INLINE_DOC_MAX_BYTES`] serialized for IPC and it holds
+	 *  no `$binary` payload over [`INLINE_BINARY_MAX_BYTES`] (spec §7.1);
+	 *  otherwise `None`: load it with `mongo_document_text`.
+	 */
+	ejson?: string | null,
+	/**  Bytes of the document's canonical Extended JSON text. */
+	len: number,
+};
+
+/**  One document of a page. */
+export type DocRow_Serialize = {
+	/**  Canonical Extended JSON of `_id`; `None` when the document has none. */
+	id: string | null,
+	/**
+	 *  One cell per [`DocPage::columns`] entry (`missing` when the document
+	 *  lacks the field; documents and arrays as JSON previews).
+	 */
+	cells: IpcValue[],
+	/**
+	 *  The whole document as canonical Extended JSON, only when its text
+	 *  is at most [`INLINE_DOC_MAX_BYTES`] serialized for IPC and it holds
+	 *  no `$binary` payload over [`INLINE_BINARY_MAX_BYTES`] (spec §7.1);
+	 *  otherwise `None`: load it with `mongo_document_text`.
+	 */
+	ejson: string | null,
+	/**  Bytes of the document's canonical Extended JSON text. */
+	len: number,
+};
+
+/**  A collection (or view) in a database. */
+export type DocTarget = {
+	database: string,
+	collection: string,
+};
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite = DocWrite_Serialize | DocWrite_Deserialize;
+
+export type DocWriteResult = { t: "inserted"; v: {
+	count: number,
+} } | { t: "updated"; v: {
+	matched: number,
+	modified: number,
+} } | { t: "deleted"; v: {
+	count: number,
+} } | { t: "index_created"; v: {
+	name: string,
+} } | { t: "index_dropped" };
+
+/**  What a write did. */
+export type DocWriteSummary = DocWriteSummary_Serialize | DocWriteSummary_Deserialize;
+
+/**  What a write did. */
+export type DocWriteSummary_Deserialize = {
+	result: DocWriteResult,
+	/**
+	 *  E.g. `mongo.documents_missing` when fewer documents were deleted than
+	 *  selected.
+	 */
+	warnings: IpcError_Deserialize[],
+};
+
+/**  What a write did. */
+export type DocWriteSummary_Serialize = {
+	result: DocWriteResult,
+	/**
+	 *  E.g. `mongo.documents_missing` when fewer documents were deleted than
+	 *  selected.
+	 */
+	warnings: IpcError_Serialize[],
+};
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite_Deserialize = 
+/**  One document or an array of documents. */
+{ t: "insert"; v: {
+	documents: string,
+} } | { t: "replace_by_id"; v: {
+	id: string,
+	document: string,
+} } | 
+/**
+ *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds
+ *  dotted paths. A top-level key containing `.` or starting with `$`
+ *  cannot be addressed this way: such documents are edited with
+ *  [`DocWrite::ReplaceById`].
+ */
+{ t: "set_fields"; v: {
+	id: string,
+	set: ([string, string])[],
+	unset: string[],
+} } | { t: "delete_by_ids"; v: {
+	ids: string[],
+} } | { t: "create_index"; v: {
+	keys: string,
+	options: IndexOptions_Deserialize,
+} } | { t: "drop_index"; v: {
+	name: string,
+} };
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite_Serialize = 
+/**  One document or an array of documents. */
+{ t: "insert"; v: {
+	documents: string,
+} } | { t: "replace_by_id"; v: {
+	id: string,
+	document: string,
+} } | 
+/**
+ *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds
+ *  dotted paths. A top-level key containing `.` or starting with `$`
+ *  cannot be addressed this way: such documents are edited with
+ *  [`DocWrite::ReplaceById`].
+ */
+{ t: "set_fields"; v: {
+	id: string,
+	set: ([string, string])[],
+	unset: string[],
+} } | { t: "delete_by_ids"; v: {
+	ids: string[],
+} } | { t: "create_index"; v: {
+	keys: string,
+	options: IndexOptions_Serialize,
+} } | { t: "drop_index"; v: {
+	name: string,
+} };
+
 /**
  *  A registered driver as the UI sees it. Capabilities are lower-case names
  *  (`query`, `browse`, `edit_data`, ...), so the UI can enable features by
@@ -801,6 +1090,14 @@ export type Endpoint = ({ Tcp: {
 
 export type Environment = "Dev" | "Staging" | "Prod" | "Other";
 
+export type ExplainTarget = ExplainTarget_Serialize | ExplainTarget_Deserialize;
+
+export type ExplainTarget_Deserialize = { t: "find"; v: FindRequest_Deserialize } | { t: "aggregate"; v: AggregateRequest };
+
+export type ExplainTarget_Serialize = { t: "find"; v: FindRequest_Serialize } | { t: "aggregate"; v: AggregateRequest };
+
+export type ExplainVerbosity = "query_planner" | "execution_stats";
+
 export type ExportFormat = 
 /**  RFC 4180, UTF-8 with a BOM, header row, NULL as an empty field. */
 "csv" | 
@@ -865,6 +1162,12 @@ export type FindMatch = {
 	col: number,
 };
 
+/**
+ *  Who runs a find: the collection tab (server-side pages, not recorded)
+ *  or the query editor (buffered, recorded in the history).
+ */
+export type FindOrigin = "collection" | "editor";
+
 /**  One buffered result to search, in the display order the grid shows. */
 export type FindPart = {
 	result_id: ResultId,
@@ -897,6 +1200,26 @@ export type FindQuery_Serialize = {
 	match_case: boolean,
 	/**  Only this column (index in the result); `None`: every column. */
 	column: number | null,
+};
+
+export type FindRequest = FindRequest_Serialize | FindRequest_Deserialize;
+
+export type FindRequest_Deserialize = {
+	target: DocTarget,
+	filter: string,
+	projection: string,
+	sort: string,
+	skip: number,
+	limit?: number | null,
+};
+
+export type FindRequest_Serialize = {
+	target: DocTarget,
+	filter: string,
+	projection: string,
+	sort: string,
+	skip: number,
+	limit: number | null,
 };
 
 /**  The matching cells, row by row and left to right. */
@@ -1103,6 +1426,48 @@ export type ImportTargetInput =
 /**  Merged into the open profile. */
 { kind: "current" };
 
+export type IndexInfo = IndexInfo_Serialize | IndexInfo_Deserialize;
+
+export type IndexInfo_Deserialize = {
+	name: string,
+	/**  The key document, as canonical Extended JSON. */
+	keys: string,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` of a TTL index. */
+	ttl_secs?: number | null,
+};
+
+export type IndexInfo_Serialize = {
+	name: string,
+	/**  The key document, as canonical Extended JSON. */
+	keys: string,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` of a TTL index. */
+	ttl_secs: number | null,
+};
+
+export type IndexOptions = IndexOptions_Serialize | IndexOptions_Deserialize;
+
+export type IndexOptions_Deserialize = {
+	/**  `None`: the server's default name (`a_1_b_-1`). */
+	name?: string | null,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` (TTL index). */
+	ttl_secs?: number | null,
+};
+
+export type IndexOptions_Serialize = {
+	/**  `None`: the server's default name (`a_1_b_-1`). */
+	name: string | null,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` (TTL index). */
+	ttl_secs: number | null,
+};
+
 /**  One `INFO` section. */
 export type InfoSection = {
 	name: string,
@@ -1181,6 +1546,9 @@ export type IpcValue = { t: "null" } | { t: "bool"; v: boolean } | { t: "int"; v
 	type_name: string,
 	text: string,
 } };
+
+/**  What a JSON text must be (checked by [`DocumentConnection::check_json`]). */
+export type JsonInput = "filter" | "projection" | "sort" | "pipeline" | "document" | "documents" | "index_keys" | "value";
 
 export type KeyEntry = {
 	key: IpcBytes,

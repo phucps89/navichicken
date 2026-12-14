@@ -15,6 +15,7 @@ mod connect;
 pub mod data;
 pub mod find;
 pub mod host_keys;
+pub mod mongo;
 pub mod redis;
 pub mod run;
 pub mod sessions;

@@ -293,6 +293,11 @@ pub mod codes {
     /// run (`Unauthorized`, also what a connection without credentials gets
     /// from a server with access control); `detail` keeps the server text.
     pub const MONGO_UNAUTHORIZED: &str = "mongo.unauthorized";
+    /// A MongoDB find or aggregation was started under an op id that
+    /// another running operation already uses (two operations sharing a
+    /// cancel tag could not be stopped apart); nothing was sent.
+    /// `params.op_id`.
+    pub const MONGO_OP_ID_IN_USE: &str = "mongo.op_id_in_use";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
