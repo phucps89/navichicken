@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fmt;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 /// Which secrets are stored for a connection. Never the values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Type)]
@@ -276,9 +276,14 @@ pub async fn duplicate_connection(
     blocking(app, move |s| duplicate(s, id)).await
 }
 
+/// Deletes a connection. One that is open is closed as well: its editor
+/// sessions, consoles and results go with it, and the UI hears
+/// `connection-status` closed (nothing is left open on a deleted connection).
 #[tauri::command]
 pub async fn delete_connection(app: AppHandle, id: ConnectionId) -> Result<(), IpcError> {
-    blocking(app, move |s| remove(s, id)).await
+    blocking(app.clone(), move |s| remove(s, id)).await?;
+    app.state::<AppState>().engine.close(id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -763,6 +768,47 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].config.id, copy.config.id);
         assert_eq!(stored(&st, cfg.id, SecretKind::DbPassword), None);
+    }
+
+    /// What `delete_connection` does: the saved connection is removed and,
+    /// being open, closed (no connection is left open under a deleted id).
+    #[tokio::test]
+    async fn deleting_an_open_connection_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = open_state(dir.path());
+        let fake = nc_testkit::FakeDriver::new().with_kind(DataSourceKind::Postgres);
+        let mut registry = nc_core::DriverRegistry::new();
+        registry.register(std::sync::Arc::new(fake.clone()));
+        st.registry = registry;
+        let cfg = ConnectionConfig {
+            ssh: None,
+            ..config("a")
+        };
+        save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate {
+                    db_password: set(DB_PW),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        let sid = st.engine.open_editor_session(cfg.id, None).await.unwrap();
+        assert!(st.engine.connection(cfg.id).is_some());
+
+        remove(&st, cfg.id).unwrap();
+        st.engine.close(cfg.id).await;
+
+        assert!(list(&st).unwrap().is_empty());
+        assert!(st.engine.connection(cfg.id).is_none());
+        assert_eq!(fake.closed_connections(), 1);
+        assert_eq!(
+            st.engine.editor_session(sid).err().unwrap().code,
+            codes::SESSION_NOT_FOUND
+        );
     }
 
     #[test]
