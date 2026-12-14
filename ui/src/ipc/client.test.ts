@@ -121,12 +121,16 @@ describe("ipc client", () => {
       en("errors.redis.command_refused", { replace: { command: "MONITOR" } }),
     );
 
-    // session.connection_lost: "unknown outcome" only when the driver says so.
-    expect(text(err({ code: "session.connection_lost", params: { outcome: "unknown" } }))).toBe(
-      en("errors.session.connection_lost_outcome_unknown"),
-    );
-    expect(text(err({ code: "session.connection_lost" }))).toBe(en("errors.session.connection_lost"));
-    expect(en("errors.session.connection_lost")).not.toBe(en("errors.session.connection_lost_outcome_unknown"));
+    // session.connection_lost: the statement may have run unless the driver says it was not sent.
+    const unknownOutcome = en("errors.session.connection_lost");
+    expect(unknownOutcome).toContain("whether it took effect is unknown");
+    expect(text(err({ code: "session.connection_lost" }))).toBe(unknownOutcome);
+    expect(text(err({ code: "session.connection_lost", params: { outcome: "unknown" } }))).toBe(unknownOutcome);
+    expect(text(err({ code: "session.connection_lost", params: { outcome: "sent_maybe" } }))).toBe(unknownOutcome);
+    const notSent = text(err({ code: "session.connection_lost", params: { outcome: "not_sent" } }));
+    expect(notSent).toBe(en("errors.session.connection_lost_not_sent"));
+    expect(notSent).toContain("was not sent");
+    expect(notSent).not.toBe(unknownOutcome);
 
     await i18n.changeLanguage("vi");
     const { result: vi } = renderHook(() => useErrorText());

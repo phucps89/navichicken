@@ -129,8 +129,8 @@
       "not_implemented": "Tính năng này chưa được hỗ trợ."
     },
     "session": {
-      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
-      "connection_lost_outcome_unknown": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại, nên không rõ nó đã được thực hiện hay chưa.",
+      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại, nên không rõ nó đã được thực hiện hay chưa.",
+      "connection_lost_not_sent": "Mất kết nối tới máy chủ. Câu lệnh chưa được gửi đi, nên nó chưa chạy.",
       "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã.",
       "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
       "not_found": "Session của editor này đã đóng.",
