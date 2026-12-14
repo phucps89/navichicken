@@ -11,6 +11,7 @@ import { useSessions } from "@/features/connections/sessionStore";
 import { QuickOpen } from "@/features/explorer/QuickOpen";
 import { ProfileSwitcher } from "@/features/profile/ProfileSwitcher";
 import { useActiveProfileId } from "@/features/profile/queries";
+import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useAutosaveTabs } from "@/features/sql-editor/useAutosaveTabs";
 import type { ConnectionView_Serialize } from "@/ipc/bindings";
 import { handleShortcuts, isWebviewKey, shortcutLabel } from "@/lib/shortcuts";
@@ -40,6 +41,7 @@ export function AppShell() {
       <StatusBar />
       <QuickOpen />
       <ShortcutsDialog />
+      <GatedCallHost />
     </div>
   );
 }

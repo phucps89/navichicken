@@ -45,7 +45,9 @@
     "connecting": "Đang kết nối…",
     "driver_short": {
       "MySql": "MY",
-      "Postgres": "PG"
+      "Postgres": "PG",
+      "Redis": "RD",
+      "Mongo": "MG"
     }
   },
   "tabs": {
@@ -62,7 +64,9 @@
       "close_right": "Đóng các tab bên phải",
       "close_left": "Đóng các tab bên trái",
       "close_all": "Đóng tất cả tab"
-    }
+    },
+    "redis_title": "db{{db}}",
+    "mongo_query_title": "Query {{n}} · {{collection}}"
   },
   "status": {
     "not_connected": "Chưa kết nối",
@@ -295,7 +299,14 @@
         "delete_documents_other": "xoá {{count}} document khỏi {{collection}}"
       },
       "type_name": "Gõ {{name}} để xác nhận",
-      "confirm": "Xác nhận và chạy"
+      "confirm": "Xác nhận và chạy",
+      "description_operations_one": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "description_operations_other": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "operations": "Các thao tác cần xác nhận",
+      "item_operation": "Thao tác {{n}}: {{reason}}"
+    },
+    "blocked": {
+      "title": "Không chạy"
     }
   },
   "profile": {
@@ -526,7 +537,16 @@
       "view_ddl": "Xem DDL",
       "new_query": "Query mới tại đây",
       "copy_name": "Copy tên",
-      "refresh": "Làm mới"
+      "refresh": "Làm mới",
+      "open": "Mở"
+    },
+    "redis": {
+      "db": "db{{db}} ({{keys}})",
+      "db_cluster": "db0 (cluster)"
+    },
+    "mongo": {
+      "indexes": "Chỉ mục",
+      "indexes_count": "Chỉ mục ({{count}})"
     }
   },
   "ddl": {
@@ -922,5 +942,13 @@
     "offset": "Lệch múi giờ",
     "year": "Năm",
     "use": "Chọn"
+  },
+  "redis": {
+    "tab": {
+      "views": "Các khung của db{{db}}",
+      "keys": "Key",
+      "console": "Console",
+      "server": "Máy chủ"
+    }
   }
 }

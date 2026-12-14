@@ -11,13 +11,16 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Input } from "@/components/ui/input";
-import type { ConnectionView_Serialize, Group_Serialize } from "@/ipc/bindings";
+import type { ConnectionView_Serialize, Group_Serialize, Paradigm } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { fold } from "@/lib/fold";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useDebounced } from "@/lib/useDebounced";
 import { cn } from "@/lib/utils";
+import { useAppInfo } from "@/app/queries";
 import { openQueryTab } from "@/app/tabActions";
+import { MongoTree } from "@/features/explorer/MongoTree";
+import { RedisTree } from "@/features/explorer/RedisTree";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { FilteredObjectTree, ObjectTree } from "@/features/explorer/ObjectTree";
 import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
@@ -29,6 +32,7 @@ import { ConnectionSavedQueries, SavedQueryDialogs, UnboundSavedQueries } from "
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { useConnectionsUi } from "./connectionsStore";
+import { paradigmOf } from "./formModel";
 import {
   useCloseConnection,
   useConnections,
@@ -262,6 +266,18 @@ function GroupRow(props: {
   );
 }
 
+/** The objects tree of an open connection, by its driver's paradigm. */
+function ConnectionObjects(props: { connection: ConnectionView_Serialize; paradigm: Paradigm; depth: number }) {
+  switch (props.paradigm) {
+    case "key_value":
+      return <RedisTree connection={props.connection} depth={props.depth} />;
+    case "document":
+      return <MongoTree connection={props.connection} depth={props.depth} />;
+    case "sql":
+      return <ObjectTree connection={props.connection} depth={props.depth} />;
+  }
+}
+
 function ConnectionRow({
   connection,
   depth,
@@ -288,9 +304,11 @@ function ConnectionRow({
   // An open connection expands into its objects; matches inside it are always shown.
   const expanded = (useExplorerUi((s) => s.expanded[config.id] === true) || hits !== undefined) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
+  const paradigm = paradigmOf(config.kind, useAppInfo().data?.drivers);
+  const sql = paradigm === "sql";
   // The database nodes listed under it (their saved queries are shown there).
-  const databases = useDatabases(config.id, expanded && hits === undefined);
-  const shownDatabases = expanded && hits === undefined ? (databases.data ?? null) : null;
+  const databases = useDatabases(config.id, sql && expanded && hits === undefined);
+  const shownDatabases = sql && expanded && hits === undefined ? (databases.data ?? null) : null;
   const Chevron = expanded ? ChevronDown : ChevronRight;
   /**
    * Double-click / Enter: what "Open" does. A connection that is up just
@@ -390,7 +408,7 @@ function ConnectionRow({
               {t("tree.menu.open")}
             </ContextMenuItem>
           )}
-          {link ? (
+          {link && sql ? (
             <ContextMenuItem onSelect={() => openQueryTab(t, config.id, config.default_database)}>
               {t("explorer.menu.new_query")}
             </ContextMenuItem>
@@ -407,10 +425,10 @@ function ConnectionRow({
         </ContextMenuContent>
       </ContextMenu>
       {expanded ? (
-        hits ? (
+        hits && sql ? (
           <FilteredObjectTree connection={connection} hits={hits} depth={depth + 1} />
         ) : (
-          <ObjectTree connection={connection} depth={depth + 1} />
+          <ConnectionObjects connection={connection} paradigm={paradigm} depth={depth + 1} />
         )
       ) : null}
       <ConnectionSavedQueries connId={config.id} depth={depth + 1} shownDatabases={shownDatabases} />

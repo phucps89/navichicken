@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { Braces, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -10,6 +10,10 @@ import {
 } from "@/components/ui/context-menu";
 import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
+import { CollectionKindIcon, ObjectKindIcon, objectKindIcon } from "@/features/explorer/objectKindIcon";
+import { MongoCollectionTab } from "@/features/mongo/MongoCollectionTab";
+import { MongoQueryTab } from "@/features/mongo/MongoQueryTab";
+import { RedisTab } from "@/features/redis/RedisTab";
 import { envStyles } from "@/features/safety/envStyles";
 import { useWindowTitle } from "@/features/safety/useWindowTitle";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
@@ -19,7 +23,6 @@ import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { type Tab, useTabs } from "./tabsStore";
 import { useTabDrag } from "./useTabDrag";
-import { ObjectKindIcon } from "@/features/explorer/objectKindIcon";
 
 /**
  * The workspace tabs: a tab strip (environment colour on each tab) and the
@@ -87,8 +90,7 @@ export function TabsHost() {
           className="pointer-events-none fixed z-50 flex h-8 max-w-60 items-center gap-1 truncate rounded-t-md border border-b-0 border-blue-500 bg-background px-2 text-xs font-semibold text-foreground opacity-95 shadow-lg ring-2 ring-blue-500/40"
           style={{ left: drag.pointerX + 12, top: drag.stripTop + 16 }}
         >
-          {dragged.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
-          {dragged.kind === "ddl" && dragged.object ? <ObjectKindIcon kind={dragged.object.kind} className="size-3.5" /> : null}
+          <TabIcon tab={dragged} />
           <span className="truncate">{dragged.title}</span>
         </div>
       ) : null}
@@ -126,6 +128,32 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
       return <DdlViewer tab={tab} active={active} />;
     case "table":
       return <TableDataTab tab={tab} active={active} />;
+    case "redis":
+      return <RedisTab tab={tab} />;
+    case "mongo_collection":
+      return <MongoCollectionTab tab={tab} />;
+    case "mongo_query":
+      return <MongoQueryTab tab={tab} />;
+  }
+}
+
+/** The icon of what a tab shows (none for SQL editors). */
+function TabIcon({ tab }: { tab: Tab }) {
+  switch (tab.kind) {
+    case "table":
+      return <ObjectKindIcon kind="Table" className="size-3.5" />;
+    case "ddl":
+      return tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null;
+    case "redis": {
+      const { icon: Icon, className } = objectKindIcon("Database");
+      return <Icon aria-hidden data-tab-kind="redis" className={cn("size-3.5 shrink-0", className)} />;
+    }
+    case "mongo_collection":
+      return <CollectionKindIcon kind="collection" className="size-3.5" />;
+    case "mongo_query":
+      return <Braces aria-hidden data-tab-kind="mongo_query" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />;
+    case "sql":
+      return null;
   }
 }
 
@@ -180,8 +208,7 @@ function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerD
               )}
             />
           ) : null}
-      {tab.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
-      {tab.kind === "ddl" && tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null}
+      <TabIcon tab={tab} />
       <button
         type="button"
         role="tab"

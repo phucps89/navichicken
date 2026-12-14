@@ -3,6 +3,7 @@ import type {
   DataSourceKind,
   DriverInfoView,
   Environment,
+  Paradigm,
   SecretUpdate,
   TlsMode,
 } from "@/ipc/bindings";
@@ -38,6 +39,14 @@ export function defaultPort(kind: DataSourceKind, kinds: KindChoice[] = KINDS): 
 /** Redis and MongoDB: every driver option has its own field (no free-form options text). */
 export function hasOptionFields(kind: DataSourceKind): boolean {
   return kind === "Redis" || kind === "Mongo";
+}
+
+/** Before the drivers are known (`AppInfo.drivers`), the paradigm of the built-in drivers. */
+const BUILT_IN_PARADIGM: Partial<Record<DataSourceKind, Paradigm>> = { Redis: "key_value", Mongo: "document" };
+
+/** Which kind of workspace a connection of `kind` opens: its driver's `paradigm`. */
+export function paradigmOf(kind: DataSourceKind, drivers: DriverInfoView[] | undefined): Paradigm {
+  return drivers?.find((d) => d.kind === kind)?.paradigm ?? BUILT_IN_PARADIGM[kind] ?? "sql";
 }
 
 /** Only the SQL drivers connect through a Unix socket. */

@@ -47,6 +47,33 @@ describe("tabsStore", () => {
     expect(s().activeId).toBeNull();
   });
 
+  it("tabsStore_reuses_redis_and_collection_tabs", () => {
+    const s = () => useTabs.getState();
+    // One Redis tab per (connection, database).
+    const db0 = s().open({ kind: "redis", title: "db0", connId: "r1", redisDb: 0 });
+    const db1 = s().open({ kind: "redis", title: "db1", connId: "r1", redisDb: 1 });
+    const other = s().open({ kind: "redis", title: "db0", connId: "r2", redisDb: 0 });
+    expect(new Set([db0, db1, other]).size).toBe(3);
+    s().activate(db1);
+    expect(s().open({ kind: "redis", title: "db0", connId: "r1", redisDb: 0 })).toBe(db0);
+    expect(s().activeId).toBe(db0);
+
+    // One collection tab per (connection, target), whatever the key order of the target.
+    const orders = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { database: "shop", collection: "orders" } });
+    const again = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { collection: "orders", database: "shop" } });
+    expect(again).toBe(orders);
+    const otherDb = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { database: "crm", collection: "orders" } });
+    const otherConn = s().open({ kind: "mongo_collection", title: "orders", connId: "m2", target: { database: "shop", collection: "orders" } });
+    expect(new Set([orders, otherDb, otherConn]).size).toBe(3);
+
+    // Query tabs are never reused, even on the same collection.
+    const target = { database: "shop", collection: "orders" };
+    const q1 = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", target });
+    const q2 = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", target });
+    expect(q1).not.toBe(q2);
+    expect(s().tabs).toHaveLength(8);
+  });
+
   it("restore replaces the tabs and remembers whose they are", () => {
     useTabs.getState().open({ kind: "sql", title: "Query 1", connId: "c1" });
     useTabs.getState().restore("p2", [{ id: "x", kind: "sql", title: "Old", connId: null, content: "SELECT 2" }]);

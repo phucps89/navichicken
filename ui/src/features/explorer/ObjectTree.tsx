@@ -117,7 +117,8 @@ function FilteredObjects({ connId, hit, depth }: { connId: string; hit: Database
   );
 }
 
-function Status({ depth, loading, error }: { depth: number; loading: boolean; error: string | null }) {
+/** "Loading…" or the error of a node's children, under the node at `depth`. */
+export function Status({ depth, loading, error }: { depth: number; loading: boolean; error: string | null }) {
   const { t } = useTranslation();
   if (error) {
     return (
@@ -134,7 +135,8 @@ function Status({ depth, loading, error }: { depth: number; loading: boolean; er
   );
 }
 
-function Empty({ depth }: { depth: number }) {
+/** "Nothing here." under the node at `depth`. */
+export function Empty({ depth }: { depth: number }) {
   const { t } = useTranslation();
   return (
     <p className="py-0.5 text-xs text-muted-foreground" style={indent(depth + 1)}>
@@ -143,18 +145,23 @@ function Empty({ depth }: { depth: number }) {
   );
 }
 
-/** One expandable row with its context menu, and its children when expanded. */
-function Node(props: {
+/**
+ * One expandable row with its context menu, and its children when expanded.
+ * Shared by the SQL, Redis and MongoDB trees.
+ */
+export function Node(props: {
   nodeKey: string;
   depth: number;
-  /** The kind whose icon the row shows (`objectKindIcon`). */
-  kind: ObjectKind;
+  /** The kind whose icon the row shows (`objectKindIcon`), unless `icon` is given. */
+  kind?: ObjectKind;
+  icon?: ReactNode;
   label: ReactNode;
   title?: string;
   menu: ReactNode;
   children?: ReactNode;
   /** Leaf nodes cannot expand. */
   leaf?: boolean;
+  /** Double-click / Enter (an expandable node without it toggles on Enter). */
   onOpen?: () => void;
   /** F5 / ⌘/Ctrl+R: reads the node's children again. */
   onRefresh?: () => void;
@@ -164,12 +171,15 @@ function Node(props: {
   const expanded = useExplorerUi((s) => s.expanded[props.nodeKey] === true) || props.forceExpanded === true;
   const toggle = useExplorerUi((s) => s.toggle);
   const Chevron = expanded ? ChevronDown : ChevronRight;
-  const activate = () => (props.leaf ? props.onOpen?.() : toggle(props.nodeKey));
+  const activate = () => (props.onOpen ? props.onOpen() : props.leaf ? undefined : toggle(props.nodeKey));
   const onKeyDown = (e: KeyboardEvent) => {
     if (handleShortcuts(e, { "tree.refresh": props.onRefresh })) return;
-    if (matches("tree.open", e) || (!props.leaf && e.key === " ")) {
+    if (matches("tree.open", e)) {
       e.preventDefault();
       activate();
+    } else if (!props.leaf && e.key === " ") {
+      e.preventDefault();
+      toggle(props.nodeKey);
     } else if (!props.leaf && e.key === "ArrowRight" && !expanded) {
       toggle(props.nodeKey);
     } else if (!props.leaf && e.key === "ArrowLeft" && expanded) {
@@ -190,7 +200,7 @@ function Node(props: {
             className={rowClass}
             style={indent(props.depth)}
             onClick={props.leaf ? undefined : () => toggle(props.nodeKey)}
-            onDoubleClick={props.leaf ? props.onOpen : undefined}
+            onDoubleClick={props.onOpen}
             onKeyDown={onKeyDown}
           >
             {props.leaf ? (
@@ -198,7 +208,7 @@ function Node(props: {
             ) : (
               <Chevron className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             )}
-            <ObjectKindIcon kind={props.kind} />
+            {props.icon ?? (props.kind ? <ObjectKindIcon kind={props.kind} /> : null)}
             <span className="truncate">{props.label}</span>
           </div>
         </ContextMenuTrigger>

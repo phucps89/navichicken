@@ -1,9 +1,13 @@
 import { create } from "zustand";
-import type { ObjectRef_Serialize, TableRef_Serialize } from "@/ipc/bindings";
+import type { MongoTabState } from "@/features/mongo/mongoTabState";
+import type { DocTarget, ObjectRef_Serialize, TableRef_Serialize } from "@/ipc/bindings";
 
-export type TabKind = "sql" | "table" | "ddl";
+export type TabKind = "sql" | "table" | "ddl" | "redis" | "mongo_collection" | "mongo_query";
 
-/** One tab of the workspace. Only `sql` tabs are autosaved and restored. */
+/**
+ * One tab of the workspace. `sql`, `mongo_query` and `mongo_collection` tabs
+ * are autosaved and restored; the others are not.
+ */
 export interface Tab {
   id: string;
   kind: TabKind;
@@ -34,6 +38,12 @@ export interface Tab {
   table?: TableRef_Serialize;
   /** The object a `ddl` tab shows. */
   object?: ObjectRef_Serialize;
+  /** The database a `redis` tab browses. */
+  redisDb?: number;
+  /** The collection a `mongo_collection` tab shows (a `mongo_query` tab's first one). */
+  target?: DocTarget;
+  /** What a Mongo tab is asking (query bar / editor texts); autosaved with it. */
+  mongoState?: MongoTabState;
 }
 
 export type NewTab = Omit<Tab, "id"> & { id?: string };
@@ -43,7 +53,10 @@ interface TabsState {
   activeId: string | null;
   /** The profile these tabs belong to (`null` before they are restored). */
   profileId: string | null;
-  /** Opens a tab and activates it; a table or object already open is activated instead. Returns its id. */
+  /**
+   * Opens a tab and activates it; a table, object, Redis database or Mongo
+   * collection already open is activated instead. Returns its id.
+   */
   open: (tab: NewTab) => string;
   close: (id: string) => void;
   /** Closes every tab except `id`, and activates `id`. */
@@ -65,15 +78,35 @@ function sameRef(a: object | undefined, b: object | undefined): boolean {
   return a !== undefined && b !== undefined && JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** The open tab showing the same table / object as `tab`, if any. */
+function sameTarget(a: DocTarget | undefined, b: DocTarget | undefined): boolean {
+  return a !== undefined && b !== undefined && a.database === b.database && a.collection === b.collection;
+}
+
+/** Whether `t` (of the same kind and connection) shows what `tab` would. */
+function sameContent(t: Tab, tab: NewTab): boolean {
+  switch (tab.kind) {
+    case "table":
+      return sameRef(t.table, tab.table);
+    case "ddl":
+      return sameRef(t.object, tab.object);
+    case "redis":
+      return t.redisDb === tab.redisDb;
+    case "mongo_collection":
+      return sameTarget(t.target, tab.target);
+    case "sql":
+    case "mongo_query":
+      // Editors: every one is a new tab.
+      return false;
+  }
+}
+
+/**
+ * The open tab showing the same thing as `tab`, if any: one per table,
+ * object, Redis database (per connection) and Mongo collection. Editor tabs
+ * (`sql`, `mongo_query`) are never reused.
+ */
 function existing(tabs: Tab[], tab: NewTab): Tab | undefined {
-  if (tab.kind === "sql") return undefined;
-  return tabs.find(
-    (t) =>
-      t.kind === tab.kind &&
-      t.connId === tab.connId &&
-      (tab.kind === "table" ? sameRef(t.table, tab.table) : sameRef(t.object, tab.object)),
-  );
+  return tabs.find((t) => t.kind === tab.kind && t.connId === tab.connId && sameContent(t, tab));
 }
 
 /**

@@ -45,7 +45,9 @@
     "connecting": "Connecting…",
     "driver_short": {
       "MySql": "MY",
-      "Postgres": "PG"
+      "Postgres": "PG",
+      "Redis": "RD",
+      "Mongo": "MG"
     }
   },
   "tabs": {
@@ -62,7 +64,9 @@
       "close_right": "Close tabs to the right",
       "close_left": "Close tabs to the left",
       "close_all": "Close all tabs"
-    }
+    },
+    "redis_title": "db{{db}}",
+    "mongo_query_title": "Query {{n}} · {{collection}}"
   },
   "status": {
     "not_connected": "Not connected",
@@ -295,7 +299,14 @@
         "delete_documents_other": "deletes {{count}} documents from {{collection}}"
       },
       "type_name": "Type {{name}} to confirm",
-      "confirm": "Confirm and run"
+      "confirm": "Confirm and run",
+      "description_operations_one": "{{count}} operation on {{connection}} needs your confirmation. Nothing has run yet.",
+      "description_operations_other": "{{count}} operations on {{connection}} need your confirmation. Nothing has run yet.",
+      "operations": "Operations to confirm",
+      "item_operation": "Operation {{n}}: {{reason}}"
+    },
+    "blocked": {
+      "title": "Not run"
     }
   },
   "profile": {
@@ -526,7 +537,16 @@
       "view_ddl": "View DDL",
       "new_query": "New query here",
       "copy_name": "Copy name",
-      "refresh": "Refresh"
+      "refresh": "Refresh",
+      "open": "Open"
+    },
+    "redis": {
+      "db": "db{{db}} ({{keys}})",
+      "db_cluster": "db0 (cluster)"
+    },
+    "mongo": {
+      "indexes": "Indexes",
+      "indexes_count": "Indexes ({{count}})"
     }
   },
   "ddl": {
@@ -922,5 +942,13 @@
     "offset": "UTC offset",
     "year": "Year",
     "use": "Set"
+  },
+  "redis": {
+    "tab": {
+      "views": "Views of db{{db}}",
+      "keys": "Keys",
+      "console": "Console",
+      "server": "Server"
+    }
   }
 }

@@ -215,6 +215,69 @@ describe("tab drag to reorder", () => {
   });
 });
 
+describe("Redis and MongoDB tabs", () => {
+  const order = () => useTabs.getState().tabs.map((tab) => tab.id);
+  function layOut() {
+    document.querySelectorAll<HTMLElement>("[data-tab-id]").forEach((el, i) => {
+      el.getBoundingClientRect = () => ({ left: i * 100, right: i * 100 + 100, width: 100, top: 0, bottom: 32, height: 32, x: i * 100, y: 0, toJSON: () => ({}) });
+    });
+  }
+
+  beforeEach(() => {
+    useTabs.getState().open({ id: "t-redis", kind: "redis", title: "db0", connId: "c-dev", redisDb: 0 });
+    useTabs.getState().open({
+      id: "t-coll",
+      kind: "mongo_collection",
+      title: "orders",
+      connId: "c-prod",
+      database: "shop",
+      target: { database: "shop", collection: "orders" },
+    });
+  });
+
+  it("can be reordered by dragging and closed from the tab menu", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<TabsHost />);
+    const redisTab = (await screen.findByRole("tab", { name: t("tabs.label", { title: "db0", connection: "shop-dev" }) })).parentElement!;
+    const collTab = screen.getByRole("tab", { name: t("tabs.label", { title: "orders", connection: "shop-prod" }) }).parentElement!;
+    // Each shows its kind's icon; the environment colour is its top bar.
+    expect(redisTab.querySelector("svg[data-tab-kind]")).toHaveAttribute("data-tab-kind", "redis");
+    expect(collTab.querySelector("svg[data-collection-kind]")).toHaveAttribute("data-collection-kind", "collection");
+    await waitFor(() => expect(collTab).toHaveClass("border-t-red-600"));
+    expect(order()).toEqual(["t-prod", "t-dev", "t-redis", "t-coll"]);
+
+    // Drag the collection tab to the front, the Redis tab to the end.
+    layOut();
+    fireEvent.pointerDown(collTab, { button: 0, clientX: 350 });
+    fireEvent.pointerMove(window, { clientX: 20 });
+    expect(screen.getByTestId("tab-drag-ghost")).toHaveTextContent("orders");
+    expect(screen.getByTestId("tab-drop-marker")).toBeInTheDocument();
+    fireEvent.pointerUp(window, { clientX: 20 });
+    expect(order()).toEqual(["t-coll", "t-prod", "t-dev", "t-redis"]);
+    layOut();
+    fireEvent.pointerDown(redisTab, { button: 0, clientX: 350 });
+    fireEvent.pointerMove(window, { clientX: 120 });
+    fireEvent.pointerUp(window, { clientX: 120 });
+    expect(order()).toEqual(["t-coll", "t-redis", "t-prod", "t-dev"]);
+
+    // Their panels are shown when active.
+    await user.click(screen.getByRole("tab", { name: /^db0/ }));
+    expect(document.getElementById("tabpanel-t-redis")).toBeVisible();
+    expect(within(document.getElementById("tabpanel-t-redis")!).getByRole("tab", { name: t("redis.tab.keys") })).toBeInTheDocument();
+
+    // The tab menu: close to the right of the Redis tab, then close the collection tab.
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^db0/ }));
+    await user.click(await screen.findByRole("menuitem", { name: t("tabs.menu.close_right") }));
+    expect(order()).toEqual(["t-coll", "t-redis"]);
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^orders/ }));
+    await user.click(await screen.findByRole("menuitem", { name: t("tabs.menu.close") }));
+    expect(order()).toEqual(["t-redis"]);
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^db0/ }));
+    await user.click(await screen.findByRole("menuitem", { name: t("tabs.menu.close_all") }));
+    expect(order()).toEqual([]);
+  });
+});
+
 /** The editor (CodeMirror view) of a tab's panel. */
 function editorOf(tabId: string): EditorView {
   const panel = document.getElementById(`tabpanel-${tabId}`)!;
