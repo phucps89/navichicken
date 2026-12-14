@@ -139,10 +139,11 @@ pub struct DocResultView {
     /// The buffer's cap was hit: the server had more documents.
     pub truncated: bool,
     pub elapsed_ms: u64,
-    /// Why the documents cannot be edited (an error code):
-    /// `safety.read_only_blocked` on a read-only connection,
-    /// `mongo.view_read_only` for a view, `edit.missing_key` when a
-    /// document lacks `_id`; `None` when they can.
+    /// Why the documents cannot be edited (an error code), the first that
+    /// applies: `safety.read_only_blocked` on a read-only connection,
+    /// `mongo.view_read_only` for a view, `mongo.result_reshaped` for an
+    /// aggregation's output or a find with a projection, `edit.missing_key`
+    /// when a document lacks `_id`; `None` when they can.
     pub read_only_reason: Option<String>,
 }
 
@@ -383,13 +384,36 @@ fn check_text_size(text: &str, max: usize) -> NcResult<()> {
     Ok(())
 }
 
+/// Whether a find's projection text leaves documents other than stored:
+/// it parses (shell-JSON, comments included) to a non-empty document. An
+/// `{_id: 1}` inclusion hides every other field, so it counts. Text that
+/// cannot be parsed counts too (never taken for "no projection").
+fn projection_reshapes(projection: &str) -> bool {
+    use nc_driver_mongo::shell_json;
+    match shell_json::parse(projection, JsonInput::Projection) {
+        Ok(parsed) => !shell_json::to_canonical(&parsed)
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty),
+        Err(_) => true,
+    }
+}
+
 /// Why documents read from `target` cannot be edited (see
-/// [`DocResultView::read_only_reason`]). A listing that fails is logged and
-/// the target taken for a collection: the server refuses writes to a view
-/// anyway.
+/// [`DocResultView::read_only_reason`]). The most fundamental reason wins,
+/// in this order:
+/// 1. `safety.read_only_blocked`: the connection is read-only;
+/// 2. `mongo.view_read_only`: the target is a view;
+/// 3. `mongo.result_reshaped`: the documents are a projection or a
+///    pipeline's output (`reshaped`), so saving one whole would drop the
+///    fields left out or write computed ones;
+/// 4. `edit.missing_key`: a document lacks `_id`.
+///
+/// A listing that fails is logged and the target taken for a collection:
+/// the server refuses writes to a view anyway.
 async fn read_only_reason(
     conn: &OpenConnection,
     target: &DocTarget,
+    reshaped: bool,
     result: &BufferedResult,
 ) -> Option<String> {
     if conn.config.read_only {
@@ -411,6 +435,9 @@ async fn read_only_reason(
         Err(e) => {
             tracing::warn!(code = %e.code, "cannot tell whether a collection is a view");
         }
+    }
+    if reshaped {
+        return Some(codes::MONGO_RESULT_RESHAPED.to_owned());
     }
     if result.rows.iter().any(|r| doc_of(r).get("_id").is_none()) {
         return Some(codes::EDIT_MISSING_KEY.to_owned());
@@ -501,7 +528,8 @@ impl Engine {
             (FindOrigin::Collection, None) => result.truncated,
             (FindOrigin::Editor, _) => result.rows.len() > DOC_PAGE_SIZE,
         };
-        self.doc_result_view(&conn, &req.target, result, has_more, elapsed_ms)
+        let reshaped = projection_reshapes(&req.projection);
+        self.doc_result_view(&conn, &req.target, reshaped, result, has_more, elapsed_ms)
             .await
     }
 
@@ -539,7 +567,8 @@ impl Engine {
                     .await;
                 let result = res?;
                 let has_more = result.rows.len() > DOC_PAGE_SIZE;
-                self.doc_result_view(&conn, &req.target, result, has_more, elapsed_ms)
+                // A pipeline's output is never the stored documents.
+                self.doc_result_view(&conn, &req.target, true, result, has_more, elapsed_ms)
                     .await
             },
         )
@@ -797,11 +826,12 @@ impl Engine {
         &self,
         conn: &Arc<OpenConnection>,
         target: &DocTarget,
+        reshaped: bool,
         result: BufferedResult,
         has_more: bool,
         elapsed_ms: u64,
     ) -> NcResult<DocResultView> {
-        let read_only_reason = read_only_reason(conn, target, &result).await;
+        let read_only_reason = read_only_reason(conn, target, reshaped, &result).await;
         let page = doc_page(
             result.rows.iter().take(DOC_PAGE_SIZE).map(|r| doc_of(r)),
             has_more,

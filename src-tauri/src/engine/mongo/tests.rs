@@ -1054,3 +1054,134 @@ async fn closing_the_connection_stops_its_running_find() {
         "no result outlives its connection"
     );
 }
+
+// ------------------------------------------------------- reshaped results
+
+#[tokio::test]
+async fn projected_finds_and_aggregates_are_read_only() {
+    let docs = FakeDocs::new().with_collection(orders(), numbered(3));
+    let h = harness(&docs);
+    let cfg = mongo(&h, Environment::Dev, false).await;
+    let reshaped = Some(codes::MONGO_RESULT_RESHAPED);
+    for origin in [FindOrigin::Collection, FindOrigin::Editor] {
+        for (projection, expected) in [
+            (r#"{"n": 1}"#, reshaped),
+            // An `_id`-only inclusion still hides every other field.
+            (r#"{"_id": 1}"#, reshaped),
+            (r#"{"n": 0}"#, reshaped),
+            ("", None),
+            ("   ", None),
+            ("{}", None),
+            (" { } ", None),
+        ] {
+            let req = FindRequest {
+                projection: projection.into(),
+                ..find_req(orders())
+            };
+            let view = h.find(cfg.id, req, origin).await.unwrap();
+            assert_eq!(
+                view.read_only_reason.as_deref(),
+                expected,
+                "{origin:?} {projection:?}"
+            );
+        }
+    }
+    // Every aggregation's output is a pipeline's, even one that passes the
+    // documents through.
+    for pipeline in ["[]", r#"[{"$match": {}}]"#, r#"[{"$limit": 2}]"#] {
+        let view = done(h.aggregate(cfg.id, agg_req(pipeline), None).await.unwrap());
+        assert_eq!(view.read_only_reason.as_deref(), reshaped, "{pipeline}");
+    }
+}
+
+#[test]
+fn projection_reshapes_only_when_not_empty() {
+    for text in [
+        "",
+        "  \n",
+        "{}",
+        "{ }",
+        "/* none */ {}",
+        "// nothing\n{}",
+        "// only a comment\n",
+    ] {
+        assert!(!projection_reshapes(text), "{text:?}");
+    }
+    for text in ["{_id: 1}", "{n: 0}", r#"{"a.b": 1}"#, "{a: {$slice: 2}}"] {
+        assert!(projection_reshapes(text), "{text:?}");
+    }
+    // Text that cannot be read is never taken for "no projection".
+    assert!(projection_reshapes("{"));
+}
+
+#[tokio::test]
+async fn read_only_reason_precedence() {
+    let view_target = DocTarget {
+        database: "shop".into(),
+        collection: "big_orders".into(),
+    };
+    let no_ids = DocTarget {
+        database: "shop".into(),
+        collection: "events".into(),
+    };
+    let docs = FakeDocs::new()
+        .with_collection(orders(), numbered(2))
+        .with_view(view_target.clone(), vec![json!({"a": 1})])
+        .with_collection(no_ids.clone(), vec![json!({"a": 1})]);
+    let h = harness(&docs);
+    let dev = mongo(&h, Environment::Dev, false).await;
+    let read_only = mongo(&h, Environment::Dev, true).await;
+    let projected = |target: DocTarget| FindRequest {
+        projection: r#"{"a": 1}"#.into(),
+        ..find_req(target)
+    };
+    let reason = |v: DocResultView| v.read_only_reason;
+
+    // 1. A read-only connection beats everything (a view, a projection,
+    //    rows without `_id`).
+    let v = h
+        .find(
+            read_only.id,
+            projected(view_target.clone()),
+            FindOrigin::Editor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reason(v).as_deref(), Some(codes::SAFETY_READ_ONLY_BLOCKED));
+    let v = done(
+        h.aggregate(read_only.id, agg_req("[]"), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(reason(v).as_deref(), Some(codes::SAFETY_READ_ONLY_BLOCKED));
+    // 2. A view beats a projection or a pipeline (and rows without `_id`).
+    let v = h
+        .find(dev.id, projected(view_target.clone()), FindOrigin::Editor)
+        .await
+        .unwrap();
+    assert_eq!(reason(v).as_deref(), Some(codes::MONGO_VIEW_READ_ONLY));
+    let req = AggregateRequest {
+        target: view_target,
+        pipeline: "[]".into(),
+    };
+    let v = done(h.aggregate(dev.id, req, None).await.unwrap());
+    assert_eq!(reason(v).as_deref(), Some(codes::MONGO_VIEW_READ_ONLY));
+    // 3. A projection or a pipeline beats rows without `_id`.
+    let v = h
+        .find(dev.id, projected(no_ids.clone()), FindOrigin::Editor)
+        .await
+        .unwrap();
+    assert_eq!(reason(v).as_deref(), Some(codes::MONGO_RESULT_RESHAPED));
+    let req = AggregateRequest {
+        target: no_ids.clone(),
+        pipeline: "[]".into(),
+    };
+    let v = done(h.aggregate(dev.id, req, None).await.unwrap());
+    assert_eq!(reason(v).as_deref(), Some(codes::MONGO_RESULT_RESHAPED));
+    // 4. Rows without `_id` last.
+    let v = h
+        .find(dev.id, find_req(no_ids), FindOrigin::Editor)
+        .await
+        .unwrap();
+    assert_eq!(reason(v).as_deref(), Some(codes::EDIT_MISSING_KEY));
+}

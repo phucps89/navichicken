@@ -823,10 +823,11 @@ export type DocResultView_Deserialize = {
 	truncated: boolean,
 	elapsed_ms: number,
 	/**
-	 *  Why the documents cannot be edited (an error code):
-	 *  `safety.read_only_blocked` on a read-only connection,
-	 *  `mongo.view_read_only` for a view, `edit.missing_key` when a
-	 *  document lacks `_id`; `None` when they can.
+	 *  Why the documents cannot be edited (an error code), the first that
+	 *  applies: `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `mongo.result_reshaped` for an
+	 *  aggregation's output or a find with a projection, `edit.missing_key`
+	 *  when a document lacks `_id`; `None` when they can.
 	 */
 	read_only_reason?: string | null,
 };
@@ -846,10 +847,11 @@ export type DocResultView_Serialize = {
 	truncated: boolean,
 	elapsed_ms: number,
 	/**
-	 *  Why the documents cannot be edited (an error code):
-	 *  `safety.read_only_blocked` on a read-only connection,
-	 *  `mongo.view_read_only` for a view, `edit.missing_key` when a
-	 *  document lacks `_id`; `None` when they can.
+	 *  Why the documents cannot be edited (an error code), the first that
+	 *  applies: `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `mongo.result_reshaped` for an
+	 *  aggregation's output or a find with a projection, `edit.missing_key`
+	 *  when a document lacks `_id`; `None` when they can.
 	 */
 	read_only_reason: string | null,
 };

@@ -298,6 +298,11 @@ pub mod codes {
     /// cancel tag could not be stopped apart); nothing was sent.
     /// `params.op_id`.
     pub const MONGO_OP_ID_IN_USE: &str = "mongo.op_id_in_use";
+    /// The documents of a result are a projection or a pipeline's output,
+    /// not the stored documents, so they cannot be edited: saving one would
+    /// drop the fields left out or write computed ones. Edit the collection
+    /// without a projection instead. No params.
+    pub const MONGO_RESULT_RESHAPED: &str = "mongo.result_reshaped";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
