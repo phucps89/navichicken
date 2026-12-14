@@ -2,9 +2,9 @@ English | [Tiếng Việt](README.vi.md)
 
 # Navichicken
 
-Navichicken is a fast, safe desktop database client for **MySQL** and **PostgreSQL** (including AWS RDS), built with **Rust** and **Tauri 2**. It runs on macOS, Windows and Linux. It is made for daily work with several databases at once, and for sharing connection profiles with teammates without ever exposing a password. Secrets stay in the Rust backend, the local profile database is encrypted, and production connections have guard rails against destructive mistakes.
+Navichicken is a fast, safe desktop database client for **MySQL**, **PostgreSQL** (including AWS RDS), **Redis** and **MongoDB**, built with **Rust** and **Tauri 2**. It runs on macOS, Windows and Linux. It is made for daily work with several databases at once, and for sharing connection profiles with teammates without ever exposing a password. Secrets stay in the Rust backend, the local profile database is encrypted, and production connections have guard rails against destructive mistakes.
 
-> Status: Phase 1 (MySQL + PostgreSQL foundation) is implemented on branch `feat/phase-1`. Version 0.1.0.
+> Status: Phase 1 (MySQL + PostgreSQL foundation) and Phase 2 (Redis + MongoDB) are implemented on branch `feat/phase-2`. Version 0.1.0; `v0.2.0` is tagged once the [Phase 2 acceptance checklist](docs/acceptance/phase-2.md) passes on all three platforms.
 
 ## Features (Phase 1)
 
@@ -18,6 +18,21 @@ Navichicken is a fast, safe desktop database client for **MySQL** and **PostgreS
 - **Saved queries and query history** per profile (secrets in SQL are masked in history and logs).
 - **Encrypted profile export / import** (`.ncprofile`, age + passphrase).
 - **Keyboard shortcuts** with a cheat-sheet dialog (`⌘/` on macOS, `Ctrl+/` elsewhere), light / dark theme, Vietnamese and English UI.
+
+## Features (Phase 2)
+
+- **Redis** (6 and 7): standalone, TLS (`rediss://`), ACL user and password, database index, SSH tunnel; Redis Cluster directly (never through SSH).
+  - **Key browser:** keys are read with `SCAN` only (one page per click, pattern and type filter), shown as a tree split on a separator (`:` by default, set per connection). The app never sends `KEYS`.
+  - **Viewers and editors** for string (text, JSON, hex), hash, list, set, sorted set and stream (with consumer groups); TTL (view, set, remove), rename, delete, new key. Big values are read in windows and previews, never all at once.
+  - **Console** with history (Up / Down), `MULTI` transactions and Stop; server panel with `INFO`, clients and slow log.
+- **MongoDB** (5 to 8): `mongodb://` and `mongodb+srv://` URIs or the form, TLS, `authSource`, replica set, SSH tunnel (one server, `directConnection`).
+  - **Explorer:** databases, collections, views, time-series collections and indexes.
+  - **Collection tab:** filter / projection / sort / skip / limit, count, pages of 500 documents as a table or a JSON tree; insert, edit (a whole document as shell JSON, or one field in the table, keeping its BSON type) and delete documents, each reviewed before it runs.
+  - **Query tab:** `find` and `aggregate` (pipeline as a JSON array, with stage snippets), `explain` (query plan or execution statistics).
+  - **Indexes:** create (keys, name, unique, sparse, TTL) and drop. **Export** results to Extended JSON or CSV.
+  - No JavaScript shell (no mongosh): every operation goes through structured JSON editors, so writes can always be classified.
+- **Same safety rules** as SQL: read-only connections are enforced in the app and again in the driver (Redis write commands, Mongo writes and `$out` / `$merge`), Prod asks before every write, `FLUSHDB` / `FLUSHALL` always ask, `FLUSHALL` on Prod asks for the connection name.
+- Passwords pasted inside `redis://`, `rediss://`, `mongodb://` or `mongodb+srv://` URIs go to the encrypted secret store, like SQL passwords; console lines with secrets (`AUTH`, `CONFIG SET requirepass`, …) are masked in history.
 
 ## Screenshot
 
@@ -74,7 +89,7 @@ A profile is an isolated workspace: connections, groups, known SSH hosts, saved 
 
 ### Connections
 
-Create one with **New connection**. Pick the kind (MySQL or PostgreSQL), then:
+Create one with **New connection**. Pick the kind (MySQL, PostgreSQL, Redis or MongoDB), or paste a URI (`mysql://`, `postgres://`, `redis://`, `rediss://`, `mongodb://`, `mongodb+srv://`): the kind follows its scheme. Then:
 
 - **Endpoint:** TCP (host and port), Unix socket (macOS / Linux), or a URI. A password pasted inside a URI is moved to the encrypted secret store and removed from the saved URI.
 - **TLS:** Disable, Prefer (default), Require, Verify CA, Verify full. For `*.rds.amazonaws.com` hosts, Verify full with the bundled RDS CA bundle is suggested. A MySQL 5.7 server that only offers DHE ciphers falls back to plaintext in Prefer mode, with a warning.
@@ -99,6 +114,31 @@ Browse databases / schemas and their tables, views, routines, triggers, sequence
 - Editing is available when the rows come from a single table with a primary key or non-null unique key (otherwise the grid is read-only and says why). Edit cells (date/time columns have pickers), add or delete rows; changes stay pending and highlighted. Review them in the **SQL preview**, then **Apply**: everything runs in one transaction, each `UPDATE` / `DELETE` is keyed and must affect exactly one row, otherwise all is rolled back.
 - Copy a cell, a row, or rows as `INSERT`. Export a result to **CSV** or **JSON**.
 
+### Redis
+
+- **Connection:** mode Standalone or Cluster, database index (a cluster has only database 0), ACL user and password, TLS, key separator. A Redis Cluster is reached directly: it cannot go through an SSH tunnel (the nodes answer with their internal addresses), and the form says so.
+- **Browser:** open a database (`db0 (n)` under the connection) to get its tab with three views: **Keys**, **Console** and **Server**. Type a pattern (glob, `*` by default), pick a type if you want, and press **Scan**: each press reads one more page with `SCAN`, so browsing a database with millions of keys never blocks the server. Keys are grouped in folders by the separator. Keys that are not valid text are shown escaped (`"\xff\x00k"`) and kept byte for byte.
+- **Viewers:** a string as text, JSON or hex; a hash or set in pages of 100 with a pattern filter; a sorted set by rank windows of 100, ascending or descending (scores stay exact strings); a list by index windows of 100 (jump to an index, push to head or tail, edit, remove); a stream newest first, with its consumer groups. Values over 64 KiB arrive as previews with their full length; **Load full** reads one completely (up to 64 MiB). Each item is edited in a dialog, as text or as escaped bytes.
+- **Key actions:** set or remove the TTL, rename, delete, **New key** (any type, with its first values and an optional TTL). **Deleting a key in the browser always asks for confirmation**, in every environment.
+- **Console:** one command per line, Enter runs it, Up / Down recall earlier lines (stored redacted in the profile history). `MULTI` / `EXEC` work; the prompt shows the open transaction. **Stop** abandons a running command (Redis has no server-side cancel; the console's own connection is dropped and a new one opens for the next line). The console refuses `KEYS` (use the browser), `MONITOR`, `SUBSCRIBE` and `AUTH`. Console `DEL` and `UNLINK` are ordinary writes: they are blocked on a read-only connection and confirmed only on Prod, unlike the browser's Delete.
+- **Server:** `INFO` (with a field filter), the client list and the slow log; on a cluster, pick the node.
+
+### MongoDB
+
+- **Connection:** paste a `mongodb://` or `mongodb+srv://` URI, or fill in the form (host, port, user, `authSource`, replica set, `directConnection`, TLS). A URI with several hosts or extra options is kept as a URI (without its password). Through an SSH tunnel MongoDB reaches one server only, so `directConnection=true` is always set there.
+- **SRV fallback:** some networks (zero-trust clients, corporate DNS) cannot answer the SRV lookup of `mongodb+srv://`. The connection then fails with "The mongodb+srv:// address could not be resolved" and the form suggests the fallback: a `mongodb://` URI with the host list, `tls=true` and the `replicaSet` (see [docs/INSTALL.md](docs/INSTALL.md)).
+- **Collection tab:** double-click a collection (or **Open data**). The query bar takes a filter, projection and sort in shell JSON (`{status: "paid"}`, `ObjectId("…")`, `ISODate("…")`), skip and limit; **Count** counts the filter's matches. Results come in pages of 500, as a table or a JSON tree.
+- **Editing:** **Insert** takes one document or an array; **Edit** opens the selected document as shell JSON; double-clicking a cell edits that one field and keeps its BSON type (Int32 stays Int32, Decimal128 stays Decimal128). Every write is shown as the operation it will run (`insertMany`, `replaceOne`, `updateOne`, `deleteMany`) before **Save**; **Delete** always asks for confirmation. A document changed by someone else since it was loaded is not overwritten: the page is read again.
+- **Query tab:** **New query here** on a collection. Switch between **Find** and **Aggregate** (pipeline as a JSON array of stages, `$` offers stage snippets). `⌘↵` / `Ctrl+Enter` runs, **Cancel** stops it on the server (`killOp`). **Explain** shows the winning plan (query plan or execution statistics).
+- **Indexes:** the collection tab's **Indexes** view lists them; create one (keys, name, unique, sparse, TTL) or drop one.
+- **Export:** **Export** writes the result to JSON (canonical Extended JSON, lossless) or CSV.
+
+### Known limits (Phase 2)
+
+- A Redis Cluster that announces host names instead of IP addresses (common with cloud-managed clusters) cannot be browsed yet: scans and the server panel fail with a connection error.
+- Export from a **collection tab** covers the page shown (at most 500 documents). To export more, run the find in a **query tab** and export there.
+- A document larger than about **8 MiB** cannot be replaced from the **Edit** dialog (the guarded replace carries the document twice and the server refuses it); editing single fields in the table still works.
+
 ### Production safety
 
 | Mechanism | Behavior |
@@ -107,6 +147,8 @@ Browse databases / schemas and their tables, views, routines, triggers, sequence
 | Read-only | Writes are blocked by the client classifier and also by the server session (`READ ONLY` transaction / `default_transaction_read_only`). |
 | Dangerous statements | `DROP`, `TRUNCATE`, `DELETE` / `UPDATE` without `WHERE` always ask for confirmation, showing the statement and connection name. |
 | Prod connections | Every write or DDL statement asks for confirmation; the most destructive ones require **typing the object name**. |
+| Redis | Read-only blocks every write command, also when queued in `MULTI`, inside `EVAL` / `FCALL`, or unknown (an unknown command counts as a write). `FLUSHDB` / `FLUSHALL` always ask; on Prod, `FLUSHALL` asks for the **connection name**. Deleting keys from the browser always asks. |
+| MongoDB | Read-only blocks inserts, updates, deletes, index changes and pipelines with `$out` / `$merge` (anywhere in the pipeline), in the app and again in the driver. Deleting documents always asks. |
 
 ### Saved queries and history
 
@@ -161,20 +203,23 @@ Vietnamese and English (`ui/src/i18n/{vi,en}.json`). The default follows the sys
 
 ```sh
 cargo test --workspace                          # unit + fake-driver tests, no Docker
-cargo test --workspace --features integration   # real MySQL / PostgreSQL / SSH in Docker
+cargo test --workspace --features integration   # real MySQL / PostgreSQL / Redis / MongoDB / SSH in Docker
 pnpm -C ui test                                 # i18n key check + Vitest
 pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (Linux / Windows CI)
 ```
 
-- Integration tests start containers (MySQL 5.7 and 8.0, PostgreSQL 12 and 16, an OpenSSH server, a MySQL 5.7 TLS image). Build the test-only images first with `scripts/build-test-images.sh`.
+- Integration tests start containers (MySQL 5.7 and 8.0, PostgreSQL 12 and 16, Redis 7.2 and 6.2, a three-node Redis Cluster, MongoDB 7.0 and 5.0, an OpenSSH server, a MySQL 5.7 TLS image). Build the test-only images first with `scripts/build-test-images.sh`. The Redis and MongoDB suites are run with `-- --test-threads=1`.
+- The E2E specs (`ui/e2e`) cover profiles, SQL query and edit, Redis (hash edit, console, read-only block) and MongoDB (insert, aggregate, edit). Point them at throwaway servers with `NC_E2E_MYSQL_URI`, `NC_E2E_POSTGRES_URI`, `NC_E2E_REDIS_URI` and `NC_E2E_MONGO_URI` (see `ui/e2e/env.ts`).
 - To run the MySQL integration tests against an existing server instead, set `NC_TEST_MYSQL_URL` (for example `mysql://user:pass@127.0.0.1:3306`) in your shell only. Never commit it.
 
 ### Results
 
 | Suite | Result | Source |
 |---|---|---|
-| `cargo test --workspace -q` | **543 passed**, 0 failed, 2 ignored | Run on 2026-12-13, commit `face7d1`, macOS |
-| `pnpm -C ui test` | **169 tests passed** in 41 files; i18n check: 626 keys in both languages | Run on 2026-12-13, commit `face7d1` |
+| `cargo test --workspace -q` | **853 passed**, 0 failed, 2 ignored | Run on 2026-12-14, commit `f22e10c` + the Phase 2 docs/E2E change, macOS |
+| `pnpm -C ui test` | **455 tests passed** in 80 files; i18n check: 1107 keys in both languages | Run on 2026-12-14, same tree |
+| Integration (Docker), Redis 7.2 / 6.2 / Cluster | 39 passed (`nc-driver-redis --test redis`, `--test-threads=1`); 2 of them passed only on a rerun after a Docker Desktop port-mapping error | Run on 2026-12-14, same tree, macOS |
+| Integration (Docker), MongoDB 7.0 / 5.0 | 32 passed (`nc-driver-mongo --test mongo`, `--test-threads=1`); 1 passed only on a rerun after the same Docker error | Run on 2026-12-14, same tree, macOS |
 | Integration (Docker), MySQL 5.7 and 8.0 | 58 passed (`nc-driver-mysql` integration suite, both versions) | Recorded in the task 21 report, commit `ea47509` (2026-12-13); counts have grown since |
 | Integration (Docker), PostgreSQL 12 and 16 | 46 passed (`nc-driver-postgres` integration suite, both versions) | Same report and commit |
 | MySQL 5.7 TLS tests | Added in `3f04e91` (`mysql57-tls` image: handshake failure and Prefer-fallback cases); passing at that commit | Task 14 report |
@@ -182,7 +227,7 @@ pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (Li
 | Coverage of `nc-core`, `nc-secrets`, `nc-profile` | **96.97 % lines** (gate: 80 %) | `cargo llvm-cov`, task 26 report (up to commit `b9b0784`); not re-run since |
 | E2E (`ui/e2e`) | **Not run yet** | See below |
 
-The integration and coverage rows are the latest *recorded* numbers from the development reports (kept locally, not part of the repository), not from a fresh run; they are dated by the commit they came from. The E2E specs (`ui/e2e`, WebdriverIO + tauri-driver) only run in CI on Linux and Windows, because tauri-driver has no macOS support, and they have **not run yet**. macOS is checked by hand with [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md).
+The MySQL, PostgreSQL, TLS, SSH and coverage rows are the latest *recorded* numbers from the development reports (kept locally, not part of the repository), not from a fresh run; they are dated by the commit they came from. The E2E specs (`ui/e2e`, WebdriverIO + tauri-driver) only run in CI on Linux and Windows, because tauri-driver has no macOS support, and they have **not run yet** (the Redis spec runs on Linux only). macOS is checked by hand with [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md) and [docs/acceptance/phase-2.md](docs/acceptance/phase-2.md).
 
 ## Project structure
 
@@ -191,10 +236,12 @@ The integration and coverage rows are the latest *recorded* numbers from the dev
 | `crates/nc-core` | Driver traits, value model, SQL classifier and splitter, redaction, `FakeDriver` |
 | `crates/nc-driver-mysql` | MySQL / MariaDB driver |
 | `crates/nc-driver-postgres` | PostgreSQL driver |
+| `crates/nc-driver-redis` | Redis driver (standalone and cluster, key browser, console) |
+| `crates/nc-driver-mongo` | MongoDB driver (find, aggregate, explain, writes, indexes) |
 | `crates/nc-profile` | Encrypted profile database (SQLCipher), migrations, export / import |
 | `crates/nc-secrets` | Key vaults (OS keychain, master password) and the secret store |
 | `crates/nc-tunnel` | SSH tunnel and known-hosts handling |
-| `crates/nc-testkit` | Test helpers and Docker images (sshd, MySQL 5.7 TLS) |
+| `crates/nc-testkit` | Test helpers and Docker images (sshd, MySQL 5.7 TLS, Redis Cluster) |
 | `src-tauri` | The desktop app (`nc-app`): Tauri commands, query engine, logging |
 | `ui` | React + TypeScript frontend (Vite, CodeMirror, glide-data-grid, i18next) and E2E specs |
 | `scripts` | Test image builder, 1M-row seed SQL, RDS CA update |
@@ -204,17 +251,18 @@ The integration and coverage rows are the latest *recorded* numbers from the dev
 
 - Design spec (Vietnamese): [docs/superpowers/specs/2026-12-12-navichicken-design.md](docs/superpowers/specs/2026-12-12-navichicken-design.md)
 - Phase 1 plan: [docs/superpowers/plans/2026-12-12-navichicken-phase-1.md](docs/superpowers/plans/2026-12-12-navichicken-phase-1.md)
+- Phase 2 plan: [docs/superpowers/plans/2026-12-13-navichicken-phase-2.md](docs/superpowers/plans/2026-12-13-navichicken-phase-2.md)
 - Install guide: [docs/INSTALL.md](docs/INSTALL.md)
-- Acceptance checklist: [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md)
+- Acceptance checklists: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md)
 
 ## Roadmap
 
-- **Phase 1** (done on this branch): foundation, MySQL and PostgreSQL.
-- **Phase 2:** Redis and MongoDB (key browser, console, document views, find / aggregate editors).
+- **Phase 1** (done): foundation, MySQL and PostgreSQL.
+- **Phase 2** (done on this branch, acceptance pending): Redis and MongoDB (key browser, console, document views, find / aggregate editors).
 - **Phase 3:** table designer, DDL editors, data import / export (CSV, JSON, SQL, xlsx), SQL dump and large file execution, users and privileges.
 - **Phase 4:** schema compare with a generated sync script.
 - **Phase 5:** clone database and data transfer (same engine first, cross-engine as 5b).
-- **Later:** RDS IAM login, SSH jump host, Redis Sentinel, data compare, ER diagrams, more datasources, auto-update.
+- **Later:** RDS IAM login, SSH jump host, Redis Sentinel, Redis Cluster with host-name endpoints, a MongoDB shell (only if writes can still be classified), data compare, ER diagrams, more datasources, auto-update.
 
 ## License
 

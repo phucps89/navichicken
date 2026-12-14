@@ -237,14 +237,44 @@ export function activePanel(): Element {
  */
 export async function runSql(sql: string, mode: "statement" | "all" = "statement"): Promise<void> {
   const panel = activePanel();
-  const editor = panel.$(".cm-content");
-  await editor.click();
-  await browser.keys([MOD, "a"]);
-  await browser.keys(Key.Backspace);
-  await browser.keys(sql.split(""));
+  await typeCode(panel.$(".cm-content"), sql);
   const run = button(t(mode === "all" ? "editor.run_all" : "editor.run"), panel);
   await run.waitForEnabled();
   await run.click();
+}
+
+/**
+ * Replaces the text of a CodeMirror editor (its `.cm-content`) by typing it
+ * key by key: the editor closes brackets and quotes as they open and types
+ * over the closing ones, so the text ends up as written. Never presses
+ * Enter (it would accept an autocompletion), so `text` is one line.
+ */
+export async function typeCode(editor: Element, text: string): Promise<void> {
+  await editor.waitForDisplayed();
+  await editor.click();
+  await browser.keys([MOD, "a"]);
+  await browser.keys(Key.Backspace);
+  await browser.keys(text.split(""));
+}
+
+/**
+ * A node of an open connection's object tree (Redis databases, Mongo
+ * databases and collections) whose label is exactly `label`, or starts with
+ * it when `prefix` is set (a label that carries a changing count).
+ */
+export function objectNode(connection: string, label: string, prefix = false): Element {
+  const match = prefix ? `starts-with(normalize-space(), ${lit(label)})` : `normalize-space()=${lit(label)}`;
+  return $(
+    `//*[@role='group'][@aria-label=${lit(t("explorer.objects_of", { name: connection }))}]` +
+      `//*[@role='treeitem'][./span[${match}]]`,
+  );
+}
+
+/** The alert dialog in front (confirmations and "Not run" notices are alert dialogs). */
+export async function topAlertDialog(): Promise<Element> {
+  const front = $(`(//*[@role='alertdialog'])[last()]`);
+  await front.waitForDisplayed();
+  return front;
 }
 
 /** Waits for a line of the Messages tab that contains `text`. */

@@ -1221,6 +1221,70 @@ mod read {
         conn.close().await;
     }
 
+    /// Explain on a writable connection is not gated (spec §10 gates writes,
+    /// and explain only plans): explaining a `$merge` or `$out` pipeline must
+    /// therefore write nothing on the server, at the deepest verbosity the
+    /// app sends (`executionStats`) and at `allPlansExecution` (not offered
+    /// by the app; sent through a plain client so a future verbosity stays
+    /// safe).
+    #[tokio::test]
+    async fn mongo_explain_of_write_stages_writes_nothing() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        insert(&seed, &t, vec![doc! { "n": 1 }, doc! { "n": 2 }]).await;
+
+        // `params` is a writable Dev connection.
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let cases = [
+            (
+                r#"[{$match: {}}, {$merge: {into: "merged"}}]"#,
+                vec![
+                    doc! { "$match": {} },
+                    doc! { "$merge": { "into": "merged" } },
+                ],
+                "merged",
+            ),
+            (
+                r#"[{$out: "outed"}]"#,
+                vec![doc! { "$out": "outed" }],
+                "outed",
+            ),
+        ];
+        for (pipeline, stages, written) in cases {
+            let agg = AggregateRequest {
+                target: t.clone(),
+                pipeline: pipeline.into(),
+            };
+            let plan = api
+                .explain(
+                    &ExplainTarget::Aggregate(agg),
+                    ExplainVerbosity::ExecutionStats,
+                )
+                .await
+                .expect("explain with execution statistics");
+            assert!(plan.is_object(), "{pipeline}: {plan}");
+
+            run(
+                &seed,
+                "shop",
+                doc! {
+                    "explain": { "aggregate": "orders", "pipeline": stages, "cursor": {} },
+                    "verbosity": "allPlansExecution",
+                },
+            )
+            .await;
+
+            let names = seed.database("shop").list_collection_names().await.unwrap();
+            assert!(!names.iter().any(|n| n == written), "{pipeline}: {names:?}");
+        }
+        // The source collection is untouched too.
+        let orders = seed.database("shop").collection::<Document>("orders");
+        assert_eq!(orders.count_documents(doc! {}).await.unwrap(), 2);
+        conn.close().await;
+    }
+
     #[tokio::test]
     async fn mongo_unauthorized_command_maps_code() {
         let m = containers::mongo(MongoOpts {

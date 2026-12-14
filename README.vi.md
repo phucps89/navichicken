@@ -2,9 +2,9 @@
 
 # Navichicken
 
-Navichicken là một ứng dụng desktop quản lý database nhanh và an toàn cho **MySQL** và **PostgreSQL** (kể cả AWS RDS), viết bằng **Rust** và **Tauri 2**. App chạy trên macOS, Windows và Linux. Mục tiêu là dùng hằng ngày với nhiều database cùng lúc, và chia sẻ profile kết nối cho đồng nghiệp mà không bao giờ để lộ mật khẩu. Bí mật chỉ nằm ở backend Rust, database profile trên máy được mã hoá, và kết nối production có các lớp bảo vệ chống thao tác phá hoại nhầm.
+Navichicken là một ứng dụng desktop quản lý database nhanh và an toàn cho **MySQL**, **PostgreSQL** (kể cả AWS RDS), **Redis** và **MongoDB**, viết bằng **Rust** và **Tauri 2**. App chạy trên macOS, Windows và Linux. Mục tiêu là dùng hằng ngày với nhiều database cùng lúc, và chia sẻ profile kết nối cho đồng nghiệp mà không bao giờ để lộ mật khẩu. Bí mật chỉ nằm ở backend Rust, database profile trên máy được mã hoá, và kết nối production có các lớp bảo vệ chống thao tác phá hoại nhầm.
 
-> Trạng thái: Phase 1 (nền móng, MySQL + PostgreSQL) đã làm xong trên nhánh `feat/phase-1`. Phiên bản 0.1.0.
+> Trạng thái: Phase 1 (nền móng, MySQL + PostgreSQL) và Phase 2 (Redis + MongoDB) đã làm xong trên nhánh `feat/phase-2`. Phiên bản 0.1.0; tag `v0.2.0` chỉ được tạo khi [checklist nghiệm thu Phase 2](docs/acceptance/phase-2.md) đạt trên cả ba nền tảng.
 
 ## Tính năng (Phase 1)
 
@@ -18,6 +18,21 @@ Navichicken là một ứng dụng desktop quản lý database nhanh và an toà
 - **Query đã lưu và lịch sử query** theo profile (mật khẩu trong SQL được che trong lịch sử và log).
 - **Export / import profile có mã hoá** (`.ncprofile`, age + passphrase).
 - **Phím tắt** có hộp thoại tra cứu (`⌘/` trên macOS, `Ctrl+/` ở nơi khác), theme sáng / tối, giao diện tiếng Việt và English.
+
+## Tính năng (Phase 2)
+
+- **Redis** (6 và 7): standalone, TLS (`rediss://`), ACL user và mật khẩu, chọn database index, qua SSH tunnel; kết nối thẳng tới Redis Cluster (không bao giờ qua SSH).
+  - **Duyệt key:** key chỉ được đọc bằng `SCAN` (mỗi lần bấm đọc thêm một trang, lọc theo pattern và theo kiểu), hiển thị dạng cây tách theo dấu phân cách (mặc định `:`, chỉnh được theo từng kết nối). App không bao giờ gửi `KEYS`.
+  - **Xem và sửa** string (text, JSON, hex), hash, list, set, sorted set và stream (kèm consumer group); TTL (xem, đặt, bỏ), đổi tên, xoá, thêm key mới. Giá trị lớn được đọc theo từng cửa sổ và bản xem trước, không bao giờ đọc hết một lúc.
+  - **Console** có lịch sử (phím lên / xuống), transaction `MULTI` và nút Stop; bảng thông tin server gồm `INFO`, danh sách client và slow log.
+- **MongoDB** (5 đến 8): URI `mongodb://` và `mongodb+srv://` hoặc điền form, TLS, `authSource`, replica set, qua SSH tunnel (một server, `directConnection`).
+  - **Explorer:** database, collection, view, time-series collection và index.
+  - **Tab collection:** filter / projection / sort / skip / limit, đếm số document, mỗi trang 500 document dạng bảng hoặc cây JSON; thêm, sửa (cả document dạng shell JSON, hoặc từng field trong bảng mà giữ nguyên kiểu BSON) và xoá document, thao tác nào cũng được xem lại trước khi chạy.
+  - **Tab query:** `find` và `aggregate` (pipeline là một mảng JSON, có gợi ý stage), `explain` (kế hoạch truy vấn hoặc thống kê thực thi).
+  - **Index:** tạo (key, tên, unique, sparse, TTL) và xoá. **Export** kết quả ra Extended JSON hoặc CSV.
+  - Không có shell JavaScript (không có mongosh): mọi thao tác đi qua các editor JSON có cấu trúc, nhờ vậy lệnh ghi luôn phân loại được.
+- **Cùng quy tắc an toàn** như SQL: kết nối chỉ đọc được cưỡng chế ở app và một lần nữa trong driver (lệnh ghi Redis, lệnh ghi Mongo và `$out` / `$merge`), Prod hỏi trước mọi lệnh ghi, `FLUSHDB` / `FLUSHALL` luôn hỏi, `FLUSHALL` trên Prod bắt gõ lại tên kết nối.
+- Mật khẩu dán trong URI `redis://`, `rediss://`, `mongodb://` hay `mongodb+srv://` được đưa vào kho bí mật đã mã hoá, giống mật khẩu SQL; dòng console có bí mật (`AUTH`, `CONFIG SET requirepass`, …) được che trong lịch sử.
 
 ## Ảnh demo
 
@@ -74,7 +89,7 @@ Profile là một không gian làm việc tách biệt: kết nối, nhóm, SSH 
 
 ### Kết nối
 
-Tạo bằng **New connection**. Chọn loại (MySQL hoặc PostgreSQL), rồi:
+Tạo bằng **New connection**. Chọn loại (MySQL, PostgreSQL, Redis hoặc MongoDB), hoặc dán một URI (`mysql://`, `postgres://`, `redis://`, `rediss://`, `mongodb://`, `mongodb+srv://`): loại kết nối tự đổi theo scheme của URI. Sau đó:
 
 - **Endpoint:** TCP (host và port), Unix socket (macOS / Linux) hoặc URI. Mật khẩu dán trong URI được chuyển vào kho bí mật đã mã hoá và bị bỏ khỏi URI lưu lại.
 - **TLS:** Disable, Prefer (mặc định), Require, Verify CA, Verify full. Với host `*.rds.amazonaws.com`, app gợi ý Verify full cùng CA bundle RDS có sẵn. Server MySQL 5.7 chỉ có cipher DHE sẽ tự lùi về không mã hoá ở chế độ Prefer, kèm cảnh báo.
@@ -99,6 +114,31 @@ Duyệt database / schema cùng table, view, routine, trigger, sequence, index. 
 - Chỉ sửa được khi dòng đến từ một bảng có khoá chính hoặc unique key không null (nếu không, grid chỉ đọc và nói rõ lý do). Sửa ô (cột ngày giờ có picker), thêm hoặc xoá dòng; thay đổi nằm ở trạng thái chờ và được tô sáng. Xem lại ở **SQL preview**, rồi **Apply**: tất cả chạy trong một transaction, mỗi `UPDATE` / `DELETE` theo khoá và phải ảnh hưởng đúng 1 dòng, sai thì rollback toàn bộ.
 - Copy ô, dòng, hoặc dòng dạng `INSERT`. Export kết quả ra **CSV** hoặc **JSON**.
 
+### Redis
+
+- **Kết nối:** chế độ Standalone hoặc Cluster, database index (cluster chỉ có database 0), ACL user và mật khẩu, TLS, dấu phân cách key. Redis Cluster phải kết nối thẳng: không đi qua SSH tunnel được (các node trả về địa chỉ nội bộ của chúng), và form có báo điều này.
+- **Duyệt key:** mở một database (`db0 (n)` dưới tên kết nối) để có tab của nó với ba phần: **Keys**, **Console** và **Server**. Gõ pattern (kiểu glob, mặc định `*`), chọn kiểu nếu muốn, rồi bấm **Scan**: mỗi lần bấm đọc thêm một trang bằng `SCAN`, nên duyệt database có hàng triệu key cũng không làm nghẽn server. Key được gom thành thư mục theo dấu phân cách. Key không phải text hợp lệ được hiển thị dạng escape (`"\xff\x00k"`) và được giữ nguyên từng byte.
+- **Xem giá trị:** string dạng text, JSON hoặc hex; hash hoặc set theo trang 100 phần tử, có lọc theo pattern; sorted set theo cửa sổ 100 hạng, tăng hoặc giảm dần (score giữ nguyên dạng chuỗi chính xác); list theo cửa sổ 100 chỉ số (nhảy tới chỉ số, thêm vào đầu hoặc cuối, sửa, xoá phần tử); stream mới nhất trước, kèm consumer group. Giá trị trên 64 KiB chỉ gửi bản xem trước kèm độ dài thật; **Load full** đọc đầy đủ một giá trị (tối đa 64 MiB). Mỗi phần tử được sửa trong một hộp thoại, dạng text hoặc dạng byte escape.
+- **Thao tác với key:** đặt hoặc bỏ TTL, đổi tên, xoá, **New key** (mọi kiểu, kèm giá trị đầu tiên và TTL tuỳ chọn). **Xoá key trong trình duyệt key luôn hỏi xác nhận**, ở mọi môi trường.
+- **Console:** mỗi dòng một lệnh, Enter để chạy, phím lên / xuống gọi lại các dòng trước (lưu trong lịch sử profile, đã che bí mật). Dùng được `MULTI` / `EXEC`; dấu nhắc cho biết đang mở transaction. **Stop** bỏ lệnh đang chạy (Redis không có cách huỷ phía server; app bỏ kết nối riêng của console và mở kết nối mới cho dòng tiếp theo). Console từ chối `KEYS` (hãy dùng trình duyệt key), `MONITOR`, `SUBSCRIBE` và `AUTH`. `DEL` và `UNLINK` trong console là lệnh ghi bình thường: bị chặn trên kết nối chỉ đọc và chỉ hỏi xác nhận trên Prod, khác với nút Delete của trình duyệt key.
+- **Server:** `INFO` (có ô lọc field), danh sách client và slow log; với cluster thì chọn node.
+
+### MongoDB
+
+- **Kết nối:** dán URI `mongodb://` hoặc `mongodb+srv://`, hoặc điền form (host, port, user, `authSource`, replica set, `directConnection`, TLS). URI có nhiều host hoặc có option lạ được giữ nguyên dạng URI (đã bỏ mật khẩu). Qua SSH tunnel MongoDB chỉ tới được một server, nên app luôn đặt `directConnection=true`.
+- **Phương án dự phòng cho SRV:** một số mạng (client zero trust, DNS nội bộ công ty) không trả lời được truy vấn SRV của `mongodb+srv://`. Khi đó kết nối báo lỗi "The mongodb+srv:// address could not be resolved" và form gợi ý cách thay thế: URI `mongodb://` liệt kê các host, kèm `tls=true` và `replicaSet` (xem [docs/INSTALL.md](docs/INSTALL.md)).
+- **Tab collection:** bấm đúp vào một collection (hoặc **Open data**). Thanh query nhận filter, projection và sort dạng shell JSON (`{status: "paid"}`, `ObjectId("…")`, `ISODate("…")`), cùng skip và limit; **Count** đếm số document khớp filter. Kết quả theo trang 500 document, dạng bảng hoặc cây JSON.
+- **Sửa dữ liệu:** **Insert** nhận một document hoặc một mảng; **Edit** mở document đang chọn dạng shell JSON; bấm đúp một ô để sửa riêng field đó mà vẫn giữ kiểu BSON (Int32 vẫn là Int32, Decimal128 vẫn là Decimal128). Lệnh ghi nào cũng được hiện đúng thao tác sẽ chạy (`insertMany`, `replaceOne`, `updateOne`, `deleteMany`) trước khi bấm **Save**; **Delete** luôn hỏi xác nhận. Document đã bị người khác sửa sau lúc tải sẽ không bị ghi đè: app đọc lại trang.
+- **Tab query:** chọn **New query here** trên một collection. Chuyển giữa **Find** và **Aggregate** (pipeline là mảng JSON các stage, gõ `$` để có gợi ý stage). `⌘↵` / `Ctrl+Enter` để chạy, **Cancel** dừng lệnh ngay trên server (`killOp`). **Explain** hiện kế hoạch được chọn (kế hoạch truy vấn hoặc thống kê thực thi).
+- **Index:** phần **Indexes** của tab collection liệt kê index; tạo mới (key, tên, unique, sparse, TTL) hoặc xoá.
+- **Export:** **Export** ghi kết quả ra JSON (Extended JSON chuẩn, không mất dữ liệu) hoặc CSV.
+
+### Giới hạn đã biết (Phase 2)
+
+- Redis Cluster công bố tên host thay vì địa chỉ IP (thường gặp ở cluster do nhà cung cấp cloud quản lý) hiện chưa duyệt được: lệnh scan và bảng thông tin server báo lỗi kết nối.
+- Export từ **tab collection** chỉ gồm trang đang hiển thị (tối đa 500 document). Muốn export nhiều hơn, chạy find trong **tab query** rồi export ở đó.
+- Document lớn hơn khoảng **8 MiB** không thay thế được từ hộp thoại **Edit** (lệnh thay thế có kiểm tra mang theo document hai lần nên server từ chối); sửa từng field trong bảng vẫn được.
+
 ### An toàn khi làm việc với production
 
 | Cơ chế | Hành vi |
@@ -107,6 +147,8 @@ Duyệt database / schema cùng table, view, routine, trigger, sequence, index. 
 | Chỉ đọc | Lệnh ghi bị chặn bởi bộ phân loại ở client và cả bởi session phía server (transaction `READ ONLY` / `default_transaction_read_only`). |
 | Lệnh nguy hiểm | `DROP`, `TRUNCATE`, `DELETE` / `UPDATE` không có `WHERE` luôn hỏi xác nhận, hiện câu lệnh và tên kết nối. |
 | Kết nối Prod | Mọi lệnh ghi hoặc DDL đều hỏi xác nhận; các lệnh phá hoại nhất yêu cầu **gõ lại tên đối tượng**. |
+| Redis | Chế độ chỉ đọc chặn mọi lệnh ghi, kể cả lệnh xếp hàng trong `MULTI`, lệnh trong `EVAL` / `FCALL`, hay lệnh không nhận ra (lệnh lạ được coi là lệnh ghi). `FLUSHDB` / `FLUSHALL` luôn hỏi; trên Prod, `FLUSHALL` bắt gõ lại **tên kết nối**. Xoá key từ trình duyệt key luôn hỏi. |
+| MongoDB | Chế độ chỉ đọc chặn insert, update, delete, thay đổi index và pipeline có `$out` / `$merge` (ở bất kỳ vị trí nào trong pipeline), ở app và một lần nữa trong driver. Xoá document luôn hỏi. |
 
 ### Query đã lưu và lịch sử
 
@@ -161,20 +203,23 @@ Tiếng Việt và English (`ui/src/i18n/{vi,en}.json`). Mặc định theo hệ
 
 ```sh
 cargo test --workspace                          # unit test + test với fake driver, không cần Docker
-cargo test --workspace --features integration   # MySQL / PostgreSQL / SSH thật trong Docker
+cargo test --workspace --features integration   # MySQL / PostgreSQL / Redis / MongoDB / SSH thật trong Docker
 pnpm -C ui test                                 # kiểm tra key i18n + Vitest
 pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (CI Linux / Windows)
 ```
 
-- Integration test khởi chạy container (MySQL 5.7 và 8.0, PostgreSQL 12 và 16, một OpenSSH server, một image MySQL 5.7 có TLS). Build trước các image chỉ dùng cho test bằng `scripts/build-test-images.sh`.
+- Integration test khởi chạy container (MySQL 5.7 và 8.0, PostgreSQL 12 và 16, Redis 7.2 và 6.2, một Redis Cluster ba node, MongoDB 7.0 và 5.0, một OpenSSH server, một image MySQL 5.7 có TLS). Build trước các image chỉ dùng cho test bằng `scripts/build-test-images.sh`. Bộ test Redis và MongoDB chạy với `-- --test-threads=1`.
+- Các spec E2E (`ui/e2e`) kiểm tra profile, query và sửa dữ liệu SQL, Redis (sửa hash, console, chặn lệnh ghi khi chỉ đọc) và MongoDB (insert, aggregate, sửa document). Trỏ chúng tới các server dùng một lần qua `NC_E2E_MYSQL_URI`, `NC_E2E_POSTGRES_URI`, `NC_E2E_REDIS_URI` và `NC_E2E_MONGO_URI` (xem `ui/e2e/env.ts`).
 - Muốn chạy integration test MySQL trên một server có sẵn, đặt `NC_TEST_MYSQL_URL` (ví dụ `mysql://user:pass@127.0.0.1:3306`) chỉ trong shell của bạn. Không commit biến này.
 
 ### Kết quả
 
 | Bộ test | Kết quả | Nguồn |
 |---|---|---|
-| `cargo test --workspace -q` | **543 pass**, 0 fail, 2 ignored | Chạy ngày 2026-12-13, commit `face7d1`, macOS |
-| `pnpm -C ui test` | **169 test pass** trong 41 file; kiểm tra i18n: 626 key ở cả hai ngôn ngữ | Chạy ngày 2026-12-13, commit `face7d1` |
+| `cargo test --workspace -q` | **853 pass**, 0 fail, 2 ignored | Chạy ngày 2026-12-14, commit `f22e10c` cộng thay đổi docs/E2E của Phase 2, macOS |
+| `pnpm -C ui test` | **455 test pass** trong 80 file; kiểm tra i18n: 1107 key ở cả hai ngôn ngữ | Chạy ngày 2026-12-14, cùng mã nguồn |
+| Integration (Docker), Redis 7.2 / 6.2 / Cluster | 39 pass (`nc-driver-redis --test redis`, `--test-threads=1`); 2 test chỉ pass khi chạy lại, sau lỗi ánh xạ port của Docker Desktop | Chạy ngày 2026-12-14, cùng mã nguồn, macOS |
+| Integration (Docker), MongoDB 7.0 / 5.0 | 32 pass (`nc-driver-mongo --test mongo`, `--test-threads=1`); 1 test chỉ pass khi chạy lại, sau cùng lỗi Docker đó | Chạy ngày 2026-12-14, cùng mã nguồn, macOS |
 | Integration (Docker), MySQL 5.7 và 8.0 | 58 pass (bộ integration của `nc-driver-mysql`, cả hai phiên bản) | Ghi trong báo cáo task 21, commit `ea47509` (2026-12-13); số test đã tăng thêm sau đó |
 | Integration (Docker), PostgreSQL 12 và 16 | 46 pass (bộ integration của `nc-driver-postgres`, cả hai phiên bản) | Cùng báo cáo và commit |
 | Test TLS MySQL 5.7 | Thêm ở `3f04e91` (image `mysql57-tls`: lỗi handshake và fallback của Prefer); pass tại commit đó | Báo cáo task 14 |
@@ -182,7 +227,7 @@ pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (CI
 | Coverage của `nc-core`, `nc-secrets`, `nc-profile` | **96,97 % số dòng** (ngưỡng: 80 %) | `cargo llvm-cov`, báo cáo task 26 (đến commit `b9b0784`); chưa chạy lại |
 | E2E (`ui/e2e`) | **Chưa chạy lần nào** | Xem bên dưới |
 
-Các dòng integration và coverage là số liệu *đã ghi lại* gần nhất trong báo cáo phát triển (lưu cục bộ, không nằm trong repo), không phải kết quả chạy mới; mỗi số gắn với commit mà nó lấy ra. Các spec E2E (`ui/e2e`, WebdriverIO + tauri-driver) chỉ chạy trên CI Linux và Windows vì tauri-driver không hỗ trợ macOS, và **chưa chạy lần nào**. macOS được kiểm tra tay theo [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md).
+Các dòng integration MySQL, PostgreSQL, TLS, SSH và coverage là số liệu *đã ghi lại* gần nhất trong báo cáo phát triển (lưu cục bộ, không nằm trong repo), không phải kết quả chạy mới; mỗi số gắn với commit mà nó lấy ra. Các spec E2E (`ui/e2e`, WebdriverIO + tauri-driver) chỉ chạy trên CI Linux và Windows vì tauri-driver không hỗ trợ macOS, và **chưa chạy lần nào** (spec Redis chỉ chạy trên Linux). macOS được kiểm tra tay theo [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md) và [docs/acceptance/phase-2.md](docs/acceptance/phase-2.md).
 
 ## Cấu trúc dự án
 
@@ -191,10 +236,12 @@ Các dòng integration và coverage là số liệu *đã ghi lại* gần nhấ
 | `crates/nc-core` | Trait driver, mô hình giá trị, bộ phân loại và tách câu SQL, che bí mật, `FakeDriver` |
 | `crates/nc-driver-mysql` | Driver MySQL / MariaDB |
 | `crates/nc-driver-postgres` | Driver PostgreSQL |
+| `crates/nc-driver-redis` | Driver Redis (standalone và cluster, duyệt key, console) |
+| `crates/nc-driver-mongo` | Driver MongoDB (find, aggregate, explain, ghi dữ liệu, index) |
 | `crates/nc-profile` | Database profile mã hoá (SQLCipher), migration, export / import |
 | `crates/nc-secrets` | Key vault (keychain OS, master password) và kho bí mật |
 | `crates/nc-tunnel` | SSH tunnel và xử lý known_hosts |
-| `crates/nc-testkit` | Tiện ích test và image Docker (sshd, MySQL 5.7 TLS) |
+| `crates/nc-testkit` | Tiện ích test và image Docker (sshd, MySQL 5.7 TLS, Redis Cluster) |
 | `src-tauri` | App desktop (`nc-app`): Tauri command, engine chạy query, logging |
 | `ui` | Frontend React + TypeScript (Vite, CodeMirror, glide-data-grid, i18next) và spec E2E |
 | `scripts` | Build image test, SQL seed 1 triệu dòng, cập nhật RDS CA |
@@ -204,17 +251,18 @@ Các dòng integration và coverage là số liệu *đã ghi lại* gần nhấ
 
 - Spec thiết kế: [docs/superpowers/specs/2026-12-12-navichicken-design.md](docs/superpowers/specs/2026-12-12-navichicken-design.md)
 - Plan Phase 1: [docs/superpowers/plans/2026-12-12-navichicken-phase-1.md](docs/superpowers/plans/2026-12-12-navichicken-phase-1.md)
+- Plan Phase 2: [docs/superpowers/plans/2026-12-13-navichicken-phase-2.md](docs/superpowers/plans/2026-12-13-navichicken-phase-2.md)
 - Hướng dẫn cài đặt: [docs/INSTALL.md](docs/INSTALL.md)
-- Checklist nghiệm thu: [docs/acceptance/phase-1.md](docs/acceptance/phase-1.md)
+- Checklist nghiệm thu: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md)
 
 ## Lộ trình
 
-- **Phase 1** (đã xong trên nhánh này): nền móng, MySQL và PostgreSQL.
-- **Phase 2:** Redis và MongoDB (duyệt key, console, xem document, editor find / aggregate).
+- **Phase 1** (đã xong): nền móng, MySQL và PostgreSQL.
+- **Phase 2** (đã xong trên nhánh này, chờ nghiệm thu): Redis và MongoDB (duyệt key, console, xem document, editor find / aggregate).
 - **Phase 3:** thiết kế bảng, editor DDL, import / export dữ liệu (CSV, JSON, SQL, xlsx), dump SQL và chạy file lớn, quản lý user và quyền.
 - **Phase 4:** compare schema, sinh script đồng bộ.
 - **Phase 5:** clone database và chuyển dữ liệu (cùng engine trước, khác engine ở 5b).
-- **Để sau:** đăng nhập RDS bằng IAM, SSH jump host, Redis Sentinel, compare dữ liệu, sơ đồ ER, thêm datasource, tự cập nhật.
+- **Để sau:** đăng nhập RDS bằng IAM, SSH jump host, Redis Sentinel, Redis Cluster dùng tên host, shell MongoDB (chỉ khi vẫn phân loại được lệnh ghi), compare dữ liệu, sơ đồ ER, thêm datasource, tự cập nhật.
 
 ## Giấy phép
 

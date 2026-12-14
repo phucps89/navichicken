@@ -13,6 +13,8 @@
  * - `TAURI_DRIVER`: the tauri-driver binary (default: `~/.cargo/bin/tauri-driver`).
  * - `NC_E2E_ROOT`: parent of the per-session data dirs (default: `<tmp>/navichicken-e2e`).
  *   They are kept after the run so CI can upload the logs.
+ * - `NC_E2E_SKIP`: specs to leave out, by name, comma-separated (`redis` skips
+ *   `e2e/redis.e2e.ts`): for a runner without that database server.
  * - Database URIs: see e2e/env.ts.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
@@ -62,6 +64,11 @@ export const config: WebdriverIO.Config = {
   hostname: "127.0.0.1",
   port: DRIVER_PORT,
   specs: ["./e2e/**/*.e2e.ts"],
+  exclude: (process.env.NC_E2E_SKIP ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name !== "")
+    .map((name) => `./e2e/${name}.e2e.ts`),
   maxInstances: 1,
   capabilities: [
     {
