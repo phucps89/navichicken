@@ -277,6 +277,10 @@ pub mod codes {
     pub const MONGO_DOCUMENTS_MISSING: &str = "mongo.documents_missing";
     /// A view's documents cannot be edited. No params.
     pub const MONGO_VIEW_READ_ONLY: &str = "mongo.view_read_only";
+    /// The server refused a command the MongoDB user is not authorized to
+    /// run (`Unauthorized`, also what a connection without credentials gets
+    /// from a server with access control); `detail` keeps the server text.
+    pub const MONGO_UNAUTHORIZED: &str = "mongo.unauthorized";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

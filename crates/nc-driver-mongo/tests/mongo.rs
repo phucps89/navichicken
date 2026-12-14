@@ -457,3 +457,684 @@ mod connect {
         conn.close().await;
     }
 }
+
+mod read {
+    use super::*;
+    use std::ops::ControlFlow;
+    use std::time::Instant;
+
+    use bson::{Document, doc};
+    use nc_core::document::{
+        AggregateRequest, CollectionKind, DocTarget, DocumentConnection, ExplainTarget,
+        ExplainVerbosity, FindRequest, doc_column,
+    };
+    use nc_core::{ExecEvent, ExecOptions, ExecSink, Value};
+    use serde_json::{Value as Json, json};
+
+    /// Records every event; answers `Break` once `break_at` rows arrived.
+    #[derive(Default)]
+    struct Collect {
+        events: Vec<ExecEvent>,
+        rows: usize,
+        break_at: Option<usize>,
+    }
+
+    impl ExecSink for Collect {
+        fn on_event(&mut self, ev: ExecEvent) -> ControlFlow<()> {
+            if let ExecEvent::Rows(rows) = &ev {
+                self.rows += rows.len();
+            }
+            self.events.push(ev);
+            match self.break_at {
+                Some(n) if self.rows >= n => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    impl Collect {
+        fn docs(&self) -> Vec<Json> {
+            self.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    ExecEvent::Rows(rows) => Some(rows),
+                    _ => None,
+                })
+                .flatten()
+                .map(|row| match row.as_slice() {
+                    [Value::Json(doc)] => doc.clone(),
+                    other => panic!("one JSON cell per row: {other:?}"),
+                })
+                .collect()
+        }
+
+        fn batch_sizes(&self) -> Vec<usize> {
+            self.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    ExecEvent::Rows(rows) => Some(rows.len()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A plain client of the test server, to seed data and look behind the
+    /// driver's back.
+    async fn seed_client(m: &TestMongo) -> mongodb::Client {
+        mongodb::Client::with_uri_str(format!(
+            "mongodb://{}:{}/?directConnection=true",
+            m.host, m.port
+        ))
+        .await
+        .expect("seed client")
+    }
+
+    async fn insert(client: &mongodb::Client, t: &DocTarget, docs: Vec<Document>) {
+        client
+            .database(&t.database)
+            .collection::<Document>(&t.collection)
+            .insert_many(docs)
+            .await
+            .expect("insert");
+    }
+
+    async fn run(client: &mongodb::Client, db: &str, cmd: Document) -> Document {
+        client.database(db).run_command(cmd).await.expect("command")
+    }
+
+    fn target(db: &str, coll: &str) -> DocTarget {
+        DocTarget {
+            database: db.into(),
+            collection: coll.into(),
+        }
+    }
+
+    fn find_req(t: &DocTarget, filter: &str) -> FindRequest {
+        FindRequest {
+            target: t.clone(),
+            filter: filter.into(),
+            projection: String::new(),
+            sort: String::new(),
+            skip: 0,
+            limit: None,
+        }
+    }
+
+    fn docs_api(c: &MongoConnection) -> &dyn DocumentConnection {
+        c.as_document().expect("a document connection")
+    }
+
+    /// Whether some object in `v` has `key` holding an object with `inner`.
+    fn has_nested(v: &Json, key: &str, inner: &str) -> bool {
+        match v {
+            Json::Object(map) => map.iter().any(|(k, child)| {
+                (k == key && child.get(inner).is_some()) || has_nested(child, key, inner)
+            }),
+            Json::Array(items) => items.iter().any(|i| has_nested(i, key, inner)),
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_explorer_lists_dbs_collections_views_indexes() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let orders = target("shop", "orders");
+        insert(&seed, &orders, vec![doc! { "a": 1, "b": 2, "sku": "x" }]).await;
+        run(
+            &seed,
+            "shop",
+            doc! { "create": "big_orders", "viewOn": "orders", "pipeline": [{ "$match": { "a": { "$gt": 0 } } }] },
+        )
+        .await;
+        run(
+            &seed,
+            "shop",
+            doc! { "create": "weather", "timeseries": { "timeField": "ts", "metaField": "meta" } },
+        )
+        .await;
+        run(
+            &seed,
+            "shop",
+            doc! { "createIndexes": "orders", "indexes": [
+                { "key": { "a": 1, "b": -1 }, "name": "a_1_b_-1" },
+                { "key": { "sku": 1 }, "name": "sku_1", "unique": true, "sparse": true },
+                { "key": { "at": 1 }, "name": "at_1", "expireAfterSeconds": 3600 },
+            ] },
+        )
+        .await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let dbs = api.list_databases().await.expect("databases");
+        assert!(dbs.iter().any(|d| d == "shop"), "{dbs:?}");
+        assert!(dbs.iter().any(|d| d == "admin"), "{dbs:?}");
+
+        let colls = api.list_collections("shop").await.expect("collections");
+        let names: Vec<&str> = colls.iter().map(|c| c.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "sorted by name");
+        let kind = |name: &str| {
+            colls
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("{name} in {names:?}"))
+                .kind
+        };
+        assert_eq!(kind("orders"), CollectionKind::Collection);
+        assert_eq!(kind("big_orders"), CollectionKind::View);
+        assert_eq!(kind("weather"), CollectionKind::TimeSeries);
+        // `system.*` collections are listed too.
+        assert_eq!(kind("system.views"), CollectionKind::Collection);
+
+        let indexes = api.list_indexes(&orders).await.expect("indexes");
+        let names: Vec<&str> = indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["_id_", "a_1_b_-1", "sku_1", "at_1"]);
+        assert_eq!(indexes[0].keys, r#"{"_id":{"$numberInt":"1"}}"#);
+        assert_eq!(
+            indexes[1].keys,
+            r#"{"a":{"$numberInt":"1"},"b":{"$numberInt":"-1"}}"#
+        );
+        assert!(!indexes[1].unique && !indexes[1].sparse);
+        assert_eq!(indexes[1].ttl_secs, None);
+        assert!(indexes[2].unique && indexes[2].sparse);
+        assert_eq!(indexes[3].ttl_secs, Some(3600));
+        assert!(!indexes[3].unique);
+
+        // A view has no index of its own; a missing collection has none.
+        let view = api
+            .list_indexes(&target("shop", "big_orders"))
+            .await
+            .expect("view indexes");
+        assert!(view.is_empty(), "{view:?}");
+        let missing = api
+            .list_indexes(&target("shop", "nope"))
+            .await
+            .expect("missing collection");
+        assert!(missing.is_empty(), "{missing:?}");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_find_filter_projection_sort_skip_limit() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "items");
+        let docs = (0..20)
+            .map(|i| doc! { "_id": i, "n": i, "g": i % 2, "s": "x" })
+            .collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let req = FindRequest {
+            target: t.clone(),
+            filter: "{g: 0}".into(),
+            projection: "{n: 1}".into(),
+            sort: "{n: -1}".into(),
+            skip: 1,
+            limit: Some(3),
+        };
+        let mut sink = Collect::default();
+        api.find(
+            &req,
+            &ExecOptions { fetch_batch: 2 },
+            &mut sink,
+            "nc-find-1",
+        )
+        .await
+        .expect("find");
+        assert_eq!(
+            sink.events.first(),
+            Some(&ExecEvent::ResultStart {
+                columns: vec![doc_column()]
+            })
+        );
+        assert_eq!(
+            sink.events.last(),
+            Some(&ExecEvent::ResultEnd {
+                affected: None,
+                last_insert_id: None
+            })
+        );
+        assert_eq!(sink.batch_sizes(), [2, 1], "fetch_batch rows per event");
+        let n = |i: i32| json!({ "_id": { "$numberInt": i.to_string() }, "n": { "$numberInt": i.to_string() } });
+        assert_eq!(sink.docs(), [n(16), n(14), n(12)], "canonical EJSON");
+
+        // Empty texts mean `{}`: every document, natural order.
+        let mut sink = Collect::default();
+        api.find(
+            &find_req(&t, ""),
+            &ExecOptions::default(),
+            &mut sink,
+            "nc-find-2",
+        )
+        .await
+        .expect("find all");
+        assert_eq!(sink.docs().len(), 20);
+
+        // Shell syntax is accepted; a bad filter is refused before sending.
+        let mut sink = Collect::default();
+        api.find(
+            &find_req(&t, "{_id: {$in: [NumberInt(3), 4]}}"),
+            &ExecOptions::default(),
+            &mut sink,
+            "nc-find-3",
+        )
+        .await
+        .expect("shell filter");
+        assert_eq!(sink.docs().len(), 2);
+        let err = api
+            .find(
+                &find_req(&t, "{g: }"),
+                &ExecOptions::default(),
+                &mut Collect::default(),
+                "nc-find-4",
+            )
+            .await
+            .expect_err("bad filter");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "filter");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_find_respects_sink_break() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "many");
+        let docs = (0..10_000).map(|i| doc! { "_id": i, "v": "x" }).collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let mut sink = Collect {
+            break_at: Some(100),
+            ..Collect::default()
+        };
+        api.find(
+            &find_req(&t, ""),
+            &ExecOptions { fetch_batch: 100 },
+            &mut sink,
+            "nc-brk-1",
+        )
+        .await
+        .expect("Break → Ok");
+        assert_eq!(sink.rows, 100);
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, ExecEvent::ResultEnd { .. })),
+            "no event after Break"
+        );
+
+        // The dropped cursor is killed on the server.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = run(&seed, "admin", doc! { "serverStatus": 1 }).await;
+            let open = status
+                .get_document("metrics")
+                .and_then(|m| m.get_document("cursor"))
+                .and_then(|c| c.get_document("open"))
+                .map(|o| o.get("total").cloned())
+                .expect("metrics.cursor.open");
+            let open = open.and_then(|v| v.as_i64().or(v.as_i32().map(i64::from)));
+            if open == Some(0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cursor still open: {open:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // The connection is still usable.
+        let mut sink = Collect::default();
+        api.find(
+            &find_req(&t, "{_id: 5}"),
+            &ExecOptions::default(),
+            &mut sink,
+            "nc-brk-2",
+        )
+        .await
+        .expect("next find");
+        assert_eq!(sink.docs().len(), 1);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_run_aggregate() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let docs = vec![
+            doc! { "cust": "a", "amount": 10 },
+            doc! { "cust": "b", "amount": 5 },
+            doc! { "cust": "a", "amount": 7 },
+            doc! { "cust": "c", "amount": 1 },
+        ];
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let req = AggregateRequest {
+            target: t.clone(),
+            pipeline: r#"[
+                {$match: {amount: {$gte: 5}}},
+                {$group: {_id: "$cust", total: {$sum: "$amount"}, n: {$sum: 1}}},
+                {$sort: {_id: 1}},
+            ]"#
+            .into(),
+        };
+        let mut sink = Collect::default();
+        api.aggregate(&req, &ExecOptions::default(), &mut sink, "nc-agg-1")
+            .await
+            .expect("aggregate");
+        assert_eq!(
+            sink.docs(),
+            [
+                json!({"_id": "a", "total": {"$numberInt": "17"}, "n": {"$numberInt": "2"}}),
+                json!({"_id": "b", "total": {"$numberInt": "5"}, "n": {"$numberInt": "1"}}),
+            ]
+        );
+        assert!(matches!(
+            sink.events.last(),
+            Some(ExecEvent::ResultEnd { .. })
+        ));
+
+        // Not read-only: a write stage runs.
+        let req = AggregateRequest {
+            target: t.clone(),
+            pipeline: r#"[{$out: "copy"}]"#.into(),
+        };
+        api.aggregate(
+            &req,
+            &ExecOptions::default(),
+            &mut Collect::default(),
+            "nc-agg-2",
+        )
+        .await
+        .expect("$out on a writable connection");
+        let copied = seed
+            .database("shop")
+            .collection::<Document>("copy")
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+        assert_eq!(copied, 4);
+
+        // A pipeline that is not an array of stages.
+        let req = AggregateRequest {
+            target: t.clone(),
+            pipeline: "{$match: {}}".into(),
+        };
+        let err = api
+            .aggregate(
+                &req,
+                &ExecOptions::default(),
+                &mut Collect::default(),
+                "nc-agg-3",
+            )
+            .await
+            .expect_err("not a pipeline");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_explain_find_and_aggregate() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let docs = (0..50).map(|i| doc! { "n": i, "g": i % 5 }).collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let find = ExplainTarget::Find(FindRequest {
+            target: t.clone(),
+            filter: "{g: 1}".into(),
+            projection: "{n: 1}".into(),
+            sort: "{n: -1}".into(),
+            skip: 2,
+            limit: Some(3),
+        });
+        let plan = api
+            .explain(&find, ExplainVerbosity::QueryPlanner)
+            .await
+            .expect("explain find");
+        assert!(has_nested(&plan, "queryPlanner", "winningPlan"), "{plan}");
+        assert!(plan.get("executionStats").is_none(), "{plan}");
+        // Relaxed Extended JSON for display: plain numbers.
+        assert!(!plan.to_string().contains("$numberInt"), "{plan}");
+
+        let plan = api
+            .explain(&find, ExplainVerbosity::ExecutionStats)
+            .await
+            .expect("explain find with stats");
+        assert!(has_nested(&plan, "queryPlanner", "winningPlan"), "{plan}");
+        assert_eq!(plan["executionStats"]["nReturned"], json!(3), "{plan}");
+
+        let agg = ExplainTarget::Aggregate(AggregateRequest {
+            target: t.clone(),
+            pipeline: r#"[{$match: {g: 2}}, {$group: {_id: "$g", c: {$sum: 1}}}]"#.into(),
+        });
+        for v in [
+            ExplainVerbosity::QueryPlanner,
+            ExplainVerbosity::ExecutionStats,
+        ] {
+            let plan = api.explain(&agg, v).await.expect("explain aggregate");
+            assert!(
+                has_nested(&plan, "queryPlanner", "winningPlan"),
+                "{v:?}: {plan}"
+            );
+        }
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_count_with_filter() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let docs = (0..30).map(|i| doc! { "n": i, "g": i % 3 }).collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        assert_eq!(api.count(&t, "").await.expect("all"), 30);
+        assert_eq!(api.count(&t, "{g: 1}").await.expect("g=1"), 10);
+        assert_eq!(api.count(&t, "{n: {$lt: 5}, g: 0}").await.expect("and"), 2);
+        assert_eq!(
+            api.count(&target("shop", "nope"), "{}")
+                .await
+                .expect("missing"),
+            0
+        );
+        let err = api.count(&t, "[1]").await.expect_err("not a filter");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_cancel_long_find() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "slow");
+        let docs = (0..1_000).map(|i| doc! { "_id": i }).collect();
+        insert(&seed, &t, docs).await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        // Nothing runs under this tag yet: a no-op.
+        api.canceller("nc-cancel-1")
+            .cancel()
+            .await
+            .expect("idle cancel");
+
+        let req = find_req(&t, r#"{$where: "sleep(100) || true"}"#);
+        let mut sink = Collect::default();
+        let opts = ExecOptions::default();
+        let start = Instant::now();
+        let (res, cancelled) =
+            tokio::join!(api.find(&req, &opts, &mut sink, "nc-cancel-1"), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                api.canceller("nc-cancel-1").cancel().await
+            });
+        cancelled.expect("cancel");
+        let err = res.expect_err("cancelled find");
+        assert_eq!(err.code, codes::QUERY_CANCELED, "{err:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // The connection stays usable; a later cancel of the tag is a no-op.
+        api.canceller("nc-cancel-1")
+            .cancel()
+            .await
+            .expect("late cancel");
+        assert_eq!(api.count(&t, "").await.expect("count"), 1_000);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_read_only_blocks_merge_in_explain() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        insert(&seed, &t, vec![doc! { "n": 1 }, doc! { "n": 2 }]).await;
+        // Every command on `shop` lands in system.profile.
+        run(&seed, "shop", doc! { "profile": 2 }).await;
+
+        let mut p = params(&m);
+        p.config.read_only = true;
+        let conn = connect(p).await.expect("connect read-only");
+        let api = docs_api(&conn);
+
+        let blocked = [
+            (r#"[{$match: {}}, {$merge: {into: "merged"}}]"#, "$merge"),
+            (r#"[{$out: "outed"}]"#, "$out"),
+            (
+                r#"[{$facet: {a: [{$match: {}}], b: [{"$merge": "merged"}]}}]"#,
+                "$merge",
+            ),
+        ];
+        for (pipeline, stage) in blocked {
+            let agg = AggregateRequest {
+                target: t.clone(),
+                pipeline: pipeline.into(),
+            };
+            for v in [
+                ExplainVerbosity::QueryPlanner,
+                ExplainVerbosity::ExecutionStats,
+            ] {
+                let err = api
+                    .explain(&ExplainTarget::Aggregate(agg.clone()), v)
+                    .await
+                    .expect_err("explain of a write stage");
+                assert_eq!(
+                    err.code,
+                    codes::SAFETY_READ_ONLY_BLOCKED,
+                    "{pipeline}: {err:?}"
+                );
+                assert_eq!(err.params["stage"], stage, "{pipeline}");
+            }
+            let err = api
+                .aggregate(
+                    &agg,
+                    &ExecOptions::default(),
+                    &mut Collect::default(),
+                    "nc-ro-1",
+                )
+                .await
+                .expect_err("aggregate with a write stage");
+            assert_eq!(
+                err.code,
+                codes::SAFETY_READ_ONLY_BLOCKED,
+                "{pipeline}: {err:?}"
+            );
+            assert_eq!(err.params["stage"], stage, "{pipeline}");
+        }
+        // A stage the guard cannot read counts as a write.
+        let agg = AggregateRequest {
+            target: t.clone(),
+            pipeline: r#"[{$match: {}, $out: "outed"}]"#.into(),
+        };
+        let err = api
+            .aggregate(
+                &agg,
+                &ExecOptions::default(),
+                &mut Collect::default(),
+                "nc-ro-2",
+            )
+            .await
+            .expect_err("unclassifiable stage");
+        assert_eq!(err.code, codes::SAFETY_READ_ONLY_BLOCKED, "{err:?}");
+
+        // Nothing reached the server: no target collection, no profiled
+        // explain or aggregate.
+        let names = seed.database("shop").list_collection_names().await.unwrap();
+        assert!(
+            !names.iter().any(|n| n == "merged" || n == "outed"),
+            "{names:?}"
+        );
+        let profile = seed
+            .database("shop")
+            .collection::<Document>("system.profile");
+        let sent = doc! { "$or": [
+            { "command.explain": { "$exists": true } },
+            { "command.aggregate": "orders" },
+        ] };
+        assert_eq!(profile.count_documents(sent.clone()).await.unwrap(), 0);
+
+        // Control: reads still run on the read-only connection, and the
+        // profiler sees them.
+        let read = AggregateRequest {
+            target: t.clone(),
+            pipeline: "[{$match: {n: 1}}]".into(),
+        };
+        let mut sink = Collect::default();
+        api.aggregate(&read, &ExecOptions::default(), &mut sink, "nc-ro-3")
+            .await
+            .expect("read pipeline");
+        assert_eq!(sink.docs().len(), 1);
+        api.explain(
+            &ExplainTarget::Aggregate(read),
+            ExplainVerbosity::QueryPlanner,
+        )
+        .await
+        .expect("explain a read pipeline");
+        assert_eq!(profile.count_documents(sent).await.unwrap(), 2);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_unauthorized_command_maps_code() {
+        let m = containers::mongo(MongoOpts {
+            root: Some(("root", "root-pass")),
+            ..MongoOpts::default()
+        })
+        .await;
+        // No credential: the connection opens, the first real command is
+        // refused (Unauthorized, code 13).
+        let conn = connect(params(&m)).await.expect("anonymous connect");
+        let api = docs_api(&conn);
+        let err = api.list_databases().await.expect_err("listDatabases");
+        assert_eq!(err.code, "mongo.unauthorized", "{err:?}");
+        assert!(err.detail.is_some(), "the server's message: {err:?}");
+        let err = api
+            .find(
+                &find_req(&target("shop", "orders"), ""),
+                &ExecOptions::default(),
+                &mut Collect::default(),
+                "nc-unauth-1",
+            )
+            .await
+            .expect_err("find");
+        assert_eq!(err.code, "mongo.unauthorized", "{err:?}");
+        conn.close().await;
+    }
+}

@@ -4,7 +4,8 @@
 //! * [`driver`]: the registered [`Driver`].
 //! * [`MongoConnection`]: one client (a standalone server, a replica set, a
 //!   sharded cluster or, through an SSH tunnel, one node with
-//!   `directConnection=true`).
+//!   `directConnection=true`), and its
+//!   [`DocumentConnection`](nc_core::document::DocumentConnection) API.
 //! * [`MongoOptions`]: the connection's `options` (`authSource`,
 //!   `replicaSet`, `directConnection`).
 //! * [`guard`]: detects `$out`/`$merge` write stages in aggregation pipelines.
@@ -15,6 +16,7 @@
 mod connect;
 mod errors;
 pub mod guard;
+mod read;
 pub mod shell_json;
 
 use std::collections::BTreeMap;

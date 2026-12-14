@@ -253,7 +253,8 @@
       "id_changed": "The document's _id cannot be changed. Nothing was saved.",
       "cannot_drop_id_index": "The _id index cannot be dropped.",
       "documents_missing": "{{actual}} of {{expected}} documents were deleted; the others no longer existed.",
-      "view_read_only": "Documents of a view cannot be edited."
+      "view_read_only": "Documents of a view cannot be edited.",
+      "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database."
     }
   },
   "env": {

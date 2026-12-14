@@ -13,6 +13,8 @@ use std::io;
 use mongodb::error::{Error, ErrorKind, WriteFailure};
 use nc_core::{NcError, codes};
 
+/// Server error code of a command the user may not run (`Unauthorized`).
+const UNAUTHORIZED: i32 = 13;
 /// Server error code of a failed authentication (`AuthenticationFailed`).
 const AUTHENTICATION_FAILED: i32 = 18;
 /// Server error code of an operation stopped by `killOp` (`Interrupted`).
@@ -52,10 +54,12 @@ pub(crate) fn map_err(e: &Error) -> NcError {
     }
 }
 
-/// A server error reply: authentication failed, operation interrupted
-/// (`killOp`), or any other with its code and code name.
+/// A server error reply: not authorized (no credential, or a user without
+/// the privilege), authentication failed, operation interrupted (`killOp`),
+/// or any other with its code and code name.
 fn server_error(code: i32, code_name: &str, message: &str) -> NcError {
     let mapped = match code {
+        UNAUTHORIZED => NcError::new(codes::MONGO_UNAUTHORIZED),
         AUTHENTICATION_FAILED => NcError::new(codes::DB_AUTH_FAILED),
         INTERRUPTED => NcError::new(codes::QUERY_CANCELED),
         _ => NcError::new(codes::DB_SERVER_ERROR)
@@ -146,10 +150,14 @@ mod tests {
         assert_eq!(e.code, codes::QUERY_CANCELED);
 
         let e = map_err(&command(13, "Unauthorized", "not authorized on admin"));
-        assert_eq!(e.code, codes::DB_SERVER_ERROR);
-        assert_eq!(e.params["code"], "13");
-        assert_eq!(e.params["code_name"], "Unauthorized");
+        assert_eq!(e.code, codes::MONGO_UNAUTHORIZED);
         assert_eq!(e.detail.as_deref(), Some("not authorized on admin"));
+
+        let e = map_err(&command(26, "NamespaceNotFound", "ns not found"));
+        assert_eq!(e.code, codes::DB_SERVER_ERROR);
+        assert_eq!(e.params["code"], "26");
+        assert_eq!(e.params["code_name"], "NamespaceNotFound");
+        assert_eq!(e.detail.as_deref(), Some("ns not found"));
     }
 
     #[test]

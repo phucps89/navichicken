@@ -34,6 +34,7 @@ use mongodb::error::{Error, ErrorKind};
 use mongodb::event::EventHandler;
 use mongodb::event::sdam::SdamEvent;
 use mongodb::options::{ClientOptions, ServerAddress, Tls, TlsOptions};
+use nc_core::document::DocumentConnection;
 use nc_core::{
     AuthMethod, ConnectParams, Connection, NcError, NcResult, ServerInfo, TlsMaterial, TlsMode,
     codes,
@@ -176,6 +177,12 @@ impl MongoConnection {
             return Err(closed_error());
         }
         Ok(&self.client)
+    }
+
+    /// A handle on the client for work that outlives a borrow of the
+    /// connection (a canceller); `None` once the connection is closed.
+    pub(crate) fn client_handle(&self) -> Option<Client> {
+        self.client().ok().cloned()
     }
 }
 
@@ -412,6 +419,10 @@ impl Connection for MongoConnection {
 
     fn warnings(&self) -> Vec<NcError> {
         self.warnings.clone()
+    }
+
+    fn as_document(&self) -> Option<&dyn DocumentConnection> {
+        Some(self)
     }
 }
 
