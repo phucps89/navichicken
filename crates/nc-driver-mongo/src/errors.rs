@@ -10,7 +10,7 @@
 use std::error::Error as StdError;
 use std::io;
 
-use mongodb::error::{Error, ErrorKind, WriteFailure};
+use mongodb::error::{Error, ErrorKind, InsertManyError, WriteFailure};
 use nc_core::{NcError, codes};
 
 /// Server error code of a command the user may not run (`Unauthorized`).
@@ -33,6 +33,18 @@ pub(crate) fn map_err(e: &Error) -> NcError {
         ErrorKind::Write(WriteFailure::WriteConcernError(w)) => {
             server_error(w.code, &w.code_name, &w.message)
         }
+        // `insert_many`: its first failed document, else the write concern.
+        ErrorKind::InsertMany(InsertManyError {
+            write_errors: Some(errors),
+            ..
+        }) if !errors.is_empty() => {
+            let w = &errors[0];
+            server_error(w.code, w.code_name.as_deref().unwrap_or(""), &w.message)
+        }
+        ErrorKind::InsertMany(InsertManyError {
+            write_concern_error: Some(w),
+            ..
+        }) => server_error(w.code, &w.code_name, &w.message),
         // The topology description: each server and its last error.
         ErrorKind::ServerSelection { message, .. } => {
             NcError::new(codes::DB_CONNECT_FAILED).with_detail(message.clone())
@@ -198,6 +210,30 @@ mod tests {
             io::ErrorKind::ConnectionRefused
         ))));
         assert!(!is_tls_error(&command(18, "AuthenticationFailed", "x")));
+    }
+
+    #[test]
+    fn insert_many_errors_report_the_first_failure() {
+        let e: InsertManyError = bson::from_document(doc! {
+            "writeErrors": [
+                { "index": 1, "code": 11000, "codeName": "DuplicateKey", "errmsg": "E11000 dup" },
+                { "index": 2, "code": 121, "errmsg": "validation" },
+            ],
+        })
+        .expect("an insert_many error");
+        let e = map_err(&Error::from(ErrorKind::InsertMany(e)));
+        assert_eq!(e.code, codes::DB_SERVER_ERROR);
+        assert_eq!(e.params["code"], "11000");
+        assert_eq!(e.params["code_name"], "DuplicateKey");
+        assert_eq!(e.detail.as_deref(), Some("E11000 dup"));
+
+        let e: InsertManyError = bson::from_document(doc! {
+            "writeConcernError": { "code": 64, "codeName": "WriteConcernFailed", "errmsg": "wc" },
+        })
+        .expect("an insert_many error");
+        let e = map_err(&Error::from(ErrorKind::InsertMany(e)));
+        assert_eq!(e.params["code"], "64");
+        assert_eq!(e.detail.as_deref(), Some("wc"));
     }
 
     #[test]

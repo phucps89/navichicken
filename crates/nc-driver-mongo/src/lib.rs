@@ -18,6 +18,7 @@ mod errors;
 pub mod guard;
 mod read;
 pub mod shell_json;
+mod write;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

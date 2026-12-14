@@ -266,6 +266,9 @@ pub mod codes {
     /// A Mongo query or document text is not valid; `params.what` (`filter`,
     /// `projection`, `sort`, `pipeline`, `document`, `documents`,
     /// `index_keys`, `value`), `params.line` and `params.column` (1-based).
+    /// A dotted field path of an update that addresses no field (an empty
+    /// segment, or one starting with `$`) has `what` = `path`, the text in
+    /// `params.path`, and the column of the bad segment.
     pub const MONGO_JSON_INVALID: &str = "mongo.json_invalid";
     /// A replaced document's `_id` differs from the edited document's; nothing
     /// was changed. No params.

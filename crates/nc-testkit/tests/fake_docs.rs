@@ -105,6 +105,28 @@ async fn fake_docs_find_filters_by_equality_and_records_writes() {
         .await
         .unwrap();
     assert_eq!(shipped[0]["a"], json!({"b": 1}));
+    // Refused like the Mongo driver does (on another fake, so the writes
+    // recorded below stay these).
+    let other = docs();
+    let nothing = DocWrite::SetFields {
+        id: r#"{"$numberInt": "2"}"#.into(),
+        set: vec![],
+        unset: vec![],
+    };
+    assert_eq!(
+        other.write(&orders(), &nothing).await.unwrap_err().code,
+        codes::EDIT_NO_CHANGES
+    );
+    for path in ["", "a..b", "$x", "a.$[]"] {
+        let bad = DocWrite::SetFields {
+            id: r#"{"$numberInt": "2"}"#.into(),
+            set: vec![],
+            unset: vec![path.into()],
+        };
+        let err = other.write(&orders(), &bad).await.unwrap_err();
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{path:?}");
+        assert_eq!(err.params["what"], "path", "{path:?}");
+    }
     let del = DocWrite::DeleteByIds {
         ids: vec![
             r#"{"$numberInt": "1"}"#.into(),

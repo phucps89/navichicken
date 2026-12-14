@@ -1,0 +1,484 @@
+//! The write side of [`MongoConnection`]
+//! ([`DocumentConnection::write`](nc_core::document::DocumentConnection::write)):
+//! inserting, replacing, updating and deleting documents, and creating and
+//! dropping indexes.
+//!
+//! * On a read-only connection every [`DocWrite`] is refused with
+//!   `safety.read_only_blocked` before its texts are read, so nothing is
+//!   sent.
+//! * Document, value and index-key texts are shell-JSON, ids canonical
+//!   Extended JSON; a bad one is `mongo.json_invalid` before anything is
+//!   sent.
+//! * `ReplaceById` and `SetFields` address one document by its exact `_id`:
+//!   same BSON type and same value (`{_id: {$eq: id, $type: <type>}}`), so
+//!   `NumberLong(1)` does not address the document whose `_id` is the Int32
+//!   `1`, which the server alone would match numerically. Exactly one
+//!   document must match (`edit.affected_rows_mismatch` otherwise).
+//! * `ReplaceById` replaces with the update pipeline `[{$replaceWith:
+//!   {$literal: doc}}]`, so top-level keys containing `.` or starting with
+//!   `$` are written as they are (a plain replacement refuses `$` keys).
+//! * A replacement whose own `_id` differs from the id (type, value and,
+//!   for a document `_id`, field order) is `mongo.id_changed`; one without
+//!   `_id` keeps the stored one.
+//! * `DeleteByIds` deletes with `{_id: {$in: ids}}` and reports how many
+//!   went; ids already gone are not an error (the engine warns
+//!   `mongo.documents_missing`). Numerically equal ids of different types
+//!   cannot be stored side by side (the `_id` index is unique on the value),
+//!   so `$in` can only reach the selected documents.
+
+use std::time::Duration;
+
+use bson::spec::ElementType;
+use bson::{Bson, Document, doc};
+use mongodb::error::ErrorKind;
+use mongodb::options::IndexOptions as MongoIndexOptions;
+use mongodb::{Collection, IndexModel};
+use nc_core::document::{DocTarget, DocWrite, DocWriteResult, IndexOptions, JsonInput};
+use nc_core::{NcError, NcResult, codes};
+use serde_json::Value as Json;
+
+use crate::connect::MongoConnection;
+use crate::errors::map_err;
+use crate::shell_json;
+
+/// Name of the index every collection has on `_id`.
+const ID_INDEX: &str = "_id_";
+/// Server error code of a collection that does not exist (`NamespaceNotFound`).
+const NAMESPACE_NOT_FOUND: i32 = 26;
+/// Server error code of an index that does not exist (`IndexNotFound`).
+const INDEX_NOT_FOUND: i32 = 27;
+
+/// Applies `op` to the collection `t` (see the module docs).
+pub(crate) async fn write(
+    conn: &MongoConnection,
+    t: &DocTarget,
+    op: &DocWrite,
+) -> NcResult<DocWriteResult> {
+    if conn.read_only() {
+        return Err(NcError::new(codes::SAFETY_READ_ONLY_BLOCKED));
+    }
+    let coll = conn.collection(t)?;
+    match op {
+        DocWrite::Insert { documents } => insert(&coll, documents).await,
+        DocWrite::ReplaceById { id, document } => {
+            let id = parse_id(id)?;
+            let replacement = replacement(&id, document)?;
+            let res = coll
+                .update_one(by_id(&id), replace_with(replacement))
+                .await
+                .map_err(|e| map_err(&e))?;
+            updated(res.matched_count, res.modified_count)
+        }
+        DocWrite::SetFields { id, set, unset } => {
+            let id = parse_id(id)?;
+            let update = field_update(set, unset)?;
+            let res = coll
+                .update_one(by_id(&id), update)
+                .await
+                .map_err(|e| map_err(&e))?;
+            updated(res.matched_count, res.modified_count)
+        }
+        DocWrite::DeleteByIds { ids } => {
+            let ids = ids
+                .iter()
+                .map(|id| parse_id(id))
+                .collect::<NcResult<Vec<_>>>()?;
+            if ids.is_empty() {
+                return Ok(DocWriteResult::Deleted { count: 0 });
+            }
+            let res = coll
+                .delete_many(doc! { "_id": { "$in": ids } })
+                .await
+                .map_err(|e| map_err(&e))?;
+            Ok(DocWriteResult::Deleted {
+                count: res.deleted_count,
+            })
+        }
+        DocWrite::CreateIndex { keys, options } => {
+            let model = index_model(keys, options)?;
+            let res = coll.create_index(model).await.map_err(|e| map_err(&e))?;
+            Ok(DocWriteResult::IndexCreated {
+                name: res.index_name,
+            })
+        }
+        DocWrite::DropIndex { name } => {
+            if name == ID_INDEX {
+                return Err(NcError::new(codes::MONGO_CANNOT_DROP_ID_INDEX));
+            }
+            coll.drop_index(name)
+                .await
+                .map_err(|e| drop_index_error(&e, name))?;
+            Ok(DocWriteResult::IndexDropped)
+        }
+    }
+}
+
+/// `insert_many` of the one or more documents of `text`.
+async fn insert(coll: &Collection<Document>, text: &str) -> NcResult<DocWriteResult> {
+    let docs = match shell_json::parse(text, JsonInput::Documents)? {
+        Bson::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Bson::Document(d) => Ok(d),
+                _ => Err(internal("document")),
+            })
+            .collect::<NcResult<Vec<_>>>()?,
+        _ => return Err(internal("documents")),
+    };
+    if docs.is_empty() {
+        return Ok(DocWriteResult::Inserted { count: 0 });
+    }
+    let res = coll.insert_many(docs).await.map_err(|e| map_err(&e))?;
+    Ok(DocWriteResult::Inserted {
+        count: res.inserted_ids.len() as u64,
+    })
+}
+
+fn internal(what: &str) -> NcError {
+    NcError::new(codes::APP_INTERNAL).with_detail(format!("unexpected parse result: {what}"))
+}
+
+/// The `_id` written as canonical Extended JSON; `mongo.json_invalid`
+/// (`what` = `value`) otherwise.
+fn parse_id(text: &str) -> NcResult<Bson> {
+    let json: Json = serde_json::from_str(text).map_err(|e| {
+        NcError::new(codes::MONGO_JSON_INVALID)
+            .with_param("what", "value")
+            .with_param("line", e.line())
+            .with_param("column", e.column())
+            .with_detail(format!("invalid Extended JSON: {e}"))
+    })?;
+    shell_json::from_canonical(&json)
+}
+
+/// Whether `a` and `b` are the same BSON value: same type, same value and,
+/// in documents, same field order (their bytes are equal).
+fn same_bson(a: &Bson, b: &Bson) -> bool {
+    let bytes = |v: &Bson| bson::to_vec(&doc! { "v": v.clone() }).ok();
+    matches!((bytes(a), bytes(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// The filter of the one document whose `_id` is exactly `id`.
+fn by_id(id: &Bson) -> Document {
+    let type_code = match id.element_type() {
+        // `$type` numbers MinKey -1 (its BSON tag is 0xFF).
+        ElementType::MinKey => -1,
+        t => i32::from(t as u8),
+    };
+    doc! { "_id": { "$eq": id.clone(), "$type": type_code } }
+}
+
+/// The replacement document of `text` for the document `id`: its `_id`,
+/// when present, must be `id` (`mongo.id_changed`); when absent, `id` is
+/// put first, so the stored `_id` stays where it is.
+fn replacement(id: &Bson, text: &str) -> NcResult<Document> {
+    let Bson::Document(doc) = shell_json::parse(text, JsonInput::Document)? else {
+        return Err(internal("document"));
+    };
+    match doc.get("_id") {
+        Some(own) if !same_bson(own, id) => Err(NcError::new(codes::MONGO_ID_CHANGED)),
+        Some(_) => Ok(doc),
+        None => {
+            let mut with_id = doc! { "_id": id.clone() };
+            with_id.extend(doc);
+            Ok(with_id)
+        }
+    }
+}
+
+/// The update pipeline replacing a document by `replacement`, taken as is
+/// (`$literal`). A plain replacement (`replace_one`) cannot hold a top-level
+/// key starting with `$`: the server refuses it (error 52, "Consider using an
+/// aggregation pipeline with $replaceWith").
+fn replace_with(replacement: Document) -> Vec<Document> {
+    vec![doc! { "$replaceWith": { "$literal": replacement } }]
+}
+
+/// `{$set: {...}, $unset: {...}}` of the dotted paths (`edit.no_changes`
+/// when both lists are empty).
+fn field_update(set: &[(String, String)], unset: &[String]) -> NcResult<Document> {
+    if set.is_empty() && unset.is_empty() {
+        return Err(NcError::new(codes::EDIT_NO_CHANGES));
+    }
+    let mut set_doc = Document::new();
+    for (path, value) in set {
+        check_path(path)?;
+        set_doc.insert(path.clone(), shell_json::parse(value, JsonInput::Value)?);
+    }
+    let mut unset_doc = Document::new();
+    for path in unset {
+        check_path(path)?;
+        unset_doc.insert(path.clone(), "");
+    }
+    let mut update = Document::new();
+    if !set_doc.is_empty() {
+        update.insert("$set", set_doc);
+    }
+    if !unset_doc.is_empty() {
+        update.insert("$unset", unset_doc);
+    }
+    Ok(update)
+}
+
+/// A dotted field path must address a field: no empty segment, none
+/// starting with `$` (an operator such as `$[]`, or a key only
+/// `ReplaceById` can write). Otherwise `mongo.json_invalid` with `what` =
+/// `path`, `params.path`, and the 1-based column of the bad segment.
+fn check_path(path: &str) -> NcResult<()> {
+    let mut column = 1;
+    for segment in path.split('.') {
+        if segment.is_empty() || segment.starts_with('$') {
+            return Err(NcError::new(codes::MONGO_JSON_INVALID)
+                .with_param("what", "path")
+                .with_param("path", path)
+                .with_param("line", 1)
+                .with_param("column", column)
+                .with_detail("a field path segment is empty or starts with '$'"));
+        }
+        column += segment.chars().count() + 1;
+    }
+    Ok(())
+}
+
+fn index_model(keys: &str, options: &IndexOptions) -> NcResult<IndexModel> {
+    let Bson::Document(keys) = shell_json::parse(keys, JsonInput::IndexKeys)? else {
+        return Err(internal("index keys"));
+    };
+    let opts = MongoIndexOptions::builder()
+        .name(options.name.clone())
+        .unique(options.unique.then_some(true))
+        .sparse(options.sparse.then_some(true))
+        .expire_after(options.ttl_secs.map(Duration::from_secs))
+        .build();
+    Ok(IndexModel::builder().keys(keys).options(opts).build())
+}
+
+/// An index (or collection) that does not exist is `db.object_not_found`
+/// (`params.name`).
+fn drop_index_error(e: &mongodb::error::Error, name: &str) -> NcError {
+    match e.kind.as_ref() {
+        ErrorKind::Command(c) if c.code == INDEX_NOT_FOUND || c.code == NAMESPACE_NOT_FOUND => {
+            NcError::new(codes::OBJECT_NOT_FOUND)
+                .with_param("name", name)
+                .with_detail(c.message.clone())
+        }
+        _ => map_err(e),
+    }
+}
+
+/// `Updated`, when exactly one document matched.
+fn updated(matched: u64, modified: u64) -> NcResult<DocWriteResult> {
+    if matched != 1 {
+        return Err(NcError::new(codes::EDIT_AFFECTED_ROWS_MISMATCH)
+            .with_param("statement", 1)
+            .with_param("expected", 1)
+            .with_param("actual", matched));
+    }
+    Ok(DocWriteResult::Updated { matched, modified })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bson::oid::ObjectId;
+
+    #[test]
+    fn ids_are_canonical_extended_json() {
+        assert_eq!(parse_id(r#"{"$numberInt":"1"}"#).unwrap(), Bson::Int32(1));
+        assert_eq!(parse_id(r#"{"$numberLong":"1"}"#).unwrap(), Bson::Int64(1));
+        let oid = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        assert_eq!(
+            parse_id(r#"{"$oid":"65a1b2c3d4e5f60718293a4b"}"#).unwrap(),
+            Bson::ObjectId(oid)
+        );
+        assert_eq!(parse_id(r#""k""#).unwrap(), Bson::String("k".into()));
+        for bad in [
+            "",
+            "{\"$oid\": ",
+            "ObjectId(\"65a1b2c3d4e5f60718293a4b\")",
+            r#"{"$numberLong":"x"}"#,
+        ] {
+            let err = parse_id(bad).expect_err(bad);
+            assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{bad}");
+            assert_eq!(err.params["what"], "value", "{bad}");
+        }
+    }
+
+    #[test]
+    fn same_bson_is_exact() {
+        assert!(same_bson(&Bson::Int32(1), &Bson::Int32(1)));
+        assert!(!same_bson(&Bson::Int32(1), &Bson::Int64(1)));
+        assert!(!same_bson(&Bson::Int32(1), &Bson::Double(1.0)));
+        assert!(!same_bson(&Bson::Double(0.0), &Bson::Double(-0.0)));
+        assert!(same_bson(&Bson::Double(f64::NAN), &Bson::Double(f64::NAN)));
+        let ab = Bson::Document(doc! { "a": 1, "b": 2 });
+        let ba = Bson::Document(doc! { "b": 2, "a": 1 });
+        assert_eq!(ab, ba, "Document equality ignores field order");
+        assert!(!same_bson(&ab, &ba));
+        assert!(same_bson(&ab, &ab.clone()));
+    }
+
+    #[test]
+    fn by_id_filters_on_type_and_value() {
+        assert_eq!(
+            by_id(&Bson::Int32(1)),
+            doc! { "_id": { "$eq": 1, "$type": 16 } }
+        );
+        assert_eq!(
+            by_id(&Bson::Int64(1)),
+            doc! { "_id": { "$eq": 1_i64, "$type": 18 } }
+        );
+        assert_eq!(
+            by_id(&Bson::Double(1.0)),
+            doc! { "_id": { "$eq": 1.0, "$type": 1 } }
+        );
+        assert_eq!(
+            by_id(&Bson::MinKey),
+            doc! { "_id": { "$eq": Bson::MinKey, "$type": -1 } }
+        );
+        assert_eq!(
+            by_id(&Bson::MaxKey),
+            doc! { "_id": { "$eq": Bson::MaxKey, "$type": 127 } }
+        );
+    }
+
+    #[test]
+    fn replacement_checks_and_keeps_the_id() {
+        let id = Bson::Int32(1);
+        let doc = replacement(&id, "{_id: 1, a: 2}").unwrap();
+        assert_eq!(doc, doc! { "_id": 1, "a": 2 });
+        // Missing `_id`: put first, before a `$` key.
+        let doc = replacement(&id, r#"{$x: 1, "a.b": 2}"#).unwrap();
+        assert_eq!(doc.keys().collect::<Vec<_>>(), ["_id", "$x", "a.b"]);
+        assert_eq!(doc.get("_id"), Some(&id));
+        for changed in [
+            "{_id: 2}",
+            "{_id: NumberLong(1)}",
+            "{_id: 1.0}",
+            "{_id: '1'}",
+        ] {
+            let err = replacement(&id, changed).expect_err(changed);
+            assert_eq!(err.code, codes::MONGO_ID_CHANGED, "{changed}");
+        }
+        let err = replacement(&id, "[1]").expect_err("not a document");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID);
+        assert_eq!(err.params["what"], "document");
+    }
+
+    #[test]
+    fn replacement_is_a_literal_replace_with() {
+        let doc = doc! { "_id": 1, "$x": { "$oid": 1 }, "a.b": "$c" };
+        assert_eq!(
+            replace_with(doc.clone()),
+            [doc! { "$replaceWith": { "$literal": doc } }]
+        );
+    }
+
+    fn pairs(set: &[(&str, &str)]) -> Vec<(String, String)> {
+        set.iter()
+            .map(|(p, v)| ((*p).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn field_updates() {
+        let update = field_update(
+            &pairs(&[("a.b", "NumberLong(5)"), ("c", "{x: [1]}")]),
+            &["d".to_owned(), "a.c".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            update,
+            doc! {
+                "$set": { "a.b": 5_i64, "c": { "x": [1] } },
+                "$unset": { "d": "", "a.c": "" },
+            }
+        );
+        assert_eq!(
+            field_update(&pairs(&[("a", "1")]), &[]).unwrap(),
+            doc! { "$set": { "a": 1 } }
+        );
+        assert_eq!(
+            field_update(&[], &["a".to_owned()]).unwrap(),
+            doc! { "$unset": { "a": "" } }
+        );
+        let err = field_update(&[], &[]).expect_err("nothing to change");
+        assert_eq!(err.code, codes::EDIT_NO_CHANGES);
+        let err = field_update(&pairs(&[("a", "{x: }")]), &[]).expect_err("bad value");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID);
+        assert_eq!(err.params["what"], "value");
+    }
+
+    #[test]
+    fn paths_must_address_a_field() {
+        for ok in ["a", "a.b", "a.0.b", "_id9$", "with space.日"] {
+            assert!(check_path(ok).is_ok(), "{ok}");
+        }
+        for (bad, column) in [
+            ("", "1"),
+            ("$x", "1"),
+            ("a..b", "3"),
+            (".a", "1"),
+            ("a.", "3"),
+            ("a.$b", "3"),
+            ("日.$[]", "3"),
+        ] {
+            let err = check_path(bad).expect_err(bad);
+            assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{bad}");
+            assert_eq!(err.params["what"], "path", "{bad}");
+            assert_eq!(err.params["path"], bad, "{bad}");
+            assert_eq!(err.params["column"], column, "{bad}");
+        }
+        let err = field_update(&[], &["a.$".to_owned()]).expect_err("unset path");
+        assert_eq!(err.params["what"], "path");
+    }
+
+    #[test]
+    fn index_models() {
+        let model = index_model(
+            "{a: 1, b: -1}",
+            &IndexOptions {
+                name: Some("ab".into()),
+                unique: true,
+                sparse: false,
+                ttl_secs: Some(60),
+            },
+        )
+        .unwrap();
+        assert_eq!(model.keys, doc! { "a": 1, "b": -1 });
+        let opts = model.options.expect("options");
+        assert_eq!(opts.name.as_deref(), Some("ab"));
+        assert_eq!(opts.unique, Some(true));
+        assert_eq!(opts.sparse, None);
+        assert_eq!(opts.expire_after, Some(Duration::from_secs(60)));
+
+        let opts = index_model("{a: 1}", &IndexOptions::default())
+            .unwrap()
+            .options
+            .expect("options");
+        assert_eq!(opts.name, None);
+        assert_eq!(opts.unique, None);
+        assert_eq!(opts.expire_after, None);
+
+        let err = index_model("{a: }", &IndexOptions::default()).expect_err("bad keys");
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID);
+        assert_eq!(err.params["what"], "index_keys");
+    }
+
+    #[test]
+    fn exactly_one_match() {
+        assert_eq!(
+            updated(1, 0).unwrap(),
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 0
+            }
+        );
+        for matched in [0, 2] {
+            let err = updated(matched, 0).expect_err("mismatch");
+            assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH);
+            assert_eq!(err.params["expected"], "1");
+            assert_eq!(err.params["actual"], matched.to_string());
+        }
+    }
+}

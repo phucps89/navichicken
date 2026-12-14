@@ -1,6 +1,6 @@
 //! The read side of [`MongoConnection`] as a [`DocumentConnection`]: the
 //! explorer listings, `find`, `aggregate`, `explain`, `count`, and
-//! cancelling with `killOp`.
+//! cancelling with `killOp` (`write` is [`crate::write`]).
 //!
 //! * Query texts are shell-JSON ([`shell_json::parse`]); a bad one is
 //!   `mongo.json_invalid` before anything is sent.
@@ -327,7 +327,7 @@ pub(crate) fn check_json(text: &str, what: JsonInput) -> NcResult<()> {
 }
 
 impl MongoConnection {
-    fn collection(&self, t: &DocTarget) -> NcResult<mongodb::Collection<Document>> {
+    pub(crate) fn collection(&self, t: &DocTarget) -> NcResult<mongodb::Collection<Document>> {
         Ok(self
             .client()?
             .database(&t.database)
@@ -471,13 +471,10 @@ impl DocumentConnection for MongoConnection {
             .map_err(mongo_err)
     }
 
-    /// Document writes come with Task 15; until then only the read-only
-    /// refusal is real.
-    async fn write(&self, _t: &DocTarget, _op: &DocWrite) -> NcResult<DocWriteResult> {
-        if self.read_only() {
-            return Err(NcError::new(codes::SAFETY_READ_ONLY_BLOCKED));
-        }
-        Err(NcError::new(codes::DB_NOT_IMPLEMENTED))
+    /// Inserts, replaces, updates and deletes documents, creates and drops
+    /// indexes (the `write` module); refused on a read-only connection.
+    async fn write(&self, t: &DocTarget, op: &DocWrite) -> NcResult<DocWriteResult> {
+        crate::write::write(self, t, op).await
     }
 
     /// An error (text that is not an array of stages) is never a `Read`.

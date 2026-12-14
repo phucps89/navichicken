@@ -15,8 +15,11 @@
 //! - Writes follow the real driver's rules that tests rely on: a replaced
 //!   document cannot change `_id` (`mongo.id_changed`), `_id_` cannot be
 //!   dropped (`mongo.cannot_drop_id_index`), a replace or update that matches
-//!   nothing gives `edit.affected_rows_mismatch`. Every write that gets past
-//!   the read-only check is recorded ([`FakeDocs::writes`]).
+//!   nothing gives `edit.affected_rows_mismatch`, an update with nothing to
+//!   set or unset gives `edit.no_changes`, and a field path with an empty
+//!   segment or one starting with `$` is `mongo.json_invalid` (`what` =
+//!   `path`). Every write that gets past the read-only check is recorded
+//!   ([`FakeDocs::writes`]).
 //! - [`FakeDocs::slow_find`] makes `find` and `aggregate` wait unless the
 //!   operation's canceller fires (`db.query_canceled`).
 //! - Read-only comes from [`FakeDocs::read_only`] or the connection config.
@@ -135,6 +138,24 @@ fn unset_path(doc: &mut Json, path: &str) -> bool {
     parent
         .and_then(Json::as_object_mut)
         .is_some_and(|obj| obj.remove(last).is_some())
+}
+
+/// A dotted field path must address a field: no empty segment, none
+/// starting with `$` (`mongo.json_invalid`, `what` = `path`, as the Mongo
+/// driver).
+fn check_path(path: &str) -> NcResult<()> {
+    let mut column = 1;
+    for segment in path.split('.') {
+        if segment.is_empty() || segment.starts_with('$') {
+            return Err(NcError::new(codes::MONGO_JSON_INVALID)
+                .with_param("what", "path")
+                .with_param("path", path)
+                .with_param("line", 1)
+                .with_param("column", column));
+        }
+        column += segment.chars().count() + 1;
+    }
+    Ok(())
 }
 
 fn read_only_blocked() -> NcError {
@@ -375,6 +396,12 @@ fn apply(st: &mut State, t: &DocTarget, op: &DocWrite) -> NcResult<DocWriteResul
             }
         }
         DocWrite::SetFields { id, set, unset } => {
+            if set.is_empty() && unset.is_empty() {
+                return Err(NcError::new(codes::EDIT_NO_CHANGES));
+            }
+            for path in set.iter().map(|(path, _)| path).chain(unset) {
+                check_path(path)?;
+            }
             let id = parse(id, JsonInput::Value)?;
             let set = set
                 .iter()

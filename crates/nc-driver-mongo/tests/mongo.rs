@@ -473,7 +473,7 @@ mod read {
 
     /// Records every event; answers `Break` once `break_at` rows arrived.
     #[derive(Default)]
-    struct Collect {
+    pub(super) struct Collect {
         events: Vec<ExecEvent>,
         rows: usize,
         break_at: Option<usize>,
@@ -493,7 +493,7 @@ mod read {
     }
 
     impl Collect {
-        fn docs(&self) -> Vec<Json> {
+        pub(super) fn docs(&self) -> Vec<Json> {
             self.events
                 .iter()
                 .filter_map(|ev| match ev {
@@ -521,7 +521,7 @@ mod read {
 
     /// A plain client of the test server, to seed data and look behind the
     /// driver's back.
-    async fn seed_client(m: &TestMongo) -> mongodb::Client {
+    pub(super) async fn seed_client(m: &TestMongo) -> mongodb::Client {
         mongodb::Client::with_uri_str(format!(
             "mongodb://{}:{}/?directConnection=true",
             m.host, m.port
@@ -530,7 +530,7 @@ mod read {
         .expect("seed client")
     }
 
-    async fn insert(client: &mongodb::Client, t: &DocTarget, docs: Vec<Document>) {
+    pub(super) async fn insert(client: &mongodb::Client, t: &DocTarget, docs: Vec<Document>) {
         client
             .database(&t.database)
             .collection::<Document>(&t.collection)
@@ -539,18 +539,18 @@ mod read {
             .expect("insert");
     }
 
-    async fn run(client: &mongodb::Client, db: &str, cmd: Document) -> Document {
+    pub(super) async fn run(client: &mongodb::Client, db: &str, cmd: Document) -> Document {
         client.database(db).run_command(cmd).await.expect("command")
     }
 
-    fn target(db: &str, coll: &str) -> DocTarget {
+    pub(super) fn target(db: &str, coll: &str) -> DocTarget {
         DocTarget {
             database: db.into(),
             collection: coll.into(),
         }
     }
 
-    fn find_req(t: &DocTarget, filter: &str) -> FindRequest {
+    pub(super) fn find_req(t: &DocTarget, filter: &str) -> FindRequest {
         FindRequest {
             target: t.clone(),
             filter: filter.into(),
@@ -561,7 +561,7 @@ mod read {
         }
     }
 
-    fn docs_api(c: &MongoConnection) -> &dyn DocumentConnection {
+    pub(super) fn docs_api(c: &MongoConnection) -> &dyn DocumentConnection {
         c.as_document().expect("a document connection")
     }
 
@@ -1246,5 +1246,761 @@ mod read {
             .expect_err("find");
         assert_eq!(err.code, "mongo.unauthorized", "{err:?}");
         conn.close().await;
+    }
+}
+
+mod write {
+    use super::read::{Collect, docs_api, find_req, insert, run, seed_client, target};
+    use super::*;
+
+    use bson::oid::ObjectId;
+    use bson::{Bson, Document, RawDocumentBuf, doc};
+    use nc_core::ExecOptions;
+    use nc_core::document::{
+        AggregateRequest, DocTarget, DocWrite, DocWriteResult, DocumentConnection, IndexInfo,
+        IndexOptions,
+    };
+    use nc_driver_mongo::shell_json;
+    use serde_json::{Value as Json, json};
+
+    const FIXTURE: &str = include_str!("fixtures/shell_syntax.json");
+
+    fn coll(client: &mongodb::Client, t: &DocTarget) -> mongodb::Collection<Document> {
+        client.database(&t.database).collection(&t.collection)
+    }
+
+    /// The stored bytes of the document with `_id` `id`, read behind the
+    /// driver's back.
+    async fn stored_raw(client: &mongodb::Client, t: &DocTarget, id: Bson) -> RawDocumentBuf {
+        client
+            .database(&t.database)
+            .collection::<RawDocumentBuf>(&t.collection)
+            .find_one(doc! { "_id": id })
+            .await
+            .expect("find_one")
+            .expect("the document exists")
+    }
+
+    /// The stored document with `_id` `id`, converted from its bytes element
+    /// by element (serde would read a `{"$oid": …}` sub-document as an
+    /// ObjectId).
+    async fn stored(client: &mongodb::Client, t: &DocTarget, id: impl Into<Bson>) -> Document {
+        Document::try_from(stored_raw(client, t, id.into()).await).expect("a document")
+    }
+
+    async fn stored_bytes(client: &mongodb::Client, t: &DocTarget, id: Bson) -> Vec<u8> {
+        stored_raw(client, t, id).await.into_bytes()
+    }
+
+    /// `v` as the canonical Extended JSON text a `DocWrite` id is.
+    fn id_text(v: impl Into<Bson>) -> String {
+        shell_json::to_canonical(&v.into()).to_string()
+    }
+
+    fn keys(d: &Document) -> Vec<&str> {
+        d.keys().map(String::as_str).collect()
+    }
+
+    async fn write_err(api: &dyn DocumentConnection, t: &DocTarget, op: &DocWrite) -> NcError {
+        api.write(t, op).await.expect_err("the write is refused")
+    }
+
+    async fn index(api: &dyn DocumentConnection, t: &DocTarget, name: &str) -> Option<IndexInfo> {
+        let indexes = api.list_indexes(t).await.expect("list_indexes");
+        indexes.into_iter().find(|i| i.name == name)
+    }
+
+    #[tokio::test]
+    async fn mongo_edit_document_then_verify_by_query() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let oid = ObjectId::new();
+        insert(
+            &seed,
+            &t,
+            vec![doc! { "_id": oid, "name": "Ana", "qty": 5 }],
+        )
+        .await;
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let done = api
+            .write(
+                &t,
+                &DocWrite::ReplaceById {
+                    id: id_text(oid),
+                    document: format!(
+                        r#"{{_id: ObjectId("{oid}"), name: "Ana", qty: 6, note: "new"}}"#
+                    ),
+                },
+            )
+            .await
+            .expect("replace");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+
+        let mut sink = Collect::default();
+        api.find(
+            &find_req(&t, &format!(r#"{{_id: ObjectId("{oid}")}}"#)),
+            &ExecOptions::default(),
+            &mut sink,
+            "nc-edit-1",
+        )
+        .await
+        .expect("find");
+        assert_eq!(
+            sink.docs(),
+            [json!({
+                "_id": {"$oid": oid.to_hex()},
+                "name": "Ana",
+                "qty": {"$numberInt": "6"},
+                "note": "new",
+            })]
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_edit_unchanged_document_is_bson_identical() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "every_type");
+        // One field per value of Task 11's fixture: every BSON type, with
+        // the edge values (Int32 1 vs Double 1.0, Int64 beyond 2^53,
+        // Decimal128 "0.1", dates before 1970 and with milliseconds, Binary
+        // subtypes, keys with `.` and `$`, nested arrays, ...).
+        let entries: Vec<Json> = serde_json::from_str(FIXTURE).expect("fixture");
+        let oid = ObjectId::new();
+        let mut original = doc! { "_id": oid };
+        for (i, entry) in entries.iter().enumerate() {
+            let value = shell_json::from_canonical(&entry["canonical"]).expect("fixture value");
+            original.insert(format!("f{i}"), value);
+        }
+        original.insert("missing_vs_null", Bson::Null);
+        assert!(
+            shell_json::round_trips(&Bson::Document(original.clone())),
+            "the fixture document is one the editor may save"
+        );
+        coll(&seed, &t)
+            .insert_one(original.clone())
+            .await
+            .expect("insert the fixture document");
+        let before = stored_bytes(&seed, &t, oid.into()).await;
+        assert_eq!(
+            before,
+            bson::to_vec(&original).unwrap(),
+            "the server stores the document as sent"
+        );
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        // What the editor does: read the document, render it, save it.
+        let mut sink = Collect::default();
+        api.find(
+            &find_req(&t, &format!(r#"{{_id: ObjectId("{oid}")}}"#)),
+            &ExecOptions::default(),
+            &mut sink,
+            "nc-edit-2",
+        )
+        .await
+        .expect("find");
+        let canonical = sink.docs().pop().expect("the document");
+        let text = api.render_document(&canonical).expect("render");
+        let done = api
+            .write(
+                &t,
+                &DocWrite::ReplaceById {
+                    id: canonical["_id"].to_string(),
+                    document: text,
+                },
+            )
+            .await
+            .expect("replace unchanged");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 0
+            }
+        );
+        assert_eq!(stored_bytes(&seed, &t, oid.into()).await, before);
+        conn.close().await;
+    }
+
+    /// The hazard Task 11 documents: a stored sub-document shaped exactly
+    /// like an Extended JSON wrapper cannot be spelled in shell-JSON (it
+    /// reads back as the wrapped type), and `round_trips` says so, so the
+    /// editor can open such a document read-only.
+    #[tokio::test]
+    async fn mongo_wrapper_shaped_subdocument_does_not_round_trip() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "wrappers");
+        let oid = ObjectId::new();
+        let hex = "65a1b2c3d4e5f60718293a4b";
+        coll(&seed, &t)
+            .insert_one(doc! { "_id": oid, "v": { "$oid": hex } })
+            .await
+            .expect("insert");
+        let doc = stored(&seed, &t, oid).await;
+        assert_eq!(doc.get_document("v").unwrap(), &doc! { "$oid": hex });
+        assert!(!shell_json::round_trips(&Bson::Document(doc)));
+    }
+
+    #[tokio::test]
+    async fn mongo_set_fields_and_unset() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let original = doc! {
+            "_id": 1,
+            "a": { "b": 1, "c": 2 },
+            "keep": "x",
+            "drop": true,
+        };
+        insert(&seed, &t, vec![original.clone()]).await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+
+        let set = |set: &[(&str, &str)], unset: &[&str]| DocWrite::SetFields {
+            id: id_text(1),
+            set: set
+                .iter()
+                .map(|(p, v)| ((*p).to_owned(), (*v).to_owned()))
+                .collect(),
+            unset: unset.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let done = api
+            .write(
+                &t,
+                &set(
+                    &[("a.b", "NumberLong(5)"), ("new", "{x: [1, 'y']}")],
+                    &["drop", "a.c"],
+                ),
+            )
+            .await
+            .expect("set and unset");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        let doc = stored(&seed, &t, 1).await;
+        assert_eq!(
+            doc,
+            doc! { "_id": 1, "a": { "b": 5_i64 }, "keep": "x", "new": { "x": [1, "y"] } }
+        );
+        assert_eq!(keys(&doc), ["_id", "a", "keep", "new"]);
+
+        // Setting the value a field already holds matches but modifies nothing.
+        let done = api
+            .write(&t, &set(&[("keep", "'x'")], &[]))
+            .await
+            .expect("same value");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 0
+            }
+        );
+
+        // Nothing to change, or a path that addresses no field: refused
+        // before anything is sent.
+        let err = write_err(api, &t, &set(&[], &[])).await;
+        assert_eq!(err.code, codes::EDIT_NO_CHANGES, "{err:?}");
+        for path in ["", "a..b", ".a", "a.", "$x", "a.$b", "a.$[]"] {
+            let err = write_err(api, &t, &set(&[(path, "1")], &[])).await;
+            assert_eq!(err.code, codes::MONGO_JSON_INVALID, "set {path:?}: {err:?}");
+            let err = write_err(api, &t, &set(&[], &[path])).await;
+            assert_eq!(
+                err.code,
+                codes::MONGO_JSON_INVALID,
+                "unset {path:?}: {err:?}"
+            );
+        }
+        let err = write_err(api, &t, &set(&[("a", "{x: }")], &[])).await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "value");
+        assert_eq!(
+            stored(&seed, &t, 1).await,
+            doc! { "_id": 1, "a": { "b": 5_i64 }, "keep": "x", "new": { "x": [1, "y"] } }
+        );
+
+        // An id no document has: nothing matched.
+        let missing = DocWrite::SetFields {
+            id: id_text(2),
+            set: vec![("a".into(), "1".into())],
+            unset: vec![],
+        };
+        let err = write_err(api, &t, &missing).await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(err.params["expected"], "1");
+        assert_eq!(err.params["actual"], "0");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_replace_keeps_dotted_and_dollar_keys() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "odd_keys");
+        let oid = ObjectId::new();
+        coll(&seed, &t)
+            .insert_one(doc! { "_id": oid, "a.b": 1, "$x": 2 })
+            .await
+            .expect("insert");
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let done = api
+            .write(
+                &t,
+                &DocWrite::ReplaceById {
+                    id: id_text(oid),
+                    document: format!(r#"{{_id: ObjectId("{oid}"), "a.b": 3, $x: 2}}"#),
+                },
+            )
+            .await
+            .expect("replace");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        let doc = stored(&seed, &t, oid).await;
+        assert_eq!(doc.get("a.b"), Some(&Bson::Int32(3)));
+        assert!(doc.get("a").is_none(), "no nested a.b: {doc:?}");
+        assert_eq!(doc.get("$x"), Some(&Bson::Int32(2)));
+        assert_eq!(keys(&doc), ["_id", "a.b", "$x"]);
+
+        // Without `_id` in the text the document keeps its own, even when
+        // its first key starts with `$`.
+        api.write(
+            &t,
+            &DocWrite::ReplaceById {
+                id: id_text(oid),
+                document: r#"{$x: 4, "a.b": 5}"#.into(),
+            },
+        )
+        .await
+        .expect("replace without _id");
+        let doc = stored(&seed, &t, oid).await;
+        assert_eq!(doc, doc! { "_id": oid, "$x": 4, "a.b": 5 });
+        assert_eq!(keys(&doc), ["_id", "$x", "a.b"]);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_replace_missing_id_reports_mismatch() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        insert(&seed, &t, vec![doc! { "_id": 1, "v": "one" }]).await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+
+        let absent = ObjectId::new();
+        let err = write_err(
+            api,
+            &t,
+            &DocWrite::ReplaceById {
+                id: id_text(absent),
+                document: "{v: 'x'}".into(),
+            },
+        )
+        .await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(err.params["expected"], "1");
+        assert_eq!(err.params["actual"], "0");
+
+        // Ids are exact BSON values: NumberLong(1) and 1.0 are not the
+        // document whose `_id` is the Int32 1 (the server alone would match
+        // it numerically).
+        for id in [Bson::Int64(1), Bson::Double(1.0)] {
+            let err = write_err(
+                api,
+                &t,
+                &DocWrite::ReplaceById {
+                    id: id_text(id.clone()),
+                    document: "{v: 'x'}".into(),
+                },
+            )
+            .await;
+            assert_eq!(
+                err.code,
+                codes::EDIT_AFFECTED_ROWS_MISMATCH,
+                "{id}: {err:?}"
+            );
+            assert_eq!(err.params["actual"], "0");
+        }
+        let doc = stored(&seed, &t, 1).await;
+        assert_eq!(doc, doc! { "_id": 1, "v": "one" });
+        assert_eq!(doc.get("_id"), Some(&Bson::Int32(1)));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_replace_changing_id_refused() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let oid = ObjectId::new();
+        insert(
+            &seed,
+            &t,
+            vec![
+                doc! { "_id": oid, "v": "oid" },
+                doc! { "_id": 1, "v": "int" },
+                doc! { "_id": { "a": 1, "b": 2 }, "v": "doc" },
+            ],
+        )
+        .await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+
+        let other = ObjectId::new();
+        let cases = [
+            (
+                id_text(oid),
+                format!(r#"{{_id: ObjectId("{other}"), v: "x"}}"#),
+            ),
+            // Same number, another type.
+            (id_text(1), r#"{_id: NumberLong(1), v: "x"}"#.to_owned()),
+            (id_text(1), r#"{_id: 1.0, v: "x"}"#.to_owned()),
+            // Same fields, another order.
+            (
+                id_text(doc! { "a": 1, "b": 2 }),
+                r#"{_id: {b: 2, a: 1}, v: "x"}"#.to_owned(),
+            ),
+        ];
+        for (id, document) in cases {
+            let err = write_err(api, &t, &DocWrite::ReplaceById { id, document }).await;
+            assert_eq!(err.code, codes::MONGO_ID_CHANGED, "{err:?}");
+        }
+        assert_eq!(stored(&seed, &t, oid).await.get_str("v"), Ok("oid"));
+        assert_eq!(stored(&seed, &t, 1).await.get_str("v"), Ok("int"));
+        assert_eq!(
+            stored(&seed, &t, doc! { "a": 1, "b": 2 })
+                .await
+                .get_str("v"),
+            Ok("doc")
+        );
+
+        // Bad texts are refused before anything is sent.
+        let err = write_err(
+            api,
+            &t,
+            &DocWrite::ReplaceById {
+                id: "{\"$oid\": ".into(),
+                document: "{}".into(),
+            },
+        )
+        .await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "value");
+        let err = write_err(
+            api,
+            &t,
+            &DocWrite::ReplaceById {
+                id: id_text(1),
+                document: "[1]".into(),
+            },
+        )
+        .await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "document");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_insert_and_delete_by_ids() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+
+        let insert = |documents: &str| DocWrite::Insert {
+            documents: documents.into(),
+        };
+        let done = api
+            .write(&t, &insert("{_id: 1, a: NumberLong(1)}"))
+            .await
+            .expect("insert one");
+        assert_eq!(done, DocWriteResult::Inserted { count: 1 });
+        let done = api
+            .write(&t, &insert("[{_id: 2}, {_id: 3}, {a: 'no id'}]"))
+            .await
+            .expect("insert many");
+        assert_eq!(done, DocWriteResult::Inserted { count: 3 });
+        assert_eq!(api.count(&t, "").await.unwrap(), 4);
+        assert_eq!(stored(&seed, &t, 1).await, doc! { "_id": 1, "a": 1_i64 });
+        let generated = coll(&seed, &t)
+            .find_one(doc! { "a": "no id" })
+            .await
+            .unwrap()
+            .expect("inserted");
+        assert!(generated.get_object_id("_id").is_ok(), "{generated:?}");
+
+        // A duplicate `_id` is the server's error; bad text is refused
+        // before anything is sent.
+        let err = write_err(api, &t, &insert("{_id: 1}")).await;
+        assert_eq!(err.code, codes::DB_SERVER_ERROR, "{err:?}");
+        assert_eq!(err.params["code"], "11000", "{err:?}");
+        let err = write_err(api, &t, &insert("[{a: 1}, 2]")).await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "documents");
+        assert_eq!(api.count(&t, "").await.unwrap(), 4);
+
+        // Deleting reports how many went; an id already gone is not an
+        // error (the engine warns), and ids are exact values.
+        let done = api
+            .write(
+                &t,
+                &DocWrite::DeleteByIds {
+                    ids: vec![id_text(1), id_text(2), id_text(99)],
+                },
+            )
+            .await
+            .expect("delete");
+        assert_eq!(done, DocWriteResult::Deleted { count: 2 });
+        assert_eq!(api.count(&t, "").await.unwrap(), 2);
+        let done = api
+            .write(
+                &t,
+                &DocWrite::DeleteByIds {
+                    ids: vec![id_text(generated.get_object_id("_id").unwrap())],
+                },
+            )
+            .await
+            .expect("delete by ObjectId");
+        assert_eq!(done, DocWriteResult::Deleted { count: 1 });
+        assert_eq!(api.count(&t, "").await.unwrap(), 1);
+        assert_eq!(stored(&seed, &t, 3).await, doc! { "_id": 3 });
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_create_and_drop_index() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "users");
+        insert(&seed, &t, vec![doc! { "email": "a@x", "createdAt": 1 }]).await;
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+
+        let create = |keys: &str, options: IndexOptions| DocWrite::CreateIndex {
+            keys: keys.into(),
+            options,
+        };
+        let done = api
+            .write(
+                &t,
+                &create(
+                    "{email: 1}",
+                    IndexOptions {
+                        unique: true,
+                        ..IndexOptions::default()
+                    },
+                ),
+            )
+            .await
+            .expect("unique index");
+        assert_eq!(
+            done,
+            DocWriteResult::IndexCreated {
+                name: "email_1".into()
+            }
+        );
+        let done = api
+            .write(
+                &t,
+                &create(
+                    "{createdAt: 1}",
+                    IndexOptions {
+                        name: Some("ttl_created".into()),
+                        ttl_secs: Some(3600),
+                        ..IndexOptions::default()
+                    },
+                ),
+            )
+            .await
+            .expect("TTL index");
+        assert_eq!(
+            done,
+            DocWriteResult::IndexCreated {
+                name: "ttl_created".into()
+            }
+        );
+        let done = api
+            .write(
+                &t,
+                &create(
+                    "{nick: 1, age: -1}",
+                    IndexOptions {
+                        sparse: true,
+                        ..IndexOptions::default()
+                    },
+                ),
+            )
+            .await
+            .expect("sparse index");
+        assert_eq!(
+            done,
+            DocWriteResult::IndexCreated {
+                name: "nick_1_age_-1".into()
+            }
+        );
+
+        let email = index(api, &t, "email_1").await.expect("email_1 listed");
+        assert!(email.unique && !email.sparse && email.ttl_secs.is_none());
+        let ttl = index(api, &t, "ttl_created").await.expect("TTL listed");
+        assert_eq!(ttl.ttl_secs, Some(3600));
+        assert!(!ttl.unique);
+        let nick = index(api, &t, "nick_1_age_-1")
+            .await
+            .expect("sparse listed");
+        assert!(nick.sparse && !nick.unique);
+        // The unique index is enforced.
+        let err = write_err(
+            api,
+            &t,
+            &DocWrite::Insert {
+                documents: "{email: 'a@x'}".into(),
+            },
+        )
+        .await;
+        assert_eq!(err.params["code"], "11000", "{err:?}");
+
+        let drop = |name: &str| DocWrite::DropIndex { name: name.into() };
+        let err = write_err(api, &t, &drop("_id_")).await;
+        assert_eq!(err.code, codes::MONGO_CANNOT_DROP_ID_INDEX, "{err:?}");
+        assert!(index(api, &t, "_id_").await.is_some());
+        let done = api.write(&t, &drop("email_1")).await.expect("drop");
+        assert_eq!(done, DocWriteResult::IndexDropped);
+        assert!(index(api, &t, "email_1").await.is_none());
+        let err = write_err(api, &t, &drop("email_1")).await;
+        assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{err:?}");
+        assert_eq!(err.params["name"], "email_1");
+
+        let err = write_err(api, &t, &create("{a: }", IndexOptions::default())).await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+        assert_eq!(err.params["what"], "index_keys");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_read_only_driver_refuses_writes_and_merge() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "orders");
+        insert(&seed, &t, vec![doc! { "_id": 1, "v": 1 }]).await;
+        run(
+            &seed,
+            "shop",
+            doc! { "createIndexes": "orders", "indexes": [{ "key": { "v": 1 }, "name": "v_1" }] },
+        )
+        .await;
+        // Every command on `shop` lands in system.profile.
+        run(&seed, "shop", doc! { "profile": 2 }).await;
+
+        let mut p = params(&m);
+        p.config.read_only = true;
+        let conn = connect(p).await.expect("connect read-only");
+        let api = docs_api(&conn);
+
+        let writes = [
+            DocWrite::Insert {
+                documents: "{_id: 2}".into(),
+            },
+            DocWrite::ReplaceById {
+                id: id_text(1),
+                document: "{v: 2}".into(),
+            },
+            DocWrite::SetFields {
+                id: id_text(1),
+                set: vec![("v".into(), "2".into())],
+                unset: vec![],
+            },
+            DocWrite::DeleteByIds {
+                ids: vec![id_text(1)],
+            },
+            DocWrite::CreateIndex {
+                keys: "{w: 1}".into(),
+                options: IndexOptions::default(),
+            },
+            DocWrite::DropIndex { name: "v_1".into() },
+            // Refused before the text is even read.
+            DocWrite::Insert {
+                documents: "not json".into(),
+            },
+        ];
+        for op in &writes {
+            let err = write_err(api, &t, op).await;
+            assert_eq!(err.code, codes::SAFETY_READ_ONLY_BLOCKED, "{op:?}: {err:?}");
+        }
+        let merge = AggregateRequest {
+            target: t.clone(),
+            pipeline: r#"[{$merge: {into: "x"}}]"#.into(),
+        };
+        let err = api
+            .aggregate(
+                &merge,
+                &ExecOptions::default(),
+                &mut Collect::default(),
+                "nc-ro-w-1",
+            )
+            .await
+            .expect_err("$merge on a read-only connection");
+        assert_eq!(err.code, codes::SAFETY_READ_ONLY_BLOCKED, "{err:?}");
+
+        // Nothing reached the server: no profiled write, index command or
+        // aggregate (checked first, before this test's own reads), no
+        // collection `x`, the data and the indexes untouched.
+        let profile = seed
+            .database("shop")
+            .collection::<Document>("system.profile");
+        let sent = doc! { "$or": [
+            { "op": { "$in": ["insert", "update", "remove"] } },
+            { "command.createIndexes": { "$exists": true } },
+            { "command.dropIndexes": { "$exists": true } },
+            { "command.aggregate": "orders" },
+        ] };
+        assert_eq!(profile.count_documents(sent).await.unwrap(), 0);
+        let names = seed.database("shop").list_collection_names().await.unwrap();
+        assert!(!names.iter().any(|n| n == "x"), "{names:?}");
+        assert_eq!(stored(&seed, &t, 1).await, doc! { "_id": 1, "v": 1 });
+        let ids = coll(&seed, &t).distinct("_id", doc! {}).await.unwrap();
+        assert_eq!(ids, [Bson::Int32(1)]);
+        let index_names: Vec<String> = api
+            .list_indexes(&t)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(index_names, ["_id_", "v_1"]);
+        conn.close().await;
+
+        // Control: the same write on a writable connection reaches the
+        // profiler.
+        let rw = connect(params(&m)).await.expect("connect");
+        docs_api(&rw)
+            .write(&t, &writes[0])
+            .await
+            .expect("insert on a writable connection");
+        let inserts = doc! { "op": "insert", "ns": "shop.orders" };
+        assert_eq!(profile.count_documents(inserts).await.unwrap(), 1);
+        rw.close().await;
     }
 }
