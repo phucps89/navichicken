@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Tab } from "@/app/tabsStore";
 import { i18n } from "@/i18n";
-import type { ConnectionView_Serialize, IpcBytes, KeyEntry, KvOp_Serialize, KvOverview, ScanRequest_Serialize } from "@/ipc/bindings";
+import type { ConnectionView_Serialize, IpcBytes, KeyEntry, KvOp_Serialize, KvOverview, ScanRequest_Serialize, ValuePage_Serialize, ValueRequest_Serialize } from "@/ipc/bindings";
 import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
 import { renderWithProviders } from "@/test/render";
@@ -45,6 +45,21 @@ let overview: KvOverview;
 let scans: ScanRequest_Serialize[];
 let infoCalls: { db: number; key: IpcBytes }[];
 let ops: { db: number; op: KvOp_Serialize }[];
+let reads: { db: number; key: IpcBytes; req: ValueRequest_Serialize }[];
+
+/** A small value of each key's type. */
+function valuePage(req: ValueRequest_Serialize): ValuePage_Serialize {
+  switch (req.t) {
+    case "string":
+      return { t: "string", v: { value: { bytes: { t: "utf8", v: "hello" }, len: 5 } } };
+    case "hash":
+      return { t: "hash", v: { entries: [[{ bytes: { t: "utf8", v: "name" }, len: 4 }, { bytes: { t: "utf8", v: "ann" }, len: 3 }]], cursor: null } };
+    case "list":
+      return { t: "list", v: { start: 0, items: [{ bytes: { t: "utf8", v: "first" }, len: 5 }], total: 1 } };
+    default:
+      throw { code: "test.unexpected_read", params: {}, detail: req.t };
+  }
+}
 
 beforeAll(() => {
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
@@ -57,6 +72,7 @@ beforeEach(async () => {
   scans = [];
   infoCalls = [];
   ops = [];
+  reads = [];
   mockIPC((cmd, args) => {
     const a = args as Record<string, unknown>;
     switch (cmd) {
@@ -74,6 +90,9 @@ beforeEach(async () => {
         const entry = keys.find((k) => JSON.stringify(k.key) === JSON.stringify(a.key));
         return { key: a.key, key_type: entry?.key_type ?? { t: "string" }, ttl_ms: null, length: 1, encoding: "raw", memory_bytes: 64 };
       }
+      case "redis_read_value":
+        reads.push({ db: a.db as number, key: a.key as IpcBytes, req: a.req as ValueRequest_Serialize });
+        return valuePage(a.req as ValueRequest_Serialize);
       case "redis_apply":
         ops.push({ db: a.db as number, op: a.op as KvOp_Serialize });
         return { kind: "done", value: { t: "int", v: 1 } };
@@ -155,6 +174,29 @@ describe("RedisTab keys view", () => {
     await user.click(screen.getByRole("tab", { name: t("redis.tab.keys") }));
     expect(row("fresh")).toHaveAttribute("aria-selected", "true");
     expect(scans).toHaveLength(1);
+  });
+
+  it("RedisTab_selecting_key_shows_its_viewer", async () => {
+    const user = userEvent.setup();
+    setup();
+    await screen.findByText(t("redis.keys.total", { total: 3 }));
+    await user.click(screen.getByRole("button", { name: t("redis.keys.scan") }));
+
+    // A string: its value in the string viewer, read by the key's own bytes.
+    await user.click(await within(tree()).findByRole("treeitem", { name: '"\\xff"' }));
+    const value = await screen.findByRole("region", { name: t("redis.value.section") });
+    expect(await within(value).findByRole("textbox", { name: t("redis.value.value") })).toHaveValue("hello");
+    expect(reads[0]).toEqual({ db: 0, key: binaryKey, req: { t: "string", v: { full: false } } });
+
+    // A hash, then a list: each gets its own viewer.
+    await user.click(row("\\xff"));
+    expect(await screen.findByRole("table", { name: t("redis.value.hash.table") })).toHaveTextContent("ann");
+    expect(screen.queryByRole("textbox", { name: t("redis.value.value") })).toBeNull();
+    expect(reads.at(-1)).toMatchObject({ key: lookalikeKey, req: { t: "hash" } });
+    await user.click(row(t("redis.keys.folder", { name: "user", keys: 1 })));
+    await user.click(await within(tree()).findByRole("treeitem", { name: "1" }));
+    expect(await screen.findByRole("table", { name: t("redis.value.list.table") })).toHaveTextContent("first");
+    expect(screen.queryByRole("table", { name: t("redis.value.hash.table") })).toBeNull();
   });
 
   it("a cluster always uses database 0 and shows the overview's total", async () => {

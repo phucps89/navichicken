@@ -126,6 +126,25 @@ export function toEditable(b: IpcBytes): { mode: BytesMode; text: string } {
   return { mode: "escaped", text: escapeBytes(b) };
 }
 
+/**
+ * How an existing value is put in a multi-line editor (`<textarea>`,
+ * CodeMirror) to edit: plain text in `text` mode when it is UTF-8 whose
+ * only hidden characters are `\n` and `\t` (both editors keep them);
+ * anything else in `escaped` mode, so editing never drops or changes a
+ * byte: a `\r` (editors turn `\r\n` into `\n`), any other hidden
+ * character, or bytes that are not UTF-8. A leading `"` stays text here:
+ * an editor shows the value itself, never a display name.
+ */
+export function toEditableMultiline(b: IpcBytes): { mode: BytesMode; text: string } {
+  if (b.t === "utf8") return HIDDEN.test(b.v.replace(/[\n\t]/g, "")) ? { mode: "escaped", text: escapeText(b.v) } : { mode: "text", text: b.v };
+  return { mode: "escaped", text: escapeBytes(b) };
+}
+
+/** The bytes in escaped form (no quotes), whether they are text or not. */
+export function toEscaped(b: IpcBytes): string {
+  return b.t === "utf8" ? escapeText(b.v) : escapeBytes(b);
+}
+
 const ESCAPES: Record<string, number> = { "\\": 0x5c, '"': 0x22, n: 0x0a, r: 0x0d, t: 0x09, a: 0x07, b: 0x08 };
 const HEX = /^[0-9a-fA-F]{2}$/;
 

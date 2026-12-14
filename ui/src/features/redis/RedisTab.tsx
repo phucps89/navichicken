@@ -10,6 +10,7 @@ import { KeyBrowser, useKeyScan } from "./KeyBrowser";
 import { KeyHeader } from "./KeyHeader";
 import { NewKeyDialog } from "./NewKeyDialog";
 import { redisKeys, useRedisOverview } from "./queries";
+import { ValueEditor } from "./ValueEditor";
 
 /** The sub-views of a Redis tab. */
 export type RedisView = "keys" | "console" | "server";
@@ -62,21 +63,24 @@ export function RedisTab({ tab }: { tab: Tab }) {
             </div>
             <div className="min-w-0 flex-1 overflow-auto">
               {selected && connection ? (
-                <KeyHeader
-                  key={`${db}:${bytesId(selected.key)}`}
-                  connection={connection}
-                  db={db}
-                  entry={selected}
-                  onRenamed={(newKey) => {
-                    scan.rename(selected.key, newKey);
-                    setSelected({ ...selected, key: newKey });
-                  }}
-                  onDeleted={() => {
-                    scan.remove(selected.key);
-                    setSelected(null);
-                    countsChanged();
-                  }}
-                />
+                <>
+                  <KeyHeader
+                    key={`${db}:${bytesId(selected.key)}`}
+                    connection={connection}
+                    db={db}
+                    entry={selected}
+                    onRenamed={(newKey) => {
+                      scan.rename(selected.key, newKey);
+                      setSelected({ ...selected, key: newKey });
+                    }}
+                    onDeleted={() => {
+                      scan.remove(selected.key);
+                      setSelected(null);
+                      countsChanged();
+                    }}
+                  />
+                  <ValueEditor key={`value:${db}:${bytesId(selected.key)}`} connection={connection} db={db} entry={selected} />
+                </>
               ) : (
                 <p className="p-3 text-sm text-muted-foreground">{t("redis.key.select_hint")}</p>
               )}

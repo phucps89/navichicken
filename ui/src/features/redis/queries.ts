@@ -12,6 +12,8 @@ export const redisKeys = {
   overview: (connId: string) => ["explorer", connId, "redis_overview"] as const,
   /** One key's type, TTL, length, encoding and memory (the key by its bytes). */
   keyInfo: (connId: string, db: number, key: IpcBytes) => ["explorer", connId, "redis_key_info", db, bytesId(key)] as const,
+  /** Every window read of one key's value (the key by its bytes); viewers add what they read. */
+  value: (connId: string, db: number, key: IpcBytes) => ["explorer", connId, "redis_value", db, bytesId(key)] as const,
 };
 
 /** Mode, nodes, databases with their key counts, and the key separator. */

@@ -60,7 +60,7 @@ const COLUMNS: Record<Exclude<NewKeyType, "string">, Column[]> = {
   stream: ["field", "value"],
 };
 /** What ZADD reads as a score: a number, or ±inf. */
-const SCORE = /^[+-]?(inf|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?)$/i;
+export const SCORE = /^[+-]?(inf|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?)$/i;
 
 /**
  * Creates a key (`KvOp::Create`, which refuses an existing name): its name

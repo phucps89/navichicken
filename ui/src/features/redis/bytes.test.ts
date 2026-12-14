@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IpcBytes } from "@/ipc/bindings";
-import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray, toEditable } from "./bytes";
+import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray, toEditable, toEditableMultiline, toEscaped } from "./bytes";
 
 const b64 = (bytes: number[]): IpcBytes => ({ t: "base64", v: btoa(String.fromCharCode(...bytes)) });
 const raw = (b: IpcBytes) => Array.from(toByteArray(b));
@@ -118,6 +118,19 @@ describe("bytes", () => {
     for (const b of [u("a\nb"), u('"q'), u("abc\u202Edef"), b64([0xff, 0x00])]) {
       const { mode, text } = toEditable(b);
       expect(displayToBytes(text, mode)).toEqual(b);
+    }
+  });
+
+  it("multi-line editors take text with newlines and tabs as is, and escape anything an editor would change", () => {
+    expect(toEditableMultiline({ t: "utf8", v: '"a"\n\tb' })).toEqual({ mode: "text", text: '"a"\n\tb' });
+    // \r would become \n in a textarea or CodeMirror.
+    expect(toEditableMultiline({ t: "utf8", v: "a\r\nb" })).toEqual({ mode: "escaped", text: "a\\r\\nb" });
+    expect(toEditableMultiline({ t: "utf8", v: "a\u2028b" })).toEqual({ mode: "escaped", text: "a\\xe2\\x80\\xa8b" });
+    expect(toEditableMultiline(b64([0xff, 0x0a]))).toEqual({ mode: "escaped", text: "\\xff\\n" });
+    for (const b of [{ t: "utf8", v: "a\r\nb\u202e" } as IpcBytes, b64([0xff, 0x00, 0x22])]) {
+      const { mode, text } = toEditableMultiline(b);
+      expect(sameBytes(displayToBytes(text, mode), b)).toBe(true);
+      expect(sameBytes(displayToBytes(toEscaped(b), "escaped"), b)).toBe(true);
     }
   });
 });
