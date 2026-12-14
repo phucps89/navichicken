@@ -40,10 +40,14 @@ export function fromByteArray(bytes: Uint8Array): IpcBytes {
   try {
     return { t: "utf8", v: strictUtf8.decode(bytes) };
   } catch {
-    let s = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return { t: "base64", v: btoa(s) };
+    return { t: "base64", v: toBase64(bytes) };
   }
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 const NAMED: Record<number, string> = { 0x5c: "\\\\", 0x22: '\\"', 0x0a: "\\n", 0x0d: "\\r", 0x09: "\\t", 0x07: "\\a", 0x08: "\\b" };
@@ -136,8 +140,90 @@ export function toEditable(b: IpcBytes): { mode: BytesMode; text: string } {
  * an editor shows the value itself, never a display name.
  */
 export function toEditableMultiline(b: IpcBytes): { mode: BytesMode; text: string } {
-  if (b.t === "utf8") return HIDDEN.test(b.v.replace(/[\n\t]/g, "")) ? { mode: "escaped", text: escapeText(b.v) } : { mode: "text", text: b.v };
+  if (b.t === "utf8") return HIDDEN_IN_LINES.test(b.v) ? { mode: "escaped", text: escapeText(b.v) } : { mode: "text", text: b.v };
   return { mode: "escaped", text: escapeBytes(b) };
+}
+
+/** [`HIDDEN`] characters except `\n` and `\t`, which multi-line editors keep. */
+const HIDDEN_IN_LINES = /(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+/** Characters [`escapeText`] writes for one character. */
+function escapedCharLength(ch: string): number {
+  const code = ch.codePointAt(0)!;
+  if (code < 0x80 && NAMED[code]) return 2;
+  if (HIDDEN.test(ch)) return 4 * utf8.encode(ch).length;
+  return ch.length;
+}
+
+/** The first `n` bytes of base64 text `v` (all of them when shorter). */
+function base64Head(v: string, n: number): Uint8Array {
+  return toByteArray({ t: "base64", v: v.slice(0, Math.ceil(n / 3) * 4) }).subarray(0, n);
+}
+
+/** Bytes in base64 text `v` (without decoding it). */
+function base64Length(v: string): number {
+  return (v.length / 4) * 3 - (v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0);
+}
+
+/**
+ * The length of the text [`toEditable`] (or, `multiline`,
+ * [`toEditableMultiline`]) gives for `b`, counted without building it and
+ * only as far as needed: any text longer than `limit` gives a number
+ * above `limit`. Escaped text counts its escapes (`\xff` is 4 characters).
+ */
+export function editableLength(b: IpcBytes, multiline: boolean, limit: number): number {
+  let n = 0;
+  if (b.t === "utf8") {
+    if (!(multiline ? HIDDEN_IN_LINES.test(b.v) : needsEscape(b.v))) return b.v.length;
+    for (const ch of b.v) {
+      n += escapedCharLength(ch);
+      if (n > limit) break;
+    }
+    return n;
+  }
+  // Every byte takes at least one character: the first limit + 1 bytes settle it.
+  for (const byte of base64Head(b.v, limit + 1)) {
+    n += NAMED[byte] ? 2 : byte >= 0x20 && byte <= 0x7e ? 1 : 4;
+    if (n > limit) break;
+  }
+  return n;
+}
+
+/**
+ * The first `n` characters (UTF-8 text; a surrogate pair is never split)
+ * or bytes of `b`, and whether that is less than all of it. Bytes that are
+ * not UTF-8 stay base64, so the head is shown and edited escaped like the
+ * whole value.
+ */
+function headOf(b: IpcBytes, n: number): { head: IpcBytes; cut: boolean } {
+  if (b.t === "utf8") {
+    if (b.v.length <= n) return { head: b, cut: false };
+    const high = b.v.charCodeAt(n - 1);
+    const end = high >= 0xd800 && high <= 0xdbff ? n - 1 : n;
+    return { head: { t: "utf8", v: b.v.slice(0, end) }, cut: true };
+  }
+  return { head: { t: "base64", v: toBase64(base64Head(b.v, n)) }, cut: base64Length(b.v) > n };
+}
+
+/**
+ * [`toEditableMultiline`] of the head of `b` ([`headOf`]), in the mode the
+ * whole value takes: a hidden character after the head still makes it
+ * escaped.
+ */
+export function editableHead(b: IpcBytes, n: number): { mode: BytesMode; text: string } {
+  const { head } = headOf(b, n);
+  if (b.t === "utf8" && head.t === "utf8") return HIDDEN_IN_LINES.test(b.v) ? { mode: "escaped", text: escapeText(head.v) } : { mode: "text", text: head.v };
+  return { mode: "escaped", text: escapeBytes(head) };
+}
+
+/**
+ * [`bytesToDisplay`] of the head of `b` ([`headOf`]), quoted when the whole
+ * value would be; `cut` when the head is not all of it.
+ */
+export function displayHead(b: IpcBytes, n: number): { text: string; cut: boolean } {
+  const { head, cut } = headOf(b, n);
+  if (b.t === "utf8" && head.t === "utf8") return { text: needsEscape(b.v) ? `"${escapeText(head.v)}"` : head.v, cut };
+  return { text: `"${escapeBytes(head)}"`, cut };
 }
 
 /** The bytes in escaped form (no quotes), whether they are text or not. */

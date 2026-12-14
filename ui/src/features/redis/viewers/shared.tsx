@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, type ReactNode, useId, useState } from "react";
+import { type FormEvent, type ReactNode, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,7 +18,7 @@ import {
 } from "@/ipc/bindings";
 import { call, IpcErrorException, useErrorText } from "@/ipc/client";
 import { codeInputProps } from "@/lib/codeInput";
-import { type BytesMode, bytesId, bytesToDisplay, displayToBytes, readBytes, sameBytes, toEditable, toEditableMultiline, toEscaped } from "../bytes";
+import { type BytesMode, bytesId, displayHead, displayToBytes, editableLength, readBytes, sameBytes, toEditable, toEditableMultiline, toEscaped } from "../bytes";
 import { escapeErrorText, useApplyOp } from "../NewKeyDialog";
 import { redisKeys } from "../queries";
 
@@ -44,9 +44,42 @@ export function byteLength(b: IpcBytes): number {
   return (b.v.length / 4) * 3 - (b.v.endsWith("==") ? 2 : b.v.endsWith("=") ? 1 : 0);
 }
 
+/**
+ * Most editor text a value may take to be edited: 4 MiB (UTF-16 units),
+ * counting escapes for a value edited escaped. A longer value is shown
+ * read-only (its first [`HEAD_SHOWN`] as text, all of it in hex).
+ */
+export const EDIT_MAX = 4 * 1024 * 1024;
+/** How much of a value too large to edit the Text and JSON views show: 64 KiB. */
+export const HEAD_SHOWN = 64 * 1024;
+
+/** What [`isPreview`] and [`isTooLargeToEdit`] found, by item (items are kept by the query cache). */
+const measured = new WeakMap<KvItem, { preview: boolean; tooLarge?: boolean }>();
+
+function measure(item: KvItem) {
+  let m = measured.get(item);
+  if (!m) {
+    m = { preview: byteLength(item.bytes) < item.len };
+    measured.set(item, m);
+  }
+  return m;
+}
+
 /** Whether the item is cut to a preview (`bytes` holds less than `len`): its bytes cannot name or replace it. */
 export function isPreview(item: KvItem): boolean {
-  return byteLength(item.bytes) < item.len;
+  return measure(item).preview;
+}
+
+/** Whether the item's editor text (multi-line, escaped when needed) is over [`EDIT_MAX`]. */
+export function isTooLargeToEdit(item: KvItem): boolean {
+  const m = measure(item);
+  m.tooLarge ??= editableLength(item.bytes, true, EDIT_MAX) > EDIT_MAX;
+  return m.tooLarge;
+}
+
+/** The bytes the draft's text stands for, read again only when the text or its mode changes. */
+export function useRead(draft: Draft) {
+  return useMemo(() => readBytes(draft.text, draft.mode), [draft.text, draft.mode]);
 }
 
 /** The `code` of an IPC error, if it is one. */
@@ -117,8 +150,9 @@ const MAX_SHOWN = 1000;
  */
 export function ItemText({ item }: { item: KvItem }) {
   const { t } = useTranslation();
-  const display = bytesToDisplay(item.bytes);
-  const shown = display.length > MAX_SHOWN ? `${Array.from(display).slice(0, MAX_SHOWN).join("")}…` : display;
+  // Only the head is escaped: a value loaded in full may be 64 MiB.
+  const { text, cut } = displayHead(item.bytes, MAX_SHOWN);
+  const shown = cut || text.length > MAX_SHOWN ? `${Array.from(text).slice(0, MAX_SHOWN).join("")}…` : text;
   return (
     <span className="font-mono break-all whitespace-pre-wrap">
       {shown}
@@ -148,6 +182,7 @@ export function draftOf(b: IpcBytes | null, multiline: boolean): Draft {
 export function BytesField({
   label,
   draft,
+  read,
   onChange,
   multiline = false,
   readOnly = false,
@@ -155,6 +190,8 @@ export function BytesField({
 }: {
   label: string;
   draft: Draft;
+  /** The draft's bytes ([`useRead`]), read once by the owner of the draft. */
+  read: ReturnType<typeof readBytes>;
   onChange: (draft: Draft) => void;
   multiline?: boolean;
   readOnly?: boolean;
@@ -163,7 +200,6 @@ export function BytesField({
   const { t } = useTranslation();
   const id = useId();
   const [refused, setRefused] = useState(false);
-  const read = readBytes(draft.text, draft.mode);
 
   const changeMode = (mode: BytesMode) => {
     setRefused(false);
@@ -307,11 +343,11 @@ export function BytesForm({
   onDone: () => void;
 }) {
   const [draft, setDraft] = useState(() => draftOf(initial, multiline));
-  const read = readBytes(draft.text, draft.mode);
-  const changed = read.bytes !== null && (initial === null || !sameBytes(read.bytes, initial));
+  const read = useRead(draft);
+  const changed = useMemo(() => read.bytes !== null && (initial === null || !sameBytes(read.bytes, initial)), [read, initial]);
   return (
     <DialogForm canSubmit={changed} onDone={onDone} submit={() => onSubmit(read.bytes!)}>
-      <BytesField label={label} draft={draft} onChange={setDraft} multiline={multiline} autoFocus />
+      <BytesField label={label} draft={draft} read={read} onChange={setDraft} multiline={multiline} autoFocus />
     </DialogForm>
   );
 }

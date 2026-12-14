@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IpcBytes } from "@/ipc/bindings";
-import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray, toEditable, toEditableMultiline, toEscaped } from "./bytes";
+import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray, toEditable, toEditableMultiline, toEscaped, editableLength, editableHead, displayHead } from "./bytes";
 
 const b64 = (bytes: number[]): IpcBytes => ({ t: "base64", v: btoa(String.fromCharCode(...bytes)) });
 const raw = (b: IpcBytes) => Array.from(toByteArray(b));
@@ -132,5 +132,39 @@ describe("bytes", () => {
       expect(sameBytes(displayToBytes(text, mode), b)).toBe(true);
       expect(sameBytes(displayToBytes(toEscaped(b), "escaped"), b)).toBe(true);
     }
+  });
+
+  it("measures the editable text without building it, stopping past the limit", () => {
+    const cases: [IpcBytes, boolean][] = [
+      [{ t: "utf8", v: "plain text\n\ttabbed" }, true],
+      [{ t: "utf8", v: "plain text\n" }, false],
+      [{ t: "utf8", v: "a\r\nb\u202e😀\"" }, true],
+      [b64([0xff, 0x00, 0x22, 0x41, 0x0a]), true],
+    ];
+    for (const [b, multiline] of cases) {
+      const text = (multiline ? toEditableMultiline(b) : toEditable(b)).text;
+      expect(editableLength(b, multiline, 1000)).toBe(text.length);
+    }
+    // Escaped bytes count four characters each; counting stops just past the limit.
+    const ff = b64(Array.from({ length: 3000 }, () => 0xff));
+    expect(editableLength(ff, true, 20_000)).toBe(12_000);
+    expect(editableLength(ff, true, 100)).toBeGreaterThan(100);
+    expect(editableLength(ff, true, 100)).toBeLessThan(110);
+  });
+
+  it("takes the head of a value in the form the whole value is edited and shown in", () => {
+    // The hidden character after the head still makes the head escaped and quoted.
+    const text: IpcBytes = { t: "utf8", v: "abcdef\r" };
+    expect(editableHead(text, 3)).toEqual({ mode: "escaped", text: "abc" });
+    expect(displayHead(text, 3)).toEqual({ text: '"abc"', cut: true });
+    expect(editableHead({ t: "utf8", v: "abcdef" }, 3)).toEqual({ mode: "text", text: "abc" });
+    expect(displayHead({ t: "utf8", v: "ab" }, 3)).toEqual({ text: "ab", cut: false });
+    // A surrogate pair is never split.
+    expect(editableHead({ t: "utf8", v: "a😀b" }, 2)).toEqual({ mode: "text", text: "a" });
+    // Bytes: at least the first n, escaped.
+    const bin = b64([0x41, 0xff, 0x42, 0x43, 0x44, 0x45, 0x46]);
+    expect(editableHead(bin, 3)).toEqual({ mode: "escaped", text: "A\\xffB" });
+    expect(displayHead(bin, 3)).toEqual({ text: '"A\\xffB"', cut: true });
+    expect(displayHead(bin, 100)).toEqual({ text: '"A\\xffBCDEF"', cut: false });
   });
 });

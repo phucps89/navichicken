@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import type { IpcBytes, KvItem } from "@/ipc/bindings";
-import { bytesId, bytesToDisplay, readBytes } from "../bytes";
+import { bytesId, bytesToDisplay } from "../bytes";
 import {
   BytesField,
   BytesForm,
@@ -11,10 +11,12 @@ import {
   draftOf,
   Failure,
   isPreview,
+  isTooLargeToEdit,
   ItemText,
   PatternFilter,
   readValue,
   RowAction,
+  useRead,
   useScanPages,
   useValueEdits,
   ValueDialog,
@@ -27,7 +29,8 @@ type Dialog = { kind: "add" } | { kind: "edit"; field: KvItem; value: KvItem };
  * A hash in `HSCAN` windows of 100 with a field pattern and "Load more".
  * Fields are added and values edited with `HashSet`, fields deleted with
  * `HashDel`, each naming the field by the bytes the scan returned. A value
- * cut to a preview is read-only until "Load full" (`HashField`); a field
+ * cut to a preview is read-only until "Load full" (`HashField { full }`),
+ * and stays read-only over 4 MiB of editor text ([`EDIT_MAX`]); a field
  * cut to a preview is read-only.
  */
 export function HashViewer(props: ViewerProps) {
@@ -98,6 +101,7 @@ export function HashViewer(props: ViewerProps) {
             const name = bytesToDisplay(field.bytes);
             const fieldCut = isPreview(field);
             const valueCut = isPreview(value);
+            const tooLarge = !valueCut && isTooLargeToEdit(value);
             return (
               <tr key={id} className="border-t align-top">
                 <td className="py-1 pr-2">
@@ -105,6 +109,7 @@ export function HashViewer(props: ViewerProps) {
                 </td>
                 <td className="py-1 pr-2">
                   <ItemText item={value} />
+                  {tooLarge ? <span className="ml-2 text-xs text-muted-foreground">{t("redis.value.too_long")}</span> : null}
                   {valueCut && !fieldCut ? (
                     fulls.has(id) ? (
                       <span className="ml-2 text-xs text-muted-foreground">{t("redis.value.too_long")}</span>
@@ -124,8 +129,8 @@ export function HashViewer(props: ViewerProps) {
                 <td className="py-1 text-right whitespace-nowrap">
                   <RowAction
                     label={t("redis.value.edit_item", { name })}
-                    disabled={fieldCut || valueCut || edits.pending}
-                    reason={t("redis.value.cut_readonly")}
+                    disabled={fieldCut || valueCut || tooLarge || edits.pending}
+                    reason={t(tooLarge ? "redis.value.too_long" : "redis.value.cut_readonly")}
                     onClick={() => setDialog({ kind: "edit", field, value })}
                   >
                     <Pencil />
@@ -175,12 +180,12 @@ function AddFieldForm({ onSubmit, onDone }: { onSubmit: (field: IpcBytes, value:
   const { t } = useTranslation();
   const [field, setField] = useState(() => draftOf(null, false));
   const [value, setValue] = useState(() => draftOf(null, true));
-  const f = readBytes(field.text, field.mode);
-  const v = readBytes(value.text, value.mode);
+  const f = useRead(field);
+  const v = useRead(value);
   return (
     <DialogForm canSubmit={f.bytes !== null && v.bytes !== null} onDone={onDone} submit={() => onSubmit(f.bytes!, v.bytes!)}>
-      <BytesField label={t("redis.value.hash.field")} draft={field} onChange={setField} autoFocus />
-      <BytesField label={t("redis.value.value")} draft={value} onChange={setValue} multiline />
+      <BytesField label={t("redis.value.hash.field")} draft={field} read={f} onChange={setField} autoFocus />
+      <BytesField label={t("redis.value.value")} draft={value} read={v} onChange={setValue} multiline />
     </DialogForm>
   );
 }

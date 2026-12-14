@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { IpcBytes, ZItem } from "@/ipc/bindings";
 import { codeInputProps } from "@/lib/codeInput";
-import { bytesId, bytesToDisplay, readBytes } from "../bytes";
+import { bytesId, bytesToDisplay } from "../bytes";
 import { SCORE } from "../NewKeyDialog";
 import {
   BytesField,
@@ -21,6 +21,7 @@ import {
   PAGE,
   readValue,
   RowAction,
+  useRead,
   useValueEdits,
   ValueDialog,
   valueKey,
@@ -191,13 +192,13 @@ function ScoreForm({
   const id = useId();
   const [member, setMember] = useState(() => draftOf(null, false));
   const [score, setScore] = useState(initial);
-  const m = readBytes(member.text, member.mode);
+  const m = useRead(member);
   const s = score.trim();
   const valid = SCORE.test(s);
   const canSubmit = valid && (withMember ? m.bytes !== null : s !== initial);
   return (
     <DialogForm canSubmit={canSubmit} onDone={onDone} submit={() => onSubmit(withMember ? m.bytes : null, s)}>
-      {withMember ? <BytesField label={t("redis.value.zset.member")} draft={member} onChange={setMember} autoFocus /> : null}
+      {withMember ? <BytesField label={t("redis.value.zset.member")} draft={member} read={m} onChange={setMember} autoFocus /> : null}
       <div className="grid gap-2">
         <Label htmlFor={`${id}-score`}>{t("redis.value.zset.score")}</Label>
         <Input

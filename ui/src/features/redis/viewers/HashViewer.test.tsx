@@ -104,4 +104,32 @@ describe("HashViewer", () => {
     expect(button("redis.value.edit_item", "long-fi")).toBeDisabled();
     expect(button("redis.value.delete_item", "long-fi")).toBeDisabled();
   });
+
+  it("a hash value loaded in full is editable up to 4 MiB of editor text", async () => {
+    const MiB = 1024 * 1024;
+    mockRedis((req: ValueRequest_Serialize) => {
+      if (req.t === "hash_field") {
+        const big = req.v.field.t === "utf8" && req.v.field.v === "big";
+        return { t: "field", v: { value: it8(big ? "b".repeat(4 * MiB + 1) : "c".repeat(100_000)) } };
+      }
+      return {
+        t: "hash",
+        v: {
+          entries: [
+            [it8("big"), it8("b".repeat(10), 4 * MiB + 1)],
+            [it8("ok"), it8("c".repeat(10), 100_000)],
+          ],
+          cursor: null,
+        },
+      };
+    });
+    const user = userEvent.setup();
+    renderViewer(<HashViewer connection={connection} db={1} redisKey={redisKey} />);
+    await user.click(await screen.findByRole("button", { name: t("redis.value.load_full_item", { name: "big" }) }));
+    expect(await within(table()).findByText(t("redis.value.too_long"))).toBeInTheDocument();
+    expect(button("redis.value.edit_item", "big")).toBeDisabled();
+    await user.click(button("redis.value.load_full_item", "ok"));
+    await waitFor(() => expect(button("redis.value.edit_item", "ok")).toBeEnabled());
+    expect(within(table()).getAllByText(t("redis.value.too_long"))).toHaveLength(1);
+  });
 });

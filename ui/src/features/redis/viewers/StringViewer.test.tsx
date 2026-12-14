@@ -1,11 +1,20 @@
 import { EditorView } from "@codemirror/view";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
 import type { IpcBytes, KvItem, ValueRequest_Serialize } from "@/ipc/bindings";
+import { readBytes } from "../bytes";
 import { StringViewer } from "./StringViewer";
 import { connection, giveElementsHeight, latin1, mockRedis, redisKey, renderViewer, t, utf8 } from "./testing";
+
+// The real readBytes, counted: parsing the editor text must happen once per change.
+vi.mock("../bytes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../bytes")>();
+  return { ...actual, readBytes: vi.fn(actual.readBytes) };
+});
+
+const MiB = 1024 * 1024;
 
 beforeAll(giveElementsHeight);
 beforeEach(() => i18n.changeLanguage("en"));
@@ -163,5 +172,56 @@ describe("StringViewer", () => {
     await user.click(save());
     await waitFor(() => expect(calls.applies).toHaveLength(1));
     expect(calls.applies[0]!.op).toMatchObject({ t: "set_string", v: { value: utf8("{not json}") } });
+  });
+
+  it("a value just over 4 MiB of editor text is read-only and shows its first 64 KiB", async () => {
+    const calls = strings(item(utf8("a".repeat(4 * MiB + 1))));
+    const user = userEvent.setup();
+    setup();
+    expect(await screen.findByText(t("redis.value.too_large"))).toBeInTheDocument();
+    expect(valueBox()).toHaveAttribute("readonly");
+    expect((valueBox() as HTMLTextAreaElement).value).toHaveLength(64 * 1024);
+    expect(save()).toBeDisabled();
+    // The hex view shows all of it.
+    await user.click(tab("hex"));
+    expect(screen.getByRole("table", { name: t("redis.value.hex.table") })).toHaveAttribute("aria-rowcount", String(4 * MiB / 16 + 2));
+    expect(calls.applies).toHaveLength(0);
+  });
+
+  it("the gate counts the escaped text of a value shown escaped", async () => {
+    // 1.2 MB of 0xff is 4.8 M characters escaped.
+    strings(item(latin1("\xff".repeat(1_200_000))));
+    setup();
+    expect(await screen.findByText(t("redis.value.too_large"))).toBeInTheDocument();
+    expect(valueBox()).toHaveValue("\\xff".repeat(64 * 1024));
+    expect(valueBox()).toHaveAttribute("readonly");
+  });
+
+  it("a value of exactly 4 MiB of editor text is editable", async () => {
+    const value = "a".repeat(4 * MiB);
+    const calls = strings(item(utf8(value)));
+    setup();
+    await waitFor(() => expect((valueBox() as HTMLTextAreaElement).value).toHaveLength(4 * MiB));
+    expect(screen.queryByText(t("redis.value.too_large"))).toBeNull();
+    expect(valueBox()).not.toHaveAttribute("readonly");
+    fireEvent.change(valueBox(), { target: { value: value + "!" } });
+    fireEvent.click(save());
+    await waitFor(() => expect(calls.applies).toHaveLength(1));
+    expect(calls.applies[0]!.op).toEqual({ t: "set_string", v: { key: redisKey, value: utf8(value + "!"), keep_ttl: true } });
+  });
+
+  it("typing in a 3 MiB value parses the editor text once per change", async () => {
+    // A leading \r makes the value escaped, so reading it back is a real parse.
+    strings(item(utf8("\r" + "a".repeat(3 * MiB))));
+    setup();
+    await waitFor(() => expect((valueBox() as HTMLTextAreaElement).value).toHaveLength(3 * MiB + 2));
+    expect(valueBox()).not.toHaveAttribute("readonly");
+    const parses = () => vi.mocked(readBytes).mock.calls.filter(([text]) => text.length > MiB).length;
+    const before = parses();
+    for (let i = 1; i <= 3; i++) {
+      fireEvent.change(valueBox(), { target: { value: (valueBox() as HTMLTextAreaElement).value + "x" } });
+      await waitFor(() => expect(save()).toBeEnabled());
+      expect(parses()).toBe(before + i);
+    }
   });
 });
