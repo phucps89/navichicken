@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { TREE_STALE_MS } from "@/features/explorer/queries";
-import { commands } from "@/ipc/bindings";
+import { commands, type IpcBytes } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
+import { bytesId } from "./bytes";
 
 /**
  * Redis metadata keys. They sit under `["explorer", connId]`, so refreshing
@@ -9,6 +10,8 @@ import { call } from "@/ipc/client";
  */
 export const redisKeys = {
   overview: (connId: string) => ["explorer", connId, "redis_overview"] as const,
+  /** One key's type, TTL, length, encoding and memory (the key by its bytes). */
+  keyInfo: (connId: string, db: number, key: IpcBytes) => ["explorer", connId, "redis_key_info", db, bytesId(key)] as const,
 };
 
 /** Mode, nodes, databases with their key counts, and the key separator. */
@@ -18,5 +21,17 @@ export function useRedisOverview(connId: string | null, enabled = true) {
     queryFn: () => call(commands.redisOverview(connId!)),
     enabled: enabled && connId !== null,
     staleTime: TREE_STALE_MS,
+  });
+}
+
+/**
+ * Type, TTL, length, encoding and memory of `key` (sent as given: the
+ * scan's own bytes); `null` when the key no longer exists. Read again each
+ * time the key is selected, and by `refetch`.
+ */
+export function useRedisKeyInfo(connId: string, db: number, key: IpcBytes) {
+  return useQuery({
+    queryKey: redisKeys.keyInfo(connId, db, key),
+    queryFn: () => call(commands.redisKeyInfo(connId, db, key)),
   });
 }

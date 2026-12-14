@@ -950,6 +950,92 @@
       "keys": "Key",
       "console": "Console",
       "server": "Máy chủ"
+    },
+    "type": {
+      "string": "String",
+      "hash": "Hash",
+      "list": "List",
+      "set": "Set",
+      "zset": "Sorted set",
+      "stream": "Stream"
+    },
+    "keys": {
+      "pattern": "Mẫu",
+      "type_filter": "Kiểu",
+      "all_types": "Mọi kiểu",
+      "scan": "Quét",
+      "load_more": "Tải thêm",
+      "loading": "Đang quét…",
+      "tree": "Key",
+      "new_key": "Key mới",
+      "not_scanned": "Bấm Quét để liệt kê các key khớp mẫu. Key được đọc bằng SCAN, mỗi lần bấm một trang.",
+      "none": "Không có key nào khớp mẫu.",
+      "total": "Database có {{total}} key",
+      "loaded": "Đã tải {{loaded}}",
+      "loaded_of": "Đã tải {{loaded}} trên {{total}} key của database",
+      "all_loaded": "Đã tải hết các key khớp mẫu.",
+      "folder": "{{name}} ({{keys}})"
+    },
+    "key": {
+      "details": "Thông tin key",
+      "type": "Kiểu",
+      "length": "Độ dài",
+      "encoding": "Encoding",
+      "memory": "Bộ nhớ",
+      "ttl": "TTL",
+      "no_ttl": "Không hết hạn",
+      "ttl_seconds_one": "{{count}} giây",
+      "ttl_seconds_other": "{{count}} giây",
+      "bytes_one": "{{count}} byte",
+      "bytes_other": "{{count}} byte",
+      "unknown": "Không rõ",
+      "ttl_input": "TTL (giây)",
+      "set_ttl": "Đặt TTL",
+      "remove_ttl": "Bỏ TTL",
+      "rename": "Đổi tên",
+      "delete": "Xoá",
+      "refresh": "Làm mới",
+      "ttl_invalid": "Hãy nhập số giây nguyên lớn hơn 0.",
+      "gone": "Key này không còn tồn tại.",
+      "loading": "Đang đọc key…",
+      "rename_title": "Đổi tên key",
+      "rename_to": "Tên mới",
+      "rename_submit": "Đổi tên",
+      "select_hint": "Chọn một key để xem."
+    },
+    "bytes": {
+      "mode": "Nhập dạng",
+      "text": "Văn bản",
+      "escaped": "Byte thoát (escape)",
+      "escaped_help": "Viết \\xhh cho một byte, \\\\ cho dấu gạch chéo ngược, \\\" cho dấu nháy kép, và \\n \\r \\t \\a \\b cho ký tự điều khiển.",
+      "error": {
+        "bad_escape": "Chuỗi thoát không hợp lệ ở vị trí {{position}}. Viết \\\\ cho dấu gạch chéo ngược.",
+        "trailing_backslash": "Văn bản kết thúc bằng dấu gạch chéo ngược (vị trí {{position}}). Viết \\\\ cho dấu gạch chéo ngược.",
+        "bad_hex": "\\x ở vị trí {{position}} phải theo sau bởi hai chữ số hex.",
+        "bare_quote": "Viết \\\" cho dấu nháy kép (vị trí {{position}}).",
+        "unclosed_quote": "Dấu nháy mở đầu chưa được đóng."
+      }
+    },
+    "new_key": {
+      "title": "Key mới",
+      "name": "Tên key",
+      "type": "Kiểu",
+      "value": "Giá trị",
+      "cell": "{{column}} {{row}}",
+      "col": {
+        "field": "Field",
+        "value": "Giá trị",
+        "element": "Phần tử",
+        "member": "Member",
+        "score": "Score"
+      },
+      "add_row": "Thêm dòng",
+      "remove_row": "Xoá dòng {{row}}",
+      "ttl": "TTL (giây, không bắt buộc)",
+      "create": "Tạo",
+      "key_required": "Hãy nhập tên key.",
+      "score_invalid": "Dòng {{row}}: score phải là một số, inf hoặc -inf.",
+      "value_error": "{{field}}: {{message}}"
     }
   }
 }

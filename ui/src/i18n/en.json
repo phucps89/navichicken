@@ -950,6 +950,92 @@
       "keys": "Keys",
       "console": "Console",
       "server": "Server"
+    },
+    "type": {
+      "string": "String",
+      "hash": "Hash",
+      "list": "List",
+      "set": "Set",
+      "zset": "Sorted set",
+      "stream": "Stream"
+    },
+    "keys": {
+      "pattern": "Pattern",
+      "type_filter": "Type",
+      "all_types": "All types",
+      "scan": "Scan",
+      "load_more": "Load more",
+      "loading": "Scanning…",
+      "tree": "Keys",
+      "new_key": "New key",
+      "not_scanned": "Press Scan to list the keys matching the pattern. Keys are read with SCAN, one page per click.",
+      "none": "No key matches the pattern.",
+      "total": "{{total}} keys in the database",
+      "loaded": "{{loaded}} loaded",
+      "loaded_of": "{{loaded}} loaded of {{total}} keys in the database",
+      "all_loaded": "All matching keys are loaded.",
+      "folder": "{{name}} ({{keys}})"
+    },
+    "key": {
+      "details": "Key details",
+      "type": "Type",
+      "length": "Length",
+      "encoding": "Encoding",
+      "memory": "Memory",
+      "ttl": "TTL",
+      "no_ttl": "No expiry",
+      "ttl_seconds_one": "{{count}} second",
+      "ttl_seconds_other": "{{count}} seconds",
+      "bytes_one": "{{count}} byte",
+      "bytes_other": "{{count}} bytes",
+      "unknown": "Unknown",
+      "ttl_input": "TTL in seconds",
+      "set_ttl": "Set TTL",
+      "remove_ttl": "Remove TTL",
+      "rename": "Rename",
+      "delete": "Delete",
+      "refresh": "Refresh",
+      "ttl_invalid": "Enter a whole number of seconds greater than 0.",
+      "gone": "This key no longer exists.",
+      "loading": "Reading the key…",
+      "rename_title": "Rename key",
+      "rename_to": "New name",
+      "rename_submit": "Rename",
+      "select_hint": "Select a key to see it."
+    },
+    "bytes": {
+      "mode": "Input as",
+      "text": "Text",
+      "escaped": "Escaped bytes",
+      "escaped_help": "Write \\xhh for a byte, \\\\ for a backslash, \\\" for a quote, and \\n \\r \\t \\a \\b for control characters.",
+      "error": {
+        "bad_escape": "Unknown escape at position {{position}}. Write \\\\ for a backslash.",
+        "trailing_backslash": "The text ends with a backslash (position {{position}}). Write \\\\ for a backslash.",
+        "bad_hex": "\\x at position {{position}} must be followed by two hex digits.",
+        "bare_quote": "Write \\\" for a quote (position {{position}}).",
+        "unclosed_quote": "The opening quote is not closed."
+      }
+    },
+    "new_key": {
+      "title": "New key",
+      "name": "Key name",
+      "type": "Type",
+      "value": "Value",
+      "cell": "{{column}} {{row}}",
+      "col": {
+        "field": "Field",
+        "value": "Value",
+        "element": "Element",
+        "member": "Member",
+        "score": "Score"
+      },
+      "add_row": "Add row",
+      "remove_row": "Remove row {{row}}",
+      "ttl": "TTL in seconds (optional)",
+      "create": "Create",
+      "key_required": "Enter a key name.",
+      "score_invalid": "Row {{row}}: the score must be a number, inf or -inf.",
+      "value_error": "{{field}}: {{message}}"
     }
   }
 }

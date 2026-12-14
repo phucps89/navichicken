@@ -1,0 +1,181 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Tab } from "@/app/tabsStore";
+import { i18n } from "@/i18n";
+import type { ConnectionView_Serialize, IpcBytes, KeyEntry, KvOp_Serialize, KvOverview, ScanRequest_Serialize } from "@/ipc/bindings";
+import { GatedCallHost } from "@/features/safety/ConfirmDialog";
+import { useGatedDialogs } from "@/features/safety/useGatedCall";
+import { renderWithProviders } from "@/test/render";
+import { RedisTab } from "./RedisTab";
+
+const t = i18n.getFixedT("en");
+
+const cache: ConnectionView_Serialize = {
+  config: {
+    id: "r1",
+    name: "cache",
+    kind: "Redis",
+    group_id: null,
+    environment: "Dev",
+    read_only: false,
+    endpoint: { Tcp: { host: "cache", port: 6379 } },
+    auth: { username: null, method: "Password" },
+    default_database: null,
+    tls: { mode: "Prefer", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+    ssh: null,
+    timeouts: { connect_secs: 10, query_secs: null, keepalive_secs: 30 },
+    options: {},
+  },
+  secrets: { db_password: false, ssh_password: false, ssh_key_passphrase: false, ssh_private_key: false, tls_client_key: false },
+};
+
+/** b"\xff" alone: not UTF-8, shown as "\xff" in quotes. */
+const binaryKey: IpcBytes = { t: "base64", v: "/w==" };
+/** The 4 characters `\xff`, shown as they are. */
+const lookalikeKey: IpcBytes = { t: "utf8", v: "\\xff" };
+const keys: KeyEntry[] = [
+  { key: binaryKey, key_type: { t: "string" } },
+  { key: lookalikeKey, key_type: { t: "hash" } },
+  { key: { t: "utf8", v: "user:1" }, key_type: { t: "list" } },
+];
+
+let overview: KvOverview;
+let scans: ScanRequest_Serialize[];
+let infoCalls: { db: number; key: IpcBytes }[];
+let ops: { db: number; op: KvOp_Serialize }[];
+
+beforeAll(() => {
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+});
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  useGatedDialogs.setState({ queue: [] });
+  overview = { mode: "standalone", nodes: [{ id: "n1", addr: "cache:6379", primary: true }], databases: [{ index: 0, keys: 3 }], separator: ":" };
+  scans = [];
+  infoCalls = [];
+  ops = [];
+  mockIPC((cmd, args) => {
+    const a = args as Record<string, unknown>;
+    switch (cmd) {
+      case "list_profiles":
+        return { profiles: [], active: "p1", os_keychain_available: true };
+      case "list_connections":
+        return [cache];
+      case "redis_overview":
+        return overview;
+      case "redis_scan":
+        scans.push(a.req as ScanRequest_Serialize);
+        return { keys, cursor: null };
+      case "redis_key_info": {
+        infoCalls.push({ db: a.db as number, key: a.key as IpcBytes });
+        const entry = keys.find((k) => JSON.stringify(k.key) === JSON.stringify(a.key));
+        return { key: a.key, key_type: entry?.key_type ?? { t: "string" }, ttl_ms: null, length: 1, encoding: "raw", memory_bytes: 64 };
+      }
+      case "redis_apply":
+        ops.push({ db: a.db as number, op: a.op as KvOp_Serialize });
+        return { kind: "done", value: { t: "int", v: 1 } };
+      default:
+        throw { code: "test.unknown_command", params: {}, detail: cmd };
+    }
+  });
+});
+
+function setup(redisDb = 0) {
+  const tab: Tab = { id: "t1", kind: "redis", title: `db${redisDb}`, connId: "r1", redisDb };
+  renderWithProviders(
+    <>
+      <RedisTab tab={tab} />
+      <GatedCallHost />
+    </>,
+  );
+}
+
+const tree = () => screen.getByRole("tree", { name: t("redis.keys.tree") });
+const row = (name: string) => within(tree()).getByRole("treeitem", { name });
+
+describe("RedisTab keys view", () => {
+  it("selects, deletes, renames and creates keys by their bytes", async () => {
+    const user = userEvent.setup();
+    setup();
+    // Scanning waits for the overview (it says whether this is a cluster, which fixes the database).
+    expect(screen.getByRole("button", { name: t("redis.keys.scan") })).toBeDisabled();
+    expect(await screen.findByText(t("redis.keys.total", { total: 3 }))).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: t("redis.keys.scan") }));
+    expect(await within(tree()).findByRole("treeitem", { name: '"\\xff"' })).toBeInTheDocument();
+    expect(screen.getByText(t("redis.key.select_hint"))).toBeInTheDocument();
+
+    // The non-UTF-8 key and its UTF-8 look-alike each reach key_info with their own bytes.
+    await user.click(row('"\\xff"'));
+    expect(await screen.findByRole("heading", { name: '"\\xff"' })).toBeInTheDocument();
+    await waitFor(() => expect(infoCalls).toEqual([{ db: 0, key: binaryKey }]));
+    expect(row('"\\xff"')).toHaveAttribute("aria-selected", "true");
+    await user.click(row("\\xff"));
+    expect(await screen.findByRole("heading", { name: "\\xff" })).toBeInTheDocument();
+    await waitFor(() => expect(infoCalls.at(-1)).toEqual({ db: 0, key: lookalikeKey }));
+
+    // Deleting the look-alike deletes those bytes and drops only it from the list.
+    await user.click(screen.getByRole("button", { name: t("redis.key.delete") }));
+    await waitFor(() => expect(ops).toHaveLength(1));
+    expect(ops[0]).toEqual({ db: 0, op: { t: "delete", v: { keys: [lookalikeKey] } } });
+    await waitFor(() => expect(within(tree()).queryByRole("treeitem", { name: "\\xff" })).toBeNull());
+    expect(row('"\\xff"')).toBeInTheDocument();
+    expect(screen.getByText(t("redis.key.select_hint"))).toBeInTheDocument();
+    expect(screen.getByText(t("redis.keys.loaded_of", { loaded: 2, total: 3 }))).toBeInTheDocument();
+
+    // Renaming the binary key: the list shows the new name, still selected.
+    await user.click(row('"\\xff"'));
+    await user.click(await screen.findByRole("button", { name: t("redis.key.rename") }));
+    const dialog = await screen.findByRole("dialog", { name: t("redis.key.rename_title") });
+    const name = within(dialog).getByRole("textbox", { name: t("redis.key.rename_to") });
+    await user.clear(name);
+    await user.type(name, "\\xffz");
+    await user.click(within(dialog).getByRole("button", { name: t("redis.key.rename_submit") }));
+    await waitFor(() => expect(ops).toHaveLength(2));
+    const renamed: IpcBytes = { t: "base64", v: btoa("\xffz") };
+    expect(ops[1]!.op).toEqual({ t: "rename", v: { key: binaryKey, new_key: renamed } });
+    expect(await within(tree()).findByRole("treeitem", { name: '"\\xffz"' })).toHaveAttribute("aria-selected", "true");
+    expect(within(tree()).queryByRole("treeitem", { name: '"\\xff"' })).toBeNull();
+    await waitFor(() => expect(infoCalls.at(-1)).toEqual({ db: 0, key: renamed }));
+
+    // A new key joins the list and is selected; no scan is sent for it.
+    await user.click(screen.getByRole("button", { name: t("redis.keys.new_key") }));
+    const create = await screen.findByRole("dialog", { name: t("redis.new_key.title") });
+    await user.type(within(create).getByRole("textbox", { name: t("redis.new_key.name") }), "fresh");
+    await user.type(within(create).getByRole("textbox", { name: t("redis.new_key.value") }), "v");
+    await user.click(within(create).getByRole("button", { name: t("redis.new_key.create") }));
+    expect(await within(tree()).findByRole("treeitem", { name: "fresh" })).toHaveAttribute("aria-selected", "true");
+    expect(ops[2]!.op).toMatchObject({ t: "create", v: { key: { t: "utf8", v: "fresh" } } });
+    expect(scans).toHaveLength(1);
+
+    // Another sub-tab and back: the list and selection are still there, nothing is scanned again.
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.console") }));
+    await user.click(screen.getByRole("tab", { name: t("redis.tab.keys") }));
+    expect(row("fresh")).toHaveAttribute("aria-selected", "true");
+    expect(scans).toHaveLength(1);
+  });
+
+  it("a cluster always uses database 0 and shows the overview's total", async () => {
+    overview = {
+      mode: "cluster",
+      nodes: [
+        { id: "a", addr: "n1:7000", primary: true },
+        { id: "b", addr: "n2:7001", primary: true },
+      ],
+      databases: [{ index: 0, keys: 99 }],
+      separator: ":",
+    };
+    const user = userEvent.setup();
+    setup(4);
+    // Wait for the overview, so the database is known before scanning.
+    expect(await screen.findByText(t("redis.keys.total", { total: 99 }))).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: t("redis.keys.scan") }));
+    await waitFor(() => expect(scans).toHaveLength(1));
+    expect(scans[0]!.db).toBe(0);
+    expect(await screen.findByText(t("redis.keys.loaded_of", { loaded: 3, total: 99 }))).toBeInTheDocument();
+    await user.click(row("\\xff"));
+    await waitFor(() => expect(infoCalls).toEqual([{ db: 0, key: lookalikeKey }]));
+  });
+});

@@ -1,7 +1,15 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Tab } from "@/app/tabsStore";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useConnections } from "@/features/connections/queries";
+import type { KeyEntry } from "@/ipc/bindings";
+import { bytesId } from "./bytes";
+import { KeyBrowser, useKeyScan } from "./KeyBrowser";
+import { KeyHeader } from "./KeyHeader";
+import { NewKeyDialog } from "./NewKeyDialog";
+import { redisKeys, useRedisOverview } from "./queries";
 
 /** The sub-views of a Redis tab. */
 export type RedisView = "keys" | "console" | "server";
@@ -10,12 +18,23 @@ const VIEWS: RedisView[] = ["keys", "console", "server"];
 
 /**
  * A Redis tab: one database (`tab.redisDb`) of a connection, with its key
- * browser, console and server panel as sub-tabs. The sub-views are filled
- * in by the key browser, console and server panel.
+ * browser, console and server panel as sub-tabs. A cluster has only
+ * database 0, whatever the tab says.
  */
 export function RedisTab({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
   const [view, setView] = useState<RedisView>("keys");
+  const connId = tab.connId ?? "";
+  const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
+  const overview = useRedisOverview(tab.connId);
+  const db = overview.data?.mode === "cluster" ? 0 : (tab.redisDb ?? 0);
+  const scan = useKeyScan(connId, db);
+  const [selected, setSelected] = useState<KeyEntry | null>(null);
+  const [creating, setCreating] = useState(false);
+  const client = useQueryClient();
+  /** The database's key count changed: read the overview again. */
+  const countsChanged = () => void client.invalidateQueries({ queryKey: redisKeys.overview(connId) });
+
   return (
     <Tabs value={view} onValueChange={(v) => setView(v as RedisView)} className="h-full gap-0">
       <TabsList aria-label={t("redis.tab.views", { db: tab.redisDb ?? 0 })} className="m-1">
@@ -25,7 +44,60 @@ export function RedisTab({ tab }: { tab: Tab }) {
           </TabsTrigger>
         ))}
       </TabsList>
-      {VIEWS.map((v) => (
+      {/* Kept mounted while another sub-tab shows: the pattern, open folders and scroll stay. */}
+      <TabsContent value="keys" forceMount className="min-h-0 border-t data-[state=inactive]:hidden">
+        {tab.connId ? (
+          <div className="flex h-full min-h-0">
+            <div className="flex w-80 shrink-0 flex-col border-r">
+              <KeyBrowser
+                scan={scan}
+                overview={overview.data}
+                db={db}
+                // The overview says whether this is a cluster (database 0 only).
+                ready={overview.data !== undefined || overview.isError}
+                selected={selected?.key ?? null}
+                onSelect={setSelected}
+                onNewKey={() => setCreating(true)}
+              />
+            </div>
+            <div className="min-w-0 flex-1 overflow-auto">
+              {selected && connection ? (
+                <KeyHeader
+                  key={`${db}:${bytesId(selected.key)}`}
+                  connection={connection}
+                  db={db}
+                  entry={selected}
+                  onRenamed={(newKey) => {
+                    scan.rename(selected.key, newKey);
+                    setSelected({ ...selected, key: newKey });
+                  }}
+                  onDeleted={() => {
+                    scan.remove(selected.key);
+                    setSelected(null);
+                    countsChanged();
+                  }}
+                />
+              ) : (
+                <p className="p-3 text-sm text-muted-foreground">{t("redis.key.select_hint")}</p>
+              )}
+            </div>
+          </div>
+        ) : null}
+        {connection ? (
+          <NewKeyDialog
+            open={creating}
+            onOpenChange={setCreating}
+            connection={connection}
+            db={db}
+            onCreated={(entry) => {
+              scan.add(entry);
+              setSelected(entry);
+              countsChanged();
+            }}
+          />
+        ) : null}
+      </TabsContent>
+      {VIEWS.filter((v) => v !== "keys").map((v) => (
         <TabsContent key={v} value={v} className="min-h-0 border-t" />
       ))}
     </Tabs>
