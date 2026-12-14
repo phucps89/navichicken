@@ -123,6 +123,56 @@ pub fn from_canonical(v: &Json) -> NcResult<Bson> {
     })
 }
 
+/// Whether `v` survives [`format`] then [`parse`] unchanged: same types,
+/// values and field order. NaN doubles and NaN Decimal128s of any sign or
+/// payload count as equal (only their bits differ, not their value).
+///
+/// It is false for the documents shell-JSON cannot spell: a sub-document
+/// shaped exactly like an Extended JSON wrapper (`{"$oid": "…"}`,
+/// `{"$numberLong": "5"}`, `{"$date": …}`) reads back as that type, and one
+/// with a wrapper key beside other keys does not read back at all. Task 15
+/// opens a document for which this is false read-only, so an unchanged save
+/// can never alter it.
+pub fn round_trips(v: &Bson) -> bool {
+    parse(&format(v, true), JsonInput::Value).is_ok_and(|back| same_value(v, &back))
+}
+
+/// Exact equality of BSON values, except that all NaNs are equal.
+fn same_value(a: &Bson, b: &Bson) -> bool {
+    match (a, b) {
+        (Bson::Double(x), Bson::Double(y)) => {
+            (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+        }
+        (Bson::Decimal128(x), Bson::Decimal128(y)) => {
+            (decimal_is_nan(x) && decimal_is_nan(y)) || x.bytes() == y.bytes()
+        }
+        (Bson::Array(x), Bson::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y))
+        }
+        (Bson::Document(x), Bson::Document(y)) => same_document(x, y),
+        (Bson::JavaScriptCodeWithScope(x), Bson::JavaScriptCodeWithScope(y)) => {
+            x.code == y.code && same_document(&x.scope, &y.scope)
+        }
+        // The remaining variants hold no floats or documents, so the derived
+        // equality is exact (and it never equates different variants).
+        _ => a == b,
+    }
+}
+
+/// Field order matters (`Document`'s own equality ignores it).
+fn same_document(a: &Document, b: &Document) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((ka, va), (kb, vb))| ka == kb && same_value(va, vb))
+}
+
+/// A Decimal128 NaN (quiet or signalling, any sign): combination bits 11111.
+fn decimal_is_nan(d: &Decimal128) -> bool {
+    // Little-endian: the sign and combination field are in the last byte.
+    d.bytes()[15] & 0x7c == 0x7c
+}
+
 // ---------------------------------------------------------------------------
 // Parser
 
@@ -1627,7 +1677,66 @@ mod tests {
             let b = from_canonical(canonical).unwrap();
             assert_eq!(format(&b, false), shell, "{canonical}");
             assert_eq!(&to_canonical(&value(shell)), canonical, "{shell}");
+            assert!(round_trips(&b), "{shell}");
         }
+    }
+
+    #[test]
+    fn round_trips_detects_wrapper_shaped_documents() {
+        let changed = [
+            doc! {"v": {"$oid": "65a1b2c3d4e5f60718293a4b"}},
+            doc! {"v": {"$numberLong": "5"}},
+            doc! {"v": {"$date": {"$numberLong": "-877"}}},
+            doc! {"v": {"$date": "2024-01-02T03:04:05.006Z"}},
+            doc! {"v": [{"$numberDecimal": "0.1"}]},
+        ];
+        for d in changed {
+            let back = parse(
+                &format(&Bson::Document(d.clone()), true),
+                JsonInput::Document,
+            );
+            assert_ne!(back.ok(), Some(Bson::Document(d.clone())), "{d}");
+            assert!(!round_trips(&Bson::Document(d.clone())), "{d}");
+        }
+        // A wrapper key beside another key does not parse back at all.
+        let unreadable = doc! {"v": {"$oid": "65a1b2c3d4e5f60718293a4b", "x": 1}};
+        assert!(
+            parse(
+                &format(&Bson::Document(unreadable.clone()), true),
+                JsonInput::Document
+            )
+            .is_err()
+        );
+        assert!(!round_trips(&Bson::Document(unreadable)));
+        // Ordinary `$` keys are fine.
+        assert!(round_trips(&Bson::Document(
+            doc! {"$and": [{"a": {"$gt": 1}}], "$o": "x"}
+        )));
+    }
+
+    #[test]
+    fn round_trips_treats_every_nan_as_equal() {
+        let negative_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        assert!(negative_nan.is_nan() && negative_nan.is_sign_negative());
+        assert!(round_trips(&Bson::Document(
+            doc! {"x": negative_nan, "y": [f64::NAN]}
+        )));
+        let decimal_nan = |high: u8| {
+            let mut bytes = [0_u8; 16];
+            bytes[15] = high;
+            bytes[0] = 7; // a payload
+            Bson::Decimal128(Decimal128::from_bytes(bytes))
+        };
+        // Negative quiet NaN and signalling NaN, both with a payload.
+        assert!(round_trips(&decimal_nan(0xfc)));
+        assert!(round_trips(&decimal_nan(0x7e)));
+        // But zero signs and number types still count.
+        assert!(!same_value(&Bson::Double(0.0), &Bson::Double(-0.0)));
+        assert!(!same_value(&Bson::Int32(1), &Bson::Int64(1)));
+        assert!(!same_document(
+            &doc! {"a": 1, "b": 2},
+            &doc! {"b": 2, "a": 1}
+        ));
     }
 
     fn arb_key() -> impl Strategy<Value = String> {
@@ -1719,19 +1828,84 @@ mod tests {
         ]
     }
 
-    fn arb_bson(depth: u32) -> impl Strategy<Value = Bson> {
-        arb_scalar().prop_recursive(depth, 64, 6, |inner| {
+    /// Keys that may also be Extended JSON wrapper names.
+    fn arb_key_or_wrapper() -> BoxedStrategy<String> {
+        prop_oneof![
+            4 => arb_key(),
+            1 => proptest::sample::select(WRAPPER_KEYS.to_vec()).prop_map(str::to_owned),
+        ]
+        .boxed()
+    }
+
+    /// `j` stored as plain BSON, with no Extended JSON reading: the
+    /// canonical form of a value becomes a wrapper-shaped sub-document.
+    fn json_literal(j: Json) -> Bson {
+        match j {
+            Json::Null => Bson::Null,
+            Json::Bool(b) => Bson::Boolean(b),
+            Json::Number(n) => n
+                .as_i64()
+                .map_or_else(|| Bson::Double(n.as_f64().unwrap_or_default()), Bson::Int64),
+            Json::String(s) => Bson::String(s),
+            Json::Array(items) => Bson::Array(items.into_iter().map(json_literal).collect()),
+            Json::Object(m) => {
+                Bson::Document(m.into_iter().map(|(k, v)| (k, json_literal(v))).collect())
+            }
+        }
+    }
+
+    /// Scalars, wrapper-shaped sub-documents (`{"$numberLong": "5"}` stored
+    /// as a plain document) and strings a wrapper accepts.
+    fn arb_scalar_or_wrapper_text() -> BoxedStrategy<Bson> {
+        let text = proptest::sample::select(vec![
+            "65a1b2c3d4e5f60718293a4b",
+            "5",
+            "0.1",
+            "NaN",
+            "2024-01-02T03:04:05.006Z",
+            "s",
+        ])
+        .prop_map(|t| Bson::String(t.to_owned()));
+        let wrapper_shaped =
+            arb_scalar().prop_filter_map("has a wrapper form", |v| match to_canonical(&v) {
+                j @ Json::Object(_) => Some(json_literal(j)),
+                _ => None,
+            });
+        prop_oneof![
+            3 => arb_scalar(),
+            1 => text,
+            2 => wrapper_shaped,
+            1 => Just(Bson::Boolean(true)),
+            1 => Just(Bson::Int32(1)),
+        ]
+        .boxed()
+    }
+
+    fn arb_bson_with(
+        keys: BoxedStrategy<String>,
+        scalars: BoxedStrategy<Bson>,
+        depth: u32,
+    ) -> impl Strategy<Value = Bson> {
+        scalars.prop_recursive(depth, 64, 6, move |inner| {
             prop_oneof![
                 proptest::collection::vec(inner.clone(), 0..6).prop_map(Bson::Array),
-                proptest::collection::vec((arb_key(), inner), 0..6)
+                proptest::collection::vec((keys.clone(), inner), 0..6)
                     .prop_map(|fields| Bson::Document(fields.into_iter().collect())),
             ]
         })
     }
 
-    fn arb_document(depth: u32) -> impl Strategy<Value = Document> {
-        proptest::collection::vec((arb_key(), arb_bson(depth)), 0..8)
+    fn arb_document_with(
+        keys: BoxedStrategy<String>,
+        scalars: BoxedStrategy<Bson>,
+        depth: u32,
+    ) -> impl Strategy<Value = Document> {
+        proptest::collection::vec((keys.clone(), arb_bson_with(keys, scalars, depth)), 0..8)
             .prop_map(|fields| fields.into_iter().collect())
+    }
+
+    fn arb_document(depth: u32) -> impl Strategy<Value = Document> {
+        arb_document_with(arb_key().boxed(), arb_scalar().boxed(), depth)
     }
 
     proptest! {
@@ -1743,6 +1917,21 @@ mod tests {
             let compact = format(&Bson::Document(doc.clone()), false);
             let back = parse(&compact, JsonInput::Document).unwrap();
             prop_assert_eq!(bson::to_vec(&back)?, bson::to_vec(&doc)?);
+            prop_assert!(round_trips(&Bson::Document(doc)));
+        }
+
+        #[test]
+        fn round_trips_is_true_only_for_documents_that_read_back_identical(
+            doc in arb_document_with(arb_key_or_wrapper(), arb_scalar_or_wrapper_text(), 3)
+        ) {
+            // The generated NaNs are the canonical ones, so identical bytes
+            // is the same test as equality modulo NaN.
+            let text = format(&Bson::Document(doc.clone()), true);
+            let identical = match parse(&text, JsonInput::Value) {
+                Ok(back) => bson::to_vec(&back).ok() == Some(bson::to_vec(&doc)?),
+                Err(_) => false,
+            };
+            prop_assert_eq!(round_trips(&Bson::Document(doc)), identical);
         }
     }
 }
