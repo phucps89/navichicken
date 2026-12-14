@@ -95,6 +95,9 @@
     "details_label": "Details:",
     "config": {
       "invalid_uri": "The connection URI is not valid.",
+      "invalid_uri_password_in_uri": "The saved connection URI still contains a password. Edit the connection and save it again: the password then moves to the encrypted store.",
+      "invalid_uri_unencoded_char": "The connection URI has a character that must be percent-encoded: in the user name and password write @ as {{at}} and / as {{slash}}, and in options write @ as {{at}}.",
+      "invalid_uri_tls_conflict": "The TLS options of the connection URI contradict each other (for example tls=false together with another tls option).",
       "missing_host": "Enter the server host.",
       "unix_socket_unsupported": "Unix sockets are not supported on this system.",
       "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP.",
@@ -126,7 +129,8 @@
       "not_implemented": "This is not supported yet."
     },
     "session": {
-      "connection_lost": "The connection to the server was lost. The statement was not run again, so whether it took effect is unknown.",
+      "connection_lost": "The connection to the server was lost. The statement was not run again.",
+      "connection_lost_outcome_unknown": "The connection to the server was lost. The statement was not run again, so whether it took effect is unknown.",
       "in_transaction": "Commit or roll back the open transaction first.",
       "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
       "not_found": "This editor session is closed.",
@@ -239,6 +243,7 @@
     "redis": {
       "parse_error": "The command cannot be read. Check its quotes.",
       "command_refused": "The console does not run {{command}}. Use the key browser to find keys.",
+      "command_refused_invalid_index": "Inside a transaction the console does not queue {{command}} with an index that is not a database number: it would fail when the transaction runs, after the commands before it.",
       "select_unverified": "Inside this transaction the console could not check a queued SELECT (the server does not allow CONFIG GET databases), so it does not queue {{command}} after it: the database it would run in is uncertain. Run the SELECT before MULTI.",
       "wrong_type": "The key holds another type of value than this operation needs.",
       "key_exists": "A key with this name already exists. Nothing was changed.",
@@ -258,7 +263,7 @@
       "view_read_only": "Documents of a view cannot be edited.",
       "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database.",
       "op_id_in_use": "Another operation with the same id is still running. Wait for it to finish or cancel it, then try again.",
-      "result_reshaped": "This result shows a projection or the output of a pipeline, not the stored documents, so it cannot be edited. To change documents, open the collection without a projection."
+      "result_reshaped": "This result shows a projection or the output of a pipeline, not the stored documents, so it cannot be edited. To change documents, open the collection's documents with a plain find, without a projection or a pipeline."
     }
   },
   "env": {
@@ -352,6 +357,7 @@
       "rds_hint": "This is an Amazon RDS host. Verifying the server with the bundled RDS certificates (Verify CA and host name) is recommended.",
       "rds_apply": "Use RDS settings",
       "prod_tls_warning": "This is a production connection, but TLS is off or may fall back to an unencrypted connection.",
+      "rename_open_notice": "This connection is open. The new name applies after you reconnect: until then, confirmations that ask you to type the connection name still expect the old one.",
       "tab_general": "General",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",
@@ -397,6 +403,11 @@
       "ssh_key_passphrase": "Key passphrase",
       "keepalive_secs": "Keepalive (seconds)",
       "tls_mode": "TLS mode",
+      "tls_reason": {
+        "verify_ca_cluster": "Verify CA is not available for a Redis Cluster: choose Verify CA and host name, or Require.",
+        "verify_ca_mongo": "Verify CA is not available for MongoDB: choose Verify CA and host name, or Require.",
+        "verify_full_ssh": "Verify CA and host name is not available for MongoDB through an SSH tunnel: the tunnel's address (127.0.0.1) is not on the server certificate. Choose Require."
+      },
       "use_rds_bundle": "Use the bundled Amazon RDS certificates",
       "ca_cert": "CA certificate file",
       "client_cert": "Client certificate file",
@@ -407,6 +418,26 @@
       "query_timeout_hint": "Leave empty for no limit.",
       "options": "Driver options",
       "options_hint": "One key=value per line.",
+      "redis": {
+        "uri_placeholder": "redis://user:password@host:6379/0",
+        "db": "Database index",
+        "db_cluster_hint": "A Redis Cluster has only database 0.",
+        "mode": "Mode",
+        "mode_standalone": "Standalone",
+        "mode_cluster": "Cluster",
+        "key_separator": "Key separator",
+        "cluster_ssh_error": "Cluster mode cannot be used with an SSH tunnel: turn the tunnel off or choose Standalone.",
+        "cluster_ssh_warning": "A Redis Cluster does not work through an SSH tunnel: the cluster nodes reply with their internal addresses, which the tunnel does not reach."
+      },
+      "mongo": {
+        "uri_placeholder": "mongodb+srv://user:password@cluster0.example.net/database",
+        "uri_hint": "A mongodb:// or mongodb+srv:// URI, without the password. If the mongodb+srv:// name cannot be resolved, list the hosts instead: mongodb://h1:27017,h2:27017/?replicaSet=rs0.",
+        "auth_source": "Authentication database (authSource)",
+        "replica_set": "Replica set (replicaSet)",
+        "direct_connection": "Connect to this server only (directConnection)",
+        "direct_ssh_hint": "Always on through an SSH tunnel.",
+        "ssh_warning": "Through an SSH tunnel MongoDB reaches one server only: directConnection=true is set, and the other members of a replica set are not used."
+      },
       "save": "Save"
     },
     "open_failed": "Cannot open “{{name}}”",

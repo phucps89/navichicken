@@ -1,11 +1,19 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi as vitest } from "vitest";
 import { i18n } from "@/i18n";
-import type { ConnectionConfig_Serialize, ConnectionView_Serialize, ParsedUri_Serialize } from "@/ipc/bindings";
+import type {
+  AppInfo,
+  ConnectionConfig_Serialize,
+  ConnectionView_Serialize,
+  DataSourceKind,
+  ParsedUri_Serialize,
+} from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { ConnectionForm } from "./ConnectionForm";
+import { KINDS, kindChoices, newConfig } from "./formModel";
+import { useSessions } from "./sessionStore";
 
 const t = i18n.getFixedT("en");
 
@@ -36,11 +44,44 @@ const noSecrets = {
   tls_client_key: false,
 };
 
+const appInfo: AppInfo = {
+  version: "0.2.0",
+  os: "macos",
+  drivers: [
+    { kind: "MySql", display_name: "MySQL", default_port: 3306, paradigm: "sql", capabilities: [] },
+    { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, paradigm: "sql", capabilities: [] },
+    { kind: "Redis", display_name: "Redis", default_port: 6379, paradigm: "key_value", capabilities: [] },
+    { kind: "Mongo", display_name: "MongoDB", default_port: 27017, paradigm: "document", capabilities: [] },
+  ],
+};
+
+function redisConfig(over: Partial<ConnectionConfig_Serialize> = {}): ConnectionConfig_Serialize {
+  return config({
+    name: "cache",
+    kind: "Redis",
+    endpoint: { Tcp: { host: "cache.internal", port: 6379 } },
+    auth: { username: null, method: "Password" },
+    default_database: null,
+    ...over,
+  });
+}
+
+function mongoConfig(over: Partial<ConnectionConfig_Serialize> = {}): ConnectionConfig_Serialize {
+  return config({
+    name: "docs",
+    kind: "Mongo",
+    endpoint: { Tcp: { host: "docs.internal", port: 27017 } },
+    default_database: "app",
+    ...over,
+  });
+}
+
 let calls: { cmd: string; args: Record<string, unknown> }[];
 let parsed: ParsedUri_Serialize;
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  useSessions.getState().reset();
   calls = [];
   parsed = {
     config: config({
@@ -58,6 +99,8 @@ beforeEach(async () => {
     switch (cmd) {
       case "list_groups":
         return [];
+      case "get_app_info":
+        return appInfo;
       case "list_profiles":
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "parse_connection_uri":
@@ -284,5 +327,262 @@ describe("ConnectionForm", () => {
     for (const label of ["connections.form.uri", "connections.form.host", "connections.form.username", "connections.form.database"]) {
       expectCodeInput(screen.getAllByLabelText(t(label))[0]!);
     }
+  });
+});
+
+/** The `input` of the last `save_connection` call. */
+function savedInput() {
+  const save = calls.filter((c) => c.cmd === "save_connection").at(-1)!;
+  return save.args.input as { config: ConnectionConfig_Serialize; secrets: Record<string, unknown> };
+}
+
+function tlsOption(mode: string): HTMLOptionElement | undefined {
+  const select = screen.getByLabelText(t("connections.form.tls_mode")) as HTMLSelectElement;
+  return [...select.options].find((o) => o.value === mode);
+}
+
+describe("ConnectionForm for Redis and MongoDB", () => {
+  it("formModel_defaults_per_kind", async () => {
+    const ports: [DataSourceKind, number][] = [
+      ["MySql", 3306],
+      ["Postgres", 5432],
+      ["Redis", 6379],
+      ["Mongo", 27017],
+    ];
+    const fromDrivers = kindChoices(appInfo.drivers);
+    expect(fromDrivers.map((k) => [k.kind, k.label, k.port])).toEqual([
+      ["MySql", "MySQL", 3306],
+      ["Postgres", "PostgreSQL", 5432],
+      ["Redis", "Redis", 6379],
+      ["Mongo", "MongoDB", 27017],
+    ]);
+    // Without AppInfo the built-in list says the same.
+    expect(kindChoices(undefined)).toEqual(KINDS);
+    for (const [kind, port] of ports) {
+      for (const c of [newConfig(null, kind), newConfig("g1", kind, fromDrivers)]) {
+        expect(c.kind).toBe(kind);
+        expect(c.endpoint).toEqual({ Tcp: { host: "", port } });
+        expect(c.tls.mode).toBe("Prefer");
+        expect(c.options).toEqual({});
+      }
+    }
+    expect(newConfig(null).kind).toBe("MySql");
+
+    // The form lists the drivers of AppInfo and moves the default port with the kind.
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionForm initial={null} onDone={vitest.fn()} />);
+    const kind = screen.getByLabelText(t("connections.form.kind"));
+    await waitFor(() => expect(screen.getByRole("option", { name: "MongoDB" })).toBeInTheDocument());
+    await user.selectOptions(kind, "Redis");
+    expect(screen.getByLabelText(t("connections.form.port"))).toHaveValue(6379);
+    await user.selectOptions(kind, "Mongo");
+    expect(screen.getByLabelText(t("connections.form.port"))).toHaveValue(27017);
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(screen.getByLabelText(t("connections.form.tls_mode"))).toHaveValue("Prefer");
+  });
+
+  it("ConnectionForm_redis_shows_db_mode_separator_and_cluster_ssh_warning", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({ config: redisConfig(), secrets: noSecrets });
+    const db = screen.getByLabelText(t("connections.form.redis.db"));
+    const mode = screen.getByLabelText(t("connections.form.redis.mode"));
+    const separator = screen.getByLabelText(t("connections.form.redis.key_separator"));
+    expect(db).toHaveAttribute("type", "number");
+    expect(mode).toHaveValue("standalone");
+    expect(separator).toHaveValue(":");
+    expectCodeInput(separator);
+    // Redis has a database index, not a database name, and no driver options text.
+    expect(screen.queryByLabelText(t("connections.form.database"))).not.toBeInTheDocument();
+
+    await user.type(db, "3");
+    await user.clear(separator);
+    await user.type(separator, "/");
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(savedInput().config.options).toEqual({ db: "3", key_separator: "/" });
+
+    // Cluster: one database (the field is disabled) and no SSH tunnel.
+    await user.selectOptions(mode, "cluster");
+    expect(db).toBeDisabled();
+    expect(screen.getByText(t("connections.form.redis.db_cluster_hint"))).toBeInTheDocument();
+    expect(screen.queryByText(t("connections.form.redis.cluster_ssh_warning"))).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_ssh") }));
+    await user.click(screen.getByLabelText(t("connections.form.ssh_enabled")));
+    expect(screen.getByText(t("connections.form.redis.cluster_ssh_warning"))).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_general") }));
+    const error = screen.getByText(t("connections.form.redis.cluster_ssh_error"));
+    expect(error).toHaveClass("text-destructive");
+    expect(screen.getByLabelText(t("connections.form.redis.mode"))).toHaveAttribute("aria-invalid", "true");
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(savedInput().config.options).toEqual({ mode: "cluster", key_separator: "/" }));
+  });
+
+  it("ConnectionForm_redis_cluster_disables_verify_ca", async () => {
+    const user = userEvent.setup();
+    edit({ config: redisConfig({ options: { mode: "cluster" } }), secrets: noSecrets });
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(tlsOption("VerifyCa")).toBeDisabled();
+    expect(tlsOption("VerifyCa")).toHaveAttribute("title", t("connections.form.tls_reason.verify_ca_cluster"));
+    expect(screen.getByText(t("connections.form.tls_reason.verify_ca_cluster"))).toBeInTheDocument();
+    expect(tlsOption("VerifyFull")).toBeEnabled();
+    // Redis takes a client certificate.
+    expect(screen.getByLabelText(t("connections.form.client_cert"))).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_general") }));
+    await user.selectOptions(screen.getByLabelText(t("connections.form.redis.mode")), "standalone");
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(tlsOption("VerifyCa")).toBeEnabled();
+    expect(screen.queryByText(t("connections.form.tls_reason.verify_ca_cluster"))).not.toBeInTheDocument();
+  });
+
+  it("ConnectionForm_mongo_ssh_sets_direct_connection_and_warns", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({ config: mongoConfig({ options: { authSource: "admin" } }), secrets: noSecrets });
+    const direct = screen.getByLabelText(t("connections.form.mongo.direct_connection"));
+    expect(direct).not.toBeChecked();
+    expect(direct).toBeEnabled();
+    expect(screen.getByLabelText(t("connections.form.mongo.auth_source"))).toHaveValue("admin");
+    expect(screen.queryByText(t("connections.form.mongo.ssh_warning"))).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_ssh") }));
+    await user.click(screen.getByLabelText(t("connections.form.ssh_enabled")));
+    expect(screen.getByText(t("connections.form.mongo.ssh_warning"))).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_general") }));
+    const directNow = screen.getByLabelText(t("connections.form.mongo.direct_connection"));
+    expect(directNow).toBeChecked();
+    expect(directNow).toBeDisabled();
+    expect(screen.getByText(t("connections.form.mongo.direct_ssh_hint"))).toBeInTheDocument();
+
+    // Through the tunnel the certificate cannot name 127.0.0.1.
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(tlsOption("VerifyFull")).toBeDisabled();
+    expect(screen.getByText(t("connections.form.tls_reason.verify_full_ssh"))).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(savedInput().config.options).toEqual({ authSource: "admin", directConnection: "true" });
+    expect(savedInput().config.ssh).not.toBeNull();
+  });
+
+  it("ConnectionForm_mongo_hides_verify_ca_and_client_cert", async () => {
+    const user = userEvent.setup();
+    const onDone = edit({ config: mongoConfig(), secrets: noSecrets });
+    // Mongo connects by host or by URI, never by Unix socket.
+    const endpoint = screen.getByLabelText(t("connections.form.endpoint")) as HTMLSelectElement;
+    expect([...endpoint.options].map((o) => o.value)).toEqual(["tcp", "uri"]);
+    expect(screen.queryByLabelText(t("connections.form.options"))).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(tlsOption("VerifyCa")).toBeUndefined();
+    expect(tlsOption("VerifyFull")).toBeEnabled();
+    expect(screen.queryByLabelText(t("connections.form.client_cert"))).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(t("connections.form.client_key"))).not.toBeInTheDocument();
+    expect(screen.getByLabelText(t("connections.form.ca_cert"))).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(savedInput().secrets.tls_client_key).toBe("Keep");
+    expect(savedInput().config.tls.client_cert_path).toBeNull();
+  });
+
+  it("ConnectionForm_paste_rediss_uri_fills_tls_db_and_password", async () => {
+    const user = userEvent.setup();
+    parsed = {
+      config: redisConfig({
+        id: "ignored",
+        name: "cache.example",
+        endpoint: { Tcp: { host: "cache.example", port: 6380 } },
+        auth: { username: "default", method: "Password" },
+        tls: { mode: "VerifyFull", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+        options: { db: "2" },
+      }),
+      password: "s3cret-pw",
+    };
+    const onDone = vitest.fn();
+    renderWithProviders(<ConnectionForm initial={null} onDone={onDone} />);
+    await user.click(screen.getByLabelText(t("connections.form.uri")));
+    await user.paste("rediss://default:s3cret-pw@cache.example:6380/2");
+
+    await waitFor(() => expect(screen.getByLabelText(t("connections.form.kind"))).toHaveValue("Redis"));
+    expect(calls).toContainEqual({
+      cmd: "parse_connection_uri",
+      args: { kind: "Redis", uri: "rediss://default:s3cret-pw@cache.example:6380/2" },
+    });
+    expect(screen.getByLabelText(t("connections.form.host"))).toHaveValue("cache.example");
+    expect(screen.getByLabelText(t("connections.form.port"))).toHaveValue(6380);
+    expect(screen.getByLabelText(t("connections.form.redis.db"))).toHaveValue(2);
+    expect(screen.getByLabelText(t("connections.form.password"))).toHaveValue("s3cret-pw");
+    expect(screen.getByLabelText(t("connections.form.uri"))).toHaveValue("");
+    await user.click(screen.getByRole("tab", { name: t("connections.form.tab_tls") }));
+    expect(screen.getByLabelText(t("connections.form.tls_mode"))).toHaveValue("VerifyFull");
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    const input = savedInput();
+    expect(input.config.options).toEqual({ db: "2" });
+    expect(input.secrets.db_password).toEqual({ Set: "s3cret-pw" });
+    // The password reaches the secret only, never the stored settings.
+    expect(JSON.stringify(input.config)).not.toContain("s3cret-pw");
+  });
+
+  it("ConnectionForm_paste_srv_uri_switches_to_uri_mode", async () => {
+    const user = userEvent.setup();
+    parsed = {
+      config: mongoConfig({
+        id: "ignored",
+        name: "app@cluster0.example.net",
+        endpoint: { Uri: { uri: "mongodb+srv://u@cluster0.example.net/app" } },
+        auth: { username: "u", method: "Password" },
+        tls: { mode: "VerifyFull", ca_cert_path: null, use_rds_bundle: false, client_cert_path: null },
+        options: { authSource: "admin" },
+      }),
+      password: "srv-pw",
+    };
+    const onDone = vitest.fn();
+    renderWithProviders(<ConnectionForm initial={null} onDone={onDone} />);
+    await user.click(screen.getByLabelText(t("connections.form.uri")));
+    await user.paste("mongodb+srv://u:srv-pw@cluster0.example.net/app?authSource=admin");
+
+    await waitFor(() => expect(screen.getByLabelText(t("connections.form.kind"))).toHaveValue("Mongo"));
+    expect(calls).toContainEqual({
+      cmd: "parse_connection_uri",
+      args: { kind: "Mongo", uri: "mongodb+srv://u:srv-pw@cluster0.example.net/app?authSource=admin" },
+    });
+    expect(screen.getByLabelText(t("connections.form.endpoint"))).toHaveValue("uri");
+    expect(screen.queryByLabelText(t("connections.form.host"))).not.toBeInTheDocument();
+    const endpointUri = screen.getByDisplayValue("mongodb+srv://u@cluster0.example.net/app");
+    expectCodeInput(endpointUri);
+    // The hint points to a host list for when the SRV name cannot be resolved.
+    expect(screen.getByText(t("connections.form.mongo.uri_hint"))).toBeInTheDocument();
+    expect(screen.getByLabelText(t("connections.form.mongo.auth_source"))).toHaveValue("admin");
+    expect(screen.getByLabelText(t("connections.form.password"))).toHaveValue("srv-pw");
+
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    const input = savedInput();
+    expect(input.config.endpoint).toEqual({ Uri: { uri: "mongodb+srv://u@cluster0.example.net/app" } });
+    expect(input.config.options).toEqual({ authSource: "admin" });
+    expect(input.secrets.db_password).toEqual({ Set: "srv-pw" });
+    expect(JSON.stringify(input.config)).not.toContain("srv-pw");
+  });
+
+  it("renaming an open connection says the new name applies after reconnecting", async () => {
+    const user = userEvent.setup();
+    edit({ config: redisConfig(), secrets: noSecrets });
+    const name = screen.getByLabelText(t("connections.form.name"));
+    await user.type(name, "-2");
+    // Not open: nothing to say.
+    expect(screen.queryByText(t("connections.form.rename_open_notice"))).not.toBeInTheDocument();
+
+    act(() =>
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] }),
+    );
+    expect(await screen.findByText(t("connections.form.rename_open_notice"))).toBeInTheDocument();
+    // Back to the name it was opened with: the notice goes away.
+    await user.clear(name);
+    await user.type(name, "cache");
+    expect(screen.queryByText(t("connections.form.rename_open_notice"))).not.toBeInTheDocument();
   });
 });

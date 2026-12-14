@@ -89,4 +89,49 @@ describe("ipc client", () => {
     const text = result.current(err({ code: "db.timeout", params: { secs: "5", lng: "vi" } }));
     expect(text).toBe(i18n.getFixedT("en")("errors.db.timeout", { replace: { secs: "5" } }));
   });
+
+  it("error_text_picks_the_sentence_by_reason", async () => {
+    await i18n.changeLanguage("en");
+    const { result } = renderHook(() => useErrorText());
+    const text = result.current;
+    const en = i18n.getFixedT("en");
+    // config.invalid_uri: one sentence per known reason, the generic one otherwise.
+    expect(text(err({ code: "config.invalid_uri", params: { reason: "tls_conflict" } }))).toBe(
+      en("errors.config.invalid_uri_tls_conflict"),
+    );
+    expect(text(err({ code: "config.invalid_uri", params: { reason: "password_in_uri" } }))).toBe(
+      en("errors.config.invalid_uri_password_in_uri"),
+    );
+    const unencoded = text(err({ code: "config.invalid_uri", params: { reason: "unencoded_char", at: "%40", slash: "%2F" } }));
+    expect(unencoded).toBe(en("errors.config.invalid_uri_unencoded_char", { replace: { at: "%40", slash: "%2F" } }));
+    expect(unencoded).toContain("%40");
+    expect(unencoded).toContain("%2F");
+    expect(text(err({ code: "config.invalid_uri", params: { reason: "srv_hosts" } }))).toBe(en("errors.config.invalid_uri"));
+    expect(text(err({ code: "config.invalid_uri" }))).toBe(en("errors.config.invalid_uri"));
+    // A reason never reaches another code's sentences.
+    expect(text(err({ code: "db.timeout", params: { secs: "5", reason: "tls_conflict" } }))).toBe(
+      en("errors.db.timeout", { replace: { secs: "5" } }),
+    );
+
+    // redis.command_refused: an invalid SELECT index gets no key-browser hint.
+    const refused = text(err({ code: "redis.command_refused", params: { command: "SELECT", reason: "invalid_index" } }));
+    expect(refused).toBe(en("errors.redis.command_refused_invalid_index", { replace: { command: "SELECT" } }));
+    expect(refused).not.toBe(en("errors.redis.command_refused", { replace: { command: "SELECT" } }));
+    expect(text(err({ code: "redis.command_refused", params: { command: "MONITOR" } }))).toBe(
+      en("errors.redis.command_refused", { replace: { command: "MONITOR" } }),
+    );
+
+    // session.connection_lost: "unknown outcome" only when the driver says so.
+    expect(text(err({ code: "session.connection_lost", params: { outcome: "unknown" } }))).toBe(
+      en("errors.session.connection_lost_outcome_unknown"),
+    );
+    expect(text(err({ code: "session.connection_lost" }))).toBe(en("errors.session.connection_lost"));
+    expect(en("errors.session.connection_lost")).not.toBe(en("errors.session.connection_lost_outcome_unknown"));
+
+    await i18n.changeLanguage("vi");
+    const { result: vi } = renderHook(() => useErrorText());
+    expect(vi.current(err({ code: "config.invalid_uri", params: { reason: "tls_conflict" } }))).toBe(
+      i18n.getFixedT("vi")("errors.config.invalid_uri_tls_conflict"),
+    );
+  });
 });

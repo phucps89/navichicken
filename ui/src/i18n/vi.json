@@ -95,6 +95,9 @@
     "details_label": "Chi tiết:",
     "config": {
       "invalid_uri": "URI kết nối không hợp lệ.",
+      "invalid_uri_password_in_uri": "URI kết nối đã lưu vẫn còn mật khẩu. Hãy sửa kết nối và lưu lại: khi đó mật khẩu được chuyển vào kho mã hoá.",
+      "invalid_uri_unencoded_char": "URI kết nối có ký tự phải được mã hoá phần trăm: trong tên người dùng và mật khẩu, viết @ thành {{at}} và / thành {{slash}}; trong tuỳ chọn, viết @ thành {{at}}.",
+      "invalid_uri_tls_conflict": "Các tuỳ chọn TLS trong URI kết nối mâu thuẫn nhau (ví dụ tls=false cùng với một tuỳ chọn tls khác).",
       "missing_host": "Hãy nhập địa chỉ máy chủ.",
       "unix_socket_unsupported": "Hệ thống này không hỗ trợ Unix socket.",
       "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP.",
@@ -126,7 +129,8 @@
       "not_implemented": "Tính năng này chưa được hỗ trợ."
     },
     "session": {
-      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại, nên không rõ nó đã được thực hiện hay chưa.",
+      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
+      "connection_lost_outcome_unknown": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại, nên không rõ nó đã được thực hiện hay chưa.",
       "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã.",
       "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
       "not_found": "Session của editor này đã đóng.",
@@ -239,6 +243,7 @@
     "redis": {
       "parse_error": "Không đọc được lệnh. Hãy kiểm tra các dấu nháy.",
       "command_refused": "Console không chạy lệnh {{command}}. Hãy dùng trình duyệt key để tìm key.",
+      "command_refused_invalid_index": "Trong transaction, console không xếp hàng lệnh {{command}} với chỉ số không phải số database: lệnh sẽ lỗi khi transaction chạy, sau các lệnh đứng trước nó.",
       "select_unverified": "Trong transaction này console không kiểm tra được lệnh SELECT đã xếp hàng (server không cho phép CONFIG GET databases), nên không xếp hàng {{command}} sau nó: không chắc lệnh sẽ chạy trên database nào. Hãy chạy SELECT trước MULTI.",
       "wrong_type": "Key này chứa kiểu giá trị khác với kiểu thao tác cần.",
       "key_exists": "Đã có key trùng tên. Chưa có gì bị thay đổi.",
@@ -258,7 +263,7 @@
       "view_read_only": "Không sửa được document của view.",
       "unauthorized": "User MongoDB không có quyền thực hiện thao tác này, hoặc kết nối chưa có thông tin đăng nhập. Hãy kiểm tra tên đăng nhập, mật khẩu và database xác thực.",
       "op_id_in_use": "Một thao tác khác cùng id vẫn đang chạy. Hãy chờ nó xong hoặc huỷ nó rồi thử lại.",
-      "result_reshaped": "Kết quả này hiển thị projection hoặc đầu ra của pipeline, không phải document đang lưu, nên không sửa được. Để sửa document, hãy mở collection mà không dùng projection."
+      "result_reshaped": "Kết quả này hiển thị projection hoặc đầu ra của pipeline, không phải document đang lưu, nên không sửa được. Để sửa document, hãy mở document của collection bằng find thông thường, không dùng projection hay pipeline."
     }
   },
   "env": {
@@ -352,6 +357,7 @@
       "rds_hint": "Đây là máy chủ Amazon RDS. Nên kiểm tra máy chủ bằng bộ chứng chỉ RDS có sẵn trong app (Kiểm tra CA và tên máy chủ).",
       "rds_apply": "Dùng thiết lập cho RDS",
       "prod_tls_warning": "Đây là kết nối production nhưng TLS đang tắt hoặc có thể quay về kết nối không mã hoá.",
+      "rename_open_notice": "Kết nối này đang mở. Tên mới có hiệu lực sau khi kết nối lại: trước đó, các hộp xác nhận yêu cầu gõ tên kết nối vẫn dùng tên cũ.",
       "tab_general": "Chung",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",
@@ -397,6 +403,11 @@
       "ssh_key_passphrase": "Passphrase của key",
       "keepalive_secs": "Keepalive (giây)",
       "tls_mode": "Chế độ TLS",
+      "tls_reason": {
+        "verify_ca_cluster": "Redis Cluster không dùng được Kiểm tra CA: hãy chọn Kiểm tra CA và tên máy chủ, hoặc Bắt buộc.",
+        "verify_ca_mongo": "MongoDB không dùng được Kiểm tra CA: hãy chọn Kiểm tra CA và tên máy chủ, hoặc Bắt buộc.",
+        "verify_full_ssh": "MongoDB qua SSH tunnel không dùng được Kiểm tra CA và tên máy chủ: địa chỉ của tunnel (127.0.0.1) không có trong chứng chỉ máy chủ. Hãy chọn Bắt buộc."
+      },
       "use_rds_bundle": "Dùng bộ chứng chỉ Amazon RDS có sẵn",
       "ca_cert": "File chứng chỉ CA",
       "client_cert": "File chứng chỉ client",
@@ -407,6 +418,26 @@
       "query_timeout_hint": "Để trống nếu không giới hạn.",
       "options": "Tuỳ chọn driver",
       "options_hint": "Mỗi dòng một cặp key=value.",
+      "redis": {
+        "uri_placeholder": "redis://user:password@host:6379/0",
+        "db": "Chỉ số database",
+        "db_cluster_hint": "Redis Cluster chỉ có database 0.",
+        "mode": "Chế độ",
+        "mode_standalone": "Máy chủ đơn",
+        "mode_cluster": "Cluster",
+        "key_separator": "Ký tự phân tách key",
+        "cluster_ssh_error": "Không dùng được chế độ Cluster với SSH tunnel: hãy tắt tunnel hoặc chọn Máy chủ đơn.",
+        "cluster_ssh_warning": "Redis Cluster không hoạt động qua SSH tunnel: các node của cluster trả về địa chỉ nội bộ, mà tunnel không tới được."
+      },
+      "mongo": {
+        "uri_placeholder": "mongodb+srv://user:password@cluster0.example.net/database",
+        "uri_hint": "URI mongodb:// hoặc mongodb+srv://, không kèm mật khẩu. Nếu không phân giải được tên mongodb+srv://, hãy liệt kê các host: mongodb://h1:27017,h2:27017/?replicaSet=rs0.",
+        "auth_source": "Database xác thực (authSource)",
+        "replica_set": "Replica set (replicaSet)",
+        "direct_connection": "Chỉ kết nối tới máy chủ này (directConnection)",
+        "direct_ssh_hint": "Luôn bật khi đi qua SSH tunnel.",
+        "ssh_warning": "Qua SSH tunnel, MongoDB chỉ tới được một máy chủ: directConnection=true được bật, và các thành viên khác của replica set không được dùng."
+      },
       "save": "Lưu"
     },
     "open_failed": "Không mở được “{{name}}”",
