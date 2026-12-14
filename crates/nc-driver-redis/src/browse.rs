@@ -156,7 +156,7 @@ fn parse_keyspace(info: &str) -> BTreeMap<u32, u64> {
 }
 
 /// `CLUSTER NODES`, asked of any node.
-async fn cluster_nodes_text(conn: &RedisConnection) -> NcResult<String> {
+pub(crate) async fn cluster_nodes_text(conn: &RedisConnection) -> NcResult<String> {
     let mut nodes = redis::cmd("CLUSTER");
     nodes.arg("NODES");
     conn.query_routed(
@@ -203,7 +203,7 @@ fn node_lines(text: &str) -> impl Iterator<Item = NodeLine<'_>> {
 }
 
 /// `CLUSTER NODES` → every node with an address, sorted by address.
-fn parse_cluster_nodes(text: &str) -> Vec<KvNode> {
+pub(crate) fn parse_cluster_nodes(text: &str) -> Vec<KvNode> {
     let mut nodes: Vec<KvNode> = node_lines(text)
         .map(|n| KvNode {
             id: n.id.to_owned(),
@@ -234,7 +234,7 @@ fn slot_owning_primaries(text: &str) -> NcResult<Vec<String>> {
 }
 
 /// `ip:port` → routing to that node.
-fn by_address(addr: &str) -> NcResult<SingleNodeRoutingInfo> {
+pub(crate) fn by_address(addr: &str) -> NcResult<SingleNodeRoutingInfo> {
     let (host, port) = addr
         .rsplit_once(':')
         .ok_or_else(|| unexpected("CLUSTER NODES"))?;

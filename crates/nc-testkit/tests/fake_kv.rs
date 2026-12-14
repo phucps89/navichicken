@@ -389,3 +389,41 @@ async fn fake_kv_console_judges_commands_with_core_table() {
     assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED);
     assert_eq!(err.params["command"], "KEYS");
 }
+
+#[tokio::test]
+async fn fake_kv_console_db_follows_queued_select() {
+    let kv = FakeKv::new();
+    let conn = kv.connect(params(false)).await.unwrap();
+    let kvc = conn.as_key_value().unwrap();
+    let mut console = kvc.open_console(0).await.unwrap();
+    let flushdb = |db| StatementKind::Dangerous(DangerReason::FlushDb { db });
+
+    // A queued SELECT moves the commands queued after it; DISCARD undoes it.
+    console.run(&argv("MULTI")).await.unwrap();
+    console.run(&argv("SELECT 9")).await.unwrap();
+    assert_eq!(console.db(), 9);
+    assert_eq!(
+        kvc.classify(console.db(), &argv("FLUSHDB")).await.unwrap(),
+        flushdb(9)
+    );
+    console.run(&argv("DISCARD")).await.unwrap();
+    assert_eq!(console.db(), 0);
+
+    // After EXEC the session is in the last queued SELECT that worked, and
+    // the queued commands ran where their SELECT put them.
+    console.run(&argv("MULTI")).await.unwrap();
+    console.run(&argv("SELECT 3")).await.unwrap();
+    console.run(&argv("SET k v")).await.unwrap();
+    console.run(&argv("SELECT 99")).await.unwrap();
+    assert_eq!(console.db(), 99);
+    let reply = console.run(&argv("EXEC")).await.unwrap();
+    assert!(
+        matches!(&reply, KvReply::Array(r) if matches!(r[2], KvReply::Error(_))),
+        "{reply:?}"
+    );
+    assert_eq!(console.db(), 3);
+    assert_eq!(
+        console.run(&argv("GET k")).await.unwrap(),
+        KvReply::Bulk(nc_core::kv::KvItem::from_prefix(b"v".to_vec(), 1))
+    );
+}

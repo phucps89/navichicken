@@ -10,6 +10,9 @@
 //!   auth/TLS errors, and the `Prefer` decision); then a redis-rs cluster
 //!   client connects with TLS `Secure` (`VerifyFull`) or `Insecure`
 //!   (`Require`, `Prefer`). Never tunnelled.
+//! * **Console**: every console gets a connection of its own, opened the
+//!   same way (a standalone [`Target`], or a new cluster connection from the
+//!   same [`redis::cluster::ClusterClient`]); see `crate::console`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,13 +30,13 @@ use nc_core::{
     TlsMaterial, TlsMode, codes,
 };
 use redis::aio::MultiplexedConnection;
-use redis::cluster::ClusterClientBuilder;
+use redis::cluster::{ClusterClient, ClusterClientBuilder};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::io::tcp::TcpSettings;
 use redis::{
     AsyncConnectionConfig, ClientTlsConfig, ConnectionAddr, FromRedisValue, ProtocolVersion,
-    RedisConnectionInfo, TlsCertificates, Value,
+    RedisConnectionInfo, RedisResult, TlsCertificates, Value,
 };
 use rustls::pki_types::ServerName;
 use secrecy::ExposeSecret;
@@ -43,6 +46,7 @@ use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio_rustls::TlsConnector;
 
+use crate::console::{Classifier, ConsoleConn, RedisConsole};
 use crate::errors::{connect_err, dial_err, map_err, not_run};
 use crate::{RedisMode, Resolved};
 
@@ -234,10 +238,11 @@ impl fmt::Debug for Target {
     }
 }
 
-/// A live multiplexed connection and the task that drives it.
-struct Live {
-    conn: MultiplexedConnection,
-    task: AbortHandle,
+/// A live multiplexed connection and the task that drives it (aborting the
+/// task closes the connection).
+pub(crate) struct Live {
+    pub(crate) conn: MultiplexedConnection,
+    pub(crate) task: AbortHandle,
 }
 
 impl Target {
@@ -389,7 +394,7 @@ impl Target {
 /// The standalone browser connection: one multiplexed connection shared by
 /// every call. A call that finds it lost re-dials once and is sent again;
 /// after [`Browser::close`] every call fails.
-struct Browser {
+pub(crate) struct Browser {
     target: Target,
     state: Mutex<BrowserState>,
 }
@@ -496,6 +501,10 @@ impl Browser {
             live.task.abort();
         }
     }
+
+    async fn is_closed(&self) -> bool {
+        self.state.lock().await.closed
+    }
 }
 
 /// A standalone server: one browser connection per database. The configured
@@ -556,11 +565,25 @@ impl Standalone {
 /// nodes, but its own retries are off (`retries(0)`): it would send a write
 /// again after an I/O error. [`ClusterLink::query`] retries instead, and only
 /// what is safe.
-struct ClusterLink {
+pub(crate) struct ClusterLink {
     conn: StdMutex<Option<ClusterConnection>>,
+    /// What `conn` was built from: a console's own connection comes from it
+    /// too, so it has the same TLS, auth, timeouts and `retries(0)`.
+    client: ClusterClient,
+    connect_timeout: Duration,
 }
 
 impl ClusterLink {
+    /// A new cluster connection of its own (for a console), from the same
+    /// client settings, within the connect timeout.
+    async fn open_another(&self) -> NcResult<ClusterConnection> {
+        self.conn()?;
+        tokio::time::timeout(self.connect_timeout, self.client.get_async_connection())
+            .await
+            .map_err(|_| timeout_error(self.connect_timeout))?
+            .map_err(|e| connect_err(&e))
+    }
+
     fn conn(&self) -> NcResult<ClusterConnection> {
         self.conn
             .lock()
@@ -624,33 +647,76 @@ impl ClusterLink {
     async fn run<T, F, Fut>(&self, resend: bool, send: F) -> NcResult<T>
     where
         F: Fn(ClusterConnection) -> Fut,
-        Fut: Future<Output = redis::RedisResult<T>>,
+        Fut: Future<Output = RedisResult<T>>,
     {
         let conn = self.conn()?;
-        let mut attempt = 1;
-        loop {
-            let e = match send(conn.clone()).await {
-                Ok(v) => return Ok(v),
-                Err(e) => e,
-            };
-            let err = map_err(&e);
-            let lost = err.code == codes::SESSION_CONNECTION_LOST;
-            if attempt >= CLUSTER_ATTEMPTS || !(not_run(&e) || (lost && resend)) {
-                return Err(if lost && !resend {
+        cluster_retry(true, resend, || send(conn.clone()))
+            .await
+            .map_err(|e| {
+                let err = map_err(&e);
+                if err.code == codes::SESSION_CONNECTION_LOST && !resend {
                     outcome_unknown(err)
                 } else {
                     err
-                });
-            }
-            tokio::time::sleep(CLUSTER_RETRY_PAUSE * attempt).await;
-            attempt += 1;
+                }
+            })
+    }
+}
+
+/// Sends a cluster call, and again (up to [`CLUSTER_ATTEMPTS`]) when
+/// `retry_not_run` and the server refused it without running it
+/// (redirection, cluster down, no node connection yet; redis-rs refreshes
+/// its slot map meanwhile), or when `resend_lost` and the connection was
+/// lost. A call that fans out to several nodes can be refused by one after
+/// another ran its part, so only reads may set `retry_not_run` unless the
+/// call goes to one node.
+pub(crate) async fn cluster_retry<T, F, Fut>(
+    retry_not_run: bool,
+    resend_lost: bool,
+    send: F,
+) -> RedisResult<T>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = RedisResult<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        let e = match send().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        let lost = map_err(&e).code == codes::SESSION_CONNECTION_LOST;
+        let again = (retry_not_run && not_run(&e)) || (resend_lost && lost);
+        if attempt >= CLUSTER_ATTEMPTS || !again {
+            return Err(e);
+        }
+        tokio::time::sleep(CLUSTER_RETRY_PAUSE * attempt).await;
+        attempt += 1;
+    }
+}
+
+/// Asks the server something on a connection's shared path (the browser
+/// connection, or the cluster client): `COMMAND INFO` for the classifier,
+/// which consoles share with their connection.
+#[derive(Clone)]
+pub(crate) enum Asker {
+    Standalone(Arc<Browser>),
+    Cluster(Arc<ClusterLink>),
+}
+
+impl Asker {
+    /// Runs the read `cmd` (sent again after a lost connection).
+    pub(crate) async fn read<T: FromRedisValue>(&self, cmd: &redis::Cmd) -> NcResult<T> {
+        match self {
+            Self::Standalone(b) => b.query(cmd, true).await,
+            Self::Cluster(c) => c.query(cmd, true).await,
         }
     }
 }
 
 enum Link {
     Standalone(Box<Standalone>),
-    Cluster(ClusterLink),
+    Cluster(Arc<ClusterLink>),
 }
 
 /// An open Redis connection: a standalone server or a Redis Cluster.
@@ -658,6 +724,9 @@ pub struct RedisConnection {
     link: Link,
     warnings: Vec<NcError>,
     read_only: bool,
+    /// Judges console commands; shared with the consoles (its `COMMAND
+    /// INFO` cache is per connection).
+    classifier: Arc<Classifier>,
     db: u32,
     key_separator: String,
     /// The configured `host:port` (IPv6 hosts in brackets).
@@ -702,14 +771,19 @@ impl RedisConnection {
                     Browser::new(target, Some(live)),
                 )))
             }
-            RedisMode::Cluster => {
-                Link::Cluster(connect_cluster(&params, &resolved, &settings, &mut warnings).await?)
-            }
+            RedisMode::Cluster => Link::Cluster(Arc::new(
+                connect_cluster(&params, &resolved, &settings, &mut warnings).await?,
+            )),
+        };
+        let asker = match &link {
+            Link::Standalone(s) => Asker::Standalone(s.main.clone()),
+            Link::Cluster(c) => Asker::Cluster(c.clone()),
         };
         Ok(Self {
             link,
             warnings,
             read_only: params.config.read_only,
+            classifier: Arc::new(Classifier::new(params.config.name.clone(), asker)),
             db: resolved.db,
             addr: if resolved.host.contains(':') {
                 format!("[{}]:{}", resolved.host, resolved.port)
@@ -902,8 +976,28 @@ async fn connect_cluster(
     // password, bad certificate...) and decides `Prefer`.
     let mut seed = Target::new(params, resolved, settings, 0)?;
     seed.open_first(warnings).await?.task.abort();
-    let tls = seed.tls.is_some();
+    let client = cluster_client(params, resolved, settings, seed.tls.is_some())?;
+    let conn = tokio::time::timeout(settings.connect_timeout, client.get_async_connection())
+        .await
+        .map_err(|_| timeout_error(settings.connect_timeout))?
+        .map_err(|e| connect_err(&e))?;
+    Ok(ClusterLink {
+        conn: StdMutex::new(Some(conn)),
+        client,
+        connect_timeout: settings.connect_timeout,
+    })
+}
 
+/// The cluster client every cluster connection of a configuration comes
+/// from (the browser's and each console's): seed node, TLS (`tls`: after
+/// the seed check's `Prefer` decision), user and password, timeouts, TCP
+/// keepalive, RESP2, and `retries(0)`.
+fn cluster_client(
+    params: &ConnectParams,
+    resolved: &Resolved,
+    settings: &Settings,
+    tls: bool,
+) -> NcResult<ClusterClient> {
     let addr = if tls {
         ConnectionAddr::TcpTls {
             host: resolved.host.clone(),
@@ -953,14 +1047,7 @@ async fn connect_cluster(
             });
         }
     }
-    let client = builder.build().map_err(|e| connect_err(&e))?;
-    let conn = tokio::time::timeout(settings.connect_timeout, client.get_async_connection())
-        .await
-        .map_err(|_| timeout_error(settings.connect_timeout))?
-        .map_err(|e| connect_err(&e))?;
-    Ok(ClusterLink {
-        conn: StdMutex::new(Some(conn)),
-    })
+    builder.build().map_err(|e| connect_err(&e))
 }
 
 /// The TLS client certificate and key, when both are configured.
@@ -1050,11 +1137,6 @@ impl Connection for RedisConnection {
     }
 }
 
-/// What a later task implements (`db.not_implemented` until then).
-fn not_implemented() -> NcError {
-    NcError::new(codes::DB_NOT_IMPLEMENTED)
-}
-
 #[async_trait]
 impl KeyValueConnection for RedisConnection {
     async fn overview(&self) -> NcResult<KvOverview> {
@@ -1077,25 +1159,45 @@ impl KeyValueConnection for RedisConnection {
         crate::write::apply(self, db, op).await
     }
 
-    // Console, INFO, clients and slowlog: Task 10.
-    async fn classify(&self, _db: u32, _argv: &[Vec<u8>]) -> NcResult<StatementKind> {
-        Err(not_implemented())
+    async fn classify(&self, db: u32, argv: &[Vec<u8>]) -> NcResult<StatementKind> {
+        self.classifier.classify(db, argv).await
     }
 
-    async fn open_console(&self, _db: u32) -> NcResult<Box<dyn KvConsole>> {
-        Err(not_implemented())
+    /// A console on a connection of its own: standalone, a new connection
+    /// to the same server (same TLS and auth path) in database `db`;
+    /// cluster, a new cluster connection from the same client (database 0
+    /// only).
+    async fn open_console(&self, db: u32) -> NcResult<Box<dyn KvConsole>> {
+        let conn = match &self.link {
+            Link::Standalone(s) => {
+                if s.main.is_closed().await {
+                    return Err(closed_error());
+                }
+                ConsoleConn::Standalone(s.main.target.with_db(db).open().await?)
+            }
+            Link::Cluster(c) => {
+                cluster_db(db)?;
+                ConsoleConn::Cluster(c.open_another().await?)
+            }
+        };
+        Ok(Box::new(RedisConsole::new(
+            conn,
+            db,
+            self.read_only,
+            self.classifier.clone(),
+        )))
     }
 
-    async fn info(&self, _node: Option<&str>) -> NcResult<Vec<InfoSection>> {
-        Err(not_implemented())
+    async fn info(&self, node: Option<&str>) -> NcResult<Vec<InfoSection>> {
+        crate::server::info(self, node).await
     }
 
-    async fn client_list(&self, _node: Option<&str>) -> NcResult<Vec<ClientEntry>> {
-        Err(not_implemented())
+    async fn client_list(&self, node: Option<&str>) -> NcResult<Vec<ClientEntry>> {
+        crate::server::client_list(self, node).await
     }
 
-    async fn slowlog(&self, _node: Option<&str>, _count: u32) -> NcResult<Vec<SlowlogEntry>> {
-        Err(not_implemented())
+    async fn slowlog(&self, node: Option<&str>, count: u32) -> NcResult<Vec<SlowlogEntry>> {
+        crate::server::slowlog(self, node, count).await
     }
 }
 
@@ -1159,6 +1261,47 @@ mod tests {
             cmds.insert(1, odd);
             assert!(!pipeline_may_resend(&cmds, 0), "{cmds:?}");
         }
+    }
+
+    /// Task 7 N1: a cluster call refused without running it is sent again
+    /// only when the caller allows it (reads, single-node calls); a write
+    /// that fans out could run twice on the nodes that took it. A lost
+    /// connection only when `resend_lost`.
+    #[tokio::test]
+    async fn cluster_retry_only_when_allowed() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        let count = |retry_not_run, resend_lost, err: fn() -> redis::RedisError| {
+            let calls = &calls;
+            async move {
+                calls.store(0, Ordering::SeqCst);
+                let res = cluster_retry(retry_not_run, resend_lost, || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(err())
+                })
+                .await;
+                assert!(res.is_err());
+                calls.load(Ordering::SeqCst)
+            }
+        };
+        assert!(not_run(&moved_err()));
+        assert_eq!(count(false, false, moved_err).await, 1);
+        assert_eq!(count(false, false, lost_err).await, 1);
+        assert_eq!(count(true, false, moved_err).await, CLUSTER_ATTEMPTS);
+        assert_eq!(count(true, false, lost_err).await, 1);
+        assert_eq!(count(false, true, lost_err).await, CLUSTER_ATTEMPTS);
+        assert_eq!(count(false, true, moved_err).await, 1);
+    }
+
+    fn moved_err() -> redis::RedisError {
+        match redis::parse_redis_value(b"-MOVED 3999 127.0.0.1:6381\r\n").unwrap() {
+            Value::ServerError(e) => e.into(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn lost_err() -> redis::RedisError {
+        redis::RedisError::from((redis::ErrorKind::Io, "connection dropped"))
     }
 
     #[test]

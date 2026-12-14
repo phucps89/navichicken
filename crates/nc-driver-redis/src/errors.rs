@@ -2,9 +2,12 @@
 //!
 //! `detail` keeps the server's own text (`ERR DB index is out of range`).
 //! The connection setup and the commands this crate sends itself never put a
-//! secret there. But Redis does quote the arguments of a command it does not
-//! know (`ERR unknown command 'AUHT', with args beginning with: 's3cret'`),
-//! so a console that sends user lines must redact such details (Task 10).
+//! secret there. But Redis quotes arguments in some error replies (`ERR
+//! unknown command 'x', with args beginning with: …`, a failing `ACL
+//! SETUSER` rule), so the console masks, in every error text it returns, the
+//! arguments the nc-core redaction masks in the line it sent
+//! (`crate::console::Secrets`). What that redaction does not recognise (a
+//! typo such as `AUHT s3cret`) is not masked, here or in history.
 
 use std::error::Error as StdError;
 use std::io;

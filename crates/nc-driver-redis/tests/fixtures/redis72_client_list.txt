@@ -1,0 +1,2 @@
+id=19 addr=127.0.0.1:41938 laddr=127.0.0.1:6379 fd=8 name= age=2 idle=2 flags=b db=3 sub=0 psub=0 ssub=0 multi=-1 qbuf=0 qbuf-free=20474 argv-mem=15 multi-mem=0 rbs=1024 rbp=0 obl=0 oll=0 omem=0 tot-mem=22439 events=r cmd=blpop user=default redir=-1 resp=2 lib-name= lib-ver=
+id=20 addr=127.0.0.1:41946 laddr=127.0.0.1:6379 fd=9 name=nc-browser age=0 idle=0 flags=N db=2 sub=0 psub=0 ssub=0 multi=-1 qbuf=62 qbuf-free=20412 argv-mem=10 multi-mem=0 rbs=16384 rbp=16384 obl=5376 oll=0 omem=0 tot-mem=37786 events=r cmd=client|list user=default redir=-1 resp=2 lib-name= lib-ver=

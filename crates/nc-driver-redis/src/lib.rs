@@ -9,10 +9,16 @@
 //! * Key browsing and value reads (`browse`): `SCAN` only, values in windows.
 //! * Typed key edits (`write`): refused on a read-only connection before
 //!   anything is sent; never sent twice.
+//! * The console (`console`): command lines on a connection of its own,
+//!   judged by nc-core's table and `COMMAND INFO`; never re-dialled or sent
+//!   twice; error texts without the secrets typed in the line.
+//! * Server views (`server`): `INFO`, `CLIENT LIST`, `SLOWLOG GET` per node.
 
 mod browse;
 mod connect;
+mod console;
 mod errors;
+mod server;
 mod write;
 
 use std::collections::BTreeMap;

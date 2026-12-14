@@ -25,6 +25,9 @@
 //! - The console knows `PING`, `ECHO`, `SELECT`, `GET`, `SET`, `DEL`,
 //!   `UNLINK`, `EXISTS`, `DBSIZE`, `MULTI`, `EXEC`, `DISCARD` (others answer
 //!   an error reply) and records every line ([`FakeKv::console_lines`]).
+//!   Its `db()` is where the next command runs: inside `MULTI` it follows a
+//!   queued `SELECT` (what the console's commands are classified against),
+//!   `DISCARD` reverts it, and `EXEC` leaves the last `SELECT` that worked.
 //!   [`FakeKv::drop_console_after`] and [`FakeKv::slow_console`] simulate a
 //!   lost connection and a blocking command; cancelling the console's
 //!   `stopper` closes its connection.
@@ -35,7 +38,7 @@ use nc_core::kv::{
     Classified, ClientEntry, InfoSection, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo,
     KeyType, KeyValueConnection, KvBytes, KvConsole, KvDatabase, KvItem, KvMode, KvNode, KvOp,
     KvOverview, KvReply, NewKeyValue, ScanPage, ScanRequest, SlowlogEntry, StreamEntry, ValuePage,
-    ValueRequest, ZItem, classify_command,
+    ValueRequest, ZItem, classify_command, command_refused,
 };
 use nc_core::{
     Capabilities, ConnectParams, Connection, ConnectionConfig, DataSourceKind, Driver, DriverInfo,
@@ -148,9 +151,7 @@ fn connection_lost() -> NcError {
 fn classify_argv(argv: &[Vec<u8>], db: u32, connection_name: &str) -> NcResult<StatementKind> {
     match classify_command(argv, db, connection_name) {
         Classified::Kind(kind) => Ok(kind),
-        Classified::Refused { command } => {
-            Err(NcError::new(codes::REDIS_COMMAND_REFUSED).with_param("command", command))
-        }
+        Classified::Refused { command } => Err(command_refused(&command)),
         Classified::NotInTable => Ok(StatementKind::Write),
     }
 }
@@ -1020,6 +1021,7 @@ impl KeyValueConnection for FakeKv {
             read_only: self.read_only,
             name: self.name.clone(),
             queued: None,
+            queued_db: db,
             link: Arc::default(),
         }))
     }
@@ -1100,6 +1102,9 @@ struct FakeConsole {
     name: String,
     /// Commands queued since `MULTI`.
     queued: Option<Vec<Vec<Vec<u8>>>>,
+    /// While `queued`: the database the next queued command will run in
+    /// (moved by a queued `SELECT`).
+    queued_db: u32,
     link: Arc<ConsoleLink>,
 }
 
@@ -1188,7 +1193,7 @@ impl KvConsole for FakeConsole {
         let delay = {
             let mut st = lock(&self.state);
             st.console_lines.push(argv.to_vec());
-            let kind = classify_argv(argv, self.db, &self.name)?;
+            let kind = classify_argv(argv, self.db(), &self.name)?;
             if self.read_only && kind.is_write() {
                 return Err(read_only_blocked());
             }
@@ -1215,6 +1220,7 @@ impl KvConsole for FakeConsole {
         Ok(match (name.as_str(), self.queued.take()) {
             ("MULTI", None) => {
                 self.queued = Some(Vec::new());
+                self.queued_db = self.db;
                 KvReply::Simple("OK".into())
             }
             ("MULTI", Some(q)) => {
@@ -1225,6 +1231,11 @@ impl KvConsole for FakeConsole {
             ("DISCARD", Some(_)) => KvReply::Simple("OK".into()),
             ("EXEC" | "DISCARD", None) => KvReply::Error(format!("ERR {name} without MULTI")),
             (_, Some(mut q)) => {
+                if let ("SELECT", [_, index]) = (name.as_str(), argv)
+                    && let Some(i) = std::str::from_utf8(index).ok().and_then(|i| i.parse().ok())
+                {
+                    self.queued_db = i;
+                }
                 q.push(argv.to_vec());
                 self.queued = Some(q);
                 KvReply::Simple("QUEUED".into())
@@ -1234,7 +1245,11 @@ impl KvConsole for FakeConsole {
     }
 
     fn db(&self) -> u32 {
-        self.db
+        if self.queued.is_some() {
+            self.queued_db
+        } else {
+            self.db
+        }
     }
 
     fn in_multi(&self) -> bool {

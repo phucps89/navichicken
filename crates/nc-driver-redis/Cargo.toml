@@ -19,7 +19,7 @@ async-trait.workspace = true
 secrecy.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "net", "macros"] }
 redis = { version = "1.8", default-features = false, features = [
     "tokio-comp",
     "cluster-async",

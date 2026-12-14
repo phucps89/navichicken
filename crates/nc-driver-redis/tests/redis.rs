@@ -2593,3 +2593,664 @@ mod write {
         conn.close().await;
     }
 }
+
+// ---------------------------------------------------------------- console
+
+mod console {
+    use super::*;
+    use std::time::Instant;
+
+    use nc_core::kv::{CONSOLE_MAX_ELEMENTS, KvConsole, KvItem, KvReply, parse_command_line};
+    use nc_core::{DangerReason, StatementKind};
+
+    type Raw = redis::aio::MultiplexedConnection;
+
+    fn argv(line: &str) -> Vec<Vec<u8>> {
+        parse_command_line(line).expect("command line")
+    }
+
+    fn ok() -> KvReply {
+        KvReply::Simple("OK".into())
+    }
+
+    fn queued() -> KvReply {
+        KvReply::Simple("QUEUED".into())
+    }
+
+    fn bulk(s: &[u8]) -> KvReply {
+        KvReply::Bulk(KvItem::from_prefix(s.to_vec(), s.len() as u64))
+    }
+
+    async fn run(console: &mut Box<dyn KvConsole>, line: &str) -> KvReply {
+        console
+            .run(&argv(line))
+            .await
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"))
+    }
+
+    async fn run_err(console: &mut Box<dyn KvConsole>, line: &str) -> NcError {
+        match console.run(&argv(line)).await {
+            Ok(reply) => panic!("{line} should fail, got {reply:?}"),
+            Err(e) => e,
+        }
+    }
+
+    async fn open(conn: &RedisConnection, db: u32) -> Box<dyn KvConsole> {
+        kv(conn).open_console(db).await.expect("open console")
+    }
+
+    async fn raw_in(r: &TestRedis, db: u32) -> Raw {
+        redis::Client::open(format!("redis://{}:{}/{db}", r.host, r.port))
+            .expect("raw client")
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw connection")
+    }
+
+    async fn get(c: &mut Raw, key: &str) -> Option<String> {
+        redis::cmd("GET")
+            .arg(key)
+            .query_async(c)
+            .await
+            .expect("GET")
+    }
+
+    #[tokio::test]
+    async fn console_classify_uses_given_db() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let kv = kv(&conn);
+        assert_eq!(
+            kv.classify(3, &argv("FLUSHDB")).await.unwrap(),
+            StatementKind::Dangerous(DangerReason::FlushDb { db: 3 })
+        );
+        // FLUSHALL names the connection.
+        assert_eq!(
+            kv.classify(0, &argv("flushall")).await.unwrap(),
+            StatementKind::Dangerous(DangerReason::FlushAll { name: "it".into() })
+        );
+        assert_eq!(
+            kv.classify(0, &argv("get k")).await.unwrap(),
+            StatementKind::Read
+        );
+        assert_eq!(
+            kv.classify(0, &argv("SET k v")).await.unwrap(),
+            StatementKind::Write
+        );
+        let err = kv.classify(0, &argv("monitor")).await.unwrap_err();
+        assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED);
+        assert_eq!(err.params["command"], "MONITOR");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_classify_asks_command_info_once() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let asked = |calls: &BTreeMap<String, u64>| calls.get("command|info").copied();
+        let before = asked(&command_calls(&mut admin).await).unwrap_or(0);
+        // Outside the table: the server does not know it, so it is a write.
+        for _ in 0..3 {
+            assert_eq!(
+                kv(&conn).classify(0, &argv("nosuchcmd x")).await.unwrap(),
+                StatementKind::Write
+            );
+        }
+        let mut console = open(&conn, 0).await;
+        let KvReply::Error(text) = run(&mut console, "NOSUCHCMD x").await else {
+            panic!("an unknown command is an error reply");
+        };
+        assert!(text.starts_with("ERR unknown command"), "{text}");
+        assert_eq!(
+            asked(&command_calls(&mut admin).await),
+            Some(before + 1),
+            "COMMAND INFO is asked once per connection"
+        );
+        // A read-only console blocks it as a write.
+        let mut p = params(&r);
+        p.config.read_only = true;
+        let ro = try_connect(p).await.expect("connect read-only");
+        let mut console = open(&ro, 0).await;
+        assert_eq!(
+            run_err(&mut console, "nosuchcmd x").await.code,
+            codes::SAFETY_READ_ONLY_BLOCKED
+        );
+        ro.close().await;
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_select_switches_db() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        assert_eq!(console.db(), 0);
+        assert_eq!(run(&mut console, "SELECT 2").await, ok());
+        assert_eq!(run(&mut console, "SET a 1").await, ok());
+        assert_eq!(console.db(), 2);
+        assert_eq!(
+            get(&mut raw_in(&r, 2).await, "a").await.as_deref(),
+            Some("1")
+        );
+        assert_eq!(get(&mut raw_in(&r, 0).await, "a").await, None);
+        // A SELECT the server refuses leaves the database as it was.
+        let KvReply::Error(text) = run(&mut console, "SELECT 99").await else {
+            panic!("SELECT 99 is an error reply");
+        };
+        assert!(text.contains("out of range"), "{text}");
+        assert_eq!(console.db(), 2);
+        assert_eq!(run(&mut console, "GET a").await, bulk(b"1"));
+        // A console opened on a database starts there.
+        let mut console = open(&conn, 2).await;
+        assert_eq!(console.db(), 2);
+        assert_eq!(run(&mut console, "GET a").await, bulk(b"1"));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_multi_exec_and_state() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        assert!(!console.in_multi());
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert!(console.in_multi());
+        assert_eq!(run(&mut console, "SET k v").await, queued());
+        assert!(console.is_alive().await, "no PING is queued while in MULTI");
+        assert_eq!(run(&mut console, "EXEC").await, KvReply::Array(vec![ok()]));
+        assert!(!console.in_multi());
+        assert_eq!(
+            get(&mut raw_in(&r, 0).await, "k").await.as_deref(),
+            Some("v")
+        );
+        // DISCARD ends a transaction too; nothing queued runs.
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(run(&mut console, "SET k other").await, queued());
+        assert_eq!(run(&mut console, "DISCARD").await, ok());
+        assert!(!console.in_multi());
+        assert_eq!(run(&mut console, "GET k").await, bulk(b"v"));
+        // A transaction the server aborts (a queued command with the wrong
+        // arity) also ends it.
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert!(matches!(
+            run(&mut console, "SET k").await,
+            KvReply::Error(_)
+        ));
+        let KvReply::Error(text) = run(&mut console, "EXEC").await else {
+            panic!("EXECABORT is an error reply");
+        };
+        assert!(text.starts_with("EXECABORT"), "{text}");
+        assert!(!console.in_multi());
+        assert!(console.is_alive().await);
+        conn.close().await;
+    }
+
+    /// Carry from Task 6: a queued `SELECT` moves the commands queued after
+    /// it, so `db()` (what the console's commands are classified against)
+    /// follows it; `DISCARD` reverts it, `EXEC` keeps the last one that
+    /// worked.
+    #[tokio::test]
+    async fn console_queued_select_moves_the_db() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(run(&mut console, "SELECT 9").await, queued());
+        assert_eq!(console.db(), 9);
+        assert_eq!(
+            kv(&conn)
+                .classify(console.db(), &argv("FLUSHDB"))
+                .await
+                .unwrap(),
+            StatementKind::Dangerous(DangerReason::FlushDb { db: 9 })
+        );
+        assert_eq!(run(&mut console, "DISCARD").await, ok());
+        assert_eq!(console.db(), 0);
+
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(run(&mut console, "SELECT 4").await, queued());
+        assert_eq!(run(&mut console, "SET k v").await, queued());
+        assert_eq!(run(&mut console, "SELECT 99").await, queued());
+        assert_eq!(console.db(), 99);
+        let KvReply::Array(replies) = run(&mut console, "EXEC").await else {
+            panic!("EXEC answers an array");
+        };
+        assert_eq!(replies[..2], [ok(), ok()]);
+        assert!(matches!(&replies[2], KvReply::Error(t) if t.contains("out of range")));
+        assert_eq!(console.db(), 4);
+        assert_eq!(
+            get(&mut raw_in(&r, 4).await, "k").await.as_deref(),
+            Some("v")
+        );
+        assert_eq!(run(&mut console, "GET k").await, bulk(b"v"));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_refuses_subscribe_monitor_auth() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let mut console = open(&conn, 0).await;
+        for (line, command) in [
+            ("SUBSCRIBE ch", "SUBSCRIBE"),
+            ("psubscribe c*", "PSUBSCRIBE"),
+            ("MONITOR", "MONITOR"),
+            ("auth s3cret", "AUTH"),
+            ("HELLO 3 AUTH default s3cret", "HELLO"),
+            ("KEYS *", "KEYS"),
+            ("CLIENT REPLY OFF", "CLIENT REPLY"),
+        ] {
+            let err = run_err(&mut console, line).await;
+            assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED, "{line}");
+            assert_eq!(err.params["command"], command, "{line}");
+        }
+        // None of them reached the server, and the console still works.
+        let calls = command_calls(&mut admin).await;
+        for name in [
+            "subscribe",
+            "psubscribe",
+            "monitor",
+            "auth",
+            "hello",
+            "keys",
+        ] {
+            assert!(!calls.contains_key(name), "{name} was sent: {calls:?}");
+        }
+        assert_eq!(
+            run(&mut console, "PING").await,
+            KvReply::Simple("PONG".into())
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_read_only_blocks_queued_write_in_multi() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut p = params(&r);
+        p.config.read_only = true;
+        let conn = try_connect(p).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(
+            run_err(&mut console, "SET k v").await.code,
+            codes::SAFETY_READ_ONLY_BLOCKED
+        );
+        assert_eq!(
+            run_err(&mut console, "eval \"return redis.call('set','k','v')\" 0")
+                .await
+                .code,
+            codes::SAFETY_READ_ONLY_BLOCKED
+        );
+        assert_eq!(run(&mut console, "EXEC").await, KvReply::Array(vec![]));
+        let mut admin = raw(&r.host, r.port).await;
+        assert_eq!(get(&mut admin, "k").await, None);
+        // Outside MULTI too; reads still pass.
+        for line in [
+            "SET k v",
+            "FLUSHDB",
+            "config set maxmemory 1",
+            "sort k store d",
+        ] {
+            assert_eq!(
+                run_err(&mut console, line).await.code,
+                codes::SAFETY_READ_ONLY_BLOCKED,
+                "{line}"
+            );
+        }
+        assert_eq!(run(&mut console, "GET k").await, KvReply::Nil);
+        let calls = command_calls(&mut admin).await;
+        for name in ["set", "eval", "flushdb", "config|set", "sort"] {
+            assert!(!calls.contains_key(name), "{name} was sent: {calls:?}");
+        }
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_error_reply_is_ok_error() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        assert_eq!(run(&mut console, "SET s abc").await, ok());
+        let KvReply::Error(text) = run(&mut console, "INCR s").await else {
+            panic!("INCR on a string is an error reply");
+        };
+        assert!(text.starts_with("ERR value is not an integer"), "{text}");
+        let KvReply::Error(text) = run(&mut console, "LPUSH s x").await else {
+            panic!("LPUSH on a string is an error reply");
+        };
+        assert!(text.starts_with("WRONGTYPE"), "{text}");
+        // The console is still usable after error replies.
+        assert_eq!(run(&mut console, "INCR n").await, KvReply::Int(1));
+        assert!(console.is_alive().await);
+        conn.close().await;
+    }
+
+    /// Carry from Task 7: Redis quotes arguments in some error replies; an
+    /// argument the nc-core redaction masks never comes back in one.
+    #[tokio::test]
+    async fn console_error_text_masks_secrets() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut console = open(&conn, 0).await;
+        // Redis 7 quotes the failing rule:
+        // "ERR Error in ACL SETUSER modifier '<s3cret-pass': ..."
+        let KvReply::Error(text) = run(&mut console, "ACL SETUSER nc_u <s3cret-pass").await else {
+            panic!("removing a missing password is an error reply");
+        };
+        assert!(
+            text.starts_with("ERR Error in ACL SETUSER modifier"),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret"), "{text}");
+        // The same command queued in MULTI: its EXEC element is masked too.
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(
+            run(&mut console, "ACL SETUSER nc_u \"<s3cret pass\"").await,
+            queued()
+        );
+        let KvReply::Array(replies) = run(&mut console, "EXEC").await else {
+            panic!("EXEC answers an array");
+        };
+        let [KvReply::Error(text)] = &replies[..] else {
+            panic!("{replies:?}");
+        };
+        assert!(text.contains("ACL SETUSER modifier"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
+        // What the redaction does not mask is left as Redis wrote it.
+        let KvReply::Error(text) = run(&mut console, "ACL SETUSER nc_u bogusmodifier").await else {
+            panic!("a bad rule is an error reply");
+        };
+        assert!(text.contains("'bogusmodifier'"), "{text}");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_large_replies_are_capped() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let n = CONSOLE_MAX_ELEMENTS + 5;
+        let mut push = redis::cmd("RPUSH");
+        push.arg("l");
+        for i in 0..n {
+            push.arg(i);
+        }
+        let _: i64 = push.query_async(&mut admin).await.expect("RPUSH");
+        let big = "x".repeat(100 * 1024);
+        let binary = vec![0xffu8; 2048];
+        let _: () = redis::cmd("MSET")
+            .arg("big")
+            .arg(&big)
+            .arg("bin")
+            .arg(&binary)
+            .query_async(&mut admin)
+            .await
+            .expect("MSET");
+
+        let mut console = open(&conn, 0).await;
+        let KvReply::Array(items) = run(&mut console, "LRANGE l 0 -1").await else {
+            panic!("LRANGE answers an array");
+        };
+        assert_eq!(items.len(), CONSOLE_MAX_ELEMENTS + 1);
+        assert_eq!(items[0], bulk(b"0"));
+        assert_eq!(items[CONSOLE_MAX_ELEMENTS], KvReply::Omitted { count: 5 });
+        let KvReply::Bulk(item) = run(&mut console, "GET big").await else {
+            panic!("GET answers a bulk string");
+        };
+        assert_eq!(item.len, 100 * 1024);
+        assert_eq!(item.bytes.0.len(), 64 * 1024);
+        let KvReply::Bulk(item) = run(&mut console, "GET bin").await else {
+            panic!("GET answers a bulk string");
+        };
+        assert_eq!(item.len, 2048);
+        assert_eq!(item.bytes.0, vec![0xffu8; 1024]);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_lost_connection_never_resends() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let mut console = open(&conn, 0).await;
+        let KvReply::Int(id) = run(&mut console, "CLIENT ID").await else {
+            panic!("CLIENT ID answers an integer");
+        };
+        let clients = other_clients_dbs(&mut admin).await.len();
+        raw_cmd(&mut admin, &["CLIENT", "KILL", "ID", &id.to_string()]).await;
+        for _ in 0..2 {
+            let err = run_err(&mut console, "INCR n").await;
+            assert_eq!(err.code, codes::SESSION_CONNECTION_LOST, "{err:?}");
+        }
+        assert!(!console.is_alive().await);
+        // Never sent again on a new connection, and none was dialled.
+        assert_eq!(get(&mut admin, "n").await, None);
+        assert_eq!(other_clients_dbs(&mut admin).await.len(), clients - 1);
+        // The browser connection is not affected.
+        conn.ping().await.expect("browser ping");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn console_stopper_ends_blocking_blpop() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let conn = try_connect(params(&r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        let mut console = open(&conn, 0).await;
+        let stopper = console.stopper();
+        let task = tokio::spawn(async move {
+            let res = console.run(&argv("BLPOP k 0")).await;
+            (res, console)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!task.is_finished(), "BLPOP k 0 blocks");
+        let started = Instant::now();
+        stopper.cancel().await.expect("cancel");
+        let (res, mut console) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the run ends within 1 s")
+            .expect("task");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(res.unwrap_err().code, codes::SESSION_CONNECTION_LOST);
+        assert_eq!(
+            run_err(&mut console, "PING").await.code,
+            codes::SESSION_CONNECTION_LOST
+        );
+        assert!(!console.is_alive().await);
+        conn.ping().await.expect("browser ping");
+        // The server let go of the blocked client: a pushed element stays.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let info: String = redis::cmd("INFO")
+                .arg("clients")
+                .query_async(&mut admin)
+                .await
+                .expect("INFO clients");
+            if info.lines().any(|l| l.trim_end() == "blocked_clients:0") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the BLPOP client is still blocked"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        raw_cmd(&mut admin, &["LPUSH", "k", "v"]).await;
+        assert_eq!(
+            raw_cmd(&mut admin, &["LLEN", "k"]).await,
+            redis::Value::Int(1)
+        );
+        conn.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn console_cluster_refuses_multi_and_select() {
+        let cluster = containers::redis_cluster().await;
+        let (host, port) = cluster.seeds[0].clone();
+        cluster_console(&host, port).await;
+    }
+
+    /// The cluster check, also run by hand against a cluster that announces
+    /// addresses the host can reach.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    async fn cluster_console(host: &str, port: u16) {
+        let p = ConnectParams {
+            config: config(host, port),
+            tcp_override: None,
+            secrets: ResolvedSecrets::default(),
+            tls: None,
+        };
+        let conn = try_connect(with_option(p, "mode", "cluster"))
+            .await
+            .expect("cluster connect");
+        let mut console = open(&conn, 0).await;
+        for (line, command) in [
+            ("MULTI", "MULTI"),
+            ("select 1", "SELECT"),
+            ("EXEC", "EXEC"),
+            ("DISCARD", "DISCARD"),
+            ("WATCH k", "WATCH"),
+            ("unwatch", "UNWATCH"),
+        ] {
+            let err = run_err(&mut console, line).await;
+            assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED, "{line}");
+            assert_eq!(err.params["command"], command, "{line}");
+        }
+        assert!(!console.in_multi());
+        // Keys in every slot range are routed.
+        for key in ["a", "b", "c", "d", "e", "f"] {
+            assert_eq!(run(&mut console, &format!("SET {key} v-{key}")).await, ok());
+            assert_eq!(
+                run(&mut console, &format!("GET {key}")).await,
+                bulk(format!("v-{key}").as_bytes())
+            );
+        }
+        let KvReply::Error(text) = run(&mut console, "INCR a").await else {
+            panic!("INCR on a string is an error reply");
+        };
+        assert!(text.starts_with("ERR value is not an integer"), "{text}");
+        assert_eq!(
+            kv(&conn).open_console(1).await.err().map(|e| e.code),
+            Some(codes::CONFIG_REDIS_CLUSTER_SINGLE_DB.to_owned())
+        );
+        // Server views per node.
+        let overview = kv(&conn).overview().await.expect("overview");
+        for node in &overview.nodes {
+            let info = kv(&conn).info(Some(&node.id)).await.expect("info");
+            assert!(info.iter().any(|s| s.name == "Server"), "{info:?}");
+            let port_field = info
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|(k, _)| k == "tcp_port")
+                .map(|(_, v)| v.clone());
+            assert_eq!(
+                port_field.as_deref(),
+                node.addr.rsplit_once(':').map(|(_, p)| p),
+                "{node:?}"
+            );
+            kv(&conn)
+                .client_list(Some(&node.id))
+                .await
+                .expect("client list");
+            kv(&conn).slowlog(Some(&node.id), 5).await.expect("slowlog");
+        }
+        assert!(kv(&conn).info(None).await.expect("info").len() > 3);
+        // The stopper ends a blocking command in a cluster too.
+        let stopper = console.stopper();
+        let task = tokio::spawn(async move { console.run(&argv("BLPOP k 0")).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stopper.cancel().await.expect("cancel");
+        let res = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the run ends within 1 s")
+            .expect("task");
+        assert_eq!(res.unwrap_err().code, codes::SESSION_CONNECTION_LOST);
+        conn.ping().await.expect("browser ping");
+        conn.close().await;
+    }
+}
+
+// ---------------------------------------------------------------- server
+
+mod server {
+    use super::*;
+
+    async fn server_views(r: &TestRedis, version: &str) {
+        let conn = try_connect(params(r)).await.expect("connect");
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(
+            &mut admin,
+            &["CONFIG", "SET", "slowlog-log-slower-than", "0"],
+        )
+        .await;
+        raw_cmd(&mut admin, &["CLIENT", "SETNAME", "nc-admin"]).await;
+        raw_cmd(&mut admin, &["SET", "greeting", "hello world"]).await;
+        let kv = kv(&conn);
+
+        let info = kv.info(None).await.expect("info");
+        let names: Vec<&str> = info.iter().map(|s| s.name.as_str()).collect();
+        for name in ["Server", "Clients", "Memory", "Stats", "Keyspace"] {
+            assert!(names.contains(&name), "{names:?}");
+        }
+        let server = info.iter().find(|s| s.name == "Server").unwrap();
+        let version_field = server
+            .entries
+            .iter()
+            .find(|(k, _)| k == "redis_version")
+            .map(|(_, v)| v.as_str());
+        assert!(
+            version_field.is_some_and(|v| v.starts_with(version)),
+            "{version_field:?}"
+        );
+
+        let clients = kv.client_list(None).await.expect("client list");
+        assert!(clients.len() >= 2, "{clients:?}");
+        for c in &clients {
+            let keys: Vec<&str> = c.fields.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys[..2], ["id", "addr"], "{keys:?}");
+        }
+        assert!(
+            clients
+                .iter()
+                .any(|c| c.fields.iter().any(|(k, v)| k == "name" && v == "nc-admin"))
+        );
+
+        let slow = kv.slowlog(None, 128).await.expect("slowlog");
+        let set = slow
+            .iter()
+            .find(|e| e.args.first().map(String::as_str) == Some("SET"))
+            .expect("SET is in the slowlog");
+        assert_eq!(set.args, ["SET", "greeting", "hello world"]);
+        assert_eq!(set.client_name.as_deref(), Some("nc-admin"));
+        assert!(
+            set.client.as_ref().is_some_and(|c| c.contains(':')),
+            "{set:?}"
+        );
+        assert!(set.timestamp > 1_600_000_000, "{set:?}");
+        assert!(slow.windows(2).all(|w| w[0].id > w[1].id), "newest first");
+        assert_eq!(kv.slowlog(None, 1).await.expect("slowlog 1").len(), 1);
+
+        // The standalone node's id from the overview; another id is refused.
+        let id = kv.overview().await.expect("overview").nodes[0].id.clone();
+        assert!(!kv.info(Some(&id)).await.expect("info by id").is_empty());
+        let err = kv.client_list(Some("nope:1")).await.unwrap_err();
+        assert_eq!(err.code, codes::DB_SERVER_ERROR);
+        assert_eq!(err.params["reason"], "unknown_node");
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn info_client_list_slowlog_from_server() {
+        let r = containers::redis(RedisOpts::default()).await;
+        server_views(&r, "7.2").await;
+        let r = containers::redis(RedisOpts {
+            version: "6.2",
+            ..RedisOpts::default()
+        })
+        .await;
+        server_views(&r, "6.2").await;
+    }
+}

@@ -1,6 +1,7 @@
 //! How the safety gate and a Redis driver's own read-only check judge a
 //! console command (spec §10).
 
+use crate::error::{NcError, codes};
 use crate::sql::{DangerReason, StatementKind};
 
 /// What the static command table says about a console command.
@@ -335,6 +336,10 @@ const CONTAINERS: &[(&str, Subcommands)] = &[
 ///
 /// `DEL`/`UNLINK` are plain writes here: only the key browser's
 /// [`crate::kv::KvOp::Delete`] counts as dangerous.
+///
+/// `db` is the database the command will run in: inside a `MULTI`, a queued
+/// `SELECT n` moves the commands queued after it to `n`, so callers pass the
+/// database that queued `SELECT` names, not the one the session is in now.
 pub fn classify_command(argv: &[Vec<u8>], db: u32, connection_name: &str) -> Classified {
     let Some((name, args)) = argv.split_first() else {
         return Classified::NotInTable;
@@ -400,6 +405,12 @@ pub fn classify_command(argv: &[Vec<u8>], db: u32, connection_name: &str) -> Cla
     } else {
         Classified::NotInTable
     }
+}
+
+/// The error for a [`Classified::Refused`] command: `redis.command_refused`
+/// with `params.command` (the upper-case name, e.g. `MONITOR`).
+pub fn command_refused(command: &str) -> NcError {
+    NcError::new(codes::REDIS_COMMAND_REFUSED).with_param("command", command)
 }
 
 /// The kind of a command from its `COMMAND INFO` flags (for module commands
@@ -822,5 +833,16 @@ mod tests {
         );
         assert_eq!(kind_from_flags(&flags(&["fast"])), StatementKind::Write);
         assert_eq!(kind_from_flags(&[]), StatementKind::Write);
+    }
+
+    #[test]
+    fn command_refused_names_the_command() {
+        let Classified::Refused { command } = classify("client reply off") else {
+            panic!("CLIENT REPLY is refused");
+        };
+        let e = command_refused(&command);
+        assert_eq!(e.code, codes::REDIS_COMMAND_REFUSED);
+        assert_eq!(e.params["command"], "CLIENT REPLY");
+        assert_eq!(e.detail, None);
     }
 }
