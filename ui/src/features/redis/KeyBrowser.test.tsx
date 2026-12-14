@@ -167,6 +167,17 @@ describe("KeyBrowser", () => {
     expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ key: { t: "utf8", v: "a:1" } }));
   });
 
+  it("keys that only differ by control characters look different", async () => {
+    const user = userEvent.setup();
+    setup();
+    pages = [{ keys: [k("a\nb"), k("a b"), k('"\\xff"'), { key: { t: "base64", v: "/w==" }, key_type: { t: "string" } }], cursor: null }];
+    await user.click(scanButton());
+    await within(tree()).findByRole("treeitem", { name: "a b" });
+    const labels = within(tree()).getAllByRole("treeitem").map((r) => r.getAttribute("aria-label"));
+    expect(labels).toEqual(['"\\"\\\\xff\\""', '"\\xff"', '"a\\nb"', "a b"]);
+    expect(within(tree()).getByRole("treeitem", { name: '"a\\nb"' })).toHaveAttribute("title", '"a\\nb"');
+  });
+
   it("shows a failed scan and keeps what was loaded", async () => {
     const user = userEvent.setup();
     setup();

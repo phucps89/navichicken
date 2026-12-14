@@ -1,5 +1,5 @@
 import type { KeyEntry } from "@/ipc/bindings";
-import { bytesId, bytesToDisplay } from "./bytes";
+import { bytesId, bytesToDisplay, displayText } from "./bytes";
 
 /** A folder: keys sharing a prefix up to a separator. `count` is the number of keys anywhere below it. */
 export interface FolderNode {
@@ -16,7 +16,7 @@ export interface FolderNode {
 export interface KeyLeaf {
   kind: "key";
   id: string;
-  /** The last segment of a UTF-8 key; a non-UTF-8 key's full display text. */
+  /** The last segment of a UTF-8 key, as [`displayText`] shows it; a non-UTF-8 key's full display text. */
   name: string;
   entry: KeyEntry;
 }
@@ -52,7 +52,9 @@ function finish(f: FolderBuild): FolderNode {
  * The key tree: UTF-8 keys split on `sep` into folders (an empty `sep`
  * gives a flat list). Keys that are not UTF-8 are never split: they stay
  * whole leaves at the top level, named as [`bytesToDisplay`] shows them.
- * A key listed twice (same bytes) counts once. The root is not shown.
+ * Segment names are shown as [`displayText`] shows them (escaped in quotes
+ * when they hold control characters). A key listed twice (same bytes)
+ * counts once. The root is not shown.
  */
 export function buildKeyTree(keys: KeyEntry[], sep: string): FolderNode {
   const root: FolderBuild = { id: "", name: "", folders: new Map(), keys: [] };
@@ -73,12 +75,12 @@ export function buildKeyTree(keys: KeyEntry[], sep: string): FolderNode {
       let next = folder.folders.get(name);
       if (!next) {
         // Segments never contain `sep`, so the joined path is unambiguous.
-        next = { id: `f:${segments.slice(0, i + 1).join(sep)}`, name, folders: new Map(), keys: [] };
+        next = { id: `f:${segments.slice(0, i + 1).join(sep)}`, name: displayText(name), folders: new Map(), keys: [] };
         folder.folders.set(name, next);
       }
       folder = next;
     }
-    folder.keys.push({ kind: "key", id: leafId, name: last, entry });
+    folder.keys.push({ kind: "key", id: leafId, name: displayText(last), entry });
   }
   return finish(root);
 }

@@ -66,12 +66,64 @@ export function escapeBytes(b: IpcBytes): string {
 }
 
 /**
- * How a key (or value) is shown: UTF-8 text as is; other bytes as redis-cli
- * shows them, escaped and in double quotes (`"\xff\x00k"`). The quotes tell
- * the two apart: the UTF-8 text `\xff` is shown without them.
+ * Characters that would hide or fake what a text holds: control (`Cc`:
+ * NUL, `\n`, ESC...) and format characters (`Cf`: bidi controls such as
+ * U+202E, zero-width characters), and the line / paragraph separators.
+ */
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+/**
+ * Whether a text must be shown (and edited) escaped: it holds a character
+ * from [`HIDDEN`], or starts with `"` (it would read as an escaped name).
+ */
+export function needsEscape(text: string): boolean {
+  return text.startsWith('"') || HIDDEN.test(text);
+}
+
+/**
+ * A text in escaped form, without the quotes: `\\`, `\"`, `\n` `\r` `\t`
+ * `\a` `\b`, every other hidden character as the `\xhh` of its UTF-8
+ * bytes; printable characters (non-ASCII included) as they are.
+ * [`displayToBytes`] in `escaped` mode reads it back to the same text.
+ */
+export function escapeText(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    const named = code < 0x80 ? NAMED[code] : undefined;
+    if (named) out += named;
+    else if (HIDDEN.test(ch)) for (const byte of utf8.encode(ch)) out += `\\x${byte.toString(16).padStart(2, "0")}`;
+    else out += ch;
+  }
+  return out;
+}
+
+/** How a text (a whole key, or a segment of one) is shown: as is, or escaped in quotes when [`needsEscape`]. */
+export function displayText(text: string): string {
+  return needsEscape(text) ? `"${escapeText(text)}"` : text;
+}
+
+/**
+ * How a key (or value) is shown. UTF-8 text is shown as is, unless it
+ * holds control or format characters or starts with `"`: then it is
+ * escaped in quotes ([`displayText`]). Other bytes are shown as redis-cli
+ * shows them, escaped and in quotes (`"\xff\x00k"`). So text shown
+ * without quotes is exactly its characters, two different keys never look
+ * the same, and a quoted display reads back to the same bytes with
+ * [`displayToBytes`] in `escaped` mode.
  */
 export function bytesToDisplay(b: IpcBytes): string {
-  return b.t === "utf8" ? b.v : `"${escapeBytes(b)}"`;
+  return b.t === "utf8" ? displayText(b.v) : `"${escapeBytes(b)}"`;
+}
+
+/**
+ * How an existing name is put in a field to edit: plain text in `text`
+ * mode; text that needs escapes, or bytes that are not UTF-8, in `escaped`
+ * mode, so editing never drops a byte (an `<input>` strips newlines).
+ */
+export function toEditable(b: IpcBytes): { mode: BytesMode; text: string } {
+  if (b.t === "utf8") return needsEscape(b.v) ? { mode: "escaped", text: escapeText(b.v) } : { mode: "text", text: b.v };
+  return { mode: "escaped", text: escapeBytes(b) };
 }
 
 const ESCAPES: Record<string, number> = { "\\": 0x5c, '"': 0x22, n: 0x0a, r: 0x0d, t: 0x09, a: 0x07, b: 0x08 };

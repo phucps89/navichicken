@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IpcBytes } from "@/ipc/bindings";
-import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray } from "./bytes";
+import { bytesId, bytesToDisplay, displayToBytes, EscapeError, escapeBytes, fromByteArray, sameBytes, toByteArray, toEditable } from "./bytes";
 
 const b64 = (bytes: number[]): IpcBytes => ({ t: "base64", v: btoa(String.fromCharCode(...bytes)) });
 const raw = (b: IpcBytes) => Array.from(toByteArray(b));
@@ -82,5 +82,42 @@ describe("bytes", () => {
     expect(bytesId({ t: "base64", v: btoa("k") })).toBe(bytesId({ t: "utf8", v: "k" }));
     expect(bytesId(b64([0xff]))).not.toBe(bytesId({ t: "utf8", v: "\\xff" }));
     expect(bytesId(b64([0xff]))).not.toBe(bytesId({ t: "utf8", v: "/w==" }));
+  });
+
+  it("shows text with control or format characters, or a leading quote, escaped in quotes", () => {
+    const u = (v: string): IpcBytes => ({ t: "utf8", v });
+    // a\nb and "a b" no longer look alike.
+    expect(bytesToDisplay(u("a\nb"))).toBe('"a\\nb"');
+    expect(bytesToDisplay(u("a b"))).toBe("a b");
+    // The 6 characters "\xff" (quotes included) are not the binary key b"\xff".
+    expect(bytesToDisplay(u('"\\xff"'))).toBe('"\\"\\\\xff\\""');
+    expect(bytesToDisplay(b64([0xff]))).toBe('"\\xff"');
+    expect(bytesToDisplay(u('"\\xff"'))).not.toBe(bytesToDisplay(b64([0xff])));
+    // Bidi and zero-width characters (Cf), NUL and ESC (Cc) are escaped as their UTF-8 bytes;
+    // printable non-ASCII text stays readable.
+    expect(bytesToDisplay(u("abc\u202Edef"))).toBe('"abc\\xe2\\x80\\xaedef"');
+    expect(bytesToDisplay(u("a\u200Bb"))).toBe('"a\\xe2\\x80\\x8bb"');
+    expect(bytesToDisplay(u("\u0000\u001b[31m"))).toBe('"\\x00\\x1b[31m"');
+    expect(bytesToDisplay(u("café\t"))).toBe('"café\\t"');
+    // A quote or backslash elsewhere in plain text needs nothing.
+    expect(bytesToDisplay(u('say "hi" \\o/'))).toBe('say "hi" \\o/');
+
+    // Every escaped display reads back to the original bytes.
+    for (const v of ["a\nb", '"\\xff"', "abc\u202Edef", "a\u200Bb", "\u0000\u001b[31m", "café\t", '"', "x\r\n\\\"y"]) {
+      const shown = bytesToDisplay(u(v));
+      expect(shown.startsWith('"')).toBe(true);
+      expect(displayToBytes(shown, "escaped")).toEqual(u(v));
+    }
+
+    // Editing an existing name: plain text in text mode, anything needing escapes in escaped mode.
+    expect(toEditable(u("user:1"))).toEqual({ mode: "text", text: "user:1" });
+    expect(toEditable(u("\\xff"))).toEqual({ mode: "text", text: "\\xff" });
+    expect(toEditable(u("a\nb"))).toEqual({ mode: "escaped", text: "a\\nb" });
+    expect(toEditable(u('"q'))).toEqual({ mode: "escaped", text: '\\"q' });
+    expect(toEditable(b64([0xff, 0x00]))).toEqual({ mode: "escaped", text: "\\xff\\x00" });
+    for (const b of [u("a\nb"), u('"q'), u("abc\u202Edef"), b64([0xff, 0x00])]) {
+      const { mode, text } = toEditable(b);
+      expect(displayToBytes(text, mode)).toEqual(b);
+    }
   });
 });

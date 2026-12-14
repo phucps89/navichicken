@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ConnectionView_Serialize, IpcBytes, KeyEntry, KeyType, KvOp_Deserialize } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
-import { type BytesMode, bytesToDisplay, escapeBytes, readBytes, sameBytes } from "./bytes";
+import { type BytesMode, bytesToDisplay, readBytes, sameBytes, toEditable } from "./bytes";
 import { BytesModeSelect, escapeErrorText, ttlMs, useApplyOp } from "./NewKeyDialog";
 import { useRedisKeyInfo } from "./queries";
 
@@ -180,8 +180,8 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /**
- * Asks for a key's new name. It starts with the current name: as text for a
- * UTF-8 key, escaped otherwise. `onRename` throws when the rename failed
+ * Asks for a key's new name. It starts with the current name: as text for
+ * plain UTF-8, escaped when it needs escapes or is not UTF-8 ([`toEditable`]). `onRename` throws when the rename failed
  * (e.g. `redis.key_exists`): the error is shown and the dialog stays.
  */
 function RenameDialog(props: { open: boolean; onOpenChange: (open: boolean) => void; current: IpcBytes; onRename: (newKey: IpcBytes) => Promise<void> }) {
@@ -202,8 +202,8 @@ function RenameForm({ onOpenChange, current, onRename }: Parameters<typeof Renam
   const { t } = useTranslation();
   const errorText = useErrorText();
   const id = useId();
-  const [mode, setMode] = useState<BytesMode>(current.t === "utf8" ? "text" : "escaped");
-  const [name, setName] = useState(current.t === "utf8" ? current.v : escapeBytes(current));
+  const [mode, setMode] = useState<BytesMode>(() => toEditable(current).mode);
+  const [name, setName] = useState(() => toEditable(current).text);
   const [failure, setFailure] = useState<unknown>(null);
   const [pending, setPending] = useState(false);
   const read = readBytes(name, mode);

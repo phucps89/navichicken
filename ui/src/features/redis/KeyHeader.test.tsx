@@ -212,6 +212,25 @@ describe("KeyHeader", () => {
     expect(onDeleted).not.toHaveBeenCalled();
   });
 
+  it("renames a key containing a newline in escaped mode without losing it", async () => {
+    const user = userEvent.setup();
+    const key: IpcBytes = { t: "utf8", v: "line1\nline2" };
+    info = { key, key_type: { t: "string" }, ttl_ms: null, length: 1, encoding: null, memory_bytes: null };
+    const { onRenamed } = setup(key);
+    expect(screen.getByRole("heading", { name: '"line1\\nline2"' })).toBeInTheDocument();
+    await screen.findByText(t("redis.key.no_ttl"));
+    await user.click(button("redis.key.rename"));
+    const dialog = await screen.findByRole("dialog", { name: t("redis.key.rename_title") });
+    const name = within(dialog).getByRole("textbox", { name: t("redis.key.rename_to") });
+    expect(within(dialog).getByRole("combobox", { name: t("redis.bytes.mode") })).toHaveValue("escaped");
+    expect(name).toHaveValue("line1\\nline2");
+    // Append a suffix only: the newline is still there.
+    await user.type(name, "-v2");
+    await user.click(within(dialog).getByRole("button", { name: t("redis.key.rename_submit") }));
+    await waitFor(() => expect(onRenamed).toHaveBeenCalledWith({ t: "utf8", v: "line1\nline2-v2" }));
+    expect(applies.at(-1)!.op).toEqual({ t: "rename", v: { key, new_key: { t: "utf8", v: "line1\nline2-v2" } } });
+  });
+
   it("says when the key no longer exists", async () => {
     info = null;
     setup(lookalikeKey);

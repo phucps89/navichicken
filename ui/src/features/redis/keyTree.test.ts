@@ -77,4 +77,9 @@ describe("keyTree", () => {
     expect(root.count).toBe(1);
     expect(outline(root)).toEqual(["a/ (1)", "  1"]);
   });
+
+  it("shows segments with control characters escaped", () => {
+    const root = buildKeyTree([k("a\u202E:x\ny"), k("a b"), k("a\nb")], ":");
+    expect(outline(root)).toEqual(['"a\\xe2\\x80\\xae"/ (1)', '  "x\\ny"', '"a\\nb"', "a b"]);
+  });
 });
