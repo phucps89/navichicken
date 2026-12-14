@@ -8,8 +8,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Needs a Docker daemon and, for the tunnel test, the nc-test-sshd image
+# (`scripts/build-test-images.sh`). Off by default.
+integration = ["nc-testkit/integration"]
+
 [dependencies]
 nc-core = { path = "../nc-core" }
+async-trait.workspace = true
+secrecy.workspace = true
+mongodb.workspace = true
+# The CA roots handed to the driver as a file (public certificates only).
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+# Same rustls as the mongodb crate, to recognise its TLS errors. The process
+# crypto provider is installed by `nc_core::tls::ensure_crypto_provider`.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 bson.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -17,3 +31,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 
 [dev-dependencies]
 proptest.workspace = true
+nc-testkit = { path = "../nc-testkit" }
+nc-tunnel = { path = "../nc-tunnel" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

@@ -38,6 +38,9 @@ specta = "=2.0.0-rc.29"
 # BSON 2.x: the line the mongodb 3.x driver uses with its default features
 # (`compat-3-0-0` -> `bson-2`), so the driver and the shell-JSON code agree.
 bson = "2.15"
+# MongoDB driver 3.x with its default features: BSON 2 (`compat-3-0-0`),
+# rustls on aws-lc-rs (no OpenSSL) and its own SRV/TXT resolver.
+mongodb = "3.11"
 base64 = "0.22"
 
 # dev / test
