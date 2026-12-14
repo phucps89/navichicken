@@ -21,6 +21,7 @@ import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { TabErrorBoundary } from "./ErrorBoundary";
 import { type Tab, useTabs } from "./tabsStore";
 import { useTabDrag } from "./useTabDrag";
 
@@ -113,7 +114,10 @@ export function TabsHost() {
           hidden={tab.id !== activeId}
           className="min-h-0 flex-1"
         >
-          <TabContent tab={tab} active={tab.id === activeId} />
+          {/* An error in one tab stays in that tab. */}
+          <TabErrorBoundary tabId={tab.id}>
+            <TabContent tab={tab} active={tab.id === activeId} />
+          </TabErrorBoundary>
         </div>
       ))}
     </main>

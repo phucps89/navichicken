@@ -67,7 +67,12 @@
       "close_all": "Close all tabs"
     },
     "redis_title": "db{{db}}",
-    "mongo_query_title": "Query {{n}} · {{collection}}"
+    "mongo_query_title": "Query {{n}} · {{collection}}",
+    "disconnected": {
+      "closed": "“{{name}}” is not open.",
+      "lost": "The connection to “{{name}}” was lost.",
+      "deleted": "The connection of this tab no longer exists."
+    }
   },
   "status": {
     "not_connected": "Not connected",
@@ -555,8 +560,7 @@
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Refresh",
-    "not_open": "Open the connection to read the DDL."
+    "refresh": "Refresh"
   },
   "quick_open": {
     "title": "Find an object",
@@ -1355,5 +1359,12 @@
       "empty": "This collection has no indexes.",
       "loading": "Loading indexes…"
     }
+  },
+  "crash": {
+    "app_title": "Something went wrong while showing the app.",
+    "tab_title": "This tab could not be shown.",
+    "reload_view": "Reload view",
+    "close_tab": "Close tab",
+    "reload_app": "Reload app view"
   }
 }

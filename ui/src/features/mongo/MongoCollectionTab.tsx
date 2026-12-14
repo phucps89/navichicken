@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { mongoTarget, type Tab, useTabs } from "@/app/tabsStore";
+import { ConnectionClosedBar, useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { useConnections } from "@/features/connections/queries";
 import { commands, type DocResultView_Serialize, type DocTarget } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -137,6 +138,10 @@ const fieldsOf = (s: MongoTabState): FindFields => ({ filter: s.filter, projecti
  * A collection (not a view: it has no indexes of its own) also has its
  * index manager (`tab.mongoView`); the page of documents is kept while it
  * is shown.
+ *
+ * While the connection cannot be used (closed, lost, deleted) a line says so
+ * and offers to open it; what is shown stays, its controls disabled. The
+ * first page waits for the connection to be open.
  */
 export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
@@ -146,6 +151,7 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const target = mongoTarget(live) ?? { database: live.database ?? "", collection: "" };
   const state = live.mongoState ?? defaultTabState(target);
   const connection = useConnections().data?.find((c) => c.config.id === live.connId);
+  const usable = useConnectionUsable(live.connId);
   const pages = useCollectionPages(live.connId, target);
   const isView = useMongoCollections(live.connId ?? "", target.database, live.connId !== null).data?.find((c) => c.name === target.collection)?.kind === "view";
   const showIndexes = live.mongoView === "indexes" && !isView && connection !== undefined && live.connId !== null;
@@ -155,10 +161,10 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const run = pages.run;
   const initial = useRef(fieldsOf(state));
   useEffect(() => {
-    if (started.current || !live.connId) return;
+    if (started.current || !live.connId || !usable) return;
     started.current = true;
     run(initial.current);
-  }, [live.connId, run]);
+  }, [live.connId, usable, run]);
 
   const writes: DocWrites | null =
     connection && live.connId ? { connection, connId: live.connId, target, reload: pages.reload } : null;
@@ -166,63 +172,67 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-2 border-b px-2 py-1 text-xs">
-        <span className="font-mono text-muted-foreground">{`${target.database}.${target.collection}`}</span>
-        {isView ? null : (
-          <div role="group" aria-label={t("mongo.index.sub_view")} className="ml-auto flex">
-            <SubViewButton active={!showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "documents" })}>
-              {t("mongo.index.documents")}
-            </SubViewButton>
-            <SubViewButton active={showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "indexes" })}>
-              {t("mongo.index.title")}
-            </SubViewButton>
-          </div>
-        )}
-      </header>
-      {/* Hidden, not unmounted, while the indexes are shown: the page, its view and the typed fields stay. */}
-      <div hidden={showIndexes} className={showIndexes ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
-        <QueryBar
-          connId={live.connId}
-          target={target}
-          value={fieldsOf(state)}
-          onChange={(patch) => useTabs.getState().updateMongoState(live.id, patch)}
-          running={pages.running}
-          onRun={pages.run}
-          onCancel={pages.cancel}
-        />
-        {pages.error ? (
-          <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
-            {errorText(pages.error)}
-          </p>
-        ) : null}
-        <div className="min-h-0 flex-1">
-          {page ? (
-            <DocResultView
-              view={page.view}
-              rowOffset={0}
-              busy={pages.running}
-              pager={{
-                from: page.before + 1,
-                to: page.before + page.view.total_buffered,
-                canPrev: pages.canPrev,
-                canNext: pages.canNext,
-                onPrev: pages.prev,
-                onNext: pages.next,
-              }}
-              writes={writes}
-              exportName={target.collection}
-              exportPageOnly
-            />
-          ) : pages.running ? (
-            <p className="p-3 text-sm text-muted-foreground">{t("mongo.result.loading")}</p>
+      <ConnectionClosedBar connId={live.connId} />
+      {/* Every control that needs the connection is disabled while it cannot be used. */}
+      <fieldset disabled={!usable} className="contents">
+        <header className="flex items-center gap-2 border-b px-2 py-1 text-xs">
+          <span className="font-mono text-muted-foreground">{`${target.database}.${target.collection}`}</span>
+          {isView ? null : (
+            <div role="group" aria-label={t("mongo.index.sub_view")} className="ml-auto flex">
+              <SubViewButton active={!showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "documents" })}>
+                {t("mongo.index.documents")}
+              </SubViewButton>
+              <SubViewButton active={showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "indexes" })}>
+                {t("mongo.index.title")}
+              </SubViewButton>
+            </div>
+          )}
+        </header>
+        {/* Hidden, not unmounted, while the indexes are shown: the page, its view and the typed fields stay. */}
+        <div hidden={showIndexes} className={showIndexes ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+          <QueryBar
+            connId={live.connId}
+            target={target}
+            value={fieldsOf(state)}
+            onChange={(patch) => useTabs.getState().updateMongoState(live.id, patch)}
+            running={pages.running}
+            onRun={pages.run}
+            onCancel={pages.cancel}
+          />
+          {pages.error ? (
+            <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+              {errorText(pages.error)}
+            </p>
           ) : null}
+          <div className="min-h-0 flex-1">
+            {page ? (
+              <DocResultView
+                view={page.view}
+                rowOffset={0}
+                busy={pages.running}
+                pager={{
+                  from: page.before + 1,
+                  to: page.before + page.view.total_buffered,
+                  canPrev: pages.canPrev,
+                  canNext: pages.canNext,
+                  onPrev: pages.prev,
+                  onNext: pages.next,
+                }}
+                writes={writes}
+                exportName={target.collection}
+                exportPageOnly
+              />
+            ) : pages.running ? (
+              <p className="p-3 text-sm text-muted-foreground">{t("mongo.result.loading")}</p>
+            ) : null}
+          </div>
         </div>
-      </div>
-      {showIndexes && connection && live.connId ? (
-        <div className="min-h-0 flex-1">
-          <IndexManager connection={connection} connId={live.connId} target={target} />
-        </div>
-      ) : null}
+        {showIndexes && connection && live.connId ? (
+          <div className="min-h-0 flex-1">
+            <IndexManager connection={connection} connId={live.connId} target={target} />
+          </div>
+        ) : null}
+      </fieldset>
     </div>
   );
 }

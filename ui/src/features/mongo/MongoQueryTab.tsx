@@ -9,6 +9,7 @@ import { mongoTarget, type Tab, useTabs } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
+import { ConnectionClosedBar, useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { useConnections } from "@/features/connections/queries";
 import { useGatedCall } from "@/features/safety/useGatedCall";
 import { baseExtensions } from "@/features/sql-editor/editorSetup";
@@ -203,6 +204,7 @@ export function MongoQueryTab({ tab }: { tab: Tab }) {
   const state = live.mongoState ?? defaultTabState(target);
   const connId = live.connId;
   const connection = useConnections().data?.find((c) => c.config.id === connId);
+  const usable = useConnectionUsable(connId);
   const runs = useEditorRuns(connId, connection);
   const patch = (p: Partial<MongoTabState>) => useTabs.getState().updateMongoState(live.id, p);
 
@@ -216,7 +218,7 @@ export function MongoQueryTab({ tab }: { tab: Tab }) {
 
   const choosing = pendingDb !== null;
   // An aggregation goes through the gate, which names the connection: it waits for it.
-  const canRun = connId !== null && !choosing && !runs.running && !checking && target.collection !== "" && (state.mode === "find" || connection !== undefined);
+  const canRun = connId !== null && usable && !choosing && !runs.running && !checking && target.collection !== "" && (state.mode === "find" || connection !== undefined);
 
   const runPipeline = async (pipeline: string) => {
     if (!canRun || !connId || checkingRef.current) return;
@@ -236,7 +238,7 @@ export function MongoQueryTab({ tab }: { tab: Tab }) {
   };
 
   const runExplain = async () => {
-    if (!connId || explain?.kind === "running") return;
+    if (!connId || !usable || explain?.kind === "running") return;
     const explainTarget: ExplainTarget_Deserialize =
       state.mode === "find" ? { t: "find", v: findRequest(target, fieldsOf(state)) } : { t: "aggregate", v: { target, pipeline: state.pipeline } };
     setExplain({ kind: "running" });
@@ -255,134 +257,138 @@ export function MongoQueryTab({ tab }: { tab: Tab }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b px-2 py-1 text-xs">
-        <TargetPickers
-          connId={connId}
-          target={target}
-          pendingDb={pendingDb}
-          onDatabase={(db) => setPendingDb(db === target.database ? null : db)}
-          onCollection={(collection) => {
-            const database = pendingDb ?? target.database;
-            setPendingDb(null);
-            patch({ target: { database, collection } });
-          }}
-        />
-        <div role="group" aria-label={t("mongo.editor.mode")} className="flex">
-          <ModeButton active={state.mode === "find"} onClick={() => patch({ mode: "find" })}>
-            {t("mongo.editor.find")}
-          </ModeButton>
-          <ModeButton active={state.mode === "aggregate"} onClick={() => patch({ mode: "aggregate" })}>
-            {t("mongo.editor.aggregate")}
-          </ModeButton>
-        </div>
-        <span className="ml-auto flex items-center gap-1">
-          <NativeSelect
-            aria-label={t("mongo.explain.verbosity")}
-            value={verbosity}
-            onChange={(e) => setVerbosity(e.target.value as ExplainVerbosity)}
-            className="h-7 w-auto text-xs md:text-xs"
-          >
-            <option value="query_planner">{t("mongo.explain.query_planner")}</option>
-            <option value="execution_stats">{t("mongo.explain.execution_stats")}</option>
-          </NativeSelect>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7"
-            disabled={connId === null || choosing || explain?.kind === "running" || target.collection === ""}
-            onClick={() => void runExplain()}
-          >
-            {t("mongo.explain.button")}
-          </Button>
-        </span>
-      </div>
-      {explain?.kind === "running" ? (
-        <p role="status" className="border-b px-2 py-1 text-xs text-muted-foreground">
-          {t("mongo.explain.not_cancellable")}
-        </p>
-      ) : null}
-      {explain?.kind === "error" ? (
-        <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
-          {errorText(explain.error)}
-        </p>
-      ) : null}
-      {choosing ? (
-        <p className="border-b px-2 py-2 text-xs text-muted-foreground">{t("mongo.editor.choose_hint", { db: pendingDb })}</p>
-      ) : state.mode === "find" ? (
-        <QueryBar
-          connId={connId}
-          target={target}
-          value={fieldsOf(state)}
-          onChange={patch}
-          running={runs.running}
-          onRun={(fields) => runs.run({ kind: "find", req: findRequest(target, fields) })}
-          onCancel={runs.cancel}
-        />
-      ) : (
-        <div className="grid gap-1 border-b p-2">
-          <PipelineEditor
-            label={t("mongo.editor.pipeline")}
-            value={state.pipeline}
-            invalid={pipelineProblem !== null}
-            onChange={(pipeline) => patch({ pipeline })}
-            onRun={(pipeline) => void runPipeline(pipeline)}
-          />
-          <div className="flex items-center gap-2">
-            <Button type="button" size="sm" className="h-7" disabled={!canRun} onClick={() => void runPipeline(state.pipeline)} title={t("mongo.query.run_hint")}>
-              <Play className="size-3.5" aria-hidden />
-              {t("mongo.query.run")}
-            </Button>
-            {runs.running ? (
-              <Button type="button" size="sm" variant="outline" className="h-7" onClick={runs.cancel}>
-                <Square className="size-3.5" aria-hidden />
-                {t("mongo.query.cancel")}
-              </Button>
-            ) : null}
-            {pipelineProblem ? (
-              <p role="alert" className="text-xs text-destructive">
-                {`${t("mongo.editor.pipeline_short")}: ${errorText(pipelineProblem)}`}
-              </p>
-            ) : null}
-          </div>
-        </div>
-      )}
-      {runs.error ? (
-        <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
-          {errorText(runs.error)}
-        </p>
-      ) : null}
-      <div className="min-h-0 flex-1">
-        {shown ? (
-          <DocResultView
-            view={shown.view}
-            rowOffset={shown.offset}
-            busy={busy}
-            pager={{
-              from: shown.offset + 1,
-              to: shown.offset + shown.view.page.rows.length,
-              canPrev: shown.offset > 0,
-              canNext: shown.view.page.has_more,
-              onPrev: () => runs.goTo(Math.max(0, shown.offset - PAGE_SIZE)),
-              onNext: () => runs.goTo(shown.offset + PAGE_SIZE),
+      <ConnectionClosedBar connId={connId} />
+      {/* Every control that needs the connection is disabled while it cannot be used (the editors keep their text). */}
+      <fieldset disabled={!usable} className="contents">
+        <div className="flex flex-wrap items-center gap-2 border-b px-2 py-1 text-xs">
+          <TargetPickers
+            connId={connId}
+            target={target}
+            pendingDb={pendingDb}
+            onDatabase={(db) => setPendingDb(db === target.database ? null : db)}
+            onCollection={(collection) => {
+              const database = pendingDb ?? target.database;
+              setPendingDb(null);
+              patch({ target: { database, collection } });
             }}
-            writes={writes}
-            exportName={resultTarget.collection}
           />
-        ) : runs.running ? (
-          <p className="p-3 text-sm text-muted-foreground">{t("mongo.editor.running")}</p>
+          <div role="group" aria-label={t("mongo.editor.mode")} className="flex">
+            <ModeButton active={state.mode === "find"} onClick={() => patch({ mode: "find" })}>
+              {t("mongo.editor.find")}
+            </ModeButton>
+            <ModeButton active={state.mode === "aggregate"} onClick={() => patch({ mode: "aggregate" })}>
+              {t("mongo.editor.aggregate")}
+            </ModeButton>
+          </div>
+          <span className="ml-auto flex items-center gap-1">
+            <NativeSelect
+              aria-label={t("mongo.explain.verbosity")}
+              value={verbosity}
+              onChange={(e) => setVerbosity(e.target.value as ExplainVerbosity)}
+              className="h-7 w-auto text-xs md:text-xs"
+            >
+              <option value="query_planner">{t("mongo.explain.query_planner")}</option>
+              <option value="execution_stats">{t("mongo.explain.execution_stats")}</option>
+            </NativeSelect>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7"
+              disabled={connId === null || choosing || explain?.kind === "running" || target.collection === ""}
+              onClick={() => void runExplain()}
+            >
+              {t("mongo.explain.button")}
+            </Button>
+          </span>
+        </div>
+        {explain?.kind === "running" ? (
+          <p role="status" className="border-b px-2 py-1 text-xs text-muted-foreground">
+            {t("mongo.explain.not_cancellable")}
+          </p>
         ) : null}
-      </div>
-      {explain?.kind === "done" ? (
-        <Dialog open onOpenChange={(open) => (open ? undefined : setExplain(null))}>
-          <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
-            <DialogHeader>
-              <DialogTitle>{t("mongo.explain.title")}</DialogTitle>
-            </DialogHeader>
-            <ExplainView text={explain.text} />
-          </DialogContent>
-        </Dialog>
-      ) : null}
+        {explain?.kind === "error" ? (
+          <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+            {errorText(explain.error)}
+          </p>
+        ) : null}
+        {choosing ? (
+          <p className="border-b px-2 py-2 text-xs text-muted-foreground">{t("mongo.editor.choose_hint", { db: pendingDb })}</p>
+        ) : state.mode === "find" ? (
+          <QueryBar
+            connId={connId}
+            target={target}
+            value={fieldsOf(state)}
+            onChange={patch}
+            running={runs.running}
+            onRun={(fields) => runs.run({ kind: "find", req: findRequest(target, fields) })}
+            onCancel={runs.cancel}
+          />
+        ) : (
+          <div className="grid gap-1 border-b p-2">
+            <PipelineEditor
+              label={t("mongo.editor.pipeline")}
+              value={state.pipeline}
+              invalid={pipelineProblem !== null}
+              onChange={(pipeline) => patch({ pipeline })}
+              onRun={(pipeline) => void runPipeline(pipeline)}
+            />
+            <div className="flex items-center gap-2">
+              <Button type="button" size="sm" className="h-7" disabled={!canRun} onClick={() => void runPipeline(state.pipeline)} title={t("mongo.query.run_hint")}>
+                <Play className="size-3.5" aria-hidden />
+                {t("mongo.query.run")}
+              </Button>
+              {runs.running ? (
+                <Button type="button" size="sm" variant="outline" className="h-7" onClick={runs.cancel}>
+                  <Square className="size-3.5" aria-hidden />
+                  {t("mongo.query.cancel")}
+                </Button>
+              ) : null}
+              {pipelineProblem ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {`${t("mongo.editor.pipeline_short")}: ${errorText(pipelineProblem)}`}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        )}
+        {runs.error ? (
+          <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+            {errorText(runs.error)}
+          </p>
+        ) : null}
+        <div className="min-h-0 flex-1">
+          {shown ? (
+            <DocResultView
+              view={shown.view}
+              rowOffset={shown.offset}
+              busy={busy}
+              pager={{
+                from: shown.offset + 1,
+                to: shown.offset + shown.view.page.rows.length,
+                canPrev: shown.offset > 0,
+                canNext: shown.view.page.has_more,
+                onPrev: () => runs.goTo(Math.max(0, shown.offset - PAGE_SIZE)),
+                onNext: () => runs.goTo(shown.offset + PAGE_SIZE),
+              }}
+              writes={writes}
+              exportName={resultTarget.collection}
+            />
+          ) : runs.running ? (
+            <p className="p-3 text-sm text-muted-foreground">{t("mongo.editor.running")}</p>
+          ) : null}
+        </div>
+        {explain?.kind === "done" ? (
+          <Dialog open onOpenChange={(open) => (open ? undefined : setExplain(null))}>
+            <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
+              <DialogHeader>
+                <DialogTitle>{t("mongo.explain.title")}</DialogTitle>
+              </DialogHeader>
+              <ExplainView text={explain.text} />
+            </DialogContent>
+          </Dialog>
+        ) : null}
+      </fieldset>
     </div>
   );
 }

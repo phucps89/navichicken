@@ -1,4 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { useSessions } from "@/features/connections/sessionStore";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, DocPage_Serialize, DocResultView_Serialize, DocRow_Serialize, DocTarget, IpcValue } from "@/ipc/bindings";
@@ -114,9 +115,11 @@ export interface MockOptions {
   collections?: (db: string) => unknown;
 }
 
-/** Mocks the commands of the collection tab; returns the calls as they arrive. */
+/** Mocks the commands of the collection tab (connection `m1` open); returns the calls as they arrive. */
 export function mockMongo(opts: MockOptions = {}): Calls {
   useGatedDialogs.setState({ queue: [] });
+  useSessions.getState().reset();
+  useSessions.getState().opened({ conn_id: "m1", server: { product: "MongoDB", version: "7.0" }, via_tunnel: false, warnings: [] });
   const calls: Calls = {
     finds: [],
     released: [],

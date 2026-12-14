@@ -5,6 +5,7 @@ import { ConnectionDialogs } from "@/features/connections/ConnectionDialogs";
 import { ProfileDialogs } from "@/features/profile/ProfileDialogs";
 import { applyLanguageSetting, i18n } from "@/i18n";
 import { AppShell } from "./AppShell";
+import { AppErrorBoundary } from "./ErrorBoundary";
 import { useAppSettings } from "./queries";
 import { SettingsDialog } from "./SettingsDialog";
 import { applyTheme } from "./theme";
@@ -25,11 +26,13 @@ export function App({ queryClient }: { queryClient: QueryClient }) {
   return (
     <QueryClientProvider client={queryClient}>
       <I18nextProvider i18n={i18n}>
-        <SettingsSync />
-        <AppShell />
-        <SettingsDialog />
-        <ProfileDialogs />
-        <ConnectionDialogs />
+        <AppErrorBoundary>
+          <SettingsSync />
+          <AppShell />
+          <SettingsDialog />
+          <ProfileDialogs />
+          <ConnectionDialogs />
+        </AppErrorBoundary>
       </I18nextProvider>
     </QueryClientProvider>
   );

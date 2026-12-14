@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
+import { useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { useSessions } from "@/features/connections/sessionStore";
 import { qualifiedName } from "@/features/grid/cellContent";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
@@ -38,7 +39,8 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const connection = connections.data?.find((c) => c.config.id === tab.connId);
   // Changes on every (re)open: pages and their result ids belong to one opening.
   const generation = useSessions((s) => (tab.connId ? s.open[tab.connId]?.generation : undefined));
-  const isOpen = generation !== undefined;
+  // A connection whose tunnel gave up (`down`) must be opened again first.
+  const isOpen = useConnectionUsable(tab.connId) && generation !== undefined;
   const openConnection = useOpenConnection();
   const [shown, setShown] = useState(active);
   if (active && !shown) setShown(true);

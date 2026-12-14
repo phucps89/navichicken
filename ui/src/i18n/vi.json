@@ -67,7 +67,12 @@
       "close_all": "Đóng tất cả tab"
     },
     "redis_title": "db{{db}}",
-    "mongo_query_title": "Query {{n}} · {{collection}}"
+    "mongo_query_title": "Query {{n}} · {{collection}}",
+    "disconnected": {
+      "closed": "“{{name}}” chưa được mở.",
+      "lost": "Đã mất kết nối tới “{{name}}”.",
+      "deleted": "Kết nối của tab này không còn nữa."
+    }
   },
   "status": {
     "not_connected": "Chưa kết nối",
@@ -555,8 +560,7 @@
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Làm mới",
-    "not_open": "Mở kết nối để đọc DDL."
+    "refresh": "Làm mới"
   },
   "quick_open": {
     "title": "Tìm đối tượng",
@@ -1355,5 +1359,12 @@
       "empty": "Collection này không có chỉ mục.",
       "loading": "Đang tải chỉ mục…"
     }
+  },
+  "crash": {
+    "app_title": "Đã có lỗi khi hiển thị ứng dụng.",
+    "tab_title": "Không hiển thị được tab này.",
+    "reload_view": "Tải lại tab",
+    "close_tab": "Đóng tab",
+    "reload_app": "Tải lại giao diện"
   }
 }

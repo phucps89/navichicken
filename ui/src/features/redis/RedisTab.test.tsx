@@ -5,6 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Tab } from "@/app/tabsStore";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, IpcBytes, KeyEntry, KvOp_Serialize, KvOverview, ScanRequest_Serialize, ValuePage_Serialize, ValueRequest_Serialize } from "@/ipc/bindings";
+import { useSessions } from "@/features/connections/sessionStore";
 import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
 import { renderWithProviders } from "@/test/render";
@@ -70,6 +71,8 @@ beforeAll(() => {
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   useGatedDialogs.setState({ queue: [] });
+  useSessions.getState().reset();
+  useSessions.getState().opened({ conn_id: "r1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] });
   overview = { mode: "standalone", nodes: [{ id: "n1", addr: "cache:6379", primary: true }], databases: [{ index: 0, keys: 3 }], separator: ":" };
   scans = [];
   infoCalls = [];
