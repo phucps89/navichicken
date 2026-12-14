@@ -11,7 +11,13 @@
 //! * **Session state**: `SELECT` (when it worked), `MULTI` / `EXEC` /
 //!   `DISCARD`, and inside `MULTI` the database a queued `SELECT` moves the
 //!   later queued commands to ([`KvConsole::db`] is where the next command
-//!   runs). A cluster console refuses `SELECT`, `MULTI`, `EXEC`, `DISCARD`,
+//!   runs). Inside `MULTI` a `SELECT` is queued only when it will work at
+//!   `EXEC`: a malformed index is refused (`redis.command_refused`), one past
+//!   the server's `databases` (asked once when the console opens) fails with
+//!   `db.unknown_database`, and neither is sent. When `databases` cannot be
+//!   read (`CONFIG` denied), a queued `SELECT` still moves the database, but
+//!   a dangerous command queued after it is refused
+//!   (`redis.select_unverified`). A cluster console refuses `SELECT`, `MULTI`, `EXEC`, `DISCARD`,
 //!   `WATCH` and `UNWATCH`: its commands go to whichever node owns their
 //!   keys, so it cannot hold a transaction.
 //! * **Replies**: a server error reply is `Ok(KvReply::Error)`; bulk strings
@@ -35,7 +41,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use async_trait::async_trait;
 use nc_core::kv::{
     CONSOLE_MAX_ELEMENTS, Classified, KvConsole, KvItem, KvReply, classify_command,
-    command_refused, kind_from_flags, parse_command_line,
+    command_refused, kind_from_flags, parse_command_line, parse_db_index,
 };
 use nc_core::{NcError, NcResult, QueryCanceller, StatementKind, codes, redact_sql};
 use redis::aio::{ConnectionLike, MultiplexedConnection};
@@ -403,6 +409,9 @@ impl QueryCanceller for Stopper {
 struct Multi {
     /// Where the next queued command will run (moved by a queued `SELECT`).
     db: u32,
+    /// A `SELECT` was queued that could not be checked against the server's
+    /// database count, so `db` may be wrong.
+    unverified: bool,
     /// Per queued command: the database of a queued `SELECT`.
     selects: Vec<Option<u32>>,
     /// The secrets of the queued commands: `EXEC` answers their errors.
@@ -414,6 +423,8 @@ pub(crate) struct RedisConsole {
     cluster: bool,
     read_only: bool,
     classifier: Arc<Classifier>,
+    /// The server's `databases` (`None`: not readable, or a cluster).
+    databases: Option<u32>,
     /// The session's database.
     db: u32,
     multi: Option<Multi>,
@@ -428,18 +439,33 @@ fn lost_during_send() -> NcError {
     lost().with_param("outcome", "unknown")
 }
 
-/// The database `SELECT <index>` names.
+/// The database `SELECT <index>` names, as Redis reads the index.
 fn select_target(argv: &[Vec<u8>]) -> Option<u32> {
-    std::str::from_utf8(argv.get(1)?).ok()?.parse().ok()
+    parse_db_index(argv.get(1)?)
+}
+
+/// `CONFIG GET databases` on a console's own connection; `None` when it is
+/// denied (ACL, renamed command) or fails.
+async fn database_count(conn: &mut MultiplexedConnection) -> Option<u32> {
+    let mut cmd = redis::cmd("CONFIG");
+    cmd.arg("GET").arg("databases");
+    let pair: Vec<String> = cmd.query_async(conn).await.ok()?;
+    pair.get(1)?.parse().ok().filter(|n| *n > 0)
 }
 
 impl RedisConsole {
-    pub(crate) fn new(
-        conn: ConsoleConn,
+    /// A console on `conn`, in database `db`. A standalone console first
+    /// asks the server's database count.
+    pub(crate) async fn open(
+        mut conn: ConsoleConn,
         db: u32,
         read_only: bool,
         classifier: Arc<Classifier>,
     ) -> Self {
+        let databases = match &mut conn {
+            ConsoleConn::Standalone(live) => database_count(&mut live.conn).await,
+            ConsoleConn::Cluster(_) => None,
+        };
         let (sender, task, cluster) = match conn {
             ConsoleConn::Standalone(live) => {
                 (Sender::Standalone(live.conn), Some(live.task), false)
@@ -456,9 +482,31 @@ impl RedisConsole {
             cluster,
             read_only,
             classifier,
+            databases,
             db,
             multi: None,
         }
+    }
+
+    /// Inside `MULTI`: refuses a `SELECT` that would fail at `EXEC`, and a
+    /// dangerous command queued after a `SELECT` that could not be checked.
+    fn check_queued(&self, name: &str, argv: &[Vec<u8>], kind: &StatementKind) -> NcResult<()> {
+        let Some(multi) = &self.multi else {
+            return Ok(());
+        };
+        if name == "SELECT" && argv.len() == 2 {
+            return match select_target(argv) {
+                None => Err(command_refused("SELECT").with_param("reason", "invalid_index")),
+                Some(i) if self.databases.is_some_and(|n| i >= n) => {
+                    Err(NcError::new(codes::DB_UNKNOWN_DATABASE).with_param("db", i))
+                }
+                Some(_) => Ok(()),
+            };
+        }
+        if multi.unverified && matches!(kind, StatementKind::Dangerous(_)) {
+            return Err(NcError::new(codes::REDIS_SELECT_UNVERIFIED).with_param("command", name));
+        }
+        Ok(())
     }
 
     /// Sends `cmd` once (see the module docs for the cluster read retry).
@@ -529,6 +577,7 @@ impl RedisConsole {
                 "MULTI" if !failed => {
                     self.multi = Some(Multi {
                         db: self.db,
+                        unverified: false,
                         selects: Vec::new(),
                         secrets: Secrets::default(),
                     });
@@ -563,6 +612,7 @@ impl RedisConsole {
                 let select = (name == "SELECT").then(|| select_target(argv)).flatten();
                 if let Some(db) = select {
                     multi.db = db;
+                    multi.unverified |= self.databases.is_none();
                 }
                 multi.selects.push(select);
                 multi.secrets.extend(secrets.clone());
@@ -607,6 +657,7 @@ impl KvConsole for RedisConsole {
         if argv.is_empty() {
             return Ok(KvReply::Error("ERR empty command".into()));
         }
+        self.check_queued(&name, argv, &kind)?;
         let mut secrets = Secrets::of(argv);
         let mut cmd = redis::Cmd::new();
         for arg in argv {

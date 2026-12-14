@@ -1180,12 +1180,9 @@ impl KeyValueConnection for RedisConnection {
                 ConsoleConn::Cluster(c.open_another().await?)
             }
         };
-        Ok(Box::new(RedisConsole::new(
-            conn,
-            db,
-            self.read_only,
-            self.classifier.clone(),
-        )))
+        Ok(Box::new(
+            RedisConsole::open(conn, db, self.read_only, self.classifier.clone()).await,
+        ))
     }
 
     async fn info(&self, node: Option<&str>) -> NcResult<Vec<InfoSection>> {

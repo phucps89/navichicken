@@ -239,6 +239,7 @@
     "redis": {
       "parse_error": "The command cannot be read. Check its quotes.",
       "command_refused": "The console does not run {{command}}. Use the key browser to find keys.",
+      "select_unverified": "Inside this transaction the console could not check a queued SELECT (the server does not allow CONFIG GET databases), so it does not queue {{command}} after it: the database it would run in is uncertain. Run the SELECT before MULTI.",
       "wrong_type": "The key holds another type of value than this operation needs.",
       "key_exists": "A key with this name already exists. Nothing was changed.",
       "key_not_found": "The key (or field) no longer exists.",

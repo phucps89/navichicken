@@ -237,6 +237,11 @@ pub mod codes {
     /// The Redis console never sends this command (`params.command`), for
     /// example `MONITOR`, `AUTH` or `KEYS`.
     pub const REDIS_COMMAND_REFUSED: &str = "redis.command_refused";
+    /// Inside a Redis console `MULTI`, a queued `SELECT` could not be checked
+    /// against the server's database count (`CONFIG GET databases` is not
+    /// allowed), so the dangerous command `params.command` queued after it is
+    /// not sent: the database it would run in is uncertain.
+    pub const REDIS_SELECT_UNVERIFIED: &str = "redis.select_unverified";
     /// The key holds another type than the operation needs (`WRONGTYPE`);
     /// `detail` keeps the server text.
     pub const REDIS_WRONG_TYPE: &str = "redis.wrong_type";

@@ -409,19 +409,37 @@ async fn fake_kv_console_db_follows_queued_select() {
     console.run(&argv("DISCARD")).await.unwrap();
     assert_eq!(console.db(), 0);
 
-    // After EXEC the session is in the last queued SELECT that worked, and
-    // the queued commands ran where their SELECT put them.
+    // A queued SELECT the server would reject at EXEC is refused up front:
+    // nothing is queued and the db stays, so FLUSHDB names the real db.
+    console.run(&argv("MULTI")).await.unwrap();
+    let err = console.run(&argv("SELECT 16")).await.unwrap_err();
+    assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE);
+    for bad in ["SELECT 01", "SELECT +1", "SELECT -1"] {
+        let err = console.run(&argv(bad)).await.unwrap_err();
+        assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED, "{bad}");
+        assert_eq!(err.params["command"], "SELECT", "{bad}");
+    }
+    assert_eq!(console.db(), 0);
+    assert_eq!(
+        kvc.classify(console.db(), &argv("FLUSHDB")).await.unwrap(),
+        flushdb(0)
+    );
+    console.run(&argv("DISCARD")).await.unwrap();
+
+    // After EXEC the session is in the last queued SELECT, and the queued
+    // commands ran where their SELECT put them.
     console.run(&argv("MULTI")).await.unwrap();
     console.run(&argv("SELECT 3")).await.unwrap();
     console.run(&argv("SET k v")).await.unwrap();
-    console.run(&argv("SELECT 99")).await.unwrap();
-    assert_eq!(console.db(), 99);
+    console.run(&argv("SELECT 15")).await.unwrap();
+    assert_eq!(console.db(), 15);
     let reply = console.run(&argv("EXEC")).await.unwrap();
     assert!(
-        matches!(&reply, KvReply::Array(r) if matches!(r[2], KvReply::Error(_))),
+        matches!(&reply, KvReply::Array(r) if r.len() == 3),
         "{reply:?}"
     );
-    assert_eq!(console.db(), 3);
+    assert_eq!(console.db(), 15);
+    console.run(&argv("SELECT 3")).await.unwrap();
     assert_eq!(
         console.run(&argv("GET k")).await.unwrap(),
         KvReply::Bulk(nc_core::kv::KvItem::from_prefix(b"v".to_vec(), 1))

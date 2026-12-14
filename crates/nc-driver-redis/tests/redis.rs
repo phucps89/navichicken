@@ -2808,22 +2808,106 @@ mod console {
         assert_eq!(run(&mut console, "DISCARD").await, ok());
         assert_eq!(console.db(), 0);
 
+        // A queued SELECT the server would reject at EXEC is refused before
+        // it is sent; the db stays, so FLUSHDB names the db it would empty.
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        let err = run_err(&mut console, "SELECT 16").await;
+        assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+        for bad in ["SELECT 01", "SELECT +1", "SELECT -1", "select x"] {
+            let err = run_err(&mut console, bad).await;
+            assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED, "{bad}");
+            assert_eq!(err.params["command"], "SELECT", "{bad}");
+        }
+        assert_eq!(console.db(), 0);
+        assert_eq!(
+            kv(&conn)
+                .classify(console.db(), &argv("FLUSHDB"))
+                .await
+                .unwrap(),
+            StatementKind::Dangerous(DangerReason::FlushDb { db: 0 })
+        );
+        assert_eq!(run(&mut console, "SET k0 v").await, queued());
+        let KvReply::Array(replies) = run(&mut console, "EXEC").await else {
+            panic!("EXEC answers an array");
+        };
+        assert_eq!(replies, [ok()], "only SET was queued");
+        assert_eq!(console.db(), 0);
+
+        // After EXEC the session is in the last queued SELECT.
         assert_eq!(run(&mut console, "MULTI").await, ok());
         assert_eq!(run(&mut console, "SELECT 4").await, queued());
         assert_eq!(run(&mut console, "SET k v").await, queued());
+        assert_eq!(run(&mut console, "SELECT 15").await, queued());
+        assert_eq!(console.db(), 15);
+        assert_eq!(
+            run(&mut console, "EXEC").await,
+            KvReply::Array(vec![ok(), ok(), ok()])
+        );
+        assert_eq!(console.db(), 15);
+        assert_eq!(
+            get(&mut raw_in(&r, 4).await, "k").await.as_deref(),
+            Some("v")
+        );
+        assert_eq!(run(&mut console, "SELECT 4").await, ok());
+        assert_eq!(run(&mut console, "GET k").await, bulk(b"v"));
+        conn.close().await;
+    }
+
+    /// When `CONFIG GET databases` is denied, a well-formed queued SELECT
+    /// still moves the db, but a dangerous command queued after it is not
+    /// sent: whether that SELECT will work is unknown.
+    #[tokio::test]
+    async fn console_queued_select_unverified_without_config() {
+        let r = containers::redis(RedisOpts::default()).await;
+        let mut admin = raw(&r.host, r.port).await;
+        raw_cmd(
+            &mut admin,
+            &[
+                "ACL",
+                "SETUSER",
+                "nc_noconfig",
+                "on",
+                ">pw-noconfig",
+                "~*",
+                "&*",
+                "+@all",
+                "-config",
+            ],
+        )
+        .await;
+        let conn = try_connect(with_auth(params(&r), Some("nc_noconfig"), "pw-noconfig"))
+            .await
+            .expect("connect without CONFIG");
+        let mut console = open(&conn, 0).await;
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        // A malformed index is still refused.
+        assert_eq!(
+            run_err(&mut console, "SELECT 01").await.code,
+            codes::REDIS_COMMAND_REFUSED
+        );
+        assert_eq!(run(&mut console, "SELECT 3").await, queued());
+        assert_eq!(console.db(), 3);
+        for line in ["FLUSHDB", "flushall"] {
+            let err = run_err(&mut console, line).await;
+            assert_eq!(err.code, codes::REDIS_SELECT_UNVERIFIED, "{line}");
+            assert_eq!(err.params["command"], line.to_ascii_uppercase(), "{line}");
+        }
+        assert_eq!(run(&mut console, "SET k v").await, queued());
         assert_eq!(run(&mut console, "SELECT 99").await, queued());
-        assert_eq!(console.db(), 99);
         let KvReply::Array(replies) = run(&mut console, "EXEC").await else {
             panic!("EXEC answers an array");
         };
         assert_eq!(replies[..2], [ok(), ok()]);
         assert!(matches!(&replies[2], KvReply::Error(t) if t.contains("out of range")));
-        assert_eq!(console.db(), 4);
+        assert_eq!(console.db(), 3, "the last SELECT that worked");
         assert_eq!(
-            get(&mut raw_in(&r, 4).await, "k").await.as_deref(),
+            get(&mut raw_in(&r, 3).await, "k").await.as_deref(),
             Some("v")
         );
-        assert_eq!(run(&mut console, "GET k").await, bulk(b"v"));
+        // A new MULTI starts verified again: nothing uncertain is queued.
+        assert_eq!(run(&mut console, "MULTI").await, ok());
+        assert_eq!(run(&mut console, "FLUSHDB").await, queued());
+        assert_eq!(run(&mut console, "DISCARD").await, ok());
         conn.close().await;
     }
 

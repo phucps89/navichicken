@@ -28,6 +28,9 @@
 //!   Its `db()` is where the next command runs: inside `MULTI` it follows a
 //!   queued `SELECT` (what the console's commands are classified against),
 //!   `DISCARD` reverts it, and `EXEC` leaves the last `SELECT` that worked.
+//!   Inside `MULTI` a `SELECT` with a malformed index is refused
+//!   (`redis.command_refused`) and one past the 16 databases fails with
+//!   `db.unknown_database`; neither is queued.
 //!   [`FakeKv::drop_console_after`] and [`FakeKv::slow_console`] simulate a
 //!   lost connection and a blocking command; cancelling the console's
 //!   `stopper` closes its connection.
@@ -38,7 +41,7 @@ use nc_core::kv::{
     Classified, ClientEntry, InfoSection, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo,
     KeyType, KeyValueConnection, KvBytes, KvConsole, KvDatabase, KvItem, KvMode, KvNode, KvOp,
     KvOverview, KvReply, NewKeyValue, ScanPage, ScanRequest, SlowlogEntry, StreamEntry, ValuePage,
-    ValueRequest, ZItem, classify_command, command_refused,
+    ValueRequest, ZItem, classify_command, command_refused, parse_db_index,
 };
 use nc_core::{
     Capabilities, ConnectParams, Connection, ConnectionConfig, DataSourceKind, Driver, DriverInfo,
@@ -1197,6 +1200,22 @@ impl KvConsole for FakeConsole {
             if self.read_only && kind.is_write() {
                 return Err(read_only_blocked());
             }
+            // Inside MULTI a SELECT the server would reject at EXEC is
+            // refused before it is queued, as the real console does.
+            if self.queued.is_some()
+                && let [name, index] = argv
+                && name.eq_ignore_ascii_case(b"SELECT")
+            {
+                match parse_db_index(index) {
+                    None => {
+                        return Err(command_refused("SELECT").with_param("reason", "invalid_index"));
+                    }
+                    Some(i) if i >= DATABASES => {
+                        return Err(NcError::new(codes::DB_UNKNOWN_DATABASE).with_param("db", i));
+                    }
+                    Some(_) => {}
+                }
+            }
             match st.drop_console_after {
                 Some(0) => {
                     st.drop_console_after = None;
@@ -1232,7 +1251,7 @@ impl KvConsole for FakeConsole {
             ("EXEC" | "DISCARD", None) => KvReply::Error(format!("ERR {name} without MULTI")),
             (_, Some(mut q)) => {
                 if let ("SELECT", [_, index]) = (name.as_str(), argv)
-                    && let Some(i) = std::str::from_utf8(index).ok().and_then(|i| i.parse().ok())
+                    && let Some(i) = parse_db_index(index)
                 {
                     self.queued_db = i;
                 }

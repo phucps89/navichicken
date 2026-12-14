@@ -407,6 +407,19 @@ pub fn classify_command(argv: &[Vec<u8>], db: u32, connection_name: &str) -> Cla
     }
 }
 
+/// A `SELECT` index as Redis reads it: `0` or a digit 1-9 followed by
+/// digits (no sign, no leading zero, no spaces), within `u32`. Anything else
+/// Redis rejects when the `SELECT` runs.
+pub fn parse_db_index(arg: &[u8]) -> Option<u32> {
+    match arg {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {
+            std::str::from_utf8(arg).ok()?.parse().ok()
+        }
+        _ => None,
+    }
+}
+
 /// The error for a [`Classified::Refused`] command: `redis.command_refused`
 /// with `params.command` (the upper-case name, e.g. `MONITOR`).
 pub fn command_refused(command: &str) -> NcError {
@@ -833,6 +846,29 @@ mod tests {
         );
         assert_eq!(kind_from_flags(&flags(&["fast"])), StatementKind::Write);
         assert_eq!(kind_from_flags(&[]), StatementKind::Write);
+    }
+
+    #[test]
+    fn db_index_follows_redis_grammar() {
+        assert_eq!(parse_db_index(b"0"), Some(0));
+        assert_eq!(parse_db_index(b"9"), Some(9));
+        assert_eq!(parse_db_index(b"15"), Some(15));
+        assert_eq!(parse_db_index(b"4294967295"), Some(u32::MAX));
+        for bad in [
+            &b""[..],
+            b"01",
+            b"00",
+            b"+1",
+            b"-1",
+            b" 1",
+            b"1 ",
+            b"1.0",
+            b"x",
+            b"4294967296",
+            b"\xff",
+        ] {
+            assert_eq!(parse_db_index(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

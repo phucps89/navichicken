@@ -239,6 +239,7 @@
     "redis": {
       "parse_error": "Không đọc được lệnh. Hãy kiểm tra các dấu nháy.",
       "command_refused": "Console không chạy lệnh {{command}}. Hãy dùng trình duyệt key để tìm key.",
+      "select_unverified": "Trong transaction này console không kiểm tra được lệnh SELECT đã xếp hàng (server không cho phép CONFIG GET databases), nên không xếp hàng {{command}} sau nó: không chắc lệnh sẽ chạy trên database nào. Hãy chạy SELECT trước MULTI.",
       "wrong_type": "Key này chứa kiểu giá trị khác với kiểu thao tác cần.",
       "key_exists": "Đã có key trùng tên. Chưa có gì bị thay đổi.",
       "key_not_found": "Key (hoặc field) này không còn tồn tại.",

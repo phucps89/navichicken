@@ -20,7 +20,9 @@ pub mod cmdline;
 pub mod commands;
 
 pub use cmdline::parse_command_line;
-pub use commands::{Classified, classify_command, command_refused, kind_from_flags};
+pub use commands::{
+    Classified, classify_command, command_refused, kind_from_flags, parse_db_index,
+};
 
 /// A text item longer than this (in bytes) reaches the UI as a preview.
 pub const KV_TEXT_PREVIEW: usize = TEXT_PREVIEW_LIMIT;
