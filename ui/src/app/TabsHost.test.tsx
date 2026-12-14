@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { renderWithProviders } from "@/test/render";
 import { takePendingFocus } from "@/lib/menuFocus";
+import { ACTIVE_TAB_PANEL_XPATH } from "@/test/e2eSelectors";
 import { openQueryTab } from "./tabActions";
 import { TabsHost } from "./TabsHost";
 import { useTabs } from "./tabsStore";
@@ -285,6 +286,36 @@ function editorOf(tabId: string): EditorView {
 }
 
 const activeTabId = () => useTabs.getState().activeId!;
+
+/** The elements `xpath` selects in the document, in document order. */
+function evaluateAll(xpath: string): Element[] {
+  const found = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+  return Array.from({ length: found.snapshotLength }, (_, i) => found.snapshotItem(i) as Element);
+}
+
+describe("E2E active-tab XPath", () => {
+  it("selects only the visible top-level panel, never a force-mounted sub-panel of a hidden tab", async () => {
+    // Two Redis tabs, as redis.e2e.ts opens them: Dev first, then Prod (active).
+    useTabs.getState().open({ id: "t-redis-dev", kind: "redis", title: "db0", connId: "c-dev", redisDb: 0 });
+    useTabs.getState().open({ id: "t-redis-prod", kind: "redis", title: "db0", connId: "c-prod", redisDb: 0 });
+    useTabs.getState().activate("t-redis-prod");
+    renderWithProviders(<TabsHost />);
+    const devPanel = document.getElementById("tabpanel-t-redis-dev")!;
+    const prodPanel = document.getElementById("tabpanel-t-redis-prod")!;
+    // Both Redis tabs are mounted with their Keys / Console / Server sub-panels (forceMount: never `hidden`).
+    await waitFor(() => expect(devPanel.querySelectorAll('[role="tabpanel"]:not([hidden])').length).toBeGreaterThan(0));
+    expect(devPanel).not.toBeVisible();
+
+    expect(evaluateAll(ACTIVE_TAB_PANEL_XPATH)).toEqual([prodPanel]);
+    // The descendant step this replaces also selects every sub-panel of the hidden tabs, and one of them first.
+    const old = evaluateAll("//main//*[@role='tabpanel'][not(@hidden)]");
+    expect(old[0]!.closest("main > [role='tabpanel']")).toHaveAttribute("hidden");
+    expect(old.some((el) => devPanel.contains(el) && el !== devPanel)).toBe(true);
+
+    act(() => useTabs.getState().activate("t-redis-dev"));
+    expect(evaluateAll(ACTIVE_TAB_PANEL_XPATH)).toEqual([devPanel]);
+  });
+});
 
 describe("editor focus", () => {
   it("a new query tab's editor takes the focus, the cursor after its text", async () => {

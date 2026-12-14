@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { $, $$, browser } from "@wdio/globals";
 import { type ChainablePromiseElement, Key } from "webdriverio";
+import { ACTIVE_TAB_PANEL_XPATH } from "../src/test/e2eSelectors.ts";
 import type { TestDb } from "./env.ts";
 
 type Element = ChainablePromiseElement;
@@ -227,7 +228,7 @@ export async function newQueryTab(connection: string): Promise<void> {
 
 /** The visible workspace tab. */
 export function activePanel(): Element {
-  return $(`//main//*[@role='tabpanel'][not(@hidden)]`);
+  return $(ACTIVE_TAB_PANEL_XPATH);
 }
 
 /**
