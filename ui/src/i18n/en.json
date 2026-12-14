@@ -539,7 +539,8 @@
       "new_query": "New query here",
       "copy_name": "Copy name",
       "refresh": "Refresh",
-      "open": "Open"
+      "open": "Open",
+      "manage_indexes": "Manage indexes"
     },
     "redis": {
       "db": "db{{db}} ({{keys}})",
@@ -1296,6 +1297,63 @@
       "csv_page": "Export this page (CSV)…",
       "done_page_one": "Exported {{count}} document (this page)",
       "done_page_other": "Exported {{count}} documents (this page)"
+    },
+    "editor": {
+      "database": "Database",
+      "collection": "Collection",
+      "choose_collection": "Choose a collection…",
+      "choose_hint": "Choose a collection of {{db}} to query.",
+      "mode": "Query type",
+      "find": "Find",
+      "aggregate": "Aggregate",
+      "pipeline": "Pipeline (shell JSON array of stages)",
+      "pipeline_short": "Pipeline",
+      "running": "Running…"
+    },
+    "explain": {
+      "button": "Explain",
+      "verbosity": "Explain verbosity",
+      "query_planner": "Query plan",
+      "execution_stats": "Execution statistics",
+      "not_cancellable": "Explaining… An explain cannot be cancelled.",
+      "title": "Query plan",
+      "winning_plan": "Winning plan",
+      "plan": "Plan",
+      "raw": "Raw JSON",
+      "raw_output": "Explain output",
+      "index": "index {{name}}",
+      "n_returned": "nReturned {{count}}",
+      "stage_time": "≈{{ms}} ms",
+      "total_time": "Execution time: {{ms}} ms",
+      "total_returned": "Documents returned: {{count}}",
+      "docs_examined": "Documents examined: {{count}}",
+      "keys_examined": "Index keys examined: {{count}}",
+      "pipeline": "Then these pipeline stages:",
+      "no_plan": "No winning plan could be read from this output. The raw explain output is shown instead."
+    },
+    "index": {
+      "title": "Indexes",
+      "documents": "Documents",
+      "sub_view": "Show",
+      "list": "Indexes",
+      "name": "Name",
+      "keys": "Keys",
+      "options": "Options",
+      "unique": "Unique",
+      "sparse": "Sparse",
+      "ttl": "TTL (seconds)",
+      "ttl_value": "TTL {{secs}} s",
+      "drop_label": "Drop index {{name}}",
+      "create": "Create index",
+      "create_title": "New index",
+      "keys_placeholder": "Keys, e.g. {status: 1, created: -1}",
+      "name_placeholder": "Name (default: from the keys)",
+      "ttl_placeholder": "TTL seconds (none)",
+      "ttl_invalid": "TTL must be a whole number of seconds, 0 or more.",
+      "created": "Index {{name}} created.",
+      "dropped": "Index {{name}} dropped.",
+      "empty": "This collection has no indexes.",
+      "loading": "Loading indexes…"
     }
   }
 }

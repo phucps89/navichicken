@@ -125,6 +125,23 @@ describe("MongoTree", () => {
     expect(useTabs.getState().tabs.at(-1)).toMatchObject({ kind: "mongo_collection", target: { database: "shop", collection: "paid_orders" } });
   });
 
+  it("an index node opens the collection tab on its indexes", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<MongoTree connection={docs} depth={1} />);
+    fireEvent.click(await screen.findByRole("treeitem", { name: "shop" }));
+    fireEvent.click(await screen.findByRole("treeitem", { name: "orders" }));
+    fireEvent.click(await screen.findByRole("treeitem", { name: t("explorer.mongo.indexes") }));
+    fireEvent.contextMenu(await screen.findByRole("treeitem", { name: "status_1" }));
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.manage_indexes") }));
+    const target = { database: "shop", collection: "orders" };
+    expect(useTabs.getState().tabs).toEqual([expect.objectContaining({ kind: "mongo_collection", target, mongoView: "indexes" })]);
+    // The tab already open is switched to its indexes, not opened twice.
+    useTabs.getState().update(useTabs.getState().tabs[0]!.id, { mongoView: "documents" });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: t("explorer.mongo.indexes_count", { count: 2 }) }));
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.manage_indexes") }));
+    expect(useTabs.getState().tabs).toEqual([expect.objectContaining({ kind: "mongo_collection", target, mongoView: "indexes" })]);
+  });
+
   it("an empty database says so; a failure is shown", async () => {
     renderWithProviders(<MongoTree connection={docs} depth={1} />);
     fireEvent.click(await screen.findByRole("treeitem", { name: "admin" }));

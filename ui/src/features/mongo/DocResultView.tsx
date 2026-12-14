@@ -322,7 +322,7 @@ function ResultBody({
 
 
 /** Stands in for the connection when the result is not written to (no call is ever made with it). */
-const PLACEHOLDER_CONNECTION: ConnectionView_Serialize = {
+export const PLACEHOLDER_CONNECTION: ConnectionView_Serialize = {
   config: {
     id: "",
     name: "",

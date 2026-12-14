@@ -4,8 +4,11 @@ import { mongoTarget, type Tab, useTabs } from "@/app/tabsStore";
 import { useConnections } from "@/features/connections/queries";
 import { commands, type DocResultView_Serialize, type DocTarget } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
+import { cn } from "@/lib/utils";
 import { DocResultView, type DocWrites } from "./DocResultView";
+import { IndexManager } from "./IndexManager";
 import { defaultTabState, type MongoTabState } from "./mongoTabState";
+import { useMongoCollections } from "./queries";
 import { QueryBar, type FindFields } from "./QueryBar";
 
 /** One shown page: its result, the query it answers and where it sits among the query's pages. */
@@ -130,6 +133,10 @@ const fieldsOf = (s: MongoTabState): FindFields => ({ filter: s.filter, projecti
  * live in the tab's `mongoState`, so they are autosaved and restored), then
  * the page of documents as a table or JSON tree, with paging, export and
  * document edits. The first page is read when the tab opens.
+ *
+ * A collection (not a view: it has no indexes of its own) also has its
+ * index manager (`tab.mongoView`); the page of documents is kept while it
+ * is shown.
  */
 export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
@@ -140,6 +147,8 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const state = live.mongoState ?? defaultTabState(target);
   const connection = useConnections().data?.find((c) => c.config.id === live.connId);
   const pages = useCollectionPages(live.connId, target);
+  const isView = useMongoCollections(live.connId ?? "", target.database, live.connId !== null).data?.find((c) => c.name === target.collection)?.kind === "view";
+  const showIndexes = live.mongoView === "indexes" && !isView && connection !== undefined && live.connId !== null;
 
   // The first page, once.
   const started = useRef(false);
@@ -157,43 +166,76 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="border-b px-2 py-1 font-mono text-xs text-muted-foreground">{`${target.database}.${target.collection}`}</header>
-      <QueryBar
-        connId={live.connId}
-        target={target}
-        value={fieldsOf(state)}
-        onChange={(patch) => useTabs.getState().updateMongoState(live.id, patch)}
-        running={pages.running}
-        onRun={pages.run}
-        onCancel={pages.cancel}
-      />
-      {pages.error ? (
-        <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
-          {errorText(pages.error)}
-        </p>
-      ) : null}
-      <div className="min-h-0 flex-1">
-        {page ? (
-          <DocResultView
-            view={page.view}
-            rowOffset={0}
-            busy={pages.running}
-            pager={{
-              from: page.before + 1,
-              to: page.before + page.view.total_buffered,
-              canPrev: pages.canPrev,
-              canNext: pages.canNext,
-              onPrev: pages.prev,
-              onNext: pages.next,
-            }}
-            writes={writes}
-            exportName={target.collection}
-            exportPageOnly
-          />
-        ) : pages.running ? (
-          <p className="p-3 text-sm text-muted-foreground">{t("mongo.result.loading")}</p>
+      <header className="flex items-center gap-2 border-b px-2 py-1 text-xs">
+        <span className="font-mono text-muted-foreground">{`${target.database}.${target.collection}`}</span>
+        {isView ? null : (
+          <div role="group" aria-label={t("mongo.index.sub_view")} className="ml-auto flex">
+            <SubViewButton active={!showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "documents" })}>
+              {t("mongo.index.documents")}
+            </SubViewButton>
+            <SubViewButton active={showIndexes} onClick={() => useTabs.getState().update(live.id, { mongoView: "indexes" })}>
+              {t("mongo.index.title")}
+            </SubViewButton>
+          </div>
+        )}
+      </header>
+      {/* Hidden, not unmounted, while the indexes are shown: the page, its view and the typed fields stay. */}
+      <div hidden={showIndexes} className={showIndexes ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+        <QueryBar
+          connId={live.connId}
+          target={target}
+          value={fieldsOf(state)}
+          onChange={(patch) => useTabs.getState().updateMongoState(live.id, patch)}
+          running={pages.running}
+          onRun={pages.run}
+          onCancel={pages.cancel}
+        />
+        {pages.error ? (
+          <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
+            {errorText(pages.error)}
+          </p>
         ) : null}
+        <div className="min-h-0 flex-1">
+          {page ? (
+            <DocResultView
+              view={page.view}
+              rowOffset={0}
+              busy={pages.running}
+              pager={{
+                from: page.before + 1,
+                to: page.before + page.view.total_buffered,
+                canPrev: pages.canPrev,
+                canNext: pages.canNext,
+                onPrev: pages.prev,
+                onNext: pages.next,
+              }}
+              writes={writes}
+              exportName={target.collection}
+              exportPageOnly
+            />
+          ) : pages.running ? (
+            <p className="p-3 text-sm text-muted-foreground">{t("mongo.result.loading")}</p>
+          ) : null}
+        </div>
       </div>
+      {showIndexes && connection && live.connId ? (
+        <div className="min-h-0 flex-1">
+          <IndexManager connection={connection} connId={live.connId} target={target} />
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function SubViewButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: string }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn("rounded px-2 py-0.5", active ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:bg-muted")}
+    >
+      {children}
+    </button>
   );
 }

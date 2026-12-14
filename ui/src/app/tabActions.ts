@@ -60,9 +60,12 @@ export function openRedisTab(t: TFunction, connId: string, db: number): string {
   return useTabs.getState().open({ kind: "redis", title: t("tabs.redis_title", { db }), connId, redisDb: db });
 }
 
-/** Opens (or activates) the documents tab of a Mongo collection (or view). */
-export function openMongoCollectionTab(connId: string, target: DocTarget): string {
-  return useTabs.getState().open({
+/**
+ * Opens (or activates) the tab of a Mongo collection (or view), showing
+ * `view` when given (a tab already open switches to it).
+ */
+export function openMongoCollectionTab(connId: string, target: DocTarget, view?: "documents" | "indexes"): string {
+  const id = useTabs.getState().open({
     kind: "mongo_collection",
     title: target.collection,
     connId,
@@ -70,6 +73,8 @@ export function openMongoCollectionTab(connId: string, target: DocTarget): strin
     target,
     mongoState: defaultTabState(target),
   });
+  if (view) useTabs.getState().update(id, { mongoView: view });
+  return id;
 }
 
 /** Opens a new Mongo query tab (find mode) on a collection, titled "Query N · <collection>". */

@@ -83,10 +83,16 @@ export type Calls = {
   texts: { resultId: string; index: number }[];
   checks: { text: string; what: string }[];
   writes: { op: Record<string, unknown>; confirmToken: string | null }[];
+  /** The collection of each `mongo_write`, in the order of `writes`. */
+  writeTargets: unknown[];
   cancels: string[];
   counts: { filter: string }[];
   exports: { resultId: string; format: string; path: string }[];
   saves: unknown[];
+  aggregates: { req: Record<string, unknown>; opId: string; confirmToken: string | null }[];
+  explains: { target: Record<string, unknown>; verbosity: string }[];
+  fetches: { resultId: string; offset: number; limit: number }[];
+  indexLists: Record<string, unknown>[];
 };
 
 export interface MockOptions {
@@ -98,12 +104,35 @@ export interface MockOptions {
   write?: (n: number, op: Record<string, unknown>, token: string | null) => unknown;
   count?: () => unknown;
   save?: () => unknown;
+  /** Answers each `mongo_aggregate` (n counts from 0). Default: done, result `a<n+1>`, reshaped. */
+  aggregate?: (n: number, req: Record<string, unknown>, token: string | null) => unknown;
+  explain?: () => unknown;
+  /** Answers `mongo_fetch_docs`. Default: the three documents, nothing after. */
+  fetchDocs?: (offset: number) => unknown;
+  indexes?: () => unknown;
+  databases?: () => unknown;
+  collections?: (db: string) => unknown;
 }
 
 /** Mocks the commands of the collection tab; returns the calls as they arrive. */
 export function mockMongo(opts: MockOptions = {}): Calls {
   useGatedDialogs.setState({ queue: [] });
-  const calls: Calls = { finds: [], released: [], texts: [], checks: [], writes: [], cancels: [], counts: [], exports: [], saves: [] };
+  const calls: Calls = {
+    finds: [],
+    released: [],
+    texts: [],
+    checks: [],
+    writes: [],
+    writeTargets: [],
+    cancels: [],
+    counts: [],
+    exports: [],
+    saves: [],
+    aggregates: [],
+    explains: [],
+    fetches: [],
+    indexLists: [],
+  };
   mockIPC((cmd, args) => {
     const a = args as Record<string, unknown>;
     switch (cmd) {
@@ -128,6 +157,7 @@ export function mockMongo(opts: MockOptions = {}): Calls {
       case "mongo_write": {
         const n = calls.writes.length;
         calls.writes.push({ op: a.op as Record<string, unknown>, confirmToken: (a.confirmToken as string | null) ?? null });
+        calls.writeTargets.push(a.target);
         return opts.write
           ? opts.write(n, a.op as Record<string, unknown>, (a.confirmToken as string | null) ?? null)
           : { kind: "done", value: { result: { t: "updated", v: { matched: 1, modified: 1 } }, warnings: [] } };
@@ -141,6 +171,27 @@ export function mockMongo(opts: MockOptions = {}): Calls {
       case "mongo_export":
         calls.exports.push({ resultId: a.resultId as string, format: a.format as string, path: a.path as string });
         return { rows: 3, warnings: [] };
+      case "mongo_aggregate": {
+        const n = calls.aggregates.length;
+        const token = (a.confirmToken as string | null) ?? null;
+        calls.aggregates.push({ req: a.req as Record<string, unknown>, opId: a.opId as string, confirmToken: token });
+        return opts.aggregate
+          ? opts.aggregate(n, a.req as Record<string, unknown>, token)
+          : { kind: "done", value: resultView(`a${n + 1}`, { read_only_reason: "mongo.result_reshaped" }) };
+      }
+      case "mongo_explain":
+        calls.explains.push({ target: a.target as Record<string, unknown>, verbosity: a.verbosity as string });
+        return opts.explain ? opts.explain() : '{"queryPlanner": {"winningPlan": {"stage": "COLLSCAN"}}}';
+      case "mongo_fetch_docs":
+        calls.fetches.push({ resultId: a.resultId as string, offset: a.offset as number, limit: a.limit as number });
+        return opts.fetchDocs ? opts.fetchDocs(a.offset as number) : page();
+      case "mongo_list_indexes":
+        calls.indexLists.push(a.target as Record<string, unknown>);
+        return opts.indexes ? opts.indexes() : [];
+      case "mongo_list_databases":
+        return opts.databases ? opts.databases() : ["shop"];
+      case "mongo_list_collections":
+        return opts.collections ? opts.collections(a.db as string) : [{ name: "orders", kind: "collection" }];
       case "plugin:dialog|save":
         calls.saves.push(a);
         return opts.save ? opts.save() : "/home/me/orders.json";

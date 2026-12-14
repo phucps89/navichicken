@@ -252,4 +252,20 @@ describe("MongoCollectionTab", () => {
     expect(doc1()).toHaveTextContent('"Eva"');
     expect(doc1()).not.toHaveTextContent('"Ana"');
   });
+
+  it("switches to the index manager and back; the shown page is kept", async () => {
+    const { calls } = setup({ indexes: () => [{ name: "_id_", keys: '{"_id":{"$numberInt":"1"}}', unique: false, sparse: false, ttl_secs: null }] });
+    const user = userEvent.setup();
+    await waitFor(() => expect(calls.finds).toHaveLength(1));
+    await screen.findByText(t("mongo.result.range", { from: 1, to: 3 }));
+    await user.click(button(t("mongo.index.title")));
+    expect(useTabs.getState().tabs[0]!.mongoView).toBe("indexes");
+    expect(await screen.findByRole("cell", { name: "_id_" })).toBeInTheDocument();
+    expect(calls.indexLists).toEqual([target]);
+    await user.click(button(t("mongo.index.documents")));
+    expect(await screen.findByText(t("mongo.result.range", { from: 1, to: 3 }))).toBeInTheDocument();
+    // The page was neither read again nor released.
+    expect(calls.finds).toHaveLength(1);
+    expect(calls.released).toEqual([]);
+  });
 });

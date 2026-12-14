@@ -539,7 +539,8 @@
       "new_query": "Query mới tại đây",
       "copy_name": "Copy tên",
       "refresh": "Làm mới",
-      "open": "Mở"
+      "open": "Mở",
+      "manage_indexes": "Quản lý chỉ mục"
     },
     "redis": {
       "db": "db{{db}} ({{keys}})",
@@ -1296,6 +1297,63 @@
       "csv_page": "Xuất trang này (CSV)…",
       "done_page_one": "Đã xuất {{count}} document (trang này)",
       "done_page_other": "Đã xuất {{count}} document (trang này)"
+    },
+    "editor": {
+      "database": "Database",
+      "collection": "Collection",
+      "choose_collection": "Chọn một collection…",
+      "choose_hint": "Chọn một collection của {{db}} để truy vấn.",
+      "mode": "Kiểu truy vấn",
+      "find": "Find",
+      "aggregate": "Aggregate",
+      "pipeline": "Pipeline (mảng các stage, dạng shell JSON)",
+      "pipeline_short": "Pipeline",
+      "running": "Đang chạy…"
+    },
+    "explain": {
+      "button": "Explain",
+      "verbosity": "Mức chi tiết của explain",
+      "query_planner": "Kế hoạch truy vấn",
+      "execution_stats": "Thống kê thực thi",
+      "not_cancellable": "Đang explain… Không thể huỷ một lệnh explain.",
+      "title": "Kế hoạch truy vấn",
+      "winning_plan": "Kế hoạch được chọn",
+      "plan": "Kế hoạch",
+      "raw": "JSON gốc",
+      "raw_output": "Kết quả explain",
+      "index": "chỉ mục {{name}}",
+      "n_returned": "nReturned {{count}}",
+      "stage_time": "≈{{ms}} ms",
+      "total_time": "Thời gian thực thi: {{ms}} ms",
+      "total_returned": "Số document trả về: {{count}}",
+      "docs_examined": "Số document đã duyệt: {{count}}",
+      "keys_examined": "Số khoá chỉ mục đã duyệt: {{count}}",
+      "pipeline": "Sau đó là các stage của pipeline:",
+      "no_plan": "Không đọc được kế hoạch được chọn từ kết quả này. Kết quả explain gốc được hiển thị thay thế."
+    },
+    "index": {
+      "title": "Chỉ mục",
+      "documents": "Document",
+      "sub_view": "Hiển thị",
+      "list": "Chỉ mục",
+      "name": "Tên",
+      "keys": "Khoá",
+      "options": "Tuỳ chọn",
+      "unique": "Duy nhất",
+      "sparse": "Sparse",
+      "ttl": "TTL (giây)",
+      "ttl_value": "TTL {{secs}} giây",
+      "drop_label": "Xoá chỉ mục {{name}}",
+      "create": "Tạo chỉ mục",
+      "create_title": "Chỉ mục mới",
+      "keys_placeholder": "Khoá, ví dụ {status: 1, created: -1}",
+      "name_placeholder": "Tên (mặc định: theo các khoá)",
+      "ttl_placeholder": "Số giây TTL (không)",
+      "ttl_invalid": "TTL phải là một số giây nguyên, từ 0 trở lên.",
+      "created": "Đã tạo chỉ mục {{name}}.",
+      "dropped": "Đã xoá chỉ mục {{name}}.",
+      "empty": "Collection này không có chỉ mục.",
+      "loading": "Đang tải chỉ mục…"
     }
   }
 }

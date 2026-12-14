@@ -109,7 +109,11 @@ function CollectionNode({ connId, db, info, depth }: { connId: string; db: strin
   );
 }
 
-/** "Indexes (n)": the collection's indexes, read when first expanded. */
+/**
+ * "Indexes (n)": the collection's indexes, read when first expanded. The
+ * group and each index offer "Manage indexes" (the collection tab's index
+ * manager).
+ */
 function IndexGroup({ connId, target, depth, parentKey }: { connId: string; target: DocTarget; depth: number; parentKey: string }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -118,6 +122,10 @@ function IndexGroup({ connId, target, depth, parentKey }: { connId: string; targ
   const expanded = useExplorerUi((s) => s.expanded[key] === true);
   const indexes = useMongoIndexes(connId, target, expanded);
   const refresh = () => void client.invalidateQueries({ queryKey: mongoKeys.indexes(connId, target) });
+  // Create and drop live in the collection tab's index manager.
+  const manage = (
+    <ContextMenuItem onSelect={() => openMongoCollectionTab(connId, target, "indexes")}>{t("explorer.menu.manage_indexes")}</ContextMenuItem>
+  );
   return (
     <ExplorerNode
       nodeKey={key}
@@ -125,7 +133,12 @@ function IndexGroup({ connId, target, depth, parentKey }: { connId: string; targ
       kind="Index"
       label={indexes.data ? t("explorer.mongo.indexes_count", { count: indexes.data.length }) : t("explorer.mongo.indexes")}
       onRefresh={refresh}
-      menu={<CommonMenu connId={connId} name={t("explorer.mongo.indexes")} />}
+      menu={
+        <>
+          {manage}
+          <CommonMenu connId={connId} name={t("explorer.mongo.indexes")} />
+        </>
+      }
     >
       <Status depth={depth} loading={indexes.isPending} error={indexes.error ? errorText(indexes.error) : null} />
       {indexes.data?.map((index) => (
@@ -137,7 +150,12 @@ function IndexGroup({ connId, target, depth, parentKey }: { connId: string; targ
           label={index.name}
           leaf
           onRefresh={refresh}
-          menu={<CommonMenu connId={connId} name={index.name} />}
+          menu={
+            <>
+              {manage}
+              <CommonMenu connId={connId} name={index.name} />
+            </>
+          }
         />
       ))}
       {indexes.data?.length === 0 ? <Empty depth={depth} /> : null}

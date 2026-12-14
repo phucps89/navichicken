@@ -49,6 +49,8 @@ export interface Tab {
   target?: DocTarget;
   /** What a Mongo tab is asking (query bar / editor texts); autosaved with it. */
   mongoState?: MongoTabState;
+  /** What a `mongo_collection` tab shows: its documents (the default) or its indexes. Not stored. */
+  mongoView?: "documents" | "indexes";
 }
 
 export type NewTab = Omit<Tab, "id"> & { id?: string };
