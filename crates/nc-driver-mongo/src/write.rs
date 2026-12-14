@@ -26,8 +26,12 @@
 //!   fields.
 //! * With `expected` (the document the edit started from, as canonical
 //!   Extended JSON or shell-JSON), the replace also requires the stored document to still
-//!   be that one ([`unchanged_since`]); one changed meanwhile, by anyone,
-//!   matches nothing (`edit.affected_rows_mismatch`) and keeps its changes.
+//!   be that one, byte for byte: the bytes read for the check above must be
+//!   the snapshot's, and the update's filter repeats the condition for the
+//!   moment in between ([`unchanged_since`], simple collation). One changed
+//!   meanwhile, by anyone, is not written (`edit.affected_rows_mismatch`)
+//!   and keeps its changes. A snapshot holding a NaN whose bits differ from
+//!   the stored one counts as changed (refused, never written).
 //!   The filter carries the whole snapshot, so with the replacement the
 //!   command is about twice the document: a document near the 16 MiB BSON
 //!   limit is refused by the server (its error is passed on).
@@ -45,7 +49,7 @@ use std::time::Duration;
 use bson::spec::ElementType;
 use bson::{Bson, Document, RawDocumentBuf, doc};
 use mongodb::error::ErrorKind;
-use mongodb::options::IndexOptions as MongoIndexOptions;
+use mongodb::options::{Collation, IndexOptions as MongoIndexOptions};
 use mongodb::{Collection, IndexModel};
 use nc_core::document::{DocTarget, DocWrite, DocWriteResult, IndexOptions, JsonInput};
 use nc_core::{NcError, NcResult, codes};
@@ -83,16 +87,26 @@ pub(crate) async fn write(
             let expected = expected.as_deref().map(parse_expected).transpose()?;
             // First, so the text of such a document (which may not even
             // parse) is refused for what it is.
-            check_editable(&coll, &id).await?;
+            let stored = check_editable(&coll, &id).await?;
             let replacement = replacement(&id, document)?;
-            let filter = match &expected {
-                Some(snapshot) => unchanged_since(&id, snapshot)?,
-                None => by_id(&id),
-            };
-            let res = coll
-                .update_one(filter, replace_with(replacement))
-                .await
-                .map_err(|e| map_err(&e))?;
+            let res = match &expected {
+                Some(snapshot) => {
+                    // Exact: the stored bytes are the snapshot's, or nothing
+                    // is written.
+                    if stored.as_ref().map(|raw| raw.as_bytes())
+                        != Some(to_bytes(snapshot)?.as_slice())
+                    {
+                        return Err(mismatch(0));
+                    }
+                    // And still so when the update runs: binary comparison
+                    // whatever the collection's default collation.
+                    coll.update_one(unchanged_since(&id, snapshot)?, replace_with(replacement))
+                        .collation(Collation::builder().locale("simple").build())
+                        .await
+                }
+                None => coll.update_one(by_id(&id), replace_with(replacement)).await,
+            }
+            .map_err(|e| map_err(&e))?;
             updated(res.matched_count, res.modified_count)
         }
         DocWrite::SetFields { id, set, unset } => {
@@ -145,21 +159,29 @@ pub(crate) async fn write(
 /// (and drop that sub-document's other keys). The document is read raw and
 /// converted element by element, never through serde, which would make the
 /// same mistake. A document that is not there is left to the replace
-/// (`edit.affected_rows_mismatch`).
-async fn check_editable(coll: &Collection<Document>, id: &Bson) -> NcResult<()> {
+/// (`edit.affected_rows_mismatch`). Returns the stored bytes (`None`: no such
+/// document).
+async fn check_editable(
+    coll: &Collection<Document>,
+    id: &Bson,
+) -> NcResult<Option<RawDocumentBuf>> {
     let stored = coll
         .clone_with_type::<RawDocumentBuf>()
         .find_one(by_id(id))
         .await
         .map_err(|e| map_err(&e))?;
     let Some(raw) = stored else {
-        return Ok(());
+        return Ok(None);
     };
-    let doc = Document::try_from(raw).map_err(|e| map_err(&e.into()))?;
+    let doc = Document::try_from(raw.clone()).map_err(|e| map_err(&e.into()))?;
     if !shell_json::round_trips(&Bson::Document(doc)) {
         return Err(NcError::new(codes::MONGO_DOCUMENT_NOT_EDITABLE));
     }
-    Ok(())
+    Ok(Some(raw))
+}
+
+fn to_bytes(d: &Document) -> NcResult<Vec<u8>> {
+    bson::to_vec(d).map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))
 }
 
 /// `insert_many` of the one or more documents of `text`.
@@ -228,18 +250,18 @@ fn parse_expected(text: &str) -> NcResult<Document> {
     }
 }
 
-/// The filter of the document `id` only while it is still `snapshot`:
-/// `$$ROOT` equal to it (fields compared in order) and of the same BSON size,
-/// since `$eq` alone takes numerically equal values of different types
-/// (Int32 `1`, Double `1.0`) as equal, while their sizes mostly differ
-/// (Int64 and Double are both 8 bytes: such a change of type alone still
-/// matches). `$literal` keeps strings starting with `$` from being read as
-/// field paths. A document changed since matches nothing, so the replace
-/// reports `edit.affected_rows_mismatch`.
+/// The filter of the document `id` only while it is still `snapshot`, for
+/// the moment between the byte comparison (see [`write`]) and the update:
+/// `$$ROOT` equal to it (fields compared in order; the update runs with the
+/// simple collation, so strings compare as bytes) and of the same BSON size.
+/// `$eq` alone takes some different values as equal (Int32 `1` and Double
+/// `1.0`, Decimal128 `1.0` and `1.00`, `-0.0` and `0.0`, a string and a
+/// symbol); the size catches some of them, the byte comparison all.
+/// `$literal` keeps strings starting with `$` from being read as field
+/// paths. A document changed since matches nothing, so the replace reports
+/// `edit.affected_rows_mismatch`.
 fn unchanged_since(id: &Bson, snapshot: &Document) -> NcResult<Document> {
-    let size = bson::to_vec(snapshot)
-        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))?
-        .len() as i64;
+    let size = to_bytes(snapshot)?.len() as i64;
     let mut filter = by_id(id);
     filter.insert(
         "$expr",
@@ -349,13 +371,18 @@ fn drop_index_error(e: &mongodb::error::Error, name: &str) -> NcError {
     }
 }
 
+/// One document was expected to be written, `actual` were.
+fn mismatch(actual: u64) -> NcError {
+    NcError::new(codes::EDIT_AFFECTED_ROWS_MISMATCH)
+        .with_param("statement", 1)
+        .with_param("expected", 1)
+        .with_param("actual", actual)
+}
+
 /// `Updated`, when exactly one document matched.
 fn updated(matched: u64, modified: u64) -> NcResult<DocWriteResult> {
     if matched != 1 {
-        return Err(NcError::new(codes::EDIT_AFFECTED_ROWS_MISMATCH)
-            .with_param("statement", 1)
-            .with_param("expected", 1)
-            .with_param("actual", matched));
+        return Err(mismatch(matched));
     }
     Ok(DocWriteResult::Updated { matched, modified })
 }

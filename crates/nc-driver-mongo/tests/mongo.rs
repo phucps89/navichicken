@@ -1950,6 +1950,115 @@ mod write {
     }
 
     #[tokio::test]
+    async fn mongo_replace_guard_is_exact_whatever_the_collation_or_type() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "people_ci");
+        // The collection's default collation ignores case (strength 2).
+        seed.database(&t.database)
+            .create_collection(&t.collection)
+            .collation(
+                mongodb::options::Collation::builder()
+                    .locale("en")
+                    .strength(mongodb::options::CollationStrength::Secondary)
+                    .build(),
+            )
+            .await
+            .expect("create collection");
+        let dec = |s: &str| Bson::Decimal128(s.parse::<bson::Decimal128>().expect("decimal"));
+        let oid = ObjectId::new();
+        coll(&seed, &t)
+            .insert_one(doc! { "_id": oid, "name": "bob", "n": 1_i32, "d": dec("1.0"), "z": -0.0_f64, "w": 2_i64 })
+            .await
+            .expect("insert");
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let snapshot =
+            |d: &Document| shell_json::to_canonical(&Bson::Document(d.clone())).to_string();
+        let edit = |loaded: &Document| {
+            let mut d = loaded.clone();
+            d.insert("note", "edited");
+            DocWrite::ReplaceById {
+                id: id_text(oid),
+                document: shell_json::format(&Bson::Document(d), true),
+                expected: Some(snapshot(loaded)),
+            }
+        };
+
+        // Each change another client makes, invisible to `$eq` (collation,
+        // numeric equality, decimal scale, signed zero): the stale snapshot is refused.
+        let mut reverted = Vec::new();
+        for (field, now) in [
+            ("name", Bson::String("Bob".into())),
+            ("n", Bson::Int64(1)),
+            ("d", dec("1.00")),
+            ("z", Bson::Double(0.0)),
+            ("w", Bson::Double(2.0)),
+        ] {
+            let loaded = stored(&seed, &t, oid).await;
+            coll(&seed, &t)
+                .update_one(doc! { "_id": oid }, doc! { "$set": { field: now.clone() } })
+                .await
+                .expect("concurrent change");
+            let changed = stored(&seed, &t, oid).await;
+            match api.write(&t, &edit(&loaded)).await {
+                Err(err) => {
+                    assert_eq!(
+                        err.code,
+                        codes::EDIT_AFFECTED_ROWS_MISMATCH,
+                        "{field}: {err:?}"
+                    );
+                    assert_eq!(err.params["actual"], "0", "{field}");
+                    let after = stored_bytes(&seed, &t, Bson::ObjectId(oid)).await;
+                    assert_eq!(
+                        after,
+                        bson::to_vec(&changed).expect("bytes"),
+                        "{field}: the other client's change stays"
+                    );
+                }
+                Ok(done) => {
+                    reverted.push(format!("{field}: {done:?}"));
+                    // Put the other client's value back for the next case.
+                    coll(&seed, &t)
+                        .replace_one(doc! { "_id": oid }, changed)
+                        .await
+                        .expect("restore");
+                }
+            }
+        }
+        assert!(
+            reverted.is_empty(),
+            "stale snapshots that were written: {reverted:?}"
+        );
+
+        // Unchanged since it was loaded: saved as before.
+        let loaded = stored(&seed, &t, oid).await;
+        let unchanged = DocWrite::ReplaceById {
+            id: id_text(oid),
+            document: shell_json::format(&Bson::Document(loaded.clone()), true),
+            expected: Some(snapshot(&loaded)),
+        };
+        let done = api.write(&t, &unchanged).await.expect("unchanged");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 0
+            }
+        );
+        let done = api.write(&t, &edit(&loaded)).await.expect("guarded edit");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        assert_eq!(stored(&seed, &t, oid).await.get_str("note"), Ok("edited"));
+        conn.close().await;
+    }
+
+    #[tokio::test]
     async fn mongo_replace_missing_id_reports_mismatch() {
         let m = containers::mongo(MongoOpts::default()).await;
         let seed = seed_client(&m).await;
