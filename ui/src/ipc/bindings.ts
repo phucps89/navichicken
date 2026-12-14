@@ -953,9 +953,20 @@ export type DocWrite_Deserialize =
 /**  One document or an array of documents. */
 { t: "insert"; v: {
 	documents: string,
-} } | { t: "replace_by_id"; v: {
+} } | 
+/**
+ *  Replaces the document whose `_id` is exactly `id` by `document`.
+ *  `expected`: the whole document the edit started from, as canonical
+ *  Extended JSON (a row's `ejson`) or shell-JSON (the text
+ *  `mongo_document_text` gave); when given, the document is replaced only if it is still
+ *  that one (same fields, order and values), so a change made meanwhile
+ *  (by anyone) is never reverted: it is `edit.affected_rows_mismatch`
+ *  instead.
+ */
+{ t: "replace_by_id"; v: {
 	id: string,
 	document: string,
+	expected?: string | null,
 } } | 
 /**
  *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds
@@ -984,9 +995,20 @@ export type DocWrite_Serialize =
 /**  One document or an array of documents. */
 { t: "insert"; v: {
 	documents: string,
-} } | { t: "replace_by_id"; v: {
+} } | 
+/**
+ *  Replaces the document whose `_id` is exactly `id` by `document`.
+ *  `expected`: the whole document the edit started from, as canonical
+ *  Extended JSON (a row's `ejson`) or shell-JSON (the text
+ *  `mongo_document_text` gave); when given, the document is replaced only if it is still
+ *  that one (same fields, order and values), so a change made meanwhile
+ *  (by anyone) is never reverted: it is `edit.affected_rows_mismatch`
+ *  instead.
+ */
+{ t: "replace_by_id"; v: {
 	id: string,
 	document: string,
+	expected: string | null,
 } } | 
 /**
  *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds

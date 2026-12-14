@@ -584,9 +584,57 @@ async fn mongo_delete_always_confirms_and_warns_missing() {
     let replace = DocWrite::ReplaceById {
         id: oid(2).to_string(),
         document: format!(r#"{{"_id": {}, "a": 1}}"#, oid(3)),
+        expected: None,
     };
     let err = h.write(cfg.id, &replace, None).await.unwrap_err();
     assert_eq!(err.code, codes::MONGO_ID_CHANGED);
+}
+
+#[tokio::test]
+async fn mongo_guarded_replace_passes_its_snapshot_and_binds_the_token_to_it() {
+    let docs = FakeDocs::new().with_collection(orders(), numbered(3));
+    let h = harness(&docs);
+    let cfg = mongo(&h, Environment::Prod, false).await;
+    let stored = format!(r#"{{"_id": {}, "n": {{"$numberInt": "2"}}}}"#, oid(2));
+    let stale = format!(r#"{{"_id": {}, "n": {{"$numberInt": "7"}}}}"#, oid(2));
+    let replace = |expected: &str| DocWrite::ReplaceById {
+        id: oid(2).to_string(),
+        document: r#"{"n": {"$numberInt": "20"}}"#.into(),
+        expected: Some(expected.into()),
+    };
+
+    // Prod confirms; the token is for this snapshot, not another one.
+    let (token, items) = needs_token(&h.write(cfg.id, &replace(&stale), None).await.unwrap());
+    assert_eq!(items.len(), 1);
+    needs_token(
+        &h.write(cfg.id, &replace(&stored), Some(token.clone()))
+            .await
+            .unwrap(),
+    );
+    assert!(docs.writes().is_empty());
+
+    // Confirmed, the stale snapshot reaches the driver, which refuses it.
+    let (token, _) = needs_token(&h.write(cfg.id, &replace(&stale), None).await.unwrap());
+    let err = h
+        .write(cfg.id, &replace(&stale), Some(token))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH);
+    assert_eq!(docs.writes(), [(orders(), replace(&stale))]);
+
+    let (token, _) = needs_token(&h.write(cfg.id, &replace(&stored), None).await.unwrap());
+    let summary = done(
+        h.write(cfg.id, &replace(&stored), Some(token))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        summary.result,
+        DocWriteResult::Updated {
+            matched: 1,
+            modified: 1
+        }
+    );
 }
 
 #[tokio::test]

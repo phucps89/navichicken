@@ -24,6 +24,13 @@
 //!   others) is refused with `mongo.document_not_editable`, as its text,
 //!   saved unchanged, would alter it. `SetFields` still edits its other
 //!   fields.
+//! * With `expected` (the document the edit started from, as canonical
+//!   Extended JSON or shell-JSON), the replace also requires the stored document to still
+//!   be that one ([`unchanged_since`]); one changed meanwhile, by anyone,
+//!   matches nothing (`edit.affected_rows_mismatch`) and keeps its changes.
+//!   The filter carries the whole snapshot, so with the replacement the
+//!   command is about twice the document: a document near the 16 MiB BSON
+//!   limit is refused by the server (its error is passed on).
 //! * A replacement whose own `_id` differs from the id (type, value and,
 //!   for a document `_id`, field order) is `mongo.id_changed`; one without
 //!   `_id` keeps the stored one.
@@ -67,14 +74,23 @@ pub(crate) async fn write(
     let coll = conn.collection(t)?;
     match op {
         DocWrite::Insert { documents } => insert(&coll, documents).await,
-        DocWrite::ReplaceById { id, document } => {
+        DocWrite::ReplaceById {
+            id,
+            document,
+            expected,
+        } => {
             let id = parse_id(id)?;
+            let expected = expected.as_deref().map(parse_expected).transpose()?;
             // First, so the text of such a document (which may not even
             // parse) is refused for what it is.
             check_editable(&coll, &id).await?;
             let replacement = replacement(&id, document)?;
+            let filter = match &expected {
+                Some(snapshot) => unchanged_since(&id, snapshot)?,
+                None => by_id(&id),
+            };
             let res = coll
-                .update_one(by_id(&id), replace_with(replacement))
+                .update_one(filter, replace_with(replacement))
                 .await
                 .map_err(|e| map_err(&e))?;
             updated(res.matched_count, res.modified_count)
@@ -199,6 +215,40 @@ fn by_id(id: &Bson) -> Document {
         t => i32::from(t as u8),
     };
     doc! { "_id": { "$eq": id.clone(), "$type": type_code } }
+}
+
+/// The snapshot a guarded `ReplaceById` started from: a document as
+/// canonical Extended JSON (a row's `ejson`) or as shell-JSON (the text
+/// `mongo_document_text` gives, which reads back to the same BSON);
+/// `mongo.json_invalid` otherwise.
+fn parse_expected(text: &str) -> NcResult<Document> {
+    match shell_json::parse(text, JsonInput::Document)? {
+        Bson::Document(d) => Ok(d),
+        _ => Err(internal("document")),
+    }
+}
+
+/// The filter of the document `id` only while it is still `snapshot`:
+/// `$$ROOT` equal to it (fields compared in order) and of the same BSON size,
+/// since `$eq` alone takes numerically equal values of different types
+/// (Int32 `1`, Double `1.0`) as equal, while their sizes mostly differ
+/// (Int64 and Double are both 8 bytes: such a change of type alone still
+/// matches). `$literal` keeps strings starting with `$` from being read as
+/// field paths. A document changed since matches nothing, so the replace
+/// reports `edit.affected_rows_mismatch`.
+fn unchanged_since(id: &Bson, snapshot: &Document) -> NcResult<Document> {
+    let size = bson::to_vec(snapshot)
+        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))?
+        .len() as i64;
+    let mut filter = by_id(id);
+    filter.insert(
+        "$expr",
+        doc! { "$and": [
+            { "$eq": ["$$ROOT", { "$literal": snapshot.clone() }] },
+            { "$eq": [{ "$bsonSize": "$$ROOT" }, size] },
+        ] },
+    );
+    Ok(filter)
 }
 
 /// The replacement document of `text` for the document `id`: its `_id`,

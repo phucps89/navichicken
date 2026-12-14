@@ -15,7 +15,9 @@
 //! - Writes follow the real driver's rules that tests rely on: a replaced
 //!   document cannot change `_id` (`mongo.id_changed`), `_id_` cannot be
 //!   dropped (`mongo.cannot_drop_id_index`), a replace or update that matches
-//!   nothing gives `edit.affected_rows_mismatch`, an update with nothing to
+//!   nothing gives `edit.affected_rows_mismatch` (so does a `ReplaceById`
+//!   whose `expected` snapshot is not the stored document, compared as
+//!   JSON text, field order included), an update with nothing to
 //!   set or unset gives `edit.no_changes`, and a field path with an empty
 //!   segment or one starting with `$` is `mongo.json_invalid` (`what` =
 //!   `path`). Every write that gets past the read-only check is recorded
@@ -396,8 +398,16 @@ fn apply(st: &mut State, t: &DocTarget, op: &DocWrite) -> NcResult<DocWriteResul
             }
             DocWriteResult::Inserted { count }
         }
-        DocWrite::ReplaceById { id, document } => {
+        DocWrite::ReplaceById {
+            id,
+            document,
+            expected,
+        } => {
             let id = parse(id, JsonInput::Value)?;
+            let expected = expected
+                .as_deref()
+                .map(|e| parse(e, JsonInput::Document))
+                .transpose()?;
             let mut doc = parse(document, JsonInput::Document)?;
             match doc.get("_id") {
                 Some(other) if *other != id => return Err(NcError::new(codes::MONGO_ID_CHANGED)),
@@ -410,6 +420,11 @@ fn apply(st: &mut State, t: &DocTarget, op: &DocWrite) -> NcResult<DocWriteResul
                 }
             }
             let i = find_id(&coll.docs, &id).ok_or_else(|| mismatch(0))?;
+            // As text: `Json` equality ignores field order, the server's does not.
+            let text = |v: &Json| serde_json::to_vec(v).ok();
+            if expected.is_some_and(|e| text(&e) != text(&coll.docs[i])) {
+                return Err(mismatch(0));
+            }
             let modified = u64::from(coll.docs[i] != doc);
             coll.docs[i] = doc;
             DocWriteResult::Updated {

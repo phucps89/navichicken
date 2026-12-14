@@ -147,6 +147,7 @@ async fn fake_docs_find_filters_by_equality_and_records_writes() {
     let replace = DocWrite::ReplaceById {
         id: r#"{"$numberInt": "3"}"#.into(),
         document: r#"{"_id": {"$numberInt": "4"}}"#.into(),
+        expected: None,
     };
     assert_eq!(
         fake.write(&orders(), &replace).await.unwrap_err().code,
@@ -308,4 +309,52 @@ async fn fake_docs_views_are_listed_as_views_and_read_like_collections() {
         ..find("")
     };
     assert_eq!(rows(&fake, &req).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fake_docs_replace_with_expected_needs_the_stored_document() {
+    let fake = docs();
+    let replace = |expected: &str| DocWrite::ReplaceById {
+        id: r#"{"$numberInt": "2"}"#.into(),
+        document: r#"{"status": "shipped"}"#.into(),
+        expected: Some(expected.into()),
+    };
+    // A stale snapshot (the status changed since), or the same fields in another order: refused.
+    for stale in [
+        r#"{"_id": {"$numberInt": "2"}, "status": "new"}"#,
+        r#"{"status": "paid", "_id": {"$numberInt": "2"}}"#,
+    ] {
+        let err = fake.write(&orders(), &replace(stale)).await.unwrap_err();
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{stale}");
+        assert_eq!(err.params["actual"], "0");
+    }
+    assert_eq!(
+        rows(&fake, &find(r#"{"status": "paid"}"#))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // The stored document: replaced.
+    let done = fake
+        .write(
+            &orders(),
+            &replace(r#"{"_id": {"$numberInt": "2"}, "status": "paid"}"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        done,
+        DocWriteResult::Updated {
+            matched: 1,
+            modified: 1
+        }
+    );
+    assert_eq!(
+        rows(&fake, &find(r#"{"status": "shipped"}"#))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

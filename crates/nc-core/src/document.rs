@@ -114,9 +114,18 @@ pub enum DocWrite {
     Insert {
         documents: String,
     },
+    /// Replaces the document whose `_id` is exactly `id` by `document`.
+    /// `expected`: the whole document the edit started from, as canonical
+    /// Extended JSON (a row's `ejson`) or shell-JSON (the text
+    /// `mongo_document_text` gave); when given, the document is replaced only if it is still
+    /// that one (same fields, order and values), so a change made meanwhile
+    /// (by anyone) is never reverted: it is `edit.affected_rows_mismatch`
+    /// instead.
     ReplaceById {
         id: String,
         document: String,
+        #[serde(default)]
+        expected: Option<String>,
     },
     /// `set` pairs are a dotted path and a shell-JSON value; `unset` holds
     /// dotted paths. A top-level key containing `.` or starting with `$`
@@ -176,7 +185,7 @@ impl DocWrite {
                 };
                 ("insertMany", vec![docs])
             }
-            DocWrite::ReplaceById { id, document } => (
+            DocWrite::ReplaceById { id, document, .. } => (
                 "replaceOne",
                 vec![id_filter(id), document.trim().to_owned()],
             ),
@@ -550,6 +559,7 @@ mod tests {
         let replace = DocWrite::ReplaceById {
             id: "1".into(),
             document: "{_id: 1, a: 2}".into(),
+            expected: Some(r#"{"_id":{"$numberInt":"1"},"a":{"$numberInt":"1"}}"#.into()),
         };
         assert_eq!(replace.kind(&t), StatementKind::Write);
         assert_eq!(
@@ -578,6 +588,34 @@ mod tests {
     }
 
     #[test]
+    fn replace_by_id_expected_is_optional_on_the_wire() {
+        let old: DocWrite =
+            serde_json::from_str(r#"{"t":"replace_by_id","v":{"id":"1","document":"{a: 1}"}}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            DocWrite::ReplaceById {
+                id: "1".into(),
+                document: "{a: 1}".into(),
+                expected: None
+            }
+        );
+        let guarded = DocWrite::ReplaceById {
+            id: "1".into(),
+            document: "{a: 1}".into(),
+            expected: Some(r#"{"a":{"$numberInt":"0"}}"#.into()),
+        };
+        let text = serde_json::to_string(&guarded).unwrap();
+        assert!(text.contains(r#""expected":"{\"a\""#), "{text}");
+        assert_eq!(serde_json::from_str::<DocWrite>(&text).unwrap(), guarded);
+        // The preview stays the operation itself (the guard is not shown).
+        assert_eq!(
+            guarded.preview(&orders()),
+            "db.orders.replaceOne({_id: 1}, {a: 1})"
+        );
+    }
+
+    #[test]
     fn doc_write_preview_cuts_each_argument_at_200_chars() {
         let t = orders();
         let long = format!("{{a: \"{}\"}}", "x".repeat(1_000));
@@ -589,6 +627,7 @@ mod tests {
             DocWrite::ReplaceById {
                 id: "x".repeat(300),
                 document: long.clone(),
+                expected: None,
             },
             DocWrite::DeleteByIds { ids },
             DocWrite::CreateIndex {

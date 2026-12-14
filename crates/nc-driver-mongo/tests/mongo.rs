@@ -1333,6 +1333,7 @@ mod write {
                     document: format!(
                         r#"{{_id: ObjectId("{oid}"), name: "Ana", qty: 6, note: "new"}}"#
                     ),
+                    expected: None,
                 },
             )
             .await
@@ -1418,6 +1419,7 @@ mod write {
                 &DocWrite::ReplaceById {
                     id: canonical["_id"].to_string(),
                     document: text,
+                    expected: None,
                 },
             )
             .await
@@ -1565,6 +1567,7 @@ mod write {
                 &DocWrite::ReplaceById {
                     id: found["_id"].to_string(),
                     document: text,
+                    expected: None,
                 },
             )
             .await;
@@ -1721,6 +1724,7 @@ mod write {
                 &DocWrite::ReplaceById {
                     id: id_text(oid),
                     document: format!(r#"{{_id: ObjectId("{oid}"), "a.b": 3, $x: 2}}"#),
+                    expected: None,
                 },
             )
             .await
@@ -1745,6 +1749,7 @@ mod write {
             &DocWrite::ReplaceById {
                 id: id_text(oid),
                 document: r#"{$x: 4, "a.b": 5}"#.into(),
+                expected: None,
             },
         )
         .await
@@ -1752,6 +1757,195 @@ mod write {
         let doc = stored(&seed, &t, oid).await;
         assert_eq!(doc, doc! { "_id": oid, "$x": 4, "a.b": 5 });
         assert_eq!(keys(&doc), ["_id", "$x", "a.b"]);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn mongo_replace_with_expected_never_reverts_a_concurrent_change() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "guarded");
+        let oid = ObjectId::new();
+        coll(&seed, &t)
+            .insert_one(
+                doc! { "_id": oid, "a.b": 1, "b": "old", "n": 1_i32, "nested": { "x": [1, 2] } },
+            )
+            .await
+            .expect("insert");
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        let snapshot = |d: Document| shell_json::to_canonical(&Bson::Document(d)).to_string();
+        let replace = |document: String, expected: Option<String>| DocWrite::ReplaceById {
+            id: id_text(oid),
+            document,
+            expected,
+        };
+        let edited = |d: &Document, key: &str, v: Bson| {
+            let mut d = d.clone();
+            d.insert(key, v);
+            shell_json::format(&Bson::Document(d), true)
+        };
+
+        // The edit starts from this document; another client then changes `b`.
+        let loaded = stored(&seed, &t, oid).await;
+        coll(&seed, &t)
+            .update_one(doc! { "_id": oid }, doc! { "$set": { "b": "other" } })
+            .await
+            .expect("concurrent update");
+        let err = write_err(
+            api,
+            &t,
+            &replace(
+                edited(&loaded, "a.b", Bson::Int32(2)),
+                Some(snapshot(loaded.clone())),
+            ),
+        )
+        .await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(err.params["actual"], "0");
+        let now = stored(&seed, &t, oid).await;
+        assert_eq!(
+            now.get_str("b"),
+            Ok("other"),
+            "the other client's change stays"
+        );
+        assert_eq!(now.get("a.b"), Some(&Bson::Int32(1)));
+
+        // A change of type only (Int32 1 → Double 1.0, numerically equal) is a change too.
+        let loaded = stored(&seed, &t, oid).await;
+        coll(&seed, &t)
+            .update_one(doc! { "_id": oid }, doc! { "$set": { "n": 1.0_f64 } })
+            .await
+            .expect("concurrent type change");
+        let err = write_err(
+            api,
+            &t,
+            &replace(
+                edited(&loaded, "a.b", Bson::Int32(2)),
+                Some(snapshot(loaded)),
+            ),
+        )
+        .await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(
+            stored(&seed, &t, oid).await.get("n"),
+            Some(&Bson::Double(1.0))
+        );
+
+        // So is the same fields in another order.
+        let loaded = stored(&seed, &t, oid).await;
+        let mut reordered = doc! { "_id": oid };
+        let fields: Vec<(&String, &Bson)> = loaded.iter().filter(|(k, _)| *k != "_id").collect();
+        for (k, v) in fields.into_iter().rev() {
+            reordered.insert(k.clone(), v.clone());
+        }
+        coll(&seed, &t)
+            .replace_one(doc! { "_id": oid }, reordered.clone())
+            .await
+            .expect("concurrent reorder");
+        let err = write_err(
+            api,
+            &t,
+            &replace(
+                edited(&loaded, "a.b", Bson::Int32(2)),
+                Some(snapshot(loaded)),
+            ),
+        )
+        .await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(keys(&stored(&seed, &t, oid).await), keys(&reordered));
+
+        // Unchanged since it was loaded: saved as before (an unchanged text modifies nothing).
+        let loaded = stored(&seed, &t, oid).await;
+        let unchanged = shell_json::format(&Bson::Document(loaded.clone()), true);
+        let done = api
+            .write(&t, &replace(unchanged, Some(snapshot(loaded.clone()))))
+            .await
+            .expect("unchanged");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 0
+            }
+        );
+        let done = api
+            .write(
+                &t,
+                &replace(
+                    edited(&loaded, "a.b", Bson::Int32(3)),
+                    Some(snapshot(loaded)),
+                ),
+            )
+            .await
+            .expect("guarded replace");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        assert_eq!(
+            stored(&seed, &t, oid).await.get("a.b"),
+            Some(&Bson::Int32(3))
+        );
+
+        // The snapshot may also be the editor's shell-JSON text of the document.
+        let loaded = stored(&seed, &t, oid).await;
+        let as_text = shell_json::format(&Bson::Document(loaded.clone()), true);
+        let done = api
+            .write(
+                &t,
+                &replace(
+                    edited(&loaded, "a.b", Bson::Int32(5)),
+                    Some(as_text.clone()),
+                ),
+            )
+            .await
+            .expect("replace guarded by text");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        // That text is stale now (a.b is 5).
+        let err = write_err(
+            api,
+            &t,
+            &replace(edited(&loaded, "a.b", Bson::Int32(6)), Some(as_text)),
+        )
+        .await;
+        assert_eq!(err.code, codes::EDIT_AFFECTED_ROWS_MISMATCH, "{err:?}");
+        assert_eq!(
+            stored(&seed, &t, oid).await.get("a.b"),
+            Some(&Bson::Int32(5))
+        );
+
+        // A snapshot that is not a document is refused before anything is written.
+        let err = write_err(api, &t, &replace("{}".into(), Some("[1]".into()))).await;
+        assert_eq!(err.code, codes::MONGO_JSON_INVALID, "{err:?}");
+
+        // Without `expected`, the old behaviour: the replacement is written whatever changed meanwhile.
+        let loaded = stored(&seed, &t, oid).await;
+        coll(&seed, &t)
+            .update_one(doc! { "_id": oid }, doc! { "$set": { "b": "third" } })
+            .await
+            .expect("concurrent update");
+        let done = api
+            .write(&t, &replace(edited(&loaded, "a.b", Bson::Int32(4)), None))
+            .await
+            .expect("unguarded");
+        assert_eq!(
+            done,
+            DocWriteResult::Updated {
+                matched: 1,
+                modified: 1
+            }
+        );
+        assert_eq!(stored(&seed, &t, oid).await.get_str("b"), Ok("other"));
         conn.close().await;
     }
 
@@ -1771,6 +1965,7 @@ mod write {
             &DocWrite::ReplaceById {
                 id: id_text(absent),
                 document: "{v: 'x'}".into(),
+                expected: None,
             },
         )
         .await;
@@ -1788,6 +1983,7 @@ mod write {
                 &DocWrite::ReplaceById {
                     id: id_text(id.clone()),
                     document: "{v: 'x'}".into(),
+                    expected: None,
                 },
             )
             .await;
@@ -1839,7 +2035,16 @@ mod write {
             ),
         ];
         for (id, document) in cases {
-            let err = write_err(api, &t, &DocWrite::ReplaceById { id, document }).await;
+            let err = write_err(
+                api,
+                &t,
+                &DocWrite::ReplaceById {
+                    id,
+                    document,
+                    expected: None,
+                },
+            )
+            .await;
             assert_eq!(err.code, codes::MONGO_ID_CHANGED, "{err:?}");
         }
         assert_eq!(stored(&seed, &t, oid).await.get_str("v"), Ok("oid"));
@@ -1858,6 +2063,7 @@ mod write {
             &DocWrite::ReplaceById {
                 id: "{\"$oid\": ".into(),
                 document: "{}".into(),
+                expected: None,
             },
         )
         .await;
@@ -1869,6 +2075,7 @@ mod write {
             &DocWrite::ReplaceById {
                 id: id_text(1),
                 document: "[1]".into(),
+                expected: None,
             },
         )
         .await;
@@ -2081,6 +2288,7 @@ mod write {
             DocWrite::ReplaceById {
                 id: id_text(1),
                 document: "{v: 2}".into(),
+                expected: None,
             },
             DocWrite::SetFields {
                 id: id_text(1),
