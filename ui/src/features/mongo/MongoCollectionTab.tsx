@@ -40,13 +40,18 @@ const releaseResult = (resultId: string) => void call(commands.releaseResult(res
  * Every request has its own op id (a new UUID); while one runs another is
  * not started (Run and the pager wait), and Cancel stops it by that id.
  */
-function useCollectionPages(connId: string | null, target: DocTarget) {
+function useCollectionPages(connId: string | null, target: DocTarget, usable: boolean) {
   const [page, setPage] = useState<ShownPage | null>(null);
   const [running, setRunning] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const shown = useRef<string | null>(null);
   const runningRef = useRef<string | null>(null);
   const closed = useRef(false);
+  // Read by `fetchPage` (a stable callback): nothing is sent while the connection cannot be used.
+  const usableRef = useRef(usable);
+  useEffect(() => {
+    usableRef.current = usable;
+  });
 
   useEffect(() => {
     closed.current = false;
@@ -65,7 +70,7 @@ function useCollectionPages(connId: string | null, target: DocTarget) {
 
   const fetchPage = useCallback(
     async (query: FindFields, before: number, history: number[]) => {
-      if (!connId || runningRef.current) return;
+      if (!connId || !usableRef.current || runningRef.current) return;
       const opId = crypto.randomUUID();
       runningRef.current = opId;
       setRunning(opId);
@@ -152,7 +157,7 @@ export function MongoCollectionTab({ tab }: { tab: Tab }) {
   const state = live.mongoState ?? defaultTabState(target);
   const connection = useConnections().data?.find((c) => c.config.id === live.connId);
   const usable = useConnectionUsable(live.connId);
-  const pages = useCollectionPages(live.connId, target);
+  const pages = useCollectionPages(live.connId, target, usable);
   const isView = useMongoCollections(live.connId ?? "", target.database, live.connId !== null).data?.find((c) => c.name === target.collection)?.kind === "view";
   const showIndexes = live.mongoView === "indexes" && !isView && connection !== undefined && live.connId !== null;
 

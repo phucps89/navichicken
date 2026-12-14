@@ -8,6 +8,7 @@ import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { EDITOR_FONT } from "@/features/sql-editor/editorSetup";
 import { commands, type DocTarget, type JsonInput } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -166,7 +167,9 @@ export function QueryBar({
   const [count, setCount] = useState<number | null>(null);
   const skipInvalid = readCount(skipText) === undefined;
   const limitInvalid = readCount(limitText) === undefined;
-  const canRun = connId !== null && !running && !checking && !skipInvalid && !limitInvalid;
+  // Checked here, not only by a disabled button: Enter and ⌘/Ctrl+Enter in a field run too.
+  const usable = useConnectionUsable(connId);
+  const canRun = connId !== null && usable && !running && !checking && !skipInvalid && !limitInvalid;
 
   // Set at once (state updates later): a second Run in the same moment is ignored.
   const checkingRef = useRef(false);
@@ -194,7 +197,7 @@ export function QueryBar({
   };
 
   const countDocuments = async () => {
-    if (!connId) return;
+    if (!connId || !usable) return;
     setProblem(null);
     setCount(null);
     try {

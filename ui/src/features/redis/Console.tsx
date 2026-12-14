@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Eraser, Square } from "lucide-react";
 import { type ClipboardEvent, type KeyboardEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { useHistory } from "@/features/history/queries";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
@@ -44,6 +45,7 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
   const errorText = useErrorText();
   const promptId = useId();
   const connId = connection.config.id;
+  const usable = useConnectionUsable(connId);
   const env = envStyles(connection.config.environment);
   const [model] = useState(() => new ConsoleModel());
   const [entries, setEntries] = useState(model.entries);
@@ -122,7 +124,8 @@ export function Console({ connection, db }: { connection: ConnectionView_Seriali
 
   const run = async () => {
     const line = text;
-    if (busy.current || line.trim() === "") return;
+    // Nothing is sent while the connection cannot be used (the input is disabled then too).
+    if (!usable || busy.current || line.trim() === "") return;
     busy.current = true;
     model.addLine(line);
     setText("");

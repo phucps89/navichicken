@@ -1,7 +1,9 @@
 import { QueryClient } from "@tanstack/react-query";
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { EditorView } from "@codemirror/view";
 import { StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { useConnectionsUi } from "@/features/connections/connectionsStore";
@@ -155,6 +157,12 @@ const runOutcome = {
 
 const notOpen = (connId: string) => ({ code: "session.not_open", params: { id: connId }, detail: null });
 
+/** Like the engine: a connection that is closed (by any command) is reported with a `connection-status` event. */
+function reportClosed(connId: string) {
+  if (!backendOpen.delete(connId)) return;
+  void emit("connection-status", { conn_id: connId, status: { state: "closed" } });
+}
+
 function installIpc() {
   mockIPC((cmd, args) => {
     calls.push(cmd);
@@ -174,7 +182,7 @@ function installIpc() {
       case "open_profile": {
         // Like the backend: switching profiles closes every connection.
         const id = a.id as string;
-        backendOpen.clear();
+        for (const connId of [...backendOpen]) reportClosed(connId);
         profiles = { ...profiles, active: id };
         connections = [];
         return profiles.profiles.find((p) => p.id === id);
@@ -197,11 +205,12 @@ function installIpc() {
         return { conn_id: id, server: { product: "x", version: "1" }, via_tunnel: false, warnings: [] };
       }
       case "close_connection":
-        backendOpen.delete(a.id as string);
+        reportClosed(a.id as string);
         return null;
       case "delete_connection":
-        backendOpen.delete(a.id as string);
+        // The backend closes a deleted connection that is open (and reports it).
         connections = connections.filter((c) => c.config.id !== a.id);
+        reportClosed(a.id as string);
         return null;
       case "open_editor_session":
         return "s1";
@@ -257,7 +266,7 @@ function installIpc() {
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
-  });
+  }, { shouldMockEvents: true });
 }
 
 /** What was logged with `console.error` (React's render errors, the boundaries' logs). */
@@ -408,9 +417,12 @@ describe("disconnecting keeps the app rendered", () => {
     await userEvent.click(scan);
     await userEvent.click(await screen.findByRole("treeitem", { name: "greeting" }));
     expect(await screen.findByRole("heading", { name: "greeting" })).toBeInTheDocument();
-    await userEvent.click(within(views).getByRole("tab", { name: t("redis.tab.console") }));
-    await userEvent.click(within(views).getByRole("tab", { name: t("redis.tab.server") }));
-    await userEvent.click(within(views).getByRole("tab", { name: t("redis.tab.keys") }));
+    // Radix tabs switch on mousedown.
+    fireEvent.mouseDown(within(views).getByRole("tab", { name: t("redis.tab.console") }), { button: 0 });
+    expect(await screen.findByRole("textbox", { name: t("redis.console.input") })).toBeInTheDocument();
+    fireEvent.mouseDown(within(views).getByRole("tab", { name: t("redis.tab.server") }), { button: 0 });
+    await waitFor(() => expect(calls).toContain("redis_server_info"));
+    fireEvent.mouseDown(within(views).getByRole("tab", { name: t("redis.tab.keys") }), { button: 0 });
     await openFromTree("docs", "m1");
     act(() => {
       openMongoCollectionTab("m1", { database: "shop", collection: "orders" });
@@ -449,6 +461,81 @@ describe("disconnecting keeps the app rendered", () => {
     const mongo = within(activePanel());
     await userEvent.click(mongo.getByRole("button", { name: t("editor.open_connection") }));
     await waitFor(() => expect(mongo.getByRole("button", { name: t("mongo.query.run") })).toBeEnabled());
+    await expectShellRendered();
+  });
+});
+
+describe("keyboard while disconnected", () => {
+  /** Presses `key` (with ⌘/Ctrl when `mod`) in a CodeMirror field of the active tab. */
+  const pressIn = (label: string, mod: boolean) => {
+    const view = EditorView.findFromDOM(within(activePanel()).getByRole("textbox", { name: label }))!;
+    act(() => {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", ctrlKey: mod, metaKey: mod, bubbles: true, cancelable: true }),
+      );
+    });
+  };
+  const RUNS = ["run_script", "open_table_page", "mongo_check_json", "mongo_find", "mongo_aggregate", "mongo_count", "redis_console_run", "redis_open_console"];
+  /** Which of `cmds` run something on the connection. */
+  const sent = (...cmds: string[]) => cmds.filter((c) => RUNS.includes(c));
+
+  it("keyboard_runs_nothing_while_disconnected", async () => {
+    await startApp();
+    await openFromTree("shop", "c1");
+    act(() => {
+      openQueryTab(t, "c1", "shop", "select 42");
+    });
+    await waitFor(() => expect(within(activePanel()).getByRole("button", { name: t("editor.run_all") })).toBeEnabled());
+    await openFromTree("docs", "m1");
+    await openFromTree("cache", "r1");
+    act(() => {
+      openRedisTab(t, "r1", 0);
+    });
+    const views = await screen.findByRole("tablist", { name: t("redis.tab.views", { db: 0 }) });
+    await waitFor(() => expect(within(activePanel()).getByRole("button", { name: t("redis.keys.scan") })).toBeEnabled());
+    fireEvent.mouseDown(within(views).getByRole("tab", { name: t("redis.tab.console") }), { button: 0 });
+    const consoleInput = await screen.findByRole("textbox", { name: t("redis.console.input") });
+    await waitFor(() => expect(calls).toContain("redis_open_console"));
+    fireEvent.change(consoleInput, { target: { value: "PING" } });
+    expect(consoleInput).toHaveValue("PING");
+    act(() => {
+      openMongoCollectionTab("m1", { database: "shop", collection: "orders" });
+      openMongoQueryTab(t, "m1", { database: "shop", collection: "orders" });
+    });
+    await waitFor(() => expect(calls).toContain("mongo_find"));
+
+    await closeFromTree("shop", "c1");
+    await closeFromTree("docs", "m1");
+    await closeFromTree("cache", "r1");
+    await expectShellRendered();
+    const before = calls.length;
+
+    // ⌘/Ctrl+Enter in the SQL editor.
+    show("sql");
+    const sql = activePanel().querySelector(".cm-content");
+    if (!sql) throw new Error("no SQL editor");
+    act(() => {
+      sql.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, metaKey: true, bubbles: true, cancelable: true }));
+    });
+
+    // Enter and ⌘/Ctrl+Enter in a Mongo query bar field, in both kinds of tab.
+    for (const kind of ["mongo_collection", "mongo_query"]) {
+      show(kind);
+      const filter = EditorView.findFromDOM(within(activePanel()).getByRole("textbox", { name: t("mongo.query.filter") }))!;
+      act(() => filter.dispatch({ changes: { from: 0, to: filter.state.doc.length, insert: '{"status":"paid"}' } }));
+      pressIn(t("mongo.query.filter"), false);
+      pressIn(t("mongo.query.filter"), true);
+      pressIn(t("mongo.query.sort"), true);
+    }
+    // Enter in the Redis console (its input is disabled; the key still reaches it).
+    show("redis");
+    fireEvent.keyDown(within(activePanel()).getByRole("textbox", { name: t("redis.console.input"), hidden: true }), { key: "Enter" });
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    // Nothing was sent: no JSON check, find, aggregate, count or console line.
+    expect(sent(...calls.slice(before))).toEqual([]);
     await expectShellRendered();
   });
 });

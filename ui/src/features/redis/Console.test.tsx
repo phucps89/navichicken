@@ -2,6 +2,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
+import { useSessions } from "@/features/connections/sessionStore";
 import { useHistory } from "@/features/history/queries";
 import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
@@ -55,6 +56,9 @@ function done(reply: KvReply, extra: Partial<ConsoleReply_Serialize> = {}): Gate
 const bulk = (v: string): KvReply => ({ t: "bulk", v: { bytes: { t: "utf8", v }, len: new TextEncoder().encode(v).length } });
 
 beforeEach(async () => {
+  // The console runs only on an open connection.
+  useSessions.getState().reset();
+  useSessions.getState().opened({ conn_id: "r1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] });
   await i18n.changeLanguage("en");
   useGatedDialogs.setState({ queue: [] });
   runs = [];

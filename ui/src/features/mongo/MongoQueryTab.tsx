@@ -60,7 +60,7 @@ const releaseResult = (resultId: string) => void call(commands.releaseResult(res
  * connection: the shown one is released before another is shown and when
  * the tab closes (one arriving after that is released at once).
  */
-function useEditorRuns(connId: string | null, connection: ConnectionView_Serialize | undefined) {
+function useEditorRuns(connId: string | null, connection: ConnectionView_Serialize | undefined, usable: boolean) {
   const [shown, setShown] = useState<Shown | null>(null);
   const [running, setRunning] = useState(false);
   const [paging, setPaging] = useState(false);
@@ -119,7 +119,8 @@ function useEditorRuns(connId: string | null, connection: ConnectionView_Seriali
 
   /** Runs `request`; then, when `offset` is given, shows the page there (a reload after a write). */
   const run = async (request: RunRequest, offset = 0) => {
-    if (!connId || busyRef.current) return;
+    // Nothing is sent while the connection cannot be used (whatever asked: a button, a key, paging).
+    if (!connId || !usable || busyRef.current) return;
     if (request.kind === "aggregate" && !connection) return;
     busyRef.current = true;
     setRunning(true);
@@ -205,7 +206,7 @@ export function MongoQueryTab({ tab }: { tab: Tab }) {
   const connId = live.connId;
   const connection = useConnections().data?.find((c) => c.config.id === connId);
   const usable = useConnectionUsable(connId);
-  const runs = useEditorRuns(connId, connection);
+  const runs = useEditorRuns(connId, connection, usable);
   const patch = (p: Partial<MongoTabState>) => useTabs.getState().updateMongoState(live.id, p);
 
   // A database picked whose collection is not chosen yet: the target (stored with the tab) changes only with a collection.

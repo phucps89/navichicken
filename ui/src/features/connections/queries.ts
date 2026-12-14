@@ -64,16 +64,13 @@ export function useDuplicateConnection() {
   return useMutation({ mutationFn: (id: string) => call(commands.duplicateConnection(id)), onSuccess: refresh });
 }
 
-/** Deletes a connection; the backend closes it too when it is open. */
+/**
+ * Deletes a connection. When it is open the backend closes it too, and its
+ * `connection-status` closed event updates the open connections.
+ */
 export function useDeleteConnection() {
   const refresh = useRefresh();
-  return useMutation({
-    mutationFn: (id: string) => call(commands.deleteConnection(id)),
-    onSuccess: (_data, id) => {
-      useSessions.getState().closed(id);
-      return refresh();
-    },
-  });
+  return useMutation({ mutationFn: (id: string) => call(commands.deleteConnection(id)), onSuccess: refresh });
 }
 
 export function useSaveGroup() {

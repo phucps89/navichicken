@@ -81,7 +81,7 @@ export function RedisTab({ tab }: { tab: Tab }) {
                     scan={scan}
                     overview={overview.data}
                     db={db}
-                    ready={ready}
+                    ready={ready && usable}
                     selected={selected?.key ?? null}
                     onSelect={setSelected}
                     onNewKey={() => setCreating(true)}
