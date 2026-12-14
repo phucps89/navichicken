@@ -61,6 +61,14 @@ pub struct OpenConnection {
     pub warnings: Vec<NcError>,
     /// Data sessions and the pending edit confirmation (see [`super::data`]).
     pub(super) data: DataState,
+    /// The token handed out by the last typed (Redis / MongoDB) operation
+    /// that needed confirming: one pending token per connection (see
+    /// [`super::run::gated`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+    )]
+    pub(super) op_confirm: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,7 +97,26 @@ impl OpenConnection {
             server,
             warnings,
             data: DataState::default(),
+            op_confirm: Mutex::default(),
         }
+    }
+
+    /// Takes the pending operation token out (it is good for one use).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+    )]
+    pub(super) fn take_op_confirm(&self) -> Option<String> {
+        lock(&self.op_confirm).take()
+    }
+
+    /// Makes `token` the pending operation token, replacing any other.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+    )]
+    pub(super) fn set_op_confirm(&self, token: String) {
+        *lock(&self.op_confirm) = Some(token);
     }
 
     pub fn via_tunnel(&self) -> bool {
@@ -671,13 +698,15 @@ impl Engine {
     }
 
     /// Closes every editor session of the connection, then the connection
-    /// and its tunnel. Closing a connection that is not open does nothing.
+    /// and its tunnel, releasing the results they own. Closing a connection
+    /// that is not open does nothing.
     pub async fn close(&self, id: ConnectionId) {
         let (conn, sessions) = self.take(id);
         let mut ids: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
         // Table pages read through the connection's data sessions.
         ids.extend(conn.as_ref().map(|c| c.data.tag));
         self.results.release_sessions(&ids);
+        self.results.release_connection(id);
         shutdown(
             conn.into_iter().collect(),
             sessions,

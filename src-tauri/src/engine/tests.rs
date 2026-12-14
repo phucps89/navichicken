@@ -869,3 +869,40 @@ async fn a_password_left_in_a_stored_uri_is_refused_not_dropped() {
     // Nothing reached a driver.
     assert!(h.fake.connect_params().is_empty());
 }
+
+#[tokio::test]
+async fn closing_connection_releases_connection_results() {
+    let h = harness();
+    let (kv, docs) = (kv_config(), doc_config());
+    h.open_saved(&kv).await;
+    h.open_saved(&docs).await;
+    let result = || nc_core::BufferedResult {
+        columns: vec![nc_core::ColumnMeta {
+            name: "value".into(),
+            db_type: "string".into(),
+            nullable: None,
+            is_primary_key: false,
+            source_table: None,
+            source_column: None,
+        }],
+        rows: vec![vec![nc_core::Value::Text("v".into())]],
+        ..Default::default()
+    };
+    let owned = h.engine.results.insert_for_connection(kv.id, result());
+    let kept = h.engine.results.insert_for_connection(docs.id, result());
+    assert_eq!(h.engine.fetch_page(owned, 0, 10).unwrap().len(), 1);
+
+    h.engine.close(kv.id).await;
+    assert_eq!(
+        h.engine.fetch_page(owned, 0, 10).unwrap_err().code,
+        codes::RUN_RESULT_NOT_FOUND
+    );
+    assert_eq!(h.engine.fetch_page(kept, 0, 10).unwrap().len(), 1);
+
+    // Closing every connection releases the rest.
+    h.engine.close_all();
+    assert_eq!(
+        h.engine.fetch_page(kept, 0, 10).unwrap_err().code,
+        codes::RUN_RESULT_NOT_FOUND
+    );
+}

@@ -342,14 +342,17 @@ export type CompletionTable_Serialize = {
 	columns: string[],
 };
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem = ConfirmItem_Serialize | ConfirmItem_Deserialize;
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem_Deserialize = {
-	/**  Index among the statements being run. */
+	/**  Index among the statements (or operation items) being run. */
 	statement_index: number,
-	/**  The statement, at most [`SQL_PREVIEW_CHARS`] characters. */
+	/**
+	 *  The statement, at most [`SQL_PREVIEW_CHARS`] characters. For a Redis
+	 *  or MongoDB operation: its redis-cli or mongosh-like preview.
+	 */
 	sql_preview: string,
 	reason: ConfirmReasonView,
 	/**
@@ -359,11 +362,14 @@ export type ConfirmItem_Deserialize = {
 	type_name?: string | null,
 };
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem_Serialize = {
-	/**  Index among the statements being run. */
+	/**  Index among the statements (or operation items) being run. */
 	statement_index: number,
-	/**  The statement, at most [`SQL_PREVIEW_CHARS`] characters. */
+	/**
+	 *  The statement, at most [`SQL_PREVIEW_CHARS`] characters. For a Redis
+	 *  or MongoDB operation: its redis-cli or mongosh-like preview.
+	 */
 	sql_preview: string,
 	reason: ConfirmReasonView,
 	/**

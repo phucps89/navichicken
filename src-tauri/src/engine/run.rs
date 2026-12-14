@@ -39,14 +39,14 @@
 //! the mode re-read from the server), never send a pre-split tail.
 
 use super::data::{Editability, editability};
-use super::sessions::{CANCEL_GRACE, EditorSession, blocking, ends_session};
+use super::sessions::{CANCEL_GRACE, EditorSession, OpenConnection, blocking, ends_session};
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
 use base64::Engine as _;
 use nc_core::sql::{
-    DangerReason, FromTable, StatementSpan, changes_client_charset, changes_lexer_mode,
-    changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe, may_change_database,
-    single_table_select, split_with, statement_at, utf16_to_byte,
+    DangerReason, FromTable, StatementKind, StatementSpan, changes_client_charset,
+    changes_lexer_mode, changes_lexer_mode_midway, classify_with, client_charset_is_ascii_safe,
+    may_change_database, single_table_select, split_with, statement_at, utf16_to_byte,
 };
 use nc_core::value_order;
 use nc_core::{
@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use specta::Type;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -120,12 +121,14 @@ pub enum ConfirmReasonView {
     Dangerous { reason: DangerReason },
 }
 
-/// One statement the user must confirm.
+/// One statement (or typed operation) the user must confirm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct ConfirmItem {
-    /// Index among the statements being run.
+    /// Index among the statements (or operation items) being run.
     pub statement_index: u32,
-    /// The statement, at most [`SQL_PREVIEW_CHARS`] characters.
+    /// The statement, at most [`SQL_PREVIEW_CHARS`] characters. For a Redis
+    /// or MongoDB operation: its redis-cli or mongosh-like preview.
+    // Named for SQL; kept for typed operations to spare the bindings churn.
     pub sql_preview: String,
     pub reason: ConfirmReasonView,
     /// The name the user must type back (Prod: dropping a database, a table
@@ -207,6 +210,24 @@ pub enum RunOutcome {
     },
 }
 
+/// How a typed (Redis / MongoDB) operation that went through [`gated`]
+/// ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GatedOutcome<T> {
+    /// It ran; `value` is what it returned.
+    Done { value: T },
+    /// Confirm `items`, then send the same operation again with `token`.
+    /// Nothing was executed.
+    NeedsConfirmation {
+        token: String,
+        items: Vec<ConfirmItem>,
+    },
+    /// It may not run on this connection (`safety.read_only_blocked`);
+    /// nothing was executed.
+    Blocked { code: String },
+}
+
 /// A whole cell value, for viewing beyond the grid's preview.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
@@ -227,8 +248,18 @@ pub struct SessionStateView {
     pub database: Option<String>,
 }
 
+/// What a buffered result belongs to: it is released with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultOwner {
+    /// An editor session (or a connection's data sessions, by their tag).
+    Session(SessionId),
+    /// An open connection (Redis / MongoDB results): released when the
+    /// connection closes.
+    Connection(ConnectionId),
+}
+
 struct StoredResult {
-    session_id: SessionId,
+    owner: ResultOwner,
     result: Arc<BufferedResult>,
     /// The rows' display order after a [`Engine::sort_result`] (indexes
     /// into `result.rows`); `None`: as received.
@@ -298,7 +329,8 @@ pub struct SortedResult {
     pub generation: u64,
 }
 
-/// Buffered results by id, until released or their session closes.
+/// Buffered results by id, until released or their owner (session or
+/// connection) closes.
 #[derive(Default)]
 pub struct ResultStore {
     results: Mutex<HashMap<ResultId, StoredResult>>,
@@ -310,11 +342,29 @@ impl ResultStore {
     }
 
     pub(super) fn insert(&self, session_id: SessionId, result: BufferedResult) -> ResultId {
+        self.insert_owned(ResultOwner::Session(session_id), result)
+    }
+
+    /// Stores a result owned by an open connection: released by
+    /// [`Engine::close`] (or [`Self::release`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+    )]
+    pub(super) fn insert_for_connection(
+        &self,
+        conn_id: ConnectionId,
+        result: BufferedResult,
+    ) -> ResultId {
+        self.insert_owned(ResultOwner::Connection(conn_id), result)
+    }
+
+    fn insert_owned(&self, owner: ResultOwner, result: BufferedResult) -> ResultId {
         let id = ResultId::new();
         self.map().insert(
             id,
             StoredResult {
-                session_id,
+                owner,
                 result: Arc::new(result),
                 order: None,
                 generation: 0,
@@ -369,7 +419,14 @@ impl ResultStore {
 
     /// Drops every result of these sessions.
     pub fn release_sessions(&self, ids: &[SessionId]) {
-        self.map().retain(|_, r| !ids.contains(&r.session_id));
+        self.map()
+            .retain(|_, r| !matches!(r.owner, ResultOwner::Session(s) if ids.contains(&s)));
+    }
+
+    /// Drops every result owned by this connection.
+    pub fn release_connection(&self, id: ConnectionId) {
+        self.map()
+            .retain(|_, r| r.owner != ResultOwner::Connection(id));
     }
 
     pub fn clear(&self) {
@@ -917,10 +974,9 @@ pub(super) enum Gate {
     Confirm(Vec<ConfirmItem>),
 }
 
-/// The safety gate shared by every path that sends statements (scripts,
-/// grid edits): each statement is classified under `lexer` and judged by
-/// [`evaluate`] with the connection's environment and read-only flag. One
-/// blocked statement blocks them all.
+/// The safety gate shared by every path that sends SQL statements
+/// (scripts, grid edits): each statement is classified under `lexer` and
+/// judged by [`gate_kinds`].
 pub(super) fn safety_gate(
     statements: &[&str],
     flavor: SqlFlavor,
@@ -928,9 +984,29 @@ pub(super) fn safety_gate(
     env: Environment,
     read_only: bool,
 ) -> Gate {
-    let decisions: Vec<SafetyDecision> = statements
+    let items: Vec<(String, StatementKind)> = statements
         .iter()
-        .map(|s| evaluate(&classify_with(s, flavor, lexer), env, read_only))
+        .map(|s| ((*s).to_owned(), classify_with(s, flavor, lexer)))
+        .collect();
+    gate_kinds(&items, env, read_only)
+}
+
+/// The safety gate over classified items (a preview and what it does): each
+/// is judged by [`evaluate`] with the connection's environment and read-only
+/// flag. One blocked item blocks them all; the others needing confirmation
+/// become [`ConfirmItem`]s (previews cut to [`SQL_PREVIEW_CHARS`]).
+///
+/// The kinds must come from a classifier that succeeded: a caller whose
+/// classifier fails returns that error instead of calling this (an
+/// operation that cannot be classified is never a read).
+pub(super) fn gate_kinds(
+    items: &[(String, StatementKind)],
+    env: Environment,
+    read_only: bool,
+) -> Gate {
+    let decisions: Vec<SafetyDecision> = items
+        .iter()
+        .map(|(_, kind)| evaluate(kind, env, read_only))
         .collect();
     for (i, d) in decisions.iter().enumerate() {
         if let SafetyDecision::Block { code } = d {
@@ -942,9 +1018,9 @@ pub(super) fn safety_gate(
     }
     let items: Vec<ConfirmItem> = decisions
         .iter()
-        .zip(statements)
+        .zip(items)
         .enumerate()
-        .filter_map(|(i, (d, text))| confirm_item(i, d, text))
+        .filter_map(|(i, (d, (preview, _)))| confirm_item(i, d, preview))
         .collect();
     if items.is_empty() {
         Gate::Allow
@@ -957,6 +1033,86 @@ pub(super) fn safety_gate(
 /// one handed out last (and taken by this very call, so it works once).
 pub(super) fn confirmed(given: Option<&str>, issued: Option<&str>, token: &str) -> bool {
     given == Some(token) && issued == Some(token)
+}
+
+/// The token confirming a typed operation: SHA-256 (hex, via
+/// [`TokenHasher`]) over `purpose`, the connection and the operation's JSON
+/// form (`payload`), so it confirms that very operation and nothing else.
+/// A payload that cannot be serialized (none of the operation types can
+/// fail) gets a random token each time, so it can never be confirmed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+)]
+pub(super) fn op_token(conn_id: ConnectionId, purpose: &str, payload: &impl Serialize) -> String {
+    let json = serde_json::to_vec(payload).unwrap_or_else(|_| {
+        tracing::warn!(purpose, "operation payload cannot be serialized");
+        uuid::Uuid::new_v4().as_bytes().to_vec()
+    });
+    let mut h = TokenHasher::new();
+    h.field(purpose.as_bytes())
+        .field(conn_id.to_string().as_bytes())
+        .field(&json);
+    h.finish()
+}
+
+/// Runs a typed (Redis / MongoDB) operation behind the safety gate: `items`
+/// (each a preview and its classified kind, from a classifier that
+/// succeeded: a classifier error is returned by the caller, never turned
+/// into a read) are judged by [`gate_kinds`] with the connection's
+/// environment and read-only flag, and `run` is awaited only when they pass.
+///
+/// Confirmation: `NeedsConfirmation` hands out a token bound to `purpose`,
+/// the connection and `payload` ([`op_token`]) and keeps it as the
+/// connection's one pending token (`OpenConnection::op_confirm`). A call
+/// presenting a token takes the pending one out whether it matches or not
+/// (single use); a token that does not confirm this very operation gets a
+/// fresh `NeedsConfirmation`. A call that presents no token and needs no
+/// confirmation leaves the pending token alone, so a read elsewhere does not
+/// void a confirmation in progress.
+///
+/// Errors: `run`'s, or `app.internal` when `items` is empty (a caller bug:
+/// an operation always sends something, so nothing is let through
+/// unjudged).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Redis / MongoDB commands (Task 18 on) use it")
+)]
+pub(super) async fn gated<T, F>(
+    conn: &OpenConnection,
+    purpose: &str,
+    payload: &impl Serialize,
+    items: Vec<(String, StatementKind)>,
+    confirm_token: Option<String>,
+    run: F,
+) -> NcResult<GatedOutcome<T>>
+where
+    F: Future<Output = NcResult<T>>,
+{
+    if items.is_empty() {
+        return Err(NcError::new(codes::APP_INTERNAL).with_detail("gated operation without items"));
+    }
+    let issued = if confirm_token.is_some() {
+        conn.take_op_confirm()
+    } else {
+        None
+    };
+    match gate_kinds(&items, conn.config.environment, conn.config.read_only) {
+        Gate::Allow => {}
+        Gate::Blocked { code, .. } => {
+            return Ok(GatedOutcome::Blocked {
+                code: code.to_owned(),
+            });
+        }
+        Gate::Confirm(items) => {
+            let token = op_token(conn.config.id, purpose, payload);
+            if !confirmed(confirm_token.as_deref(), issued.as_deref(), &token) {
+                conn.set_op_confirm(token.clone());
+                return Ok(GatedOutcome::NeedsConfirmation { token, items });
+            }
+        }
+    }
+    Ok(GatedOutcome::Done { value: run.await? })
 }
 
 /// The connection's query timeout (`None`: no limit).
