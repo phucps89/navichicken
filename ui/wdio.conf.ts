@@ -178,7 +178,25 @@ export const config: WebdriverIO.Config = {
       const timer200 = performance.now() - t0;
       await new Promise((r) => setTimeout(r, 1000));
       observer.disconnect();
+      // The grid component's props, read from React's fiber of the canvas.
+      let gridProps: Record<string, unknown> | null = null;
+      if (canvas) {
+        const key = Object.keys(canvas).find((k) => k.startsWith("__reactFiber"));
+        type Fiber = { memoizedProps?: Record<string, unknown>; return?: Fiber };
+        let fiber = key ? (canvas as unknown as Record<string, Fiber>)[key] : undefined;
+        while (fiber && !(fiber.memoizedProps && "accessibilityHeight" in fiber.memoizedProps)) fiber = fiber.return;
+        if (fiber?.memoizedProps) {
+          const { width, height, accessibilityHeight, rows, cellYOffset, cellXOffset, firstColAccessible, experimental } = fiber.memoizedProps;
+          gridProps = { width, height, accessibilityHeight, rows, cellYOffset, cellXOffset, firstColAccessible, experimental: JSON.stringify(experimental) };
+        }
+      }
+      // After a scroll event (new offsets), does the table appear?
+      canvas?.parentElement?.parentElement?.querySelector(".dvn-scroller")?.dispatchEvent(new Event("scroll"));
+      (canvas as HTMLElement | null)?.focus();
+      await new Promise((r) => setTimeout(r, 1000));
       return {
+        gridProps,
+        childrenAfterFocus: canvas?.children.length ?? -1,
         visibility: document.visibilityState,
         hasFocus: document.hasFocus(),
         timer200,
