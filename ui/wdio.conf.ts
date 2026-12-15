@@ -162,6 +162,33 @@ export const config: WebdriverIO.Config = {
       return copy.outerHTML;
     });
     fs.writeFileSync(path.join(failuresDir, `${name}.html`), html);
+    // TEMPORARY: why the grid's accessible table is missing (render loop? throttled timers?).
+    const probe = await browser.execute(async () => {
+      const canvas = document.querySelector('canvas[data-testid="data-grid-canvas"]');
+      const region = canvas?.closest('[role="region"]') ?? document.body;
+      let mutations = 0;
+      const seen: string[] = [];
+      const observer = new MutationObserver((records) => {
+        mutations += records.length;
+        for (const r of records) if (seen.length < 20) seen.push(`${r.type}:${(r.target as Element).tagName ?? "#text"}:${r.attributeName ?? ""}`);
+      });
+      observer.observe(region, { attributes: true, childList: true, subtree: true });
+      const t0 = performance.now();
+      await new Promise((r) => setTimeout(r, 200));
+      const timer200 = performance.now() - t0;
+      await new Promise((r) => setTimeout(r, 1000));
+      observer.disconnect();
+      return {
+        visibility: document.visibilityState,
+        hasFocus: document.hasFocus(),
+        timer200,
+        canvasChildren: canvas?.children.length ?? -1,
+        canvasSize: canvas ? `${canvas.getAttribute("width")}x${canvas.getAttribute("height")}` : null,
+        mutations,
+        seen,
+      };
+    });
+    console.log("grid probe:", JSON.stringify(probe));
   },
 
   afterSession() {
