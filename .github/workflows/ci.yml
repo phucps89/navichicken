@@ -116,7 +116,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned: Ubuntu 26.04 (ubuntu-latest) has no webkit2gtk-driver package.
+          - os: ubuntu-24.04
             postgres: 16
             # setup-postgres's superuser (trusted on 127.0.0.1).
             pg-admin: runner
@@ -135,6 +136,15 @@ jobs:
       NC_E2E_SKIP: ${{ matrix.skip-specs }}
     steps:
       - uses: actions/checkout@v4
+      # setup-mysql unpacks MySQL with `unzip`, which windows-2025 no longer
+      # has on PATH. (Not Git's usr/bin: its link.exe would shadow MSVC's.)
+      - if: runner.os == 'Windows'
+        name: Install unzip
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
       - uses: ankane/setup-mysql@v1
         with:
           mysql-version: "8.0"
@@ -160,7 +170,7 @@ jobs:
           redis-version: "7.2"
       # MongoDB 7.0, no auth, on 127.0.0.1:27017. setup-mongodb starts the
       # runner's preinstalled 7.0 service on Windows, but offers 7.0 on Ubuntu
-      # 22.04 only (ubuntu-latest is newer): Linux runs the official image.
+      # 22.04 only (the Linux runner is newer): Linux runs the official image.
       - if: runner.os == 'Windows'
         uses: ankane/setup-mongodb@v1
         with:
