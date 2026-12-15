@@ -141,6 +141,10 @@ const UNSUPPORTED_SECRET_PARAMS: &[&str] = &[
     "proxyPassword",
 ];
 
+/// The `authMechanismProperties` entry of a Mongo URI that holds an AWS
+/// session token (refused, see [`split_mongo_uri`]).
+const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
+
 /// The raw `key=value` segments of the query, each with its key
 /// percent-decoded (for comparison only).
 fn query_segments(url: &url::Url) -> Vec<(String, String)> {
@@ -324,7 +328,8 @@ fn valid_mongo_host(host: &str, srv: bool) -> bool {
 /// the password is what follows its first `:`, percent-decoded. A `password=`
 /// query parameter (any case) is a password too: it is removed from the query
 /// and used when the user info has none. A secret parameter the app has no
-/// place for is refused with `config.uri_secret_param_unsupported`; bad syntax
+/// place for (also an `AWS_SESSION_TOKEN` in `authMechanismProperties`) is
+/// refused with `config.uri_secret_param_unsupported`; bad syntax
 /// (no host, an empty or malformed host, a port on or several hosts in a `+srv`
 /// URI, a query segment without `=`, a raw `@` after the hosts) with
 /// `config.invalid_uri`, whose `params.reason` names the cause: `scheme`,
@@ -390,6 +395,17 @@ pub fn split_mongo_uri(uri: &str) -> NcResult<MongoUriParts> {
         .find(|name| pairs.iter().any(|(k, _)| key_is(k, name)))
     {
         return Err(unsupported_secret_param(name));
+    }
+    // MONGODB-AWS (not supported by the app) takes its session token as an
+    // `authMechanismProperties` entry: refused like the parameters above.
+    if pairs.iter().any(|(k, v)| {
+        key_is(k, "authMechanismProperties")
+            && percent_decode_str(v)
+                .decode_utf8_lossy()
+                .to_ascii_uppercase()
+                .contains(AWS_SESSION_TOKEN)
+    }) {
+        return Err(unsupported_secret_param(AWS_SESSION_TOKEN));
     }
     let (in_query, query): (Vec<_>, Vec<_>) =
         pairs.into_iter().partition(|(k, _)| key_is(k, "password"));
@@ -737,6 +753,28 @@ mod tests {
                 assert_eq!(e.params["param"], param, "{uri}");
             }
         }
+        // An AWS session token inside authMechanismProperties, encoded or
+        // not, in any case, among other properties or in a repeated parameter.
+        for uri in [
+            "mongodb://h/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t0k",
+            "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN%3At0k",
+            "mongodb://h/?authMechanismProperties=SERVICE_NAME:mongodb,aws_session_token:t0k",
+            "mongodb://h/?authMechanismProperties=SERVICE_NAME:x&AUTHMECHANISMPROPERTIES=AWS%5FSESSION%5FTOKEN:t0k",
+            "mongodb+srv://u:p@c.example.net/?authMechanismProperties%3D=x&authMechanismProperties=AWS_SESSION_TOKEN:t0k",
+        ] {
+            for e in [
+                split_mongo_uri(uri).unwrap_err(),
+                split_uri_password(uri).unwrap_err(),
+            ] {
+                assert_eq!(e.code, "config.uri_secret_param_unsupported", "{uri}");
+                assert_eq!(e.params["param"], "AWS_SESSION_TOKEN", "{uri}");
+                assert!(!format!("{e:?}").contains("t0k"), "{uri}");
+            }
+        }
+        // Other properties are kept.
+        let parts =
+            split_mongo_uri("mongodb://h/?authMechanismProperties=SERVICE_NAME:mongodb").unwrap();
+        assert!(parts.to_uri().contains("SERVICE_NAME:mongodb"));
         // Phase 1 schemes refuse the new name too.
         let e =
             split_uri_password("postgres://u@h/db?tlscertificatekeyfilepassword=x").unwrap_err();
