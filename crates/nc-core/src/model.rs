@@ -194,6 +194,11 @@ pub struct PrimaryKey {
     pub id: ElementId,
     pub name: Option<String>,
     pub columns: Vec<String>,
+    /// Attributes no renderer can reproduce (Postgres `"include"`,
+    /// `"deferrable"`, `"initially_deferred"`): such a key is not changed by
+    /// the designer (`ddl.read_only_element`), only kept or dropped.
+    #[serde(default)]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +239,12 @@ pub struct ForeignKey {
     pub ref_columns: Vec<String>,
     pub on_delete: FkAction,
     pub on_update: FkAction,
+    /// Attributes no renderer can reproduce (Postgres `"deferrable"`,
+    /// `"initially_deferred"`, `"match_full"`, `"match_partial"`): such a key
+    /// is not changed by the designer (`ddl.read_only_element`), only kept or
+    /// dropped.
+    #[serde(default)]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +265,11 @@ pub struct Check {
     pub id: ElementId,
     pub name: String,
     pub expression: String,
+    /// Attributes no renderer can reproduce (MySQL `"not_enforced"`,
+    /// Postgres `"no_inherit"`): such a check is not changed by the designer
+    /// (`ddl.read_only_element`), only kept or dropped.
+    #[serde(default)]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -572,6 +588,7 @@ mod tests {
             ref_columns: vec!["id".into()],
             on_delete: FkAction::Cascade,
             on_update: FkAction::NoAction,
+            unsupported: vec![],
         }
     }
 
@@ -580,6 +597,7 @@ mod tests {
             id: ElementId::new(),
             name: name.into(),
             expression: expression.into(),
+            unsupported: vec![],
         }
     }
 
@@ -606,6 +624,7 @@ mod tests {
                 id: ElementId::new(),
                 name: None,
                 columns: vec!["id".into()],
+                unsupported: vec![],
             }),
             indexes: vec![index("ix_a", "note"), index("ix_b", "customer_id")],
             foreign_keys: vec![
@@ -678,6 +697,46 @@ mod tests {
         let mut c = b.clone();
         c.referenced_by.reverse();
         assert_eq!(table_fingerprint(&b), table_fingerprint(&c));
+    }
+
+    /// Task-1-review I1: an attribute the designer cannot reproduce on a
+    /// constraint is part of what the fingerprint guards.
+    #[test]
+    fn fingerprint_includes_constraint_unsupported_attributes() {
+        let a = orders();
+        let fp = table_fingerprint(&a);
+
+        let mut pk = a.clone();
+        pk.primary_key.as_mut().unwrap().unsupported = vec!["include".into()];
+        let mut fk = a.clone();
+        fk.foreign_keys[0].unsupported = vec!["deferrable".into()];
+        let mut ck = a.clone();
+        ck.checks[1].unsupported = vec!["not_enforced".into()];
+        for changed in [&pk, &fk, &ck] {
+            assert_ne!(fp, table_fingerprint(changed));
+        }
+        // Still sorted by name: the attribute moves with its constraint.
+        let mut fk_reordered = fk.clone();
+        fk_reordered.foreign_keys.reverse();
+        assert_eq!(table_fingerprint(&fk), table_fingerprint(&fk_reordered));
+    }
+
+    /// Drafts saved before the field existed still load (empty list).
+    #[test]
+    fn constraint_unsupported_defaults_to_empty() {
+        let pk: PrimaryKey =
+            serde_json::from_value(serde_json::json!({"id": "a", "name": null, "columns": ["id"]}))
+                .unwrap();
+        assert!(pk.unsupported.is_empty());
+        let check: Check = serde_json::from_value(
+            serde_json::json!({"id": "b", "name": "ck", "expression": "id > 0"}),
+        )
+        .unwrap();
+        assert!(check.unsupported.is_empty());
+        let mut fk = serde_json::to_value(orders().foreign_keys[0].clone()).unwrap();
+        fk.as_object_mut().unwrap().remove("unsupported");
+        let fk: ForeignKey = serde_json::from_value(fk).unwrap();
+        assert!(fk.unsupported.is_empty());
     }
 
     #[test]
