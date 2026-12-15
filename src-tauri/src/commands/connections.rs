@@ -206,15 +206,19 @@ pub fn save(state: &AppState, input: ConnectionInput) -> NcResult<ConnectionView
 /// as a manual close would (its editor sessions, consoles and results go
 /// with it; the UI hears `connection-status` closed) and is used again only
 /// once opened with the new ones. Any other change (a new name, endpoint, …)
-/// applies at the next open and leaves it open.
-pub async fn apply_saved(state: &AppState, saved: &ConnectionConfig) {
+/// applies at the next open and leaves it open. Returns whether it closed
+/// the connection.
+pub async fn apply_saved(state: &AppState, saved: &ConnectionConfig) -> bool {
     let Some(open) = state.engine.connection(saved.id) else {
-        return;
+        return false;
     };
-    if open.config.environment != saved.environment || open.config.read_only != saved.read_only {
-        drop(open);
+    let changed =
+        open.config.environment != saved.environment || open.config.read_only != saved.read_only;
+    drop(open);
+    if changed {
         state.engine.close(saved.id).await;
     }
+    changed
 }
 
 pub fn duplicate(state: &AppState, id: ConnectionId) -> NcResult<ConnectionView> {

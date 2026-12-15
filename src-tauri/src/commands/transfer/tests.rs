@@ -147,7 +147,8 @@ fn apply_import_new_profile_creates_and_imports() {
         new_profile("  Team (laptop) ", Some("master pass")),
         &HashMap::new(),
     )
-    .unwrap();
+    .unwrap()
+    .report;
     assert_eq!(report.imported, 1);
     assert_eq!(report.skipped + report.overwritten + report.copied, 0);
 
@@ -188,7 +189,9 @@ fn import_session_zeroized_after_apply() {
     // Success: the token cannot be used again.
     let s = read(&st, &file, &secret(EXPORT_PASS)).unwrap();
     let copy = HashMap::from([(c.id, ConflictResolution::Copy)]);
-    let report = apply(&st, &s.token, ImportTargetInput::Current, &copy).unwrap();
+    let report = apply(&st, &s.token, ImportTargetInput::Current, &copy)
+        .unwrap()
+        .report;
     assert_eq!(report.copied, 1);
     assert_eq!(st.import_sessions.len(), 0);
     let e = apply(&st, &s.token, ImportTargetInput::Current, &copy).unwrap_err();
@@ -408,4 +411,96 @@ fn import_inputs_debug_hides_passphrases() {
     assert!(matches!(parsed, ImportTargetInput::NewProfile { .. }));
     let parsed: ImportTargetInput = serde_json::from_str(r#"{ "kind": "current" }"#).unwrap();
     assert!(matches!(parsed, ImportTargetInput::Current));
+}
+
+/// Importing into the open profile with `Overwrite` rewrites a connection that
+/// may be open: a changed environment or read-only flag closes it (console
+/// included), as saving it would; a name-only overwrite and a skipped
+/// conflict leave theirs open.
+#[tokio::test]
+async fn import_overwriting_safety_settings_of_an_open_connection_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = state(dir.path());
+    let mut registry = nc_core::DriverRegistry::new();
+    registry.register(Arc::new(nc_testkit::FakeKv::new()));
+    st.registry = registry;
+    let meta = profile::create(&st, "Team", NewProtectionInput::Os).unwrap();
+    profile::open(&st, meta.id, None).unwrap();
+    let redis = |name: &str| ConnectionConfig {
+        kind: DataSourceKind::Redis,
+        endpoint: Endpoint::Tcp {
+            host: "cache.internal".into(),
+            port: 6379,
+        },
+        auth: AuthConfig {
+            username: None,
+            method: AuthMethod::Password,
+        },
+        ..config(name)
+    };
+    let save = |c: &ConnectionConfig| {
+        ConnectionRepo::save_with_secrets(&current(&st).unwrap().db, c, &[]).unwrap();
+    };
+    let to_prod = redis("cache");
+    let renamed = redis("sessions");
+    let skipped = redis("queue");
+
+    // The file holds the changed versions…
+    let in_file = [
+        ConnectionConfig {
+            environment: Environment::Prod,
+            ..to_prod.clone()
+        },
+        ConnectionConfig {
+            name: "sessions-2".into(),
+            ..renamed.clone()
+        },
+        ConnectionConfig {
+            read_only: true,
+            ..skipped.clone()
+        },
+    ];
+    in_file.iter().for_each(save);
+    let path = dir.path().join("team.ncprofile");
+    let n = export(&st, &ExportOptions::default(), &secret(EXPORT_PASS), &path).unwrap();
+    assert_eq!(n, 3);
+    // …while the profile holds and runs the old ones.
+    for c in [&to_prod, &renamed, &skipped] {
+        save(c);
+        crate::commands::session::open(&st, c.id).await.unwrap();
+    }
+    let console = st.engine.redis_open_console(to_prod.id, 0).await.unwrap();
+
+    let s = read(&st, &path, &secret(EXPORT_PASS)).unwrap();
+    let resolutions = HashMap::from([
+        (to_prod.id, ConflictResolution::Overwrite),
+        (renamed.id, ConflictResolution::Overwrite),
+        (skipped.id, ConflictResolution::Skip),
+    ]);
+    let applied = apply(&st, &s.token, ImportTargetInput::Current, &resolutions).unwrap();
+    assert_eq!(applied.report.overwritten, 2);
+    assert_eq!(applied.report.skipped, 1);
+    let closed = close_changed(&st, &applied.overwritten).await;
+
+    assert_eq!(closed, [to_prod.id]);
+    assert!(st.engine.connection(to_prod.id).is_none());
+    assert_eq!(
+        st.engine
+            .redis_console_stop(console)
+            .await
+            .unwrap_err()
+            .code,
+        codes::SESSION_NOT_FOUND
+    );
+    for c in [&renamed, &skipped] {
+        assert!(st.engine.connection(c.id).is_some(), "{}", c.name);
+    }
+    // Opened again, it runs under the imported settings.
+    crate::commands::session::open(&st, to_prod.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        st.engine.connection(to_prod.id).unwrap().config.environment,
+        Environment::Prod
+    );
 }

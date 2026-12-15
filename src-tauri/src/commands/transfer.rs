@@ -8,11 +8,12 @@
 //! dialog discards it, after [`IMPORT_SESSION_TTL`], and on every profile
 //! switch.
 
+use super::connections::apply_saved;
 use super::profile::{self, NewProtectionInput, current};
 use super::{SecretInput, blocking};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
-use nc_core::{ConnectionId, NcError, NcResult, codes};
+use nc_core::{ConnectionConfig, ConnectionId, NcError, NcResult, codes};
 use nc_profile::{
     ConflictResolution, ConnectionRepo, ExportOptions, ImportPreview, ImportReport, OpenProfile,
     ProfileBundle,
@@ -25,7 +26,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
 
 /// How long a decrypted bundle waits for [`apply_import`].
@@ -262,6 +263,24 @@ pub fn discard(state: &AppState, token: &str) {
     state.import_sessions.discard(token);
 }
 
+/// What [`apply`] did: the per-connection counts, and the configs it wrote
+/// over connections of the open profile ([`ConflictResolution::Overwrite`]),
+/// for [`close_changed`].
+#[derive(Debug)]
+pub struct Applied {
+    pub report: ImportReport,
+    pub overwritten: Vec<ConnectionConfig>,
+}
+
+/// What the import dialog gets back from [`apply_import`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ImportOutcome {
+    pub report: ImportReport,
+    /// Open connections closed because the import changed their environment
+    /// or read-only flag ([`close_changed`]).
+    pub closed: Vec<ConnectionId>,
+}
+
 /// Imports the bundle of `token` (consumed, whatever the outcome) into the
 /// open profile, or into a new profile that is then opened. A new profile
 /// whose import fails is deleted again.
@@ -270,8 +289,25 @@ pub fn apply(
     token: &str,
     target: ImportTargetInput,
     resolutions: &HashMap<ConnectionId, ConflictResolution>,
-) -> NcResult<ImportReport> {
+) -> NcResult<Applied> {
     apply_with(state, token, target, resolutions, nc_profile::apply_import)
+}
+
+/// After [`apply`]: an overwritten connection that is open and whose
+/// environment or read-only flag changed is closed, as saving it would
+/// ([`apply_saved`]); it is used again only once opened with the imported
+/// settings. Returns the ids of the connections closed.
+pub async fn close_changed(
+    state: &AppState,
+    overwritten: &[ConnectionConfig],
+) -> Vec<ConnectionId> {
+    let mut closed = Vec::new();
+    for saved in overwritten {
+        if apply_saved(state, saved).await {
+            closed.push(saved.id);
+        }
+    }
+    closed
 }
 
 fn apply_with(
@@ -284,10 +320,23 @@ fn apply_with(
         &OpenProfile,
         &HashMap<ConnectionId, ConflictResolution>,
     ) -> NcResult<ImportReport>,
-) -> NcResult<ImportReport> {
+) -> NcResult<Applied> {
     let bundle = state.import_sessions.take(token)?;
     match target {
-        ImportTargetInput::Current => apply_import(bundle, &*current(state)?, resolutions),
+        ImportTargetInput::Current => {
+            // Written as they are (`ConnectionRepo::upsert_on`). An id new to
+            // the profile cannot be open, so taking those too is harmless.
+            let overwritten = bundle
+                .connections
+                .iter()
+                .filter(|c| resolutions.get(&c.config.id) == Some(&ConflictResolution::Overwrite))
+                .map(|c| c.config.clone())
+                .collect();
+            Ok(Applied {
+                report: apply_import(bundle, &*current(state)?, resolutions)?,
+                overwritten,
+            })
+        }
         ImportTargetInput::NewProfile { name, protection } => {
             let unlock = match &protection {
                 NewProtectionInput::Os => None,
@@ -303,7 +352,11 @@ fn apply_with(
             match imported {
                 Ok((report, opened)) => {
                     profile::activate(state, opened);
-                    Ok(report)
+                    // Opening another profile closed every connection.
+                    Ok(Applied {
+                        report,
+                        overwritten: Vec::new(),
+                    })
                 }
                 Err(e) => {
                     // The profile handle is closed by now, so its files can go.
@@ -340,14 +393,20 @@ pub async fn read_import(
     blocking(app, move |s| read(s, Path::new(&path), &passphrase.0)).await
 }
 
+/// See [`apply`] and [`close_changed`].
 #[tauri::command]
 pub async fn apply_import(
     app: AppHandle,
     token: String,
     target: ImportTargetInput,
     resolutions: HashMap<ConnectionId, ConflictResolution>,
-) -> Result<ImportReport, IpcError> {
-    blocking(app, move |s| apply(s, &token, target, &resolutions)).await
+) -> Result<ImportOutcome, IpcError> {
+    let applied = blocking(app.clone(), move |s| apply(s, &token, target, &resolutions)).await?;
+    let closed = close_changed(&app.state::<AppState>(), &applied.overwritten).await;
+    Ok(ImportOutcome {
+        report: applied.report,
+        closed,
+    })
 }
 
 #[tauri::command]
