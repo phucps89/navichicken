@@ -494,7 +494,7 @@ navichicken/
 
   - `PgDialect::ddl_session_setup(opts)` = `["SET lock_timeout = '<n>s'", "SET statement_timeout = '<m>s'"]`, `statement_timeout = 0` when `statement_timeout_secs` is `None`.
   - `PgDialect::ddl_failure`: SQLSTATE `55P03` → `LockTimeout`.
-  - Change groups (`AlterTable.group`, set by nc-diff only for MySQL `AUTO_INCREMENT` keys) may render as separate statements, one per member in diff order: Postgres identity needs no key, and the members share the transaction anyway (Task-2-review I3).
+  - Change groups (`AlterTable.group`, set by nc-diff only for MySQL `AUTO_INCREMENT` keys) may render as separate statements, one per member in diff order: Postgres identity needs no key, so groups do not arise from a Postgres load_model (Task-2-review I3).
   - `PgDialect::validate_design`: `ddl.reorder_unsupported`, `ddl.invalid_type` (type list mirror), `serial` family → `ddl.invalid_type` with `data_type` so the UI suggests identity, `ddl.unsupported_attribute` for redefinitions touching `unsupported`.
 
 - [ ] **Step 1: Write failing tests**
