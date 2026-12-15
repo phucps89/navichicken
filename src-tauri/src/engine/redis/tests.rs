@@ -577,16 +577,30 @@ async fn consoles_are_closed_with_their_connection() {
     let (_, other) = console(&h, Environment::Dev).await;
     let gone = |e: NcError| assert_eq!(e.code, codes::SESSION_NOT_FOUND);
 
-    // A line running when its connection closes ends at once; a line
-    // waiting for it never reopens the closed console.
+    // A line running when its connection closes ends at once
+    // (`connection_lost`); a line waiting for it never reopens the closed
+    // console (`not_found`). Each is driven into its state before the close:
+    // `run` until the server has the line, then `waiting` once, which finds
+    // the console and queues behind `run`'s lock.
     kv.slow_console(Duration::from_secs(30));
     let run = h.line(sid, "BLPOP k 0", None);
     let waiting = h.line(sid, "PING", None);
     tokio::pin!(run, waiting);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while kv.console_lines().is_empty() {
+            tokio::select! {
+                biased;
+                out = &mut run => panic!("the slow line finished early: {out:?}"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the slow line reaches the server");
     tokio::select! {
-        out = &mut run => panic!("the slow line finished early: {out:?}"),
+        biased;
         out = &mut waiting => panic!("the waiting line finished early: {out:?}"),
-        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        () = std::future::ready(()) => {}
     }
     let (out, waited, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(&mut run, &mut waiting, h.engine.close(cfg.id))
