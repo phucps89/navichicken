@@ -5,7 +5,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { DataSourceKind } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { useTabGuard } from "@/app/tabGuards";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
+import { pendingCount } from "@/features/table-data/editState";
 import { NO_EDITS, type ResultEditState, type ResultSortState, ResultView } from "./ResultView";
 import type { Message, RunState } from "./runModel";
 
@@ -73,6 +75,8 @@ export function ResultPanel({
       const same = (Object.keys(change) as (keyof ResultEditState)[]).every((f) => edits[f] === change[f]);
       return same && k.edits ? k : { ...k, edits: { ...edits, ...change } };
     });
+  // Pending edits of any result (shown or not) make "Close others / all" ask first.
+  useTabGuard({ pendingEdits: [...kept.values()].some((k) => k.edits !== undefined && pendingCount(k.edits.pending) > 0) });
   const exists = selected === MESSAGES || selected === HISTORY || state.results.some((r) => `result-${r.n}` === selected);
   const value = exists ? selected : MESSAGES;
 

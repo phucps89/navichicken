@@ -11,6 +11,7 @@ import { ObjectTree } from "@/features/explorer/ObjectTree";
 import { renderWithProviders } from "@/test/render";
 import { takePendingFocus } from "@/lib/menuFocus";
 import { ACTIVE_TAB_PANEL_XPATH } from "@/test/e2eSelectors";
+import { useTabGuards } from "./tabGuards";
 import { openQueryTab } from "./tabActions";
 import { TabsHost } from "./TabsHost";
 import { useTabs } from "./tabsStore";
@@ -133,6 +134,62 @@ describe("tab context menu", () => {
     await userEvent.click(await screen.findByRole("menuitem", { name: t("tabs.menu.close_all") }));
     expect(useTabs.getState().tabs).toEqual([]);
     expect(await screen.findByText(t("tabs.empty"))).toBeInTheDocument();
+  });
+});
+
+describe("closing many tabs", () => {
+  const ids = () => useTabs.getState().tabs.map((tab) => tab.id);
+  const menuOf = async (title: string, connection: string) => {
+    fireEvent.contextMenu(await screen.findByRole("tab", { name: t("tabs.label", { title, connection }) }));
+    return screen.findByRole("menu");
+  };
+
+  beforeEach(() => {
+    useTabGuards.setState({ guards: {} });
+    useTabs.getState().open({ id: "t-3", kind: "sql", title: "Query 3", connId: "c-dev", database: "shop", content: "" });
+    useTabs.getState().activate("t-prod");
+  });
+
+  it("asks once, counting the tabs that would lose work; cancelling or Escape closes nothing", async () => {
+    const user = userEvent.setup();
+    act(() => useTabs.getState().update("t-dev", { content: "SELECT * FROM orders" }));
+    // Query 3 holds an open transaction (its view says so).
+    act(() => useTabGuards.getState().publish("t-3", "test", { inTransaction: true }));
+    renderWithProviders(<TabsHost />);
+
+    await user.click(within(await menuOf("Query 1", "shop-prod")).getByRole("menuitem", { name: t("tabs.menu.close_others") }));
+    let dialog = await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 2 }) });
+    expect(dialog).toHaveTextContent(t("tabs.close_many.description", { count: 2 }));
+    await user.click(within(dialog).getByRole("button", { name: t("common.cancel") }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(ids()).toEqual(["t-prod", "t-dev", "t-3"]);
+
+    await user.click(within(await menuOf("Query 1", "shop-prod")).getByRole("menuitem", { name: t("tabs.menu.close_all") }));
+    expect(await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 3 }) })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(ids()).toEqual(["t-prod", "t-dev", "t-3"]);
+
+    // Close to the right of Query 2: only Query 3 (open transaction) would go.
+    await user.click(within(await menuOf("Query 2", "shop-dev")).getByRole("menuitem", { name: t("tabs.menu.close_right") }));
+    dialog = await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 1 }) });
+    expect(dialog).toHaveTextContent(t("tabs.close_many.description", { count: 1 }));
+    await user.click(within(dialog).getByRole("button", { name: t("tabs.close_many.confirm") }));
+    await waitFor(() => expect(ids()).toEqual(["t-prod", "t-dev"]));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes at once when nothing would be lost", async () => {
+    const user = userEvent.setup();
+    // Text only in the tab that stays.
+    act(() => useTabs.getState().update("t-prod", { content: "SELECT 1" }));
+    renderWithProviders(<TabsHost />);
+    await user.click(within(await menuOf("Query 1", "shop-prod")).getByRole("menuitem", { name: t("tabs.menu.close_others") }));
+    expect(ids()).toEqual(["t-prod"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(within(await menuOf("Query 1", "shop-prod")).getByRole("menuitem", { name: t("tabs.menu.close_all") }));
+    // The tab with text asks.
+    expect(await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 1 }) })).toBeInTheDocument();
   });
 });
 

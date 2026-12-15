@@ -16,6 +16,7 @@ import { ConfirmDialog } from "@/features/safety/ConfirmDialog";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import type { ConnectionView_Serialize, RunMode } from "@/ipc/bindings";
+import { useTabGuard } from "@/app/tabGuards";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { buildSchemaMap, useCompletionSchema } from "./completion";
@@ -54,6 +55,8 @@ export function SqlEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
   const missingDatabase = useVerifiedDatabase(tab, connectionOpen && connection !== undefined);
   const sessionAllowed = connectionOpen && shown && !tab.verifyDatabase;
   const session = useEditorSession(tab.connId, database, sessionAllowed);
+  // Closing this tab with "Close others / all" asks first while a transaction is open.
+  useTabGuard({ inTransaction: session.state.in_transaction });
   const refreshSession = session.refresh;
   const queryClient = useQueryClient();
   const afterRun = useCallback(() => {

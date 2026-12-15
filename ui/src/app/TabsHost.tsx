@@ -1,5 +1,5 @@
 import { Braces, X } from "lucide-react";
-import { type PointerEvent as ReactPointerEvent, useRef } from "react";
+import { type PointerEvent as ReactPointerEvent, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenu,
@@ -21,7 +21,9 @@ import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { TabErrorBoundary } from "./ErrorBoundary";
+import { TabIdContext, tabsWithUnsavedWork, useTabGuards } from "./tabGuards";
 import { type Tab, useTabs } from "./tabsStore";
 import { useTabDrag } from "./useTabDrag";
 
@@ -43,6 +45,15 @@ export function TabsHost() {
   useWindowTitle(activeEnv);
   const stripRef = useRef<HTMLDivElement>(null);
   const drag = useTabDrag(stripRef);
+  // "Close others / to the right / to the left / all": asked first when a
+  // tab to close would lose work (text, an open transaction, pending edits).
+  const [closeMany, setCloseMany] = useState<{ count: number; atRisk: number; run: () => void } | null>(null);
+  const requestCloseMany = (ids: string[], run: () => void) => {
+    const closing = useTabs.getState().tabs.filter((tab) => ids.includes(tab.id));
+    const atRisk = tabsWithUnsavedWork(closing, useTabGuards.getState().guards).length;
+    if (atRisk === 0) run();
+    else setCloseMany({ count: closing.length, atRisk, run });
+  };
   const draggedIndex = tabs.findIndex((tab) => tab.id === drag.draggingId);
   const dragged = draggedIndex >= 0 ? tabs[draggedIndex] : undefined;
   // No marker where dropping would leave the tab where it is.
@@ -80,6 +91,7 @@ export function TabsHost() {
                     : null
             }
             onPointerDown={(e) => drag.onPointerDown(e, tab.id)}
+            onCloseMany={requestCloseMany}
           />
         ))}
       </div>
@@ -115,11 +127,28 @@ export function TabsHost() {
           className="min-h-0 flex-1"
         >
           {/* An error in one tab stays in that tab. */}
-          <TabErrorBoundary tabId={tab.id}>
-            <TabContent tab={tab} active={tab.id === activeId} />
-          </TabErrorBoundary>
+          <TabIdContext.Provider value={tab.id}>
+            <TabErrorBoundary tabId={tab.id}>
+              <TabContent tab={tab} active={tab.id === activeId} />
+            </TabErrorBoundary>
+          </TabIdContext.Provider>
         </div>
       ))}
+      <ConfirmDialog
+        open={closeMany !== null}
+        title={t("tabs.close_many.title", { count: closeMany?.count ?? 0 })}
+        description={t("tabs.close_many.description", { count: closeMany?.atRisk ?? 0 })}
+        confirmLabel={t("tabs.close_many.confirm")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          closeMany?.run();
+          setCloseMany(null);
+        }}
+        onOpenChange={(open) => {
+          if (!open) setCloseMany(null);
+        }}
+      />
     </main>
   );
 }
@@ -171,13 +200,17 @@ interface TabButtonProps {
   /** Draws the drop position of the dragged tab before or after this tab. */
   dropMarker: "before" | "after" | null;
   onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+  /** Closes tabs `ids` with `run` (the host asks first when one of them would lose work). */
+  onCloseMany: (ids: string[], run: () => void) => void;
 }
 
-function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerDown }: TabButtonProps) {
+function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerDown, onCloseMany }: TabButtonProps) {
   const { t } = useTranslation();
   const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
   const env = connection ? envStyles(connection.config.environment) : null;
   const close = () => useTabs.getState().close(tab.id);
+  /** Some of the tab ids, picked from all of them in strip order. */
+  const tabIds = (pick: (ids: string[]) => string[]) => pick(useTabs.getState().tabs.map((other) => other.id));
   const label = connection ? t("tabs.label", { title: tab.title, connection: connection.config.name }) : tab.title;
   return (
     <ContextMenu>
@@ -239,17 +272,28 @@ function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerD
       </ContextMenuTrigger>
       <ContextMenuContent>
         <ContextMenuItem onSelect={close}>{t("tabs.menu.close")}</ContextMenuItem>
-        <ContextMenuItem disabled={count < 2} onSelect={() => useTabs.getState().closeOthers(tab.id)}>
+        <ContextMenuItem
+          disabled={count < 2}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.filter((id) => id !== tab.id)), () => useTabs.getState().closeOthers(tab.id))}
+        >
           {t("tabs.menu.close_others")}
         </ContextMenuItem>
-        <ContextMenuItem disabled={index === count - 1} onSelect={() => useTabs.getState().closeToRight(tab.id)}>
+        <ContextMenuItem
+          disabled={index === count - 1}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.slice(index + 1)), () => useTabs.getState().closeToRight(tab.id))}
+        >
           {t("tabs.menu.close_right")}
         </ContextMenuItem>
-        <ContextMenuItem disabled={index === 0} onSelect={() => useTabs.getState().closeToLeft(tab.id)}>
+        <ContextMenuItem
+          disabled={index === 0}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.slice(0, index)), () => useTabs.getState().closeToLeft(tab.id))}
+        >
           {t("tabs.menu.close_left")}
         </ContextMenuItem>
         <ContextMenuSeparator />
-        <ContextMenuItem onSelect={() => useTabs.getState().closeAll()}>{t("tabs.menu.close_all")}</ContextMenuItem>
+        <ContextMenuItem onSelect={() => onCloseMany(tabIds((ids) => ids), () => useTabs.getState().closeAll())}>
+          {t("tabs.menu.close_all")}
+        </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
   );

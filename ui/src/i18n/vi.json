@@ -59,6 +59,13 @@
     "close": "Đóng {{title}}",
     "save_failed": "Không lưu được các tab editor: {{message}}",
     "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile.",
+    "close_many": {
+      "title_one": "Đóng {{count}} tab?",
+      "title_other": "Đóng {{count}} tab?",
+      "description_one": "{{count}} tab trong số đó có câu truy vấn chưa lưu, giao dịch đang mở hoặc chỉnh sửa chưa áp dụng. Những thứ này sẽ mất.",
+      "description_other": "{{count}} tab trong số đó có câu truy vấn chưa lưu, giao dịch đang mở hoặc chỉnh sửa chưa áp dụng. Những thứ này sẽ mất.",
+      "confirm": "Đóng các tab"
+    },
     "menu": {
       "close": "Đóng",
       "close_others": "Đóng các tab khác",

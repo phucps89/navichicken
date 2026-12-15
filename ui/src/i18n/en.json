@@ -59,6 +59,13 @@
     "close": "Close {{title}}",
     "save_failed": "Could not save the editor tabs: {{message}}",
     "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again.",
+    "close_many": {
+      "title_one": "Close {{count}} tab?",
+      "title_other": "Close {{count}} tabs?",
+      "description_one": "{{count}} of them has an unsaved query, an open transaction or edits not applied yet. They will be lost.",
+      "description_other": "{{count}} of them have an unsaved query, an open transaction or edits not applied yet. They will be lost.",
+      "confirm": "Close tabs"
+    },
     "menu": {
       "close": "Close",
       "close_others": "Close other tabs",

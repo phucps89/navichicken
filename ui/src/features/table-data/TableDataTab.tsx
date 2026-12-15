@@ -2,6 +2,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { Hash, Loader2, RefreshCw } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useTabGuard } from "@/app/tabGuards";
 import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
@@ -102,6 +103,9 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
       setReload((r) => r + 1);
     },
   );
+
+  // Pending edits make "Close others / all" ask first.
+  useTabGuard({ pendingEdits: edits.pending > 0 });
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
   const source: GridSource | null = useMemo(() => {
