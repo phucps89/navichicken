@@ -1,6 +1,7 @@
 //! Connection settings, error mapping and [`PgConnection`].
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -44,7 +45,9 @@ pub(crate) enum Dial {
         port: u16,
         tls_name: String,
     },
-    /// Socket file `<dir>/.s.PGSQL.<port>`.
+    /// Socket file `<dir>/.s.PGSQL.<port>`. Unix only: elsewhere a socket
+    /// endpoint is rejected before a `Dial` is built.
+    #[cfg(unix)]
     Unix { dir: PathBuf, port: u16 },
 }
 

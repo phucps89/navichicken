@@ -2,9 +2,10 @@ use super::settings::ProfileSettingsRepo;
 use super::{db_err, fmt_ts, parse_conn_id, parse_ts};
 use crate::ProfileDb;
 use chrono::{DateTime, Utc};
-use nc_core::{ConnectionId, NcResult, redact_sql};
+use nc_core::{ConnectionId, NcResult, redact_redis_line, redact_sql};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// The language of a history entry: what the line was run as.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,6 +59,16 @@ pub struct HistoryEntry {
     pub language: HistoryLanguage,
 }
 
+/// The entry's text with its passwords masked: a Redis console line as one
+/// command (the console reads `\r` and `\n` in it as spaces), anything else
+/// line by line.
+fn redacted_text(e: &HistoryEntry) -> Cow<'_, str> {
+    match e.language {
+        HistoryLanguage::Redis => redact_redis_line(&e.sql),
+        HistoryLanguage::Sql | HistoryLanguage::Mongo => redact_sql(&e.sql),
+    }
+}
+
 pub struct HistoryRepo;
 
 impl HistoryRepo {
@@ -79,7 +90,7 @@ impl HistoryRepo {
             params![
                 e.connection_id.map(|c| c.to_string()),
                 e.database,
-                redact_sql(&e.sql).as_ref(),
+                redacted_text(e).as_ref(),
                 fmt_ts(e.executed_at),
                 i64::try_from(e.duration_ms).unwrap_or(i64::MAX),
                 e.ok,
@@ -104,7 +115,7 @@ impl HistoryRepo {
                 params![
                     e.connection_id.map(|c| c.to_string()),
                     e.database,
-                    redact_sql(&e.sql).as_ref(),
+                    redacted_text(e).as_ref(),
                     fmt_ts(e.executed_at),
                     i64::try_from(e.duration_ms).unwrap_or(i64::MAX),
                     e.ok,
