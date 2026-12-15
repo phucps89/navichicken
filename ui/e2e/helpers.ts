@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { $, $$, browser } from "@wdio/globals";
 import { type ChainablePromiseElement, Key } from "webdriverio";
 import { ACTIVE_TAB_PANEL_XPATH } from "../src/test/e2eSelectors.ts";
+import { buttonXpath, lit, pageWide, textXpath } from "../src/test/e2eXpath.ts";
 import type { TestDb } from "./env.ts";
 
 type Element = ChainablePromiseElement;
@@ -37,19 +38,14 @@ export function tPrefix(key: string, cut: string, vars: Vars = {}): string {
   return t(key, { ...vars, [cut]: marker }).split(marker)[0]!;
 }
 
-/** `text` as an XPath string literal. */
-export function lit(text: string): string {
-  if (!text.includes("'")) return `'${text}'`;
-  if (!text.includes('"')) return `"${text}"`;
-  return `concat('${text.split("'").join(`', "'", '`)}')`;
-}
+export { lit };
 
 const MOD = process.platform === "darwin" ? Key.Command : Key.Ctrl;
 
 /** A button whose visible text is exactly `text`, under `scope` (default: the page). */
 export function button(text: string, scope?: Element): Element {
-  const xpath = `.//button[normalize-space()=${lit(text)}]`;
-  return scope ? scope.$(xpath) : $(`/${xpath.slice(1)}`);
+  const xpath = buttonXpath(text);
+  return scope ? scope.$(xpath) : $(pageWide(xpath));
 }
 
 const DIALOG = '[role="dialog"]';
@@ -107,8 +103,8 @@ export async function typeInto(input: Element, value: string): Promise<void> {
 
 /** Waits until an element under `scope` has exactly this text (whitespace normalized). */
 export async function waitForText(text: string, scope?: Element): Promise<Element> {
-  const xpath = `.//*[normalize-space()=${lit(text)}]`;
-  const element = scope ? scope.$(xpath) : $(`/${xpath.slice(1)}`);
+  const xpath = textXpath(text);
+  const element = scope ? scope.$(xpath) : $(pageWide(xpath));
   await element.waitForDisplayed({ timeoutMsg: `"${text}" did not appear` });
   return element;
 }
