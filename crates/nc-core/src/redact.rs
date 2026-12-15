@@ -18,7 +18,7 @@ const ACCOUNT_PART: &str =
 
 /// Redis `CONFIG SET` parameters whose value is a password or passphrase.
 const CONFIG_SECRET_PARAMS: &str =
-    "(?:requirepass|masterauth|tls-key-file-pass|tls-client-key-file-pass)";
+    "(?:requirepass|masterauth|primaryauth|tls-key-file-pass|tls-client-key-file-pass)";
 
 /// Rules for SQL text and log lines, all case-insensitive and compiled once. They run
 /// in order, so a later rule may rely on an earlier one having masked a literal.
@@ -86,14 +86,6 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static redaction pattern")
 });
 
-/// Text that may hold a Redis command line whose credentials sit at token
-/// positions a regex cannot track: a command name of [`redis_credential_head`]
-/// in any case, or an escape that could spell one inside quotes. Only a cheap
-/// pre-check; the lines are then read token by token.
-static REDIS_CREDENTIAL_HINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)acl|migrate|hello|config|auth|\\").expect("static redaction pattern")
-});
-
 /// One console argument: bare, or `"…"` / `'…'` quoted (an unterminated quote
 /// runs to the end of the line), or any run of these.
 static REDIS_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -113,9 +105,10 @@ enum RedisCredentialCommand {
 }
 
 /// [`CONFIG_SECRET_PARAMS`] as a list, for the token walk.
-const CONFIG_SECRET_PARAM_NAMES: [&str; 4] = [
+const CONFIG_SECRET_PARAM_NAMES: [&str; 5] = [
     "requirepass",
     "masterauth",
+    "primaryauth",
     "tls-key-file-pass",
     "tls-client-key-file-pass",
 ];
@@ -247,30 +240,35 @@ fn redis_credential_head(line: &str) -> Option<(RedisCredentialCommand, usize)> 
 /// quoted or not. The `regex` crate cannot mask a variable number of tokens
 /// per line, so each line that starts with such a command is walked token by
 /// token. A line ends at `\n`; its arguments stop at the first `\r`.
+///
+/// Every line is checked: there is no keyword pre-filter, because redis-cli
+/// joins bare and quoted parts into one argument (`CON"FIG"` is `CONFIG`), so
+/// a credential command need not spell any keyword whole. Only the first one
+/// or two tokens of a line are decoded unless it is such a command.
 fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
-    if !REDIS_CREDENTIAL_HINT.is_match(&text) {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
+    let mut out = String::new();
+    // How much of `text` is already in `out`; `None` while nothing changed.
+    let mut copied: Option<usize> = None;
+    let mut line_start = 0;
     for line in text.split_inclusive('\n') {
-        let end = line.find(['\r', '\n']).unwrap_or(line.len());
-        let (content, tail) = line.split_at(end);
-        match redis_credential_head(content) {
-            Some((command, args)) => {
-                let masked = mask_redis_args(command, &content[args..]);
-                changed |= masked != content[args..];
-                out.push_str(&content[..args]);
+        let content = &line[..line.find(['\r', '\n']).unwrap_or(line.len())];
+        if let Some((command, args)) = redis_credential_head(content) {
+            let masked = mask_redis_args(command, &content[args..]);
+            if masked != content[args..] {
+                out.push_str(&text[copied.unwrap_or(0)..line_start + args]);
                 out.push_str(&masked);
-                out.push_str(tail);
+                copied = Some(line_start + content.len());
             }
-            None => out.push_str(line),
+        }
+        line_start += line.len();
+    }
+    match copied {
+        None => text,
+        Some(copied) => {
+            out.push_str(&text[copied..]);
+            Cow::Owned(out)
         }
     }
-    if !changed {
-        return text;
-    }
-    Cow::Owned(out)
 }
 
 fn compile<const N: usize>(rules: [(String, &'static str); N]) -> Vec<(Regex, &'static str)> {
@@ -811,6 +809,92 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn redact_redis_keywords_split_by_quotes() {
+        // redis-cli and `parse_command_line` join bare and quoted parts into
+        // one argument, so `CON"FIG"` is CONFIG: no keyword appears whole in
+        // the text, yet the server runs the credential command.
+        assert_redacted(&[
+            (
+                "CON\"FIG\" SET requirepass s3cr3t",
+                "CON\"FIG\" SET requirepass '***'",
+            ),
+            (
+                "con'fig' s'et' masterauth s3cr3t",
+                "con'fig' s'et' masterauth '***'",
+            ),
+            (
+                "AC\"L\" SETUSER bob on >s3cr3t",
+                "AC\"L\" SETUSER bob on >***",
+            ),
+            (
+                "a'cl' set'user' bob on '>s3cr3t'",
+                "a'cl' set'user' bob on >***",
+            ),
+            (
+                "MIG\"RATE\" h 6379 k 0 1000 A\"UTH\" s3cr3t",
+                "MIG\"RATE\" h 6379 k 0 1000 A\"UTH\" '***'",
+            ),
+            (
+                "mig'rate' h 6379 k 0 1000 au'th2' bob s3cr3t",
+                "mig'rate' h 6379 k 0 1000 au'th2' '***' '***'",
+            ),
+            (
+                "HEL\"LO\" 3 A\"UTH\" u s3cr3t",
+                "HEL\"LO\" 3 A\"UTH\" '***'",
+            ),
+            ("hel'lo' 3 a'uth' u s3cr3t", "hel'lo' 3 a'uth' '***'"),
+            ("A\"UTH\" s3cr3t", "A\"UTH\" '***'"),
+            ("a'uth' alice s3cr3t", "a'uth' '***'"),
+            // Escapes inside double quotes are decoded too: `\I` is `I`.
+            (
+                r#"CON"F\IG" SET requirepass s3cr3t"#,
+                r#"CON"F\IG" SET requirepass '***'"#,
+            ),
+            (
+                r#"CON"F\x49G" SET requirepass s3cr3t"#,
+                r#"CON"F\x49G" SET requirepass '***'"#,
+            ),
+            (
+                "PING\nCON\"FIG\" SET requirepass s3cr3t\r\nPING",
+                "PING\nCON\"FIG\" SET requirepass '***'\r\nPING",
+            ),
+        ]);
+        for line in [
+            // A bare backslash is kept by redis-cli: the server gets the
+            // unknown command `CONF\IG`, which sets nothing.
+            r"CONF\IG SET requirepass x",
+            // SQL with CONFIG / AUTH as words further along the line.
+            "UPDATE services SET config = 'on' WHERE name = 'auth'",
+            "SELECT \"config\", 'acl' FROM t WHERE note = 'CONFIG SET maxmemory 1gb'",
+            "SELECT 'CON''FIG' AS a, \"au\"\"th\" AS b",
+        ] {
+            assert!(
+                matches!(redact_sql(line), Cow::Borrowed(s) if s == line),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_redis_config_set_primaryauth() {
+        // Valkey 8 names `masterauth` `primaryauth` (the old name is an alias).
+        assert_redacted(&[
+            (
+                "CONFIG SET primaryauth s3cr3t",
+                "CONFIG SET primaryauth '***'",
+            ),
+            (
+                "config set maxmemory 1gb PRIMARYAUTH \"s3 cr3t\"",
+                "config set maxmemory 1gb PRIMARYAUTH '***'",
+            ),
+            (
+                "redis> CONFIG SET primaryauth s3cr3t",
+                "redis> CONFIG SET primaryauth '***'",
+            ),
+        ]);
     }
 
     #[test]
