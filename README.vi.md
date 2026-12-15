@@ -135,7 +135,6 @@ Duyệt database / schema cùng table, view, routine, trigger, sequence, index. 
 
 ### Giới hạn đã biết (Phase 2)
 
-- Redis Cluster công bố tên host thay vì địa chỉ IP (thường gặp ở cluster do nhà cung cấp cloud quản lý) hiện chưa duyệt được: lệnh scan và bảng thông tin server báo lỗi kết nối.
 - Export từ **tab collection** chỉ gồm trang đang hiển thị (tối đa 500 document). Muốn export nhiều hơn, chạy find trong **tab query** rồi export ở đó.
 - Document lớn hơn khoảng **8 MiB** không thay thế được từ hộp thoại **Edit** (lệnh thay thế có kiểm tra mang theo document hai lần nên server từ chối); sửa từng field trong bảng vẫn được.
 
@@ -262,7 +261,7 @@ Các dòng integration MySQL, PostgreSQL, TLS, SSH và coverage là số liệu 
 - **Phase 3:** thiết kế bảng, editor DDL, import / export dữ liệu (CSV, JSON, SQL, xlsx), dump SQL và chạy file lớn, quản lý user và quyền.
 - **Phase 4:** compare schema, sinh script đồng bộ.
 - **Phase 5:** clone database và chuyển dữ liệu (cùng engine trước, khác engine ở 5b).
-- **Để sau:** đăng nhập RDS bằng IAM, SSH jump host, Redis Sentinel, Redis Cluster dùng tên host, shell MongoDB (chỉ khi vẫn phân loại được lệnh ghi), compare dữ liệu, sơ đồ ER, thêm datasource, tự cập nhật.
+- **Để sau:** đăng nhập RDS bằng IAM, SSH jump host, Redis Sentinel, shell MongoDB (chỉ khi vẫn phân loại được lệnh ghi), compare dữ liệu, sơ đồ ER, thêm datasource, tự cập nhật.
 
 ## Giấy phép
 

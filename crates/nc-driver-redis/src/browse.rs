@@ -5,7 +5,7 @@
 //! full length. Every command here is a read, sent through
 //! [`RedisConnection`]'s command path (a lost connection re-sends reads).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nc_core::kv::{
     KV_BYTES_PREVIEW, KV_FULL_VALUE_MAX, KV_TEXT_PREVIEW, KeyEntry, KeyInfo, KeyType, KvBytes,
@@ -120,12 +120,12 @@ pub(crate) async fn overview(conn: &RedisConnection) -> NcResult<KvOverview> {
             })
         }
         RedisMode::Cluster => {
-            let text = cluster_nodes_text(conn).await?;
+            let topology = ClusterTopology::fetch(conn).await?;
             // One DBSIZE per slot-owning primary, by address: a primary that
             // does not answer fails the overview instead of being left out
             // of the sum.
             let mut keys = 0u64;
-            for addr in slot_owning_primaries(&text)? {
+            for addr in topology.slot_owning_primaries()? {
                 let n: u64 = conn
                     .query_routed(
                         &redis::cmd("DBSIZE"),
@@ -136,7 +136,7 @@ pub(crate) async fn overview(conn: &RedisConnection) -> NcResult<KvOverview> {
             }
             Ok(KvOverview {
                 mode: KvMode::Cluster,
-                nodes: parse_cluster_nodes(&text),
+                nodes: topology.nodes(),
                 databases: vec![KvDatabase { index: 0, keys }],
                 separator,
             })
@@ -155,22 +155,134 @@ fn parse_keyspace(info: &str) -> BTreeMap<u32, u64> {
         .collect()
 }
 
-/// `CLUSTER NODES`, asked of any node.
-pub(crate) async fn cluster_nodes_text(conn: &RedisConnection) -> NcResult<String> {
-    let mut nodes = redis::cmd("CLUSTER");
-    nodes.arg("NODES");
-    conn.query_routed(
-        &nodes,
-        &RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-    )
-    .await
+/// A cluster's nodes as both `CLUSTER NODES` (ids, flags, slots) and
+/// `CLUSTER SLOTS` (endpoints) describe them, each asked of any node.
+///
+/// redis-rs keys its node connections by the endpoints of `CLUSTER SLOTS`:
+/// IPs, or hostnames when the cluster prefers them
+/// (`cluster-preferred-endpoint-type hostname`, usual with TLS). Every call
+/// routed to one node ([`by_address`]) must name it by that endpoint, so a
+/// node's address is its `CLUSTER SLOTS` endpoint when it has one, and its
+/// `CLUSTER NODES` `ip:port` otherwise (a node `CLUSTER SLOTS` does not list
+/// with a usable host: redis-rs has no connection to it either).
+pub(crate) struct ClusterTopology {
+    nodes: String,
+    /// Node id → `host:port`, from `CLUSTER SLOTS`.
+    endpoints: HashMap<String, String>,
+}
+
+impl ClusterTopology {
+    pub(crate) async fn fetch(conn: &RedisConnection) -> NcResult<Self> {
+        let any = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+        let mut nodes = redis::cmd("CLUSTER");
+        nodes.arg("NODES");
+        let nodes: String = conn.query_routed(&nodes, &any).await?;
+        let mut slots = redis::cmd("CLUSTER");
+        slots.arg("SLOTS");
+        let slots: Value = conn.query_routed(&slots, &any).await?;
+        Ok(Self {
+            nodes,
+            endpoints: parse_slot_endpoints(&slots),
+        })
+    }
+
+    /// The nodes of `CLUSTER NODES` that have an address (`noaddr` and
+    /// `handshake` nodes are left out), each with its endpoint.
+    fn node_lines(&self) -> impl Iterator<Item = NodeLine<'_>> {
+        self.nodes.lines().filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (id, addr, flags) = (*fields.first()?, *fields.get(1)?, *fields.get(2)?);
+            let addr = addr.split(['@', ',']).next()?;
+            let flags: Vec<&str> = flags.split(',').collect();
+            if addr.is_empty() || flags.iter().any(|f| matches!(*f, "noaddr" | "handshake")) {
+                return None;
+            }
+            let owns_slots = fields.iter().skip(8).any(|slot| {
+                !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            });
+            Some(NodeLine {
+                id,
+                addr: self.endpoints.get(id).map_or(addr, String::as_str),
+                primary: flags.contains(&"master"),
+                owns_slots,
+            })
+        })
+    }
+
+    /// Every node with an address, sorted by address.
+    pub(crate) fn nodes(&self) -> Vec<KvNode> {
+        let mut nodes: Vec<KvNode> = self
+            .node_lines()
+            .map(|n| KvNode {
+                id: n.id.to_owned(),
+                addr: n.addr.to_owned(),
+                primary: n.primary,
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.addr.cmp(&b.addr));
+        nodes
+    }
+
+    /// The primaries that own at least one slot (their endpoints), sorted:
+    /// every node a scan or a key count must cover. A failing primary stays
+    /// in the list, so reaching it fails rather than its keys being skipped.
+    fn slot_owning_primaries(&self) -> NcResult<Vec<String>> {
+        let mut addrs: Vec<String> = self
+            .node_lines()
+            .filter(|n| n.primary && n.owns_slots)
+            .map(|n| n.addr.to_owned())
+            .collect();
+        if addrs.is_empty() {
+            return Err(NcError::new(codes::DB_SERVER_ERROR)
+                .with_param("prefix", "CLUSTERDOWN")
+                .with_detail("CLUSTERDOWN no primary owns a slot"));
+        }
+        addrs.sort();
+        addrs.dedup();
+        Ok(addrs)
+    }
+}
+
+/// `CLUSTER SLOTS` (`[[start, end, [host, port, id, …], …], …]`) → node id →
+/// `host:port`, for every node listed with a usable host. Like redis-rs, a
+/// host of `?` (unknown) is not an endpoint; an empty, NULL or wildcard host
+/// (which redis-rs replaces with the answering node's, unknown here) is left
+/// out too, as are malformed entries.
+fn parse_slot_endpoints(reply: &Value) -> HashMap<String, String> {
+    let text = |v: &Value| match v {
+        Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        Value::SimpleString(s) => Some(s.clone()),
+        _ => None,
+    };
+    let mut endpoints = HashMap::new();
+    let Value::Array(ranges) = reply else {
+        return endpoints;
+    };
+    for range in ranges {
+        let Value::Array(range) = range else { continue };
+        for node in range.iter().skip(2) {
+            let Value::Array(node) = node else { continue };
+            let (Some(host), Some(Value::Int(port)), Some(id)) = (
+                node.first().and_then(text),
+                node.get(1),
+                node.get(2).and_then(text),
+            ) else {
+                continue;
+            };
+            if host.is_empty() || matches!(host.as_str(), "?" | "0.0.0.0" | "::") {
+                continue;
+            }
+            endpoints.insert(id, format!("{host}:{port}"));
+        }
+    }
+    endpoints
 }
 
 /// One `CLUSTER NODES` line: `<id> <ip:port@cport[,hostname]> <flags>
 /// <primary> <ping> <pong> <epoch> <link> <slot> <slot> ...`.
 struct NodeLine<'a> {
     id: &'a str,
-    /// `ip:port`.
+    /// The node's endpoint (see [`ClusterTopology`]).
     addr: &'a str,
     primary: bool,
     /// Owns at least one slot (`0-5460`, `5461`; `[...]` migration marks
@@ -178,62 +290,8 @@ struct NodeLine<'a> {
     owns_slots: bool,
 }
 
-/// The nodes of `CLUSTER NODES` that have an address (`noaddr` and
-/// `handshake` nodes are left out).
-fn node_lines(text: &str) -> impl Iterator<Item = NodeLine<'_>> {
-    text.lines().filter_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (id, addr, flags) = (*fields.first()?, *fields.get(1)?, *fields.get(2)?);
-        let addr = addr.split(['@', ',']).next()?;
-        let flags: Vec<&str> = flags.split(',').collect();
-        if addr.is_empty() || flags.iter().any(|f| matches!(*f, "noaddr" | "handshake")) {
-            return None;
-        }
-        let owns_slots = fields
-            .iter()
-            .skip(8)
-            .any(|slot| !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
-        Some(NodeLine {
-            id,
-            addr,
-            primary: flags.contains(&"master"),
-            owns_slots,
-        })
-    })
-}
-
-/// `CLUSTER NODES` → every node with an address, sorted by address.
-pub(crate) fn parse_cluster_nodes(text: &str) -> Vec<KvNode> {
-    let mut nodes: Vec<KvNode> = node_lines(text)
-        .map(|n| KvNode {
-            id: n.id.to_owned(),
-            addr: n.addr.to_owned(),
-            primary: n.primary,
-        })
-        .collect();
-    nodes.sort_by(|a, b| a.addr.cmp(&b.addr));
-    nodes
-}
-
-/// The primaries that own at least one slot (`ip:port`), sorted by address:
-/// every node a scan or a key count must cover. A failing primary stays in
-/// the list, so reaching it fails rather than its keys being skipped.
-fn slot_owning_primaries(text: &str) -> NcResult<Vec<String>> {
-    let mut addrs: Vec<String> = node_lines(text)
-        .filter(|n| n.primary && n.owns_slots)
-        .map(|n| n.addr.to_owned())
-        .collect();
-    if addrs.is_empty() {
-        return Err(NcError::new(codes::DB_SERVER_ERROR)
-            .with_param("prefix", "CLUSTERDOWN")
-            .with_detail("CLUSTERDOWN no primary owns a slot"));
-    }
-    addrs.sort();
-    addrs.dedup();
-    Ok(addrs)
-}
-
-/// `ip:port` → routing to that node.
+/// A node endpoint (`host:port`, see [`ClusterTopology`]) → routing to that
+/// node.
 pub(crate) fn by_address(addr: &str) -> NcResult<SingleNodeRoutingInfo> {
     let (host, port) = addr
         .rsplit_once(':')
@@ -247,7 +305,7 @@ pub(crate) fn by_address(addr: &str) -> NcResult<SingleNodeRoutingInfo> {
 // ---------------------------------------------------------------- scan
 
 /// Where one scan step runs: the database's connection, or one cluster
-/// primary (`ip:port`).
+/// primary (its endpoint, `host:port`).
 enum ScanNode {
     Standalone,
     Primary(String),
@@ -255,7 +313,7 @@ enum ScanNode {
 
 /// Where a scan resumes: node index and `SCAN` cursor. Standalone cursors
 /// are the server's (`"1234"`, `primaries` is `None`); cluster ones are
-/// `"<primary ip:port>:<cursor>"` and must name one of `primaries` (the
+/// `"<primary host:port>:<cursor>"` and must name one of `primaries` (the
 /// slot-owning primaries now): a primary that left or lost its slots fails
 /// the scan (`db.server_error`, `reason = node_not_primary`) instead of the
 /// scan moving on without its keys.
@@ -268,7 +326,7 @@ fn parse_scan_cursor(cursor: Option<&str>, primaries: Option<&[String]>) -> NcRe
     };
     let (addr, c) = cursor.rsplit_once(':').ok_or_else(invalid_cursor)?;
     let c = c.parse().map_err(|_| invalid_cursor())?;
-    // `ip:port` itself.
+    // `host:port` itself.
     let valid_addr = addr
         .rsplit_once(':')
         .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
@@ -337,7 +395,9 @@ pub(crate) async fn scan(conn: &RedisConnection, req: &ScanRequest) -> NcResult<
         RedisMode::Cluster => {
             // Routed by address, the SCANs below would not check it.
             cluster_db(req.db)?;
-            let primaries = slot_owning_primaries(&cluster_nodes_text(conn).await?)?;
+            let primaries = ClusterTopology::fetch(conn)
+                .await?
+                .slot_owning_primaries()?;
             let at = parse_scan_cursor(req.cursor.as_deref(), Some(&primaries))?;
             (primaries.into_iter().map(ScanNode::Primary).collect(), at)
         }
@@ -868,7 +928,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001 myself,master - 0
 6ec23923021cf3ffec47632106199cb7f496ce01 :0@0 master,noaddr - 1426238316232 1426238316232 0 disconnected
 ";
         assert_eq!(
-            parse_cluster_nodes(text),
+            topology(text, Value::Nil).nodes(),
             vec![
                 KvNode {
                     id: "e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca".into(),
@@ -905,11 +965,15 @@ lost :0@0 master,noaddr - 0 0 0 disconnected 8
         // handshake and noaddr nodes are left out; a failing primary stays,
         // so scanning it fails instead of skipping its keys.
         assert_eq!(
-            slot_owning_primaries(text).unwrap(),
+            topology(text, Value::Nil).slot_owning_primaries().unwrap(),
             vec!["10.0.0.1:7000", "10.0.0.2:7001", "10.0.0.3:7002"]
         );
-        let err = slot_owning_primaries("r1 10.0.0.4:7003@17003 slave p1 0 0 4 connected\n")
-            .expect_err("no primary owns a slot");
+        let err = topology(
+            "r1 10.0.0.4:7003@17003 slave p1 0 0 4 connected\n",
+            Value::Nil,
+        )
+        .slot_owning_primaries()
+        .expect_err("no primary owns a slot");
         assert_eq!(err.params["prefix"], "CLUSTERDOWN");
         assert_eq!(
             by_address("10.0.0.1:7000").unwrap(),
@@ -919,6 +983,193 @@ lost :0@0 master,noaddr - 0 0 0 disconnected 8
             }
         );
         assert!(by_address("nohost").is_err());
+    }
+
+    fn bulk(s: &str) -> Value {
+        Value::BulkString(s.as_bytes().to_vec())
+    }
+
+    /// One `CLUSTER SLOTS` node entry: `[host, port, id, metadata...]`.
+    fn slot_node(host: Value, port: i64, id: &str, metadata: Option<Value>) -> Value {
+        let mut node = vec![host, Value::Int(port), bulk(id)];
+        node.extend(metadata);
+        Value::Array(node)
+    }
+
+    fn slot_range(start: i64, end: i64, nodes: Vec<Value>) -> Value {
+        let mut range = vec![Value::Int(start), Value::Int(end)];
+        range.extend(nodes);
+        Value::Array(range)
+    }
+
+    fn topology(nodes: &str, slots: Value) -> ClusterTopology {
+        ClusterTopology {
+            nodes: nodes.to_owned(),
+            endpoints: parse_slot_endpoints(&slots),
+        }
+    }
+
+    #[test]
+    fn cluster_endpoints_ip_only() {
+        // Redis 6.0: `CLUSTER SLOTS` names nodes by IP, like `CLUSTER NODES`.
+        let nodes = "\
+r1 10.0.0.4:7003@17003 slave p1 0 0 4 connected
+p2 10.0.0.2:7001@17001 master - 0 0 2 connected 8192-16383
+p1 10.0.0.1:7000@17000 myself,master - 0 0 1 connected 0-8191
+";
+        let slots = Value::Array(vec![
+            slot_range(
+                0,
+                8191,
+                vec![
+                    slot_node(bulk("10.0.0.1"), 7000, "p1", None),
+                    slot_node(bulk("10.0.0.4"), 7003, "r1", None),
+                ],
+            ),
+            slot_range(
+                8192,
+                16383,
+                vec![slot_node(bulk("10.0.0.2"), 7001, "p2", None)],
+            ),
+        ]);
+        let t = topology(nodes, slots);
+        assert_eq!(
+            t.slot_owning_primaries().unwrap(),
+            vec!["10.0.0.1:7000", "10.0.0.2:7001"]
+        );
+        let addrs: Vec<(String, String)> = t.nodes().into_iter().map(|n| (n.id, n.addr)).collect();
+        assert_eq!(
+            addrs,
+            [
+                ("p1".to_owned(), "10.0.0.1:7000".to_owned()),
+                ("p2".to_owned(), "10.0.0.2:7001".to_owned()),
+                ("r1".to_owned(), "10.0.0.4:7003".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cluster_endpoints_announced_hostnames() {
+        // Redis 7 with `cluster-preferred-endpoint-type hostname`: redis-rs
+        // keys its node connections by the hostnames of `CLUSTER SLOTS`, so
+        // every per-node call must name the node that way.
+        let nodes = "\
+r1 10.0.0.4:7003@17003,node-4.redis.test slave p1 0 0 4 connected
+p2 10.0.0.2:7001@17001,node-2.redis.test master - 0 0 2 connected 8192-16383
+p1 10.0.0.1:7000@17000,node-1.redis.test myself,master - 0 0 1 connected 0-8191
+";
+        let meta = |ip: &str| Some(Value::Map(vec![(bulk("ip"), bulk(ip))]));
+        let slots = Value::Array(vec![
+            slot_range(
+                0,
+                8191,
+                vec![
+                    slot_node(bulk("node-1.redis.test"), 7000, "p1", meta("10.0.0.1")),
+                    slot_node(bulk("node-4.redis.test"), 7003, "r1", meta("10.0.0.4")),
+                ],
+            ),
+            slot_range(
+                8192,
+                16383,
+                vec![slot_node(
+                    Value::SimpleString("node-2.redis.test".into()),
+                    7001,
+                    "p2",
+                    meta("10.0.0.2"),
+                )],
+            ),
+        ]);
+        let t = topology(nodes, slots);
+        let primaries = t.slot_owning_primaries().unwrap();
+        assert_eq!(
+            primaries,
+            vec!["node-1.redis.test:7000", "node-2.redis.test:7001"]
+        );
+        let addrs: Vec<String> = t.nodes().into_iter().map(|n| n.addr).collect();
+        assert_eq!(
+            addrs,
+            [
+                "node-1.redis.test:7000",
+                "node-2.redis.test:7001",
+                "node-4.redis.test:7003"
+            ]
+        );
+        assert_eq!(
+            by_address(&primaries[0]).unwrap(),
+            SingleNodeRoutingInfo::ByAddress {
+                host: "node-1.redis.test".into(),
+                port: 7000
+            }
+        );
+        // The scan cursor names the primary by that endpoint.
+        let cursor = scan_cursor(&ScanNode::Primary(primaries[1].clone()), 42);
+        assert_eq!(cursor, "node-2.redis.test:7001:42");
+        assert_eq!(
+            parse_scan_cursor(Some(&cursor), Some(&primaries)).unwrap(),
+            (1, 42)
+        );
+        let err = parse_scan_cursor(Some("10.0.0.2:7001:42"), Some(&primaries))
+            .expect_err("the IP is not the endpoint in use");
+        assert_eq!(err.params["reason"], "node_not_primary");
+    }
+
+    #[test]
+    fn cluster_endpoints_prefer_what_cluster_slots_names() {
+        // Hostnames announced but IP endpoints preferred (the default):
+        // `CLUSTER SLOTS` names IPs, and so does every call.
+        let nodes =
+            "p1 10.0.0.1:7000@17000,node-1.redis.test myself,master - 0 0 1 connected 0-16383\n";
+        let slots = Value::Array(vec![slot_range(
+            0,
+            16383,
+            vec![slot_node(
+                bulk("10.0.0.1"),
+                7000,
+                "p1",
+                Some(Value::Map(vec![(
+                    bulk("hostname"),
+                    bulk("node-1.redis.test"),
+                )])),
+            )],
+        )]);
+        let t = topology(nodes, slots);
+        assert_eq!(t.slot_owning_primaries().unwrap(), vec!["10.0.0.1:7000"]);
+        assert_eq!(t.nodes()[0].addr, "10.0.0.1:7000");
+    }
+
+    #[test]
+    fn cluster_endpoints_unknown_hosts_fall_back_to_cluster_nodes() {
+        // `?` (unknown), empty, NULL or wildcard hosts are not endpoints:
+        // the `CLUSTER NODES` address is used. Malformed entries are skipped.
+        let nodes = "\
+p1 10.0.0.1:7000@17000 myself,master - 0 0 1 connected 0-4000
+p2 10.0.0.2:7001@17001 master - 0 0 2 connected 4001-8000
+p3 10.0.0.3:7002@17002 master - 0 0 3 connected 8001-12000
+p4 10.0.0.4:7003@17003 master - 0 0 4 connected 12001-16383
+";
+        let slots = Value::Array(vec![
+            slot_range(0, 4000, vec![slot_node(bulk("?"), 7000, "p1", None)]),
+            slot_range(4001, 8000, vec![slot_node(bulk(""), 7001, "p2", None)]),
+            slot_range(8001, 12000, vec![slot_node(Value::Nil, 7002, "p3", None)]),
+            slot_range(
+                12001,
+                16383,
+                vec![slot_node(bulk("0.0.0.0"), 7003, "p4", None)],
+            ),
+            Value::Array(vec![Value::Int(1)]),
+            bulk("junk"),
+        ]);
+        let t = topology(nodes, slots);
+        assert!(t.endpoints.is_empty(), "{:?}", t.endpoints);
+        assert_eq!(
+            t.slot_owning_primaries().unwrap(),
+            vec![
+                "10.0.0.1:7000",
+                "10.0.0.2:7001",
+                "10.0.0.3:7002",
+                "10.0.0.4:7003"
+            ]
+        );
     }
 
     #[test]
@@ -1056,6 +1307,7 @@ lost :0@0 master,noaddr - 0 0 0 disconnected 8
             &["INFO", "keyspace"],
             &["DBSIZE"],
             &["CLUSTER", "NODES"],
+            &["CLUSTER", "SLOTS"],
             &["PING"],
         ];
         for args in all {

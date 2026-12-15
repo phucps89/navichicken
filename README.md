@@ -135,7 +135,6 @@ Browse databases / schemas and their tables, views, routines, triggers, sequence
 
 ### Known limits (Phase 2)
 
-- A Redis Cluster that announces host names instead of IP addresses (common with cloud-managed clusters) cannot be browsed yet: scans and the server panel fail with a connection error.
 - Export from a **collection tab** covers the page shown (at most 500 documents). To export more, run the find in a **query tab** and export there.
 - A document larger than about **8 MiB** cannot be replaced from the **Edit** dialog (the guarded replace carries the document twice and the server refuses it); editing single fields in the table still works.
 
@@ -262,7 +261,7 @@ The MySQL, PostgreSQL, TLS, SSH and coverage rows are the latest *recorded* numb
 - **Phase 3:** table designer, DDL editors, data import / export (CSV, JSON, SQL, xlsx), SQL dump and large file execution, users and privileges.
 - **Phase 4:** schema compare with a generated sync script.
 - **Phase 5:** clone database and data transfer (same engine first, cross-engine as 5b).
-- **Later:** RDS IAM login, SSH jump host, Redis Sentinel, Redis Cluster with host-name endpoints, a MongoDB shell (only if writes can still be classified), data compare, ER diagrams, more datasources, auto-update.
+- **Later:** RDS IAM login, SSH jump host, Redis Sentinel, a MongoDB shell (only if writes can still be classified), data compare, ER diagrams, more datasources, auto-update.
 
 ## License
 

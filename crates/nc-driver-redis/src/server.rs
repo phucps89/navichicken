@@ -3,7 +3,8 @@
 //! `node` is a [`nc_core::kv::KvNode::id`] from the overview. Standalone,
 //! that is the configured `host:port` (or `None`); in a cluster, a node id
 //! from `CLUSTER NODES` (`None`: the first primary, in the overview's order),
-//! reached by its `CLUSTER NODES` address like the key browser's calls.
+//! reached by its endpoint like the key browser's calls
+//! ([`crate::browse::ClusterTopology`]).
 //! Every command here is a read, sent on the connection's shared path.
 
 use nc_core::kv::{ClientEntry, InfoSection, SlowlogEntry};
@@ -12,7 +13,7 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{FromRedisValue, Value};
 
 use crate::RedisMode;
-use crate::browse::{by_address, cluster_nodes_text, parse_cluster_nodes};
+use crate::browse::{ClusterTopology, by_address};
 use crate::connect::RedisConnection;
 use crate::console::Secrets;
 
@@ -174,7 +175,7 @@ async fn on_node<T: FromRedisValue>(
             _ => conn.query(cmd).await,
         },
         RedisMode::Cluster => {
-            let nodes = parse_cluster_nodes(&cluster_nodes_text(conn).await?);
+            let nodes = ClusterTopology::fetch(conn).await?.nodes();
             let found = match node {
                 Some(id) => nodes.iter().find(|n| n.id == id),
                 None => nodes.iter().find(|n| n.primary),
