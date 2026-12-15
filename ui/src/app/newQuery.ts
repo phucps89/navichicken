@@ -71,6 +71,59 @@ export function newQueryTarget({ tabs, activeId, open, lastOpened, connections, 
   return null;
 }
 
+/** Where a saved query opens: a SQL connection, and the database of its tab. */
+export interface SavedQueryTarget {
+  connId: string;
+  database: string | null;
+  /** The query's own database, to be checked before use. */
+  verifyDatabase: boolean;
+}
+
+/**
+ * Where a saved query opens, with the paradigm rule of [`newQueryTarget`]:
+ * always on a SQL connection. Its own connection when that is SQL (on its
+ * database, checked before use, else the connection's default); otherwise
+ * (no connection, or one that is not SQL) the active tab's connection, else
+ * the one opened last, else any other open one, else the first connection
+ * listed, the first of these that is SQL, on its default database. `null`
+ * when there is no SQL connection.
+ */
+export function savedQueryTarget(
+  query: { connection_id: string | null; database: string | null },
+  { tabs, activeId, open, lastOpened, connections, drivers }: NewQueryInput,
+): SavedQueryTarget | null {
+  const activeConn = tabs.find((t) => t.id === activeId)?.connId ?? null;
+  const candidates = [
+    query.connection_id,
+    activeConn,
+    lastOpened,
+    ...Object.keys(open).reverse(),
+    ...(connections ?? []).map((c) => c.config.id),
+  ];
+  for (const id of candidates) {
+    const c = id ? connections?.find((x) => x.config.id === id) : undefined;
+    if (!c || paradigmOf(c.config.kind, drivers) !== "sql") continue;
+    const own = c.config.id === query.connection_id && query.database !== null;
+    return { connId: c.config.id, database: own ? query.database : c.config.default_database, verifyDatabase: own };
+  }
+  return null;
+}
+
+/** [`savedQueryTarget`] of `query`, kept up to date. */
+export function useSavedQueryTarget(query: { connection_id: string | null; database: string | null }): SavedQueryTarget | null {
+  const tabs = useTabs((s) => s.tabs);
+  const activeId = useTabs((s) => s.activeId);
+  const open = useSessions((s) => s.open);
+  const lastOpened = useSessions((s) => s.active);
+  const connections = useConnections().data;
+  const drivers = useAppInfo().data?.drivers;
+  const { connection_id, database } = query;
+  return useMemo(
+    () => savedQueryTarget({ connection_id, database }, { tabs, activeId, open, lastOpened, connections, drivers }),
+    [connection_id, database, tabs, activeId, open, lastOpened, connections, drivers],
+  );
+}
+
 /** Opens what `target` says; returns the tab's id. */
 export function openNewQuery(t: TFunction, target: NewQueryTarget): string {
   switch (target.kind) {

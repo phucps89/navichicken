@@ -783,6 +783,7 @@
   "saved": {
     "title": "Query đã lưu",
     "unbound": "Không gắn kết nối",
+    "no_sql_connection": "Không có kết nối SQL nào để mở truy vấn này: hãy thêm hoặc mở một kết nối MySQL hoặc PostgreSQL.",
     "save_title": "Lưu query",
     "name": "Tên query",
     "rename_title": "Đổi tên query",

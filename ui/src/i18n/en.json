@@ -783,6 +783,7 @@
   "saved": {
     "title": "Saved queries",
     "unbound": "No connection",
+    "no_sql_connection": "There is no SQL connection to open this query on: add or open a MySQL or PostgreSQL connection.",
     "save_title": "Save query",
     "name": "Query name",
     "rename_title": "Rename query",

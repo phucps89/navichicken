@@ -23,6 +23,7 @@ const bound: SavedQuery_Serialize = {
 const free: SavedQuery_Serialize = { ...bound, id: "q-2", name: "Chung", connection_id: null, database: null, sql: "SELECT 2" };
 
 let queries: SavedQuery_Serialize[];
+let connections: unknown[];
 let saved: SavedQuery_Serialize[];
 let deleted: string[];
 
@@ -39,6 +40,7 @@ function Tree() {
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   queries = [bound, free];
+  connections = [{ config: { id: "c1", name: "shop-dev", default_database: "shop" } }];
   saved = [];
   deleted = [];
   useTabs.getState().restore("p1", []);
@@ -49,7 +51,7 @@ beforeEach(async () => {
       case "list_profiles":
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "list_connections":
-        return [{ config: { id: "c1", name: "shop-dev", default_database: "shop" } }];
+        return connections;
       case "list_saved_queries":
         return queries;
       case "save_query": {
@@ -202,5 +204,62 @@ describe("saved queries grouped by database", () => {
     // Its database was missing on opening (the tab is on the default): kept, unless the tab moved on.
     expect(resavedDatabase("gone", "shop", "shop", "gone")).toBe("gone");
     expect(resavedDatabase("gone", "crm", "shop", "gone")).toBe("crm");
+  });
+});
+
+describe("saved queries never open as SQL on a Redis or MongoDB connection", () => {
+  const sql = { config: { id: "c1", kind: "MySql", name: "shop-dev", default_database: "shop" } };
+  const redis = { config: { id: "r1", kind: "Redis", name: "cache", default_database: null } };
+  const mongo = { config: { id: "m1", kind: "Mongo", name: "docs", default_database: "app" } };
+  const target = { database: "app", collection: "orders" };
+  const activeTab = {
+    redis: { id: "rt", kind: "redis", title: "cache", connId: "r1", database: null, redisDb: 0 },
+    mongo: { id: "mt", kind: "mongo_collection", title: "orders", connId: "m1", database: "app", target },
+  } as const;
+
+  function openAs(kind: "redis" | "mongo") {
+    const tab = activeTab[kind];
+    useTabs.setState({ tabs: [tab], activeId: tab.id });
+    useSessions.setState({ active: tab.connId });
+  }
+
+  it.each(["redis", "mongo"] as const)("with a %s tab active, an unbound query opens on the SQL connection", async (kind) => {
+    connections = [redis, mongo, sql];
+    openAs(kind);
+    const user = userEvent.setup();
+    renderWithProviders(<Tree />);
+    await user.click(await screen.findByText(t("saved.unbound")));
+    await user.dblClick(await screen.findByText("Chung"));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ kind: "sql", connId: "c1", database: "shop", savedQueryId: "q-2" });
+  });
+
+  it("a query bound to a connection that is not SQL opens on a SQL one, on its default database", async () => {
+    connections = [mongo, sql];
+    queries = [{ ...bound, id: "q-5", name: "Lạc", connection_id: "m1", database: "app" }];
+    openAs("mongo");
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionSavedQueries connId="m1" depth={0} />);
+    await user.click(await screen.findByText(t("saved.title")));
+    await user.dblClick(await screen.findByText("Lạc"));
+    const tab = useTabs.getState().tabs.at(-1)!;
+    expect(tab).toMatchObject({ kind: "sql", connId: "c1", database: "shop", savedQueryId: "q-5" });
+    expect(tab.verifyDatabase).toBeUndefined();
+  });
+
+  it("with no SQL connection at all, opening is disabled and says why", async () => {
+    connections = [redis, mongo];
+    openAs("redis");
+    const user = userEvent.setup();
+    renderWithProviders(<Tree />);
+    await user.click(await screen.findByText(t("saved.unbound")));
+    const row = await screen.findByText("Chung");
+    await user.dblClick(row);
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(useTabs.getState().tabs).toEqual([activeTab.redis]);
+    expect(row.closest("[role=treeitem]")).toHaveAttribute("title", expect.stringContaining(t("saved.no_sql_connection")));
+    fireEvent.contextMenu(row);
+    const item = await screen.findByRole("menuitem", { name: t("saved.menu.open") });
+    expect(item).toHaveAttribute("data-disabled");
+    expect(item.parentElement).toHaveAttribute("title", t("saved.no_sql_connection"));
   });
 });
