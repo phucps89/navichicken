@@ -4253,6 +4253,7 @@ dependencies = [
  "specta",
  "tempfile",
  "unicode-normalization",
+ "unicode-properties",
  "url",
  "uuid",
  "webpki-roots",

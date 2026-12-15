@@ -26,6 +26,9 @@ bitflags.workspace = true
 base64 = "0.22"
 # Text collation for sorting results (value_order); already in the tree via url/idna.
 unicode-normalization = "0.1.26"
+# General category (Cf/Zl/Zp) for escaping hidden characters in confirm previews;
+# already in the tree via stringprep.
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 specta = { workspace = true, optional = true, features = ["derive"] }
 # Process-wide rustls crypto provider shared by every driver (see `tls::ensure_crypto_provider`).
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }

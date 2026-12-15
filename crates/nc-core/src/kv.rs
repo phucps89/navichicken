@@ -605,8 +605,8 @@ fn create_lines(key: &KvBytes, value: &NewKeyValue, ttl_ms: Option<u64>) -> Vec<
 }
 
 /// `bytes` as a redis-cli double-quoted argument: `\\`, `\"`, `\n`, `\r`,
-/// `\t`, `\a`, `\b`; other control characters and bytes that are not UTF-8 as
-/// `\xHH`; printable text as is. Cut with `…` so the whole argument stays
+/// `\t`, `\a`, `\b`; other hidden characters ([`is_hidden`]) and bytes that
+/// are not UTF-8 as `\xHH`; printable text as is. Cut with `…` so the whole argument stays
 /// within [`PREVIEW_ARG_MAX`] characters, never inside an escape.
 fn quote(bytes: &[u8]) -> String {
     // Room for the closing quote and the `…`.
@@ -652,7 +652,7 @@ fn escape_char(c: char, out: &mut String) {
         '\t' => out.push_str("\\t"),
         '\u{7}' => out.push_str("\\a"),
         '\u{8}' => out.push_str("\\b"),
-        c if c.is_control() => {
+        c if is_hidden(c) => {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).bytes() {
                 let _ = write!(out, "\\x{b:02x}");
@@ -660,6 +660,21 @@ fn escape_char(c: char, out: &mut String) {
         }
         c => out.push(c),
     }
+}
+
+/// A character that would not show (or would reorder the text around it) in
+/// a confirmation: control (Cc), format (Cf, e.g. bidi overrides, zero-width
+/// space), line and paragraph separators (Zl, Zp). The same set as the UI's
+/// `bytes.ts` `HIDDEN`.
+fn is_hidden(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    matches!(
+        c.general_category(),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
 }
 
 /// A Redis reply, as the console shows it.
@@ -1031,6 +1046,21 @@ mod tests {
         let key = op.preview().split_once(' ').unwrap().1.to_owned();
         assert!(key.chars().count() <= 200);
         assert!(key.ends_with("\\xff…\""), "{key}");
+    }
+
+    #[test]
+    fn kv_op_preview_escapes_bidi_and_invisible_characters() {
+        // Cf (bidi overrides, zero-width, BOM, soft hyphen), Zl and Zp are
+        // escaped like control characters, as the UI's bytes.ts shows them.
+        let op = KvOp::Delete {
+            keys: vec![b(
+                "a\u{202e}b\u{200b}c\u{feff}\u{ad}\u{2028}\u{2029}é".as_bytes()
+            )],
+        };
+        assert_eq!(
+            op.preview(),
+            r#"UNLINK "a\xe2\x80\xaeb\xe2\x80\x8bc\xef\xbb\xbf\xc2\xad\xe2\x80\xa8\xe2\x80\xa9é""#
+        );
     }
 
     #[test]
