@@ -20,8 +20,10 @@ export const commands = {
 	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportReport, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
 	discardImport: (token: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("discard_import", { token }, options)),
 	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
+	/** See [`save`] and [`apply_saved`]. */
 	saveConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_connection", { input }, options)),
 	duplicateConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("duplicate_connection", { id }, options)),
+	/** See [`delete`]. */
 	deleteConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_connection", { id }, options)),
 	listGroups: (options?: InvokeOptions) => typedError<Group_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_groups", undefined, options)),
 	saveGroup: (group: Group_Deserialize, options?: InvokeOptions) => typedError<Group_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_group", { group }, options)),
