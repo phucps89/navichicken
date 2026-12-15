@@ -144,9 +144,12 @@ export function DocResultView({
 
   return (
     <>
-      {/* Everything drawn from the documents is made again for each result (paging, running again, a reload after a write). */}
+      {/*
+        Everything drawn from the documents (the selection, open cells) is made again for each result and each
+        page of it: a query tab pages within one result, and a selection holds indexes into the page shown.
+      */}
       <ResultBody
-        key={view.result_id}
+        key={`${view.result_id}:${rowOffset}`}
         view={view}
         rowOffset={rowOffset}
         pager={pager}
@@ -178,7 +181,7 @@ export function DocResultView({
 
 type ViewMode = "table" | "json";
 
-/** One result's toolbar, notes and documents; its selection belongs to that result. */
+/** One page of a result: its toolbar, notes and documents; its selection belongs to that page. */
 function ResultBody({
   view,
   rowOffset,

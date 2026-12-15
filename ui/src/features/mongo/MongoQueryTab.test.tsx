@@ -230,6 +230,27 @@ describe("MongoQueryTab", () => {
     await waitFor(() => expect(calls.released).toEqual(["r1"]));
   });
 
+  it("paging clears the selection: Delete and Edit never reach the next page's documents", async () => {
+    const { calls } = setup({
+      find: () => resultView("r1", { total_buffered: 1200, page: page({ has_more: true }) }),
+      fetchDocs: (offset) => page({ has_more: offset + 500 < 1200 }),
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: t("mongo.query.run") }));
+    await screen.findByRole("button", { name: t("mongo.doc.insert") });
+    fireEvent.click(screen.getByRole("rowheader", { name: "1" }));
+    fireEvent.click(screen.getByRole("rowheader", { name: "2" }), { ctrlKey: true });
+    expect(button(t("mongo.doc.delete"))).toBeEnabled();
+    await user.click(button(t("mongo.result.next")));
+    expect(await screen.findByText(t("mongo.result.range", { from: 501, to: 503 }))).toBeInTheDocument();
+    // Same result, next page: nothing is selected there.
+    expect(button(t("mongo.doc.delete"))).toBeDisabled();
+    expect(button(t("mongo.doc.edit"))).toBeDisabled();
+    await user.click(button(t("mongo.doc.delete")));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(calls.writes).toHaveLength(0);
+  });
+
   it("a result that arrives after the tab closed is released, and the running find cancelled", async () => {
     let answer: (v: unknown) => void = () => undefined;
     const { calls, unmount } = setup({ find: () => new Promise((resolve) => (answer = resolve)) });

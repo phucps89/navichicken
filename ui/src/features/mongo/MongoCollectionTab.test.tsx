@@ -131,6 +131,22 @@ describe("MongoCollectionTab", () => {
     expect(button(t("mongo.doc.delete"))).toBeEnabled();
   });
 
+  it("paging clears the selection: Delete never reaches the next page's documents", async () => {
+    const { calls } = setup({ find: (n) => resultView(`r${n + 1}`, { page: page({ has_more: n === 0 }) }) });
+    const user = userEvent.setup();
+    await waitFor(() => expect(calls.finds).toHaveLength(1));
+    await screen.findByRole("button", { name: t("mongo.doc.insert") });
+    fireEvent.click(screen.getByRole("rowheader", { name: "1" }));
+    expect(button(t("mongo.doc.delete"))).toBeEnabled();
+    await user.click(button(t("mongo.result.next")));
+    await waitFor(() => expect(calls.finds).toHaveLength(2));
+    // The next page is shown (the first page's result is released).
+    await waitFor(() => expect(calls.released).toEqual(["r1"]));
+    expect(button(t("mongo.doc.delete"))).toBeDisabled();
+    expect(button(t("mongo.doc.edit"))).toBeDisabled();
+    expect(calls.writes).toHaveLength(0);
+  });
+
   it("export_menu_calls_mongo_export", async () => {
     const { calls } = setup();
     const user = userEvent.setup();
