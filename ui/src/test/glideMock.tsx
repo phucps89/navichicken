@@ -1,5 +1,12 @@
-import { CompactSelection, type DataEditorProps, type GridSelection, GridCellKind } from "@glideapps/glide-data-grid";
-import { useRef } from "react";
+import {
+  CompactSelection,
+  type DataEditorProps,
+  type DataEditorRef,
+  type GridSelection,
+  GridCellKind,
+} from "@glideapps/glide-data-grid";
+import { forwardRef, useImperativeHandle, useRef } from "react";
+import { scrolledTo } from "./gridCalls";
 
 /** Rows the stand-in draws (enough for the tests' small results). */
 const MAX_ROWS = 50;
@@ -17,8 +24,21 @@ const MAX_ROWS = 50;
  * corner selects (or clears) all rows; Escape clears the selection.
  * Clicking a cell selects it, Shift+clicking another extends the range; ⌘/Ctrl-clicking adds its whole row to the
  * selected rows (like the row markers).
+ * A cell's background override is its `data-bg`; the ref's `scrollTo`
+ * calls are recorded in `scrolledTo` (`gridCalls`), `focus` focuses the table.
  */
-export function MockDataEditor(props: DataEditorProps) {
+export const MockDataEditor = forwardRef<DataEditorRef, DataEditorProps>(function MockDataEditor(props, ref) {
+  const table = useRef<HTMLTableElement>(null);
+  useImperativeHandle(
+    ref,
+    () =>
+      ({
+        scrollTo: (col: unknown, row: unknown) => {
+          if (typeof col === "number" && typeof row === "number") scrolledTo.push([col, row]);
+        },
+        focus: () => table.current?.focus(),
+      }) as unknown as DataEditorRef,
+  );
   const rows = Math.min(props.rows, MAX_ROWS);
   const markers = props.rowMarkers !== undefined && props.rowMarkers !== "none";
   const last = useRef<number | undefined>(undefined);
@@ -43,6 +63,8 @@ export function MockDataEditor(props: DataEditorProps) {
   };
   return (
     <table
+      ref={table}
+      tabIndex={0}
       aria-label="data grid"
       onKeyDown={(e) => {
         if (e.key === "Escape") selectRows(CompactSelection.empty());
@@ -111,6 +133,7 @@ export function MockDataEditor(props: DataEditorProps) {
               return (
                 <td
                   key={col}
+                  data-bg={cell.themeOverride?.bgCell}
                   onClick={(e) => {
                     const current = props.gridSelection;
                     const rowsSel = current?.rows ?? CompactSelection.empty();
@@ -160,4 +183,4 @@ export function MockDataEditor(props: DataEditorProps) {
       </tbody>
     </table>
   );
-}
+});

@@ -19,7 +19,8 @@
     "compare": "Compare",
     "clone": "Clone",
     "settings": "Settings",
-    "new_query_hint": "New query on the selected connection"
+    "new_query_hint": "New query on the selected connection",
+    "new_query_unavailable": "Open a SQL connection, or a MongoDB collection, to start a new query."
   },
   "tree": {
     "title": "Connections",
@@ -45,7 +46,9 @@
     "connecting": "Connecting…",
     "driver_short": {
       "MySql": "MY",
-      "Postgres": "PG"
+      "Postgres": "PG",
+      "Redis": "RD",
+      "Mongo": "MG"
     }
   },
   "tabs": {
@@ -55,7 +58,29 @@
     "label": "{{title}} · {{connection}}",
     "close": "Close {{title}}",
     "save_failed": "Could not save the editor tabs: {{message}}",
-    "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again."
+    "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again.",
+    "close_many": {
+      "title_one": "Close {{count}} tab?",
+      "title_other": "Close {{count}} tabs?",
+      "description_one": "{{count}} of them has an unsaved query, an open transaction or edits not applied yet. They will be lost.",
+      "description_other": "{{count}} of them have an unsaved query, an open transaction or edits not applied yet. They will be lost.",
+      "confirm": "Close tabs"
+    },
+    "menu": {
+      "close": "Close",
+      "close_others": "Close other tabs",
+      "close_right": "Close tabs to the right",
+      "close_left": "Close tabs to the left",
+      "close_all": "Close all tabs"
+    },
+    "redis_title": "db{{db}}",
+    "mongo_query_title": "Query {{n}} · {{collection}}",
+    "disconnected": {
+      "closed": "“{{name}}” is not open.",
+      "lost": "The connection to “{{name}}” was lost.",
+      "deleted": "The connection of this tab no longer exists.",
+      "settings_changed": "“{{name}}” was closed because its environment or read-only setting changed. Open it again to work under the new settings."
+    }
   },
   "status": {
     "not_connected": "Not connected",
@@ -88,6 +113,9 @@
     "details_label": "Details:",
     "config": {
       "invalid_uri": "The connection URI is not valid.",
+      "invalid_uri_password_in_uri": "The saved connection URI still contains a password. Edit the connection and save it again: the password then moves to the encrypted store.",
+      "invalid_uri_unencoded_char": "The connection URI has a character that must be percent-encoded: in the user name and password write @ as {{at}} and / as {{slash}}, and in options write @ as {{at}}.",
+      "invalid_uri_tls_conflict": "The TLS options of the connection URI contradict each other (for example tls=false together with another tls option).",
       "missing_host": "Enter the server host.",
       "unix_socket_unsupported": "Unix sockets are not supported on this system.",
       "tls_unsupported_on_socket": "TLS cannot be used over a Unix socket. Turn TLS off or connect over TCP.",
@@ -96,7 +124,13 @@
       "group_cycle": "A group cannot be moved into itself or one of its subgroups.",
       "uri_secret_param_unsupported": "The URI contains a secret parameter ({{param}}) that cannot be stored safely. Remove it from the URI and use the TLS fields instead.",
       "ssh_needs_tcp": "An SSH tunnel needs a host and port (or a URI with a single host). Unix sockets cannot be tunnelled.",
-      "connection_not_found": "The connection no longer exists in this profile."
+      "connection_not_found": "The connection no longer exists in this profile.",
+      "invalid_option": "The connection option {{key}} = {{value}} is unknown or not valid.",
+      "tls_mode_unsupported": "This TLS mode cannot be used for this connection. Choose another TLS mode.",
+      "redis_cluster_via_ssh_unsupported": "A Redis Cluster cannot be reached through an SSH tunnel. Connect to it directly.",
+      "redis_cluster_single_db": "A Redis Cluster only has database 0.",
+      "mongo_client_cert_unsupported": "MongoDB connections cannot use a TLS client certificate. Remove the client certificate.",
+      "mongo_ssh_needs_direct_connection": "Through an SSH tunnel MongoDB reaches one server only: turn on directConnection."
     },
     "driver": {
       "not_registered": "No driver is available for {{kind}}."
@@ -113,12 +147,14 @@
       "not_implemented": "This is not supported yet."
     },
     "session": {
-      "connection_lost": "The connection to the server was lost. The statement was not run again.",
+      "connection_lost": "The connection to the server was lost. The statement was not run again, so whether it took effect is unknown.",
+      "connection_lost_not_sent": "The connection to the server was lost. The statement was not sent, so it did not run.",
       "in_transaction": "Commit or roll back the open transaction first.",
       "reopened_transaction_lost": "The connection had been lost with a transaction open. A new session was opened; the changes of that transaction are gone.",
       "not_found": "This editor session is closed.",
       "connection_not_open": "The connection is not open.",
-      "closed": "The connection was closed while it was opening."
+      "closed": "The connection was closed while it was opening.",
+      "wrong_paradigm": "This action is not available for this kind of connection."
     },
     "safety": {
       "read_only_blocked": "Blocked: this connection is read-only and the statement may change data."
@@ -218,6 +254,36 @@
       "filter_value_required": "The filter on column {{column}} needs at least one value.",
       "not_in_null": "The NOT IN filter on column {{column}} lists NULL, so it would match no row. Remove NULL from the list.",
       "filter_too_many_values": "The filter on column {{column}} lists too many values (at most {{max}})."
+    },
+    "ipc": {
+      "invalid_bytes": "The binary value sent by the app is not valid."
+    },
+    "redis": {
+      "parse_error": "The command cannot be read. Check its quotes.",
+      "command_refused": "The console does not run {{command}}. Use the key browser to find keys.",
+      "command_refused_invalid_index": "Inside a transaction the console does not queue {{command}} with an index that is not a database number: it would fail when the transaction runs, after the commands before it.",
+      "select_unverified": "Inside this transaction the console could not check a queued SELECT (the server does not allow CONFIG GET databases), so it does not queue {{command}} after it: the database it would run in is uncertain. Run the SELECT before MULTI.",
+      "wrong_type": "The key holds another type of value than this operation needs.",
+      "key_exists": "A key with this name already exists. Nothing was changed.",
+      "key_not_found": "The key (or field) no longer exists.",
+      "list_changed": "The list changed since it was read. Reload it and try again.",
+      "crossslot": "The keys of this command are in different cluster slots.",
+      "noperm": "The Redis user is not allowed to run this command or access this key.",
+      "reply_truncated": "The reply was larger than {{limit_mb}} MB, so only its start is shown; the rest is marked as omitted. The command ran."
+    },
+    "mongo": {
+      "srv_lookup_failed": "The mongodb+srv:// address could not be resolved. Enter a mongodb:// URI with the list of hosts instead.",
+      "json_invalid": "The JSON text is not valid (line {{line}}, column {{column}}).",
+      "id_changed": "The document's _id cannot be changed. Nothing was saved.",
+      "cannot_drop_id_index": "The _id index cannot be dropped.",
+      "documents_missing": "{{actual}} of {{expected}} documents were deleted; the others no longer existed.",
+      "document_not_editable": "This document contains a sub-document with an Extended JSON key (such as $oid or $date) that the editor cannot write back unchanged, so it cannot be saved as a whole. Nothing was changed. Edit its other fields one by one instead.",
+      "document_not_editable_duplicate_keys": "This document repeats a field name, so it cannot be edited here: as text only the last value would be kept, and MongoDB does not define what an update of such a document does, so its fields cannot be edited one by one either. Nothing was changed.",
+      "document_not_editable_not_round_trippable": "This document cannot be edited as text: its text form would not write it back byte for byte (for example a NaN with a payload, or array keys out of order). Nothing was changed. Its individual fields can still be edited in the table.",
+      "view_read_only": "Documents of a view cannot be edited.",
+      "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database.",
+      "op_id_in_use": "Another operation with the same id is still running. Wait for it to finish or cancel it, then try again.",
+      "result_reshaped": "This result shows a projection or the output of a pipeline, not the stored documents, so it cannot be edited. To change documents, open the collection's documents with a plain find, without a projection or a pipeline."
     }
   },
   "env": {
@@ -240,10 +306,23 @@
         "drop_other": "drops {{kind}} {{name}}",
         "truncate": "empties the table {{name}} (TRUNCATE)",
         "delete_without_where": "deletes every row of {{table}} (DELETE without WHERE)",
-        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)"
+        "update_without_where": "changes every row of {{table}} (UPDATE without WHERE)",
+        "flush_db": "deletes every key of database {{db}} (FLUSHDB)",
+        "flush_all": "deletes every key of every database on {{name}} (FLUSHALL)",
+        "delete_keys_one": "deletes {{count}} key",
+        "delete_keys_other": "deletes {{count}} keys",
+        "delete_documents_one": "deletes {{count}} document from {{collection}}",
+        "delete_documents_other": "deletes {{count}} documents from {{collection}}"
       },
       "type_name": "Type {{name}} to confirm",
-      "confirm": "Confirm and run"
+      "confirm": "Confirm and run",
+      "description_operations_one": "{{count}} operation on {{connection}} needs your confirmation. Nothing has run yet.",
+      "description_operations_other": "{{count}} operations on {{connection}} need your confirmation. Nothing has run yet.",
+      "operations": "Operations to confirm",
+      "item_operation": "Operation {{n}}: {{reason}}"
+    },
+    "blocked": {
+      "title": "Not run"
     }
   },
   "profile": {
@@ -305,6 +384,8 @@
       "rds_hint": "This is an Amazon RDS host. Verifying the server with the bundled RDS certificates (Verify CA and host name) is recommended.",
       "rds_apply": "Use RDS settings",
       "prod_tls_warning": "This is a production connection, but TLS is off or may fall back to an unencrypted connection.",
+      "rename_open_notice": "This connection is open. The new name applies after you reconnect: until then, confirmations that ask you to type the connection name still expect the old one.",
+      "safety_open_notice": "This connection is open. Saving closes it, so that the new environment or read-only setting applies when you open it again.",
       "tab_general": "General",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",
@@ -350,6 +431,11 @@
       "ssh_key_passphrase": "Key passphrase",
       "keepalive_secs": "Keepalive (seconds)",
       "tls_mode": "TLS mode",
+      "tls_reason": {
+        "verify_ca_cluster": "Verify CA is not available for a Redis Cluster: choose Verify CA and host name, or Require.",
+        "verify_ca_mongo": "Verify CA is not available for MongoDB: choose Verify CA and host name, or Require.",
+        "verify_full_ssh": "Verify CA and host name is not available for MongoDB through an SSH tunnel: the tunnel's address (127.0.0.1) is not on the server certificate. Choose Require."
+      },
       "use_rds_bundle": "Use the bundled Amazon RDS certificates",
       "ca_cert": "CA certificate file",
       "client_cert": "Client certificate file",
@@ -360,6 +446,26 @@
       "query_timeout_hint": "Leave empty for no limit.",
       "options": "Driver options",
       "options_hint": "One key=value per line.",
+      "redis": {
+        "uri_placeholder": "redis://user:password@host:6379/0",
+        "db": "Database index",
+        "db_cluster_hint": "A Redis Cluster has only database 0.",
+        "mode": "Mode",
+        "mode_standalone": "Standalone",
+        "mode_cluster": "Cluster",
+        "key_separator": "Key separator",
+        "cluster_ssh_error": "Cluster mode cannot be used with an SSH tunnel: turn the tunnel off or choose Standalone.",
+        "cluster_ssh_warning": "A Redis Cluster does not work through an SSH tunnel: the cluster nodes reply with their internal addresses, which the tunnel does not reach."
+      },
+      "mongo": {
+        "uri_placeholder": "mongodb+srv://user:password@cluster0.example.net/database",
+        "uri_hint": "A mongodb:// or mongodb+srv:// URI, without the password. If the mongodb+srv:// name cannot be resolved, list the hosts instead: mongodb://h1:27017,h2:27017/?replicaSet=rs0.",
+        "auth_source": "Authentication database (authSource)",
+        "replica_set": "Replica set (replicaSet)",
+        "direct_connection": "Connect to this server only (directConnection)",
+        "direct_ssh_hint": "Always on through an SSH tunnel.",
+        "ssh_warning": "Through an SSH tunnel MongoDB reaches one server only: directConnection=true is set, and the other members of a replica set are not used."
+      },
       "save": "Save"
     },
     "open_failed": "Cannot open “{{name}}”",
@@ -448,15 +554,24 @@
       "view_ddl": "View DDL",
       "new_query": "New query here",
       "copy_name": "Copy name",
-      "refresh": "Refresh"
+      "refresh": "Refresh",
+      "open": "Open",
+      "manage_indexes": "Manage indexes"
+    },
+    "redis": {
+      "db": "db{{db}} ({{keys}})",
+      "db_cluster": "db0 (cluster)"
+    },
+    "mongo": {
+      "indexes": "Indexes",
+      "indexes_count": "Indexes ({{count}})"
     }
   },
   "ddl": {
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Refresh",
-    "not_open": "Open the connection to read the DDL."
+    "refresh": "Refresh"
   },
   "quick_open": {
     "title": "Find an object",
@@ -580,6 +695,24 @@
       "done_other": "Exported {{count}} rows",
       "truncated": "only the buffered rows: the result was cut off at the buffer limit",
       "default_name": "result-{{n}}"
+    },
+    "find": {
+      "label": "Find in data",
+      "text": "Text to find",
+      "placeholder": "Find…",
+      "scope_hint": "Searches every row the result holds (full values, as shown), not only the rows on screen. Enter: next, Shift+Enter: previous, Esc: close.",
+      "counter": "{{current}}/{{total}}",
+      "counter_capped": "{{current}}/{{total}}+",
+      "no_results": "0 results",
+      "previous": "Previous match (Shift+Enter)",
+      "next": "Next match (Enter)",
+      "match_case": "Match case",
+      "column": "Column to search",
+      "all_columns": "All columns",
+      "loaded_rows_only": "only the loaded rows",
+      "pending_short": "pending changes not searched",
+      "pending_hint": "Find searches the values read from the server: pending (unapplied) changes and added rows are not searched.",
+      "close": "Close (Esc)"
     }
   },
   "edit": {
@@ -659,6 +792,7 @@
   "saved": {
     "title": "Saved queries",
     "unbound": "No connection",
+    "no_sql_connection": "There is no SQL connection to open this query on: add or open a MySQL or PostgreSQL connection.",
     "save_title": "Save query",
     "name": "Query name",
     "rename_title": "Rename query",
@@ -771,7 +905,9 @@
         "overwritten_one": "{{count}} existing connection overwritten",
         "overwritten_other": "{{count}} existing connections overwritten",
         "copied_one": "{{count}} connection added as a copy",
-        "copied_other": "{{count}} connections added as copies"
+        "copied_other": "{{count}} connections added as copies",
+        "closed_one": "{{count}} open connection was closed because the import changed its environment or read-only setting. Open it again to work under the new settings.",
+        "closed_other": "{{count}} open connections were closed because the import changed their environment or read-only setting. Open them again to work under the new settings."
       },
       "fix_keys": "These connections point to an SSH key file that is not on this computer. Choose the key file again in their settings:",
       "choose_key": "Choose key file for {{name}}",
@@ -810,7 +946,8 @@
       "editor_run_all": "Run the whole script",
       "editor_format": "Format SQL",
       "editor_save": "Save query",
-      "editor_toggle_comment": "Toggle line comment"
+      "editor_toggle_comment": "Toggle line comment",
+      "grid_find": "Find in the grid data"
     }
   },
   "temporal": {
@@ -825,5 +962,423 @@
     "offset": "UTC offset",
     "year": "Year",
     "use": "Set"
+  },
+  "redis": {
+    "tab": {
+      "views": "Views of db{{db}}",
+      "keys": "Keys",
+      "console": "Console",
+      "server": "Server"
+    },
+    "type": {
+      "string": "String",
+      "hash": "Hash",
+      "list": "List",
+      "set": "Set",
+      "zset": "Sorted set",
+      "stream": "Stream"
+    },
+    "keys": {
+      "pattern": "Pattern",
+      "type_filter": "Type",
+      "all_types": "All types",
+      "scan": "Scan",
+      "load_more": "Load more",
+      "loading": "Scanning…",
+      "tree": "Keys",
+      "new_key": "New key",
+      "not_scanned": "Press Scan to list the keys matching the pattern. Keys are read with SCAN, one page per click.",
+      "none": "No key matches the pattern.",
+      "total": "{{total}} keys in the database",
+      "loaded": "{{loaded}} loaded",
+      "loaded_of": "{{loaded}} loaded of {{total}} keys in the database",
+      "all_loaded": "All matching keys are loaded.",
+      "folder": "{{name}} ({{keys}})"
+    },
+    "key": {
+      "details": "Key details",
+      "type": "Type",
+      "length": "Length",
+      "encoding": "Encoding",
+      "memory": "Memory",
+      "ttl": "TTL",
+      "no_ttl": "No expiry",
+      "ttl_seconds_one": "{{count}} second",
+      "ttl_seconds_other": "{{count}} seconds",
+      "bytes_one": "{{count}} byte",
+      "bytes_other": "{{count}} bytes",
+      "unknown": "Unknown",
+      "ttl_input": "TTL in seconds",
+      "set_ttl": "Set TTL",
+      "remove_ttl": "Remove TTL",
+      "rename": "Rename",
+      "delete": "Delete",
+      "refresh": "Refresh",
+      "ttl_invalid": "Enter a whole number of seconds greater than 0.",
+      "gone": "This key no longer exists.",
+      "loading": "Reading the key…",
+      "rename_title": "Rename key",
+      "rename_to": "New name",
+      "rename_submit": "Rename",
+      "select_hint": "Select a key to see it."
+    },
+    "bytes": {
+      "mode": "Input as",
+      "text": "Text",
+      "escaped": "Escaped bytes",
+      "escaped_help": "Write \\xhh for a byte, \\\\ for a backslash, \\\" for a quote, and \\n \\r \\t \\a \\b for control characters.",
+      "error": {
+        "bad_escape": "Unknown escape at position {{position}}. Write \\\\ for a backslash.",
+        "trailing_backslash": "The text ends with a backslash (position {{position}}). Write \\\\ for a backslash.",
+        "bad_hex": "\\x at position {{position}} must be followed by two hex digits.",
+        "bare_quote": "Write \\\" for a quote (position {{position}}).",
+        "unclosed_quote": "The opening quote is not closed."
+      }
+    },
+    "new_key": {
+      "title": "New key",
+      "name": "Key name",
+      "type": "Type",
+      "value": "Value",
+      "cell": "{{column}} {{row}}",
+      "col": {
+        "field": "Field",
+        "value": "Value",
+        "element": "Element",
+        "member": "Member",
+        "score": "Score"
+      },
+      "add_row": "Add row",
+      "remove_row": "Remove row {{row}}",
+      "ttl": "TTL in seconds (optional)",
+      "create": "Create",
+      "key_required": "Enter a key name.",
+      "score_invalid": "Row {{row}}: the score must be a number, inf or -inf.",
+      "value_error": "{{field}}: {{message}}"
+    },
+    "value": {
+      "section": "Value",
+      "refresh": "Reload value",
+      "reload": "Reload",
+      "loading": "Reading the value…",
+      "other_type": "Values of type {{type}} cannot be shown here.",
+      "value": "Value",
+      "mode_of": "{{field}}: input as",
+      "text_refused": "These bytes can only be edited escaped.",
+      "save": "Save",
+      "filter": "Filter",
+      "load_more": "Load more",
+      "empty": "(empty)",
+      "edit_item": "Edit {{name}}",
+      "delete_item": "Delete {{name}}",
+      "load_full": "Load full",
+      "load_full_item": "Load full value of {{name}}",
+      "load_full_value": "Load full value",
+      "item_preview": "(preview of {{total}} bytes)",
+      "preview": "Showing the first {{shown}} of {{total}} bytes. Load the full value to edit it.",
+      "cut_readonly": "Cut to a preview: it cannot be edited here.",
+      "too_long": "Too large to edit here.",
+      "too_large": "This value is too large to edit here (over 4 MiB as text). The Text and JSON views show its first 64 KiB; the Hex view shows all of it.",
+      "cell_error": "{{field}}: {{message}}",
+      "range": "{{from}}–{{to}} of {{total}}",
+      "prev": "Previous",
+      "next": "Next",
+      "view": {
+        "label": "View as",
+        "text": "Text",
+        "json": "JSON",
+        "hex": "Hex"
+      },
+      "json_hint": "Pretty-printed for reading only. If you edit here, Save stores exactly the text in the editor.",
+      "json_invalid": "Not valid JSON: shown as it is. It can still be saved as text.",
+      "json_needs_text": "This value holds bytes that are edited escaped. Use the Text view to edit it.",
+      "json_editor": "JSON value",
+      "hex_readonly": "The hex view is read-only.",
+      "hex": {
+        "table": "Hex dump",
+        "offset": "Offset",
+        "bytes": "Bytes",
+        "ascii": "ASCII"
+      },
+      "hash": {
+        "table": "Fields",
+        "field": "Field",
+        "filter": "Field pattern",
+        "add": "Add field",
+        "add_title": "Add field",
+        "edit_title": "Edit the value of {{name}}"
+      },
+      "set": {
+        "table": "Members",
+        "member": "Member",
+        "filter": "Member pattern",
+        "add": "Add member",
+        "add_title": "Add member",
+        "edit_title": "Change member"
+      },
+      "list": {
+        "table": "Elements",
+        "index": "Index",
+        "jump": "Jump to index",
+        "go": "Go",
+        "push_head": "Push to head",
+        "push_tail": "Push to tail",
+        "edit": "Edit element {{index}}",
+        "remove": "Remove element {{index}}",
+        "edit_title": "Edit element {{index}}"
+      },
+      "zset": {
+        "table": "Members",
+        "rank": "Rank",
+        "member": "Member",
+        "score": "Score",
+        "order": "Order",
+        "asc": "Ascending score",
+        "desc": "Descending score",
+        "add": "Add member",
+        "add_title": "Add member",
+        "edit_score": "Edit score of {{name}}",
+        "rename": "Rename {{name}}",
+        "score_invalid": "The score must be a number (1.5, -2, 1e10), inf or -inf."
+      },
+      "stream": {
+        "table": "Entries",
+        "id": "Entry ID (* lets the server pick)",
+        "id_header": "ID",
+        "fields": "Fields",
+        "field": "Field",
+        "total": "{{total}} entries, newest first",
+        "older": "Load older",
+        "add": "Add entry",
+        "add_title": "Add entry",
+        "add_row": "Add field",
+        "remove_row": "Remove field {{row}}",
+        "cell": "{{column}} {{row}}",
+        "select": "Select entry {{id}}",
+        "delete_selected": "Delete selected",
+        "id_invalid": "Enter * or an ID such as 1700000000000-0.",
+        "groups": "Consumer groups",
+        "group": "Group",
+        "consumers": "Consumers",
+        "pending": "Pending",
+        "last_delivered": "Last delivered ID",
+        "no_groups": "No consumer groups."
+      }
+    },
+    "console": {
+      "toolbar": "Console",
+      "input": "Command",
+      "output": "Console output",
+      "prompt": "db{{db}}>",
+      "prompt_multi": "db{{db}}(TX)>",
+      "placeholder": "Type a Redis command and press Enter",
+      "stop": "Stop",
+      "clear": "Clear",
+      "running": "Running…",
+      "elapsed": "{{ms}} ms",
+      "not_run": "Not run.",
+      "at_column": "At column {{column}}.",
+      "one_line_paste": "One command per run: only the first line was pasted.",
+      "reply": "Reply",
+      "reopened": "The console's session is gone: the next command runs in a new console session in db{{db}}.",
+      "reopened_tx_lost": "The console's session is gone: the next command runs in a new console session in db{{db}}. The open transaction was lost."
+    },
+    "reply": {
+      "nil": "(nil)",
+      "int": "(integer) {{v}}",
+      "double": "(double) {{v}}",
+      "true": "(true)",
+      "false": "(false)",
+      "error": "(error) {{v}}",
+      "array_one": "array, {{count}} item",
+      "array_other": "array, {{count}} items",
+      "set_one": "set, {{count}} member",
+      "set_other": "set, {{count}} members",
+      "map_one": "map, {{count}} entry",
+      "map_other": "map, {{count}} entries",
+      "key": "key",
+      "value": "value",
+      "omitted": "… {{count}} more",
+      "show_more": "Show more ({{left}} left)",
+      "preview": "(preview of {{total}} bytes)"
+    },
+    "server": {
+      "node": "Node",
+      "node_primary": "{{addr}} (primary)",
+      "node_replica": "{{addr}} (replica)",
+      "refresh": "Refresh",
+      "info": "Server information",
+      "filter": "Filter fields",
+      "no_match": "No field matches the filter.",
+      "field": "Field",
+      "value": "Value",
+      "clients": "Clients",
+      "slowlog": "Slow log",
+      "slowlog_hint": "The last {{count}} slow commands, newest first.",
+      "slowlog_empty": "The slow log is empty.",
+      "clients_empty": "No clients.",
+      "loading": "Reading…",
+      "id": "ID",
+      "time": "Time",
+      "duration": "Duration",
+      "duration_us": "{{us}} µs",
+      "command": "Command",
+      "client": "Client"
+    }
+  },
+  "mongo": {
+    "query": {
+      "filter": "Filter",
+      "projection": "Projection",
+      "sort": "Sort",
+      "filter_placeholder": "Filter, e.g. {status: \"paid\"}",
+      "projection_placeholder": "Projection, e.g. {name: 1}",
+      "sort_placeholder": "Sort, e.g. {created: -1}",
+      "skip": "Skip",
+      "limit": "Limit",
+      "limit_placeholder": "Limit (none)",
+      "run": "Run",
+      "run_hint": "Run (⌘/Ctrl+Enter)",
+      "cancel": "Cancel",
+      "count": "Count",
+      "counted_one": "{{count}} document matches",
+      "counted_other": "{{count}} documents match"
+    },
+    "result": {
+      "view": "View",
+      "table": "Table",
+      "json": "JSON",
+      "range": "Documents {{from}}–{{to}}",
+      "empty": "No documents",
+      "previous": "Previous page",
+      "next": "Next page",
+      "elapsed": "{{ms}} ms",
+      "truncated": "Only part of the result was read: it reached the buffer limit.",
+      "documents": "Documents",
+      "loading": "Loading documents…"
+    },
+    "doc": {
+      "insert": "Insert",
+      "edit": "Edit",
+      "delete": "Delete",
+      "edit_title": "Edit document",
+      "insert_title": "Insert documents",
+      "editor": "Document (shell JSON)",
+      "loading": "Loading the document…",
+      "not_editable_as_text": "This document cannot be edited as text: its text form would not save it back unchanged (it holds a sub-document shaped like an Extended JSON value, such as {$oid: …} or {$date: …}). Nothing was changed. Its individual fields can still be edited in the table."
+    },
+    "write": {
+      "review": "Review",
+      "review_hint": "This operation will run:",
+      "preview": "Operation preview",
+      "save": "Save",
+      "back": "Back",
+      "reloaded": "The documents were read again.",
+      "saved": "Saved.",
+      "inserted_one": "Inserted {{count}} document.",
+      "inserted_other": "Inserted {{count}} documents.",
+      "deleted_one": "Deleted {{count}} document.",
+      "deleted_other": "Deleted {{count}} documents."
+    },
+    "grid": {
+      "value": "Value",
+      "edit_title": "Edit field {{field}}",
+      "cannot_replace": "The stored document's text could not be read to change this field. Nothing was changed. Use Edit to change the whole document.",
+      "invalid": {
+        "bool": "Enter true or false.",
+        "int32": "Enter a whole number from -2147483648 to 2147483647 (the field is an Int32). To change its type, edit the document.",
+        "int64": "Enter a whole number from -9223372036854775808 to 9223372036854775807 (the field is an Int64). To change its type, edit the document.",
+        "double": "Enter a number, NaN, Infinity or -Infinity (the field is a Double). To change its type, edit the document.",
+        "decimal": "Enter a decimal number (the field is a Decimal128). To change its type, edit the document.",
+        "date": "Enter a date and time with its time zone, e.g. 2024-01-02T03:04:05.006Z."
+      }
+    },
+    "json": {
+      "tree": "Documents as JSON",
+      "document": "Document {{n}}",
+      "expand": "Expand",
+      "collapse": "Collapse",
+      "no_id": "(no _id)",
+      "unreadable": "This document could not be read."
+    },
+    "export": {
+      "button": "Export",
+      "json": "JSON (Extended JSON)…",
+      "csv": "CSV (Excel)…",
+      "json_filter": "JSON file",
+      "csv_filter": "CSV file",
+      "running": "Exporting…",
+      "done_one": "Exported {{count}} document",
+      "done_other": "Exported {{count}} documents",
+      "truncated": "only the buffered documents: the result had reached the buffer limit",
+      "json_page": "Export this page (JSON)…",
+      "csv_page": "Export this page (CSV)…",
+      "done_page_one": "Exported {{count}} document (this page)",
+      "done_page_other": "Exported {{count}} documents (this page)"
+    },
+    "editor": {
+      "database": "Database",
+      "collection": "Collection",
+      "choose_collection": "Choose a collection…",
+      "choose_hint": "Choose a collection of {{db}} to query.",
+      "mode": "Query type",
+      "find": "Find",
+      "aggregate": "Aggregate",
+      "pipeline": "Pipeline (shell JSON array of stages)",
+      "pipeline_short": "Pipeline",
+      "running": "Running…"
+    },
+    "explain": {
+      "button": "Explain",
+      "verbosity": "Explain verbosity",
+      "query_planner": "Query plan",
+      "execution_stats": "Execution statistics",
+      "not_cancellable": "Explaining… An explain cannot be cancelled.",
+      "title": "Query plan",
+      "winning_plan": "Winning plan",
+      "plan": "Plan",
+      "raw": "Raw JSON",
+      "raw_output": "Explain output",
+      "index": "index {{name}}",
+      "n_returned": "nReturned {{count}}",
+      "stage_time": "≈{{ms}} ms",
+      "total_time": "Execution time: {{ms}} ms",
+      "total_returned": "Documents returned: {{count}}",
+      "docs_examined": "Documents examined: {{count}}",
+      "keys_examined": "Index keys examined: {{count}}",
+      "pipeline": "Then these pipeline stages:",
+      "no_plan": "No winning plan could be read from this output. The raw explain output is shown instead."
+    },
+    "index": {
+      "title": "Indexes",
+      "documents": "Documents",
+      "sub_view": "Show",
+      "list": "Indexes",
+      "name": "Name",
+      "keys": "Keys",
+      "options": "Options",
+      "unique": "Unique",
+      "sparse": "Sparse",
+      "ttl": "TTL (seconds)",
+      "ttl_value": "TTL {{secs}} s",
+      "drop_label": "Drop index {{name}}",
+      "create": "Create index",
+      "create_title": "New index",
+      "keys_placeholder": "Keys, e.g. {status: 1, created: -1}",
+      "name_placeholder": "Name (default: from the keys)",
+      "ttl_placeholder": "TTL seconds (none)",
+      "ttl_invalid": "TTL must be a whole number of seconds, 0 or more.",
+      "created": "Index {{name}} created.",
+      "dropped": "Index {{name}} dropped.",
+      "empty": "This collection has no indexes.",
+      "loading": "Loading indexes…"
+    }
+  },
+  "crash": {
+    "app_title": "Something went wrong while showing the app.",
+    "tab_title": "This tab could not be shown.",
+    "reload_view": "Reload view",
+    "close_tab": "Close tab",
+    "reload_app": "Reload app view"
   }
 }

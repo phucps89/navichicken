@@ -8,8 +8,8 @@ use super::{blocking, profile::current, uri};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
 use nc_core::{
-    ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, GroupId, NcError, NcResult,
-    SecretKey, SecretKind, codes, redact_uri, split_uri_password,
+    AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, GroupId, NcError,
+    NcResult, SecretKey, SecretKind, codes, redact_uri, split_uri_password,
 };
 use nc_profile::{ConnectionRepo, Group, GroupRepo, ProfileDb, ProfileDbSecretStore};
 use nc_secrets::SecretStore;
@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fmt;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, State};
 
 /// Which secrets are stored for a connection. Never the values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Type)]
@@ -119,7 +119,9 @@ impl fmt::Debug for ParsedUri {
 }
 
 /// Takes a password typed inside a URI endpoint out of the URI and makes it
-/// the DB password update (unless the input already sets that password).
+/// the DB password update (unless the input already sets that password). A
+/// URI with a password means password authentication, so the method becomes
+/// [`AuthMethod::Password`] and the password actually reaches the server.
 pub(crate) fn move_uri_password(
     config: &mut ConnectionConfig,
     secrets: &mut SecretsUpdate,
@@ -127,10 +129,11 @@ pub(crate) fn move_uri_password(
     if let Endpoint::Uri { uri } = &mut config.endpoint {
         let (clean, password) = split_uri_password(uri)?;
         *uri = clean;
-        if let Some(pw) = password
-            && matches!(secrets.db_password, SecretUpdate::Keep)
-        {
-            secrets.db_password = SecretUpdate::Set(pw);
+        if let Some(pw) = password {
+            config.auth.method = AuthMethod::Password;
+            if matches!(secrets.db_password, SecretUpdate::Keep) {
+                secrets.db_password = SecretUpdate::Set(pw);
+            }
         }
     }
     Ok(())
@@ -198,15 +201,43 @@ pub fn save(state: &AppState, input: ConnectionInput) -> NcResult<ConnectionView
     view_of(&p.db, config)
 }
 
+/// After [`save`]: an open connection whose environment or read-only flag
+/// differs from `saved` runs under its old safety settings, so it is closed
+/// as a manual close would (its editor sessions, consoles and results go
+/// with it; the UI hears `connection-status` closed) and is used again only
+/// once opened with the new ones. Any other change (a new name, endpoint, …)
+/// applies at the next open and leaves it open. Returns whether it closed
+/// the connection.
+pub async fn apply_saved(state: &AppState, saved: &ConnectionConfig) -> bool {
+    let Some(open) = state.engine.connection(saved.id) else {
+        return false;
+    };
+    let changed =
+        open.config.environment != saved.environment || open.config.read_only != saved.read_only;
+    drop(open);
+    if changed {
+        state.engine.close(saved.id).await;
+    }
+    changed
+}
+
 pub fn duplicate(state: &AppState, id: ConnectionId) -> NcResult<ConnectionView> {
     let p = current(state)?;
     let copy = ConnectionRepo::duplicate(&p.db, id)?;
     view_of(&p.db, copy)
 }
 
-/// Deletes a connection and its secrets.
-pub fn remove(state: &AppState, id: ConnectionId) -> NcResult<()> {
-    ConnectionRepo::delete(&current(state)?.db, id)
+/// Deletes a connection and its secrets. One that is open is closed as
+/// well: its editor sessions, Redis consoles and connection-owned results go
+/// with it, and the UI hears `connection-status` closed (nothing is left
+/// open under a deleted id).
+pub async fn delete(state: &AppState, id: ConnectionId) -> NcResult<()> {
+    let profile = current(state)?;
+    tokio::task::spawn_blocking(move || ConnectionRepo::delete(&profile.db, id))
+        .await
+        .map_err(|e| NcError::new(codes::APP_INTERNAL).with_detail(e.to_string()))??;
+    state.engine.close(id).await;
+    Ok(())
 }
 
 pub fn groups(state: &AppState) -> NcResult<Vec<Group>> {
@@ -257,12 +288,15 @@ pub async fn list_connections(app: AppHandle) -> Result<Vec<ConnectionView>, Ipc
     blocking(app, list).await
 }
 
+/// See [`save`] and [`apply_saved`].
 #[tauri::command]
 pub async fn save_connection(
     app: AppHandle,
     input: ConnectionInput,
 ) -> Result<ConnectionView, IpcError> {
-    blocking(app, move |s| save(s, input)).await
+    let view = blocking(app.clone(), move |s| save(s, input)).await?;
+    apply_saved(&app.state::<AppState>(), &view.config).await;
+    Ok(view)
 }
 
 #[tauri::command]
@@ -273,9 +307,13 @@ pub async fn duplicate_connection(
     blocking(app, move |s| duplicate(s, id)).await
 }
 
+/// See [`delete`].
 #[tauri::command]
-pub async fn delete_connection(app: AppHandle, id: ConnectionId) -> Result<(), IpcError> {
-    blocking(app, move |s| remove(s, id)).await
+pub async fn delete_connection(
+    state: State<'_, AppState>,
+    id: ConnectionId,
+) -> Result<(), IpcError> {
+    Ok(delete(&state, id).await?)
 }
 
 #[tauri::command]
@@ -632,6 +670,60 @@ mod tests {
     }
 
     #[test]
+    fn mongo_uri_password_is_stored_as_a_secret_and_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = open_state(dir.path());
+        let mut cfg = config("docs");
+        cfg.kind = DataSourceKind::Mongo;
+        cfg.ssh = None;
+        cfg.tls = TlsConfig::default();
+        cfg.options = BTreeMap::new();
+        cfg.auth = AuthConfig {
+            username: None,
+            method: AuthMethod::None,
+        };
+        cfg.endpoint = Endpoint::Uri {
+            uri: "mongodb://app:p%40ss@h1:27017,h2:27017/shop?replicaSet=rs0".into(),
+        };
+        let v = save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v.config.endpoint,
+            Endpoint::Uri {
+                uri: "mongodb://app@h1:27017,h2:27017/shop?replicaSet=rs0".into()
+            }
+        );
+        // The engine supplies the stored password only with password auth.
+        assert_eq!(v.config.auth.method, AuthMethod::Password);
+        assert_eq!(
+            stored(&st, cfg.id, SecretKind::DbPassword).as_deref(),
+            Some("p@ss")
+        );
+
+        // A SOCKS5 proxy password has no place to go: refused, nothing saved.
+        cfg.id = ConnectionId::new();
+        cfg.endpoint = Endpoint::Uri {
+            uri: "mongodb://h/?proxyHost=p&proxyPassword=k3y".into(),
+        };
+        let e = save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::CONFIG_URI_SECRET_PARAM_UNSUPPORTED);
+        assert_eq!(list(&st).unwrap().len(), 1);
+    }
+
+    #[test]
     fn sslpassword_in_a_uri_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let st = open_state(dir.path());
@@ -701,11 +793,157 @@ mod tests {
         let copy = duplicate(&st, cfg.id).unwrap();
         assert_eq!(copy.config.name, "a (2)");
         assert_eq!(list(&st).unwrap().len(), 2);
-        remove(&st, cfg.id).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(delete(&st, cfg.id))
+            .unwrap();
         let left = list(&st).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].config.id, copy.config.id);
         assert_eq!(stored(&st, cfg.id, SecretKind::DbPassword), None);
+    }
+
+    /// `delete_connection`: an open connection is closed with the delete;
+    /// its Redis console and the results it owns go with it.
+    #[tokio::test]
+    async fn deleting_an_open_connection_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = open_state(dir.path());
+        let kv = nc_testkit::FakeKv::new();
+        let mut registry = nc_core::DriverRegistry::new();
+        registry.register(std::sync::Arc::new(kv));
+        st.registry = registry;
+        let cfg = ConnectionConfig {
+            kind: DataSourceKind::Redis,
+            endpoint: Endpoint::Tcp {
+                host: "cache.internal".into(),
+                port: 6379,
+            },
+            auth: nc_core::AuthConfig {
+                username: None,
+                method: AuthMethod::Password,
+            },
+            default_database: None,
+            ssh: None,
+            ..config("cache")
+        };
+        save(
+            &st,
+            ConnectionInput {
+                config: cfg.clone(),
+                secrets: SecretsUpdate::default(),
+            },
+        )
+        .unwrap();
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        let console = st.engine.redis_open_console(cfg.id, 0).await.unwrap();
+        let result = st
+            .engine
+            .insert_connection_result_for_tests(cfg.id, nc_core::BufferedResult::default());
+        assert!(st.engine.redis_console_stop(console).await.is_ok());
+        assert!(st.engine.fetch_page(result, 0, 10).is_ok());
+
+        delete(&st, cfg.id).await.unwrap();
+
+        assert!(list(&st).unwrap().is_empty());
+        assert!(st.engine.connection(cfg.id).is_none());
+        assert_eq!(
+            st.engine
+                .redis_console_stop(console)
+                .await
+                .unwrap_err()
+                .code,
+            codes::SESSION_NOT_FOUND
+        );
+        assert_eq!(
+            st.engine.fetch_page(result, 0, 10).unwrap_err().code,
+            codes::RUN_RESULT_NOT_FOUND
+        );
+    }
+
+    /// `save_connection` of an open connection: a changed environment or
+    /// read-only flag closes it (its console goes with it), so it is used
+    /// again only after opening it with the new safety settings; any other
+    /// change (a new name) leaves it open.
+    #[tokio::test]
+    async fn saving_safety_settings_of_an_open_connection_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = open_state(dir.path());
+        let mut registry = nc_core::DriverRegistry::new();
+        registry.register(std::sync::Arc::new(nc_testkit::FakeKv::new()));
+        st.registry = registry;
+        let cfg = ConnectionConfig {
+            kind: DataSourceKind::Redis,
+            environment: Environment::Dev,
+            endpoint: Endpoint::Tcp {
+                host: "cache.internal".into(),
+                port: 6379,
+            },
+            auth: nc_core::AuthConfig {
+                username: None,
+                method: AuthMethod::Password,
+            },
+            default_database: None,
+            ssh: None,
+            ..config("cache")
+        };
+        let save_as = |config: ConnectionConfig| {
+            let view = save(
+                &st,
+                ConnectionInput {
+                    config,
+                    secrets: SecretsUpdate::default(),
+                },
+            )
+            .unwrap();
+            let st = &st;
+            async move { apply_saved(st, &view.config).await }
+        };
+        save_as(cfg.clone()).await;
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        let console = st.engine.redis_open_console(cfg.id, 0).await.unwrap();
+
+        // A new name only: still open, under its old settings.
+        let renamed = ConnectionConfig {
+            name: "cache-2".into(),
+            ..cfg.clone()
+        };
+        save_as(renamed.clone()).await;
+        assert!(st.engine.connection(cfg.id).is_some());
+
+        // Dev → Prod: closed, console included.
+        save_as(ConnectionConfig {
+            environment: Environment::Prod,
+            ..renamed.clone()
+        })
+        .await;
+        assert!(st.engine.connection(cfg.id).is_none());
+        assert_eq!(
+            st.engine
+                .redis_console_stop(console)
+                .await
+                .unwrap_err()
+                .code,
+            codes::SESSION_NOT_FOUND
+        );
+
+        // Opened again (as Prod): read-only on closes it too.
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        assert_eq!(
+            st.engine.connection(cfg.id).unwrap().config.environment,
+            Environment::Prod
+        );
+        save_as(ConnectionConfig {
+            environment: Environment::Prod,
+            read_only: true,
+            ..renamed
+        })
+        .await;
+        assert!(st.engine.connection(cfg.id).is_none());
+        // Saving a connection that is not open does nothing more.
+        let id = cfg.id;
+        save_as(cfg).await;
+        assert!(st.engine.connection(id).is_none());
     }
 
     #[test]

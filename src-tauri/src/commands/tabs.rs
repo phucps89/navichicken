@@ -1,7 +1,7 @@
 //! Editor tabs of the open profile, autosaved by the UI every few seconds
-//! and restored at start. Only the editor text, cursor, title, connection,
-//! database, saved query and a saved query's missing database are stored:
-//! never a password.
+//! and restored at start. Only the tab's kind, editor text (or a Mongo tab's
+//! editor state as JSON), cursor, title, connection, database, saved query
+//! and a saved query's missing database are stored: never a password.
 
 use super::{blocking, profile::current};
 use crate::ipc::error::IpcError;
@@ -49,6 +49,11 @@ mod tests {
             saved_query_id: Some("q-1".into()),
             missing_database: (id == "a").then(|| "gone".into()),
             missing_dismissed: id == "a",
+            kind: if id == "b" {
+                nc_profile::EditorTabKind::MongoCollection
+            } else {
+                nc_profile::EditorTabKind::Sql
+            },
         }
     }
 

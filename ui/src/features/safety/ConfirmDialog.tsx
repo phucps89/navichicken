@@ -6,9 +6,11 @@ import { useTranslation } from "react-i18next";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { ConfirmItem_Serialize, ConfirmReasonView, Environment } from "@/ipc/bindings";
+import { errorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { EnvBadge } from "./EnvBadge";
 import { envStyles } from "./envStyles";
+import { dismissGatedDialog, type GatedDialog, useGatedDialogs } from "./useGatedCall";
 
 /** The connection the statements would run on. */
 export interface ConfirmConnection {
@@ -33,6 +35,17 @@ export function confirmReasonText(t: TFunction, reason: ConfirmReasonView): stri
       return t("safety.confirm.reason.delete_without_where", { table: danger.v.table });
     case "update_without_where":
       return t("safety.confirm.reason.update_without_where", { table: danger.v.table });
+    case "flush_db":
+      return t("safety.confirm.reason.flush_db", { db: danger.v.db });
+    case "flush_all":
+      return t("safety.confirm.reason.flush_all", { name: danger.v.name });
+    case "delete_keys":
+      return t("safety.confirm.reason.delete_keys", { count: danger.v.count });
+    case "delete_documents":
+      return t("safety.confirm.reason.delete_documents", {
+        count: danger.v.count,
+        collection: danger.v.collection,
+      });
   }
 }
 
@@ -43,18 +56,21 @@ export function confirmReasonText(t: TFunction, reason: ConfirmReasonView): stri
  * be typed back exactly (case-sensitive) before the confirm button enables.
  *
  * Cancel has the focus at first; Escape cancels. Enter never confirms: only a
- * click or Space on the confirm button does.
+ * click or Space on the confirm button does. `subject` names the items:
+ * SQL statements, or typed Redis / MongoDB operations.
  */
 export function ConfirmDialog({
   connection,
   items,
   onConfirm,
   onCancel,
+  subject = "statement",
 }: {
   connection: ConfirmConnection;
   items: ConfirmItem_Serialize[];
   onConfirm: () => void;
   onCancel: () => void;
+  subject?: "statement" | "operation";
 }) {
   const { t } = useTranslation();
   const env = envStyles(connection.environment);
@@ -84,18 +100,27 @@ export function ConfirmDialog({
               {t("safety.confirm.title")}
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground">
-              {t("safety.confirm.description", { count: items.length, connection: connection.name })}
+              {t(subject === "operation" ? "safety.confirm.description_operations" : "safety.confirm.description", {
+                count: items.length,
+                connection: connection.name,
+              })}
             </AlertDialog.Description>
           </div>
           <p className="flex items-center gap-2 text-sm">
             <EnvBadge environment={connection.environment} />
             <span className="truncate font-medium">{connection.name}</span>
           </p>
-          <ul aria-label={t("safety.confirm.statements")} className="grid max-h-80 gap-2 overflow-auto">
+          <ul
+            aria-label={t(subject === "operation" ? "safety.confirm.operations" : "safety.confirm.statements")}
+            className="grid max-h-80 gap-2 overflow-auto"
+          >
             {items.map((item) => (
               <li key={item.statement_index} className={cn("rounded border border-l-4 px-2 py-1", env.border)}>
                 <p className="text-xs font-medium">
-                  {t("safety.confirm.item", { n: item.statement_index + 1, reason: confirmReasonText(t, item.reason) })}
+                  {t(subject === "operation" ? "safety.confirm.item_operation" : "safety.confirm.item", {
+                    n: item.statement_index + 1,
+                    reason: confirmReasonText(t, item.reason),
+                  })}
                 </p>
                 <pre className="mt-1 max-h-40 overflow-auto font-mono text-xs break-all whitespace-pre-wrap">
                   {item.sql_preview}
@@ -158,5 +183,64 @@ function TypeName({ name, value, onChange }: { name: string; value: string; onCh
         className="font-mono"
       />
     </label>
+  );
+}
+
+/**
+ * Shows the dialogs of gated calls (`useGatedCall`), one at a time: a
+ * confirmation (answered by its buttons) or why a call was blocked. Mounted
+ * once, by the app shell.
+ */
+export function GatedCallHost() {
+  const dialog = useGatedDialogs((s) => s.queue[0]);
+  if (!dialog) return null;
+  // Keyed by dialog: a new confirmation starts with nothing typed.
+  return dialog.kind === "confirm" ? (
+    <ConfirmDialog
+      key={dialog.id}
+      subject="operation"
+      connection={dialog.connection}
+      items={dialog.items}
+      onConfirm={() => dialog.answer(true)}
+      onCancel={() => dialog.answer(false)}
+    />
+  ) : (
+    <BlockedDialog key={dialog.id} dialog={dialog} />
+  );
+}
+
+/** Why a gated call did not run (`errors.<code>`, as the error mapping words it). */
+function BlockedDialog({ dialog }: { dialog: Extract<GatedDialog, { kind: "blocked" }> }) {
+  const { t } = useTranslation();
+  return (
+    <AlertDialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) dismissGatedDialog(dialog.id);
+      }}
+    >
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="fixed inset-0 z-50 bg-black/50" />
+        <AlertDialog.Content
+          className={cn(
+            "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-lg border border-t-4 bg-background p-6 shadow-lg outline-none sm:max-w-lg",
+            envStyles(dialog.connection.environment).border,
+          )}
+        >
+          <AlertDialog.Title className="flex items-center gap-2 text-lg leading-none font-semibold">
+            <AlertTriangle className="size-5 text-red-600" aria-hidden />
+            {t("safety.blocked.title")}
+          </AlertDialog.Title>
+          <p className="flex items-center gap-2 text-sm">
+            <EnvBadge environment={dialog.connection.environment} />
+            <span className="truncate font-medium">{dialog.connection.name}</span>
+          </p>
+          <AlertDialog.Description className="text-sm">{errorText(t, dialog.error)}</AlertDialog.Description>
+          <div className="flex justify-end">
+            <AlertDialog.Cancel className={buttonVariants({ variant: "outline" })}>{t("common.close")}</AlertDialog.Cancel>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
   );
 }

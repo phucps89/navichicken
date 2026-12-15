@@ -81,8 +81,59 @@ password thì không khôi phục được profile**, nên hãy export profile �
 
 Biến môi trường `NC_DATA_DIR` thay toàn bộ thư mục này bằng một thư mục khác (phải là
 **đường dẫn tuyệt đối**; đường dẫn tương đối bị bỏ qua và app ghi cảnh báo vào log).
-Log cũng chuyển theo vào `$NC_DATA_DIR/logs`. E2E test và checklist nghiệm thu
-(`docs/acceptance/phase-1.md`) dùng biến này để không đụng tới dữ liệu thật.
+Log cũng chuyển theo vào `$NC_DATA_DIR/logs`. E2E test và các checklist nghiệm thu
+(`docs/acceptance/phase-1.md`, `docs/acceptance/phase-2.md`) dùng biến này để không đụng
+tới dữ liệu thật.
+
+---
+
+## Xử lý sự cố: MongoDB `mongodb+srv://` qua mạng zero trust
+
+**Triệu chứng.** Kết nối bằng URI `mongodb+srv://…` (ví dụ cluster MongoDB Atlas) báo
+lỗi *"The mongodb+srv:// address could not be resolved. Enter a mongodb:// URI with the
+list of hosts instead."* (mã lỗi `mongo.srv_lookup_failed`, xem trong log). Kết nối
+MySQL/Postgres qua cùng mạng vẫn chạy bình thường.
+
+**Nguyên nhân.** App phân giải tên host bằng resolver của hệ điều hành, nên đi đúng
+đường của client zero trust. Riêng `mongodb+srv://` cần thêm một truy vấn DNS loại
+**SRV** (danh sách host) và **TXT** (option như `replicaSet`, `authSource`). Truy vấn
+này do driver MongoDB tự gửi tới DNS server, không qua resolver của hệ điều hành. Nhiều
+client zero trust và DNS nội bộ chỉ trả lời bản ghi A/AAAA, nên truy vấn SRV thất bại.
+
+**Cách sửa: dùng URI `mongodb://` liệt kê host.**
+
+1. Lấy danh sách host và option. Cách dễ nhất với Atlas: **Connect → Drivers**, chọn một
+   phiên bản driver cũ (chuỗi kết nối dạng `mongodb://`, không có `+srv`), rồi copy chuỗi
+   đó. Hoặc tra trên một máy có DNS bình thường (tên cluster ví dụ là
+   `cluster0.example.net`):
+
+   ```sh
+   nslookup -type=SRV _mongodb._tcp.cluster0.example.net   # các host và port
+   nslookup -type=TXT cluster0.example.net                 # replicaSet=…&authSource=…
+   ```
+
+2. Ghép thành URI `mongodb://` với **đủ** các host, và thêm ba option mà `+srv` vốn tự
+   bật:
+   - `tls=true` (`mongodb+srv://` luôn bật TLS, còn `mongodb://` thì không);
+   - `replicaSet=<tên trong bản ghi TXT>`;
+   - `authSource=<giá trị trong bản ghi TXT>` (Atlas thường là `admin`).
+
+   ```text
+   mongodb://user@host-00.example.net:27017,host-01.example.net:27017,host-02.example.net:27017/mydb?tls=true&replicaSet=atlas-abc123-shard-0&authSource=admin
+   ```
+
+3. Trong app: **New connection**, dán URI vào ô URI rồi bấm **Fill in** (hoặc dán URI
+   vào phần endpoint **URI**), nhập mật khẩu ở ô mật khẩu, rồi **Test connection**. Mật
+   khẩu có dán trong URI thì app cũng tự chuyển vào kho bí mật và bỏ khỏi URI lưu lại.
+
+Lưu ý:
+
+- Các host trong danh sách phải phân giải và kết nối được qua client zero trust (bản
+  ghi A thường vẫn chạy). Nếu không, báo cho người quản trị mạng mở các host đó.
+- Khi cluster đổi host (Atlas nâng cấp, thêm node), danh sách cũ có thể hết đúng: lấy
+  lại danh sách theo bước 1.
+- Qua **SSH tunnel**, app chỉ tới được một server: dùng URI một host với
+  `directConnection=true` (app tự bật) thay vì cả danh sách.
 
 ---
 
@@ -201,3 +252,28 @@ Kiểm tra Keychain không hỏi lại quyền khi cập nhật:
 
 1. Cài bản `rc.1`, tạo một profile dùng system keychain, chọn **Always Allow**.
 2. Cài đè bản `rc.2`, rồi mở lại profile đó. Lần này macOS không được hỏi lại.
+
+### 6. Ký luôn bản dev để Keychain không hỏi lại
+
+Khi chạy bản dev (`cargo tauri dev` hoặc `cargo run`), binary chưa được ký nên mỗi
+lần build lại, macOS coi đó là một app khác và hỏi lại mật khẩu keychain, kể cả khi
+trước đó đã chọn **Always Allow**.
+
+Repo đã cấu hình sẵn `.cargo/config.toml` để cargo chạy app qua
+`scripts/macos-dev-sign.sh`. Nếu máy có chứng chỉ `Navichicken Code Signing` (bước 1
+ở trên), script ký binary `navichicken` bằng chứng chỉ đó, với cùng identifier
+`dev.navichicken.desktop` như bản phát hành, rồi mới mở app. Binary test không bị ký.
+Máy không có chứng chỉ thì app vẫn chạy như cũ, chỉ in một dòng nhắc.
+
+Cách dùng:
+
+1. Tạo chứng chỉ theo bước 1 (nếu đã có trên máy thì bỏ qua). Máy chỉ để dev, không
+   cần export `.p12`.
+2. Chạy `cargo tauri dev` như bình thường. Lần đầu:
+   - macOS có thể hỏi cho `codesign` dùng khoá của chứng chỉ: chọn **Always Allow**.
+   - Hộp thoại keychain của Navichicken hiện thêm một lần: nhập mật khẩu và chọn
+     **Always Allow** (không phải **Allow**).
+3. Từ đó, build lại hay mở lại app đều không bị hỏi nữa.
+
+Muốn dùng chứng chỉ có tên khác, đặt biến môi trường `NC_DEV_SIGNING_IDENTITY` bằng
+common name của chứng chỉ đó.

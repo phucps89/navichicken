@@ -2,6 +2,10 @@
 
 #[cfg(feature = "integration")]
 pub mod containers;
+mod fake_docs;
 mod fake_driver;
+mod fake_kv;
 
+pub use fake_docs::FakeDocs;
 pub use fake_driver::{FakeDriver, TxEvent};
+pub use fake_kv::FakeKv;

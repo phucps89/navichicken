@@ -1,8 +1,10 @@
 import {
+  ChartLine,
   Database,
   Eye,
   FolderTree,
   KeyRound,
+  Layers,
   ListOrdered,
   type LucideIcon,
   SquareFunction,
@@ -10,7 +12,7 @@ import {
   Workflow,
   Zap,
 } from "lucide-react";
-import type { DataSourceKind, ObjectKind } from "@/ipc/bindings";
+import type { CollectionKind, DataSourceKind, ObjectKind } from "@/ipc/bindings";
 import { cn } from "@/lib/utils";
 
 /**
@@ -52,6 +54,28 @@ export function objectKindIcon(kind: ObjectKind): { icon: LucideIcon; className:
 export function ObjectKindIcon({ kind, className }: { kind: ObjectKind; className?: string }) {
   const { icon: Icon, className: color } = objectKindIcon(kind);
   return <Icon aria-hidden data-kind={kind} className={cn("size-4 shrink-0", color, className)} />;
+}
+
+/** The icon and colour of each MongoDB collection kind (a view looks like a SQL view). */
+export function collectionKindIcon(kind: CollectionKind): { icon: LucideIcon; className: string } {
+  switch (kind) {
+    case "collection":
+      return { icon: Layers, className: "text-blue-600 dark:text-blue-400" };
+    case "view":
+      return objectKindIcon("View");
+    case "time_series":
+      return { icon: ChartLine, className: "text-cyan-700 dark:text-cyan-400" };
+    default: {
+      const unhandled: never = kind;
+      return unhandled;
+    }
+  }
+}
+
+/** A collection kind's icon (decorative). */
+export function CollectionKindIcon({ kind, className }: { kind: CollectionKind; className?: string }) {
+  const { icon: Icon, className: color } = collectionKindIcon(kind);
+  return <Icon aria-hidden data-collection-kind={kind} className={cn("size-4 shrink-0", color, className)} />;
 }
 
 /** A brand-neutral letter badge for a connection's driver (no third-party logos). */

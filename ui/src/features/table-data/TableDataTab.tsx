@@ -2,9 +2,11 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { Hash, Loader2, RefreshCw } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useTabGuard } from "@/app/tabGuards";
 import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { useConnections, useOpenConnection } from "@/features/connections/queries";
+import { useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { useSessions } from "@/features/connections/sessionStore";
 import { qualifiedName } from "@/features/grid/cellContent";
 import { type GridSorting, type GridSource, ResultGrid } from "@/features/grid/ResultGrid";
@@ -38,7 +40,8 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
   const connection = connections.data?.find((c) => c.config.id === tab.connId);
   // Changes on every (re)open: pages and their result ids belong to one opening.
   const generation = useSessions((s) => (tab.connId ? s.open[tab.connId]?.generation : undefined));
-  const isOpen = generation !== undefined;
+  // A connection whose tunnel gave up (`down`) must be opened again first.
+  const isOpen = useConnectionUsable(tab.connId) && generation !== undefined;
   const openConnection = useOpenConnection();
   const [shown, setShown] = useState(active);
   if (active && !shown) setShown(true);
@@ -101,6 +104,9 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
     },
   );
 
+  // Pending edits make "Close others / all" ask first.
+  useTabGuard({ pendingEdits: edits.pending > 0 });
+
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
   const source: GridSource | null = useMemo(() => {
     if (!loaded || !first) return null;
@@ -132,6 +138,8 @@ export function TableDataTab({ tab, active }: { tab: Tab; active: boolean }) {
         }
         return parts;
       },
+      // The loaded pages, in order (each its own buffered result, never re-sorted: order 0).
+      findParts: loaded.map((page) => ({ result_id: page.result_id, generation: 0 })),
       fetchFull: (i, col) => {
         let offset = i;
         for (const page of loaded) {

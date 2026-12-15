@@ -18,7 +18,7 @@ import { useProfiles } from "@/features/profile/queries";
 import type {
   ConflictResolution,
   ImportItem_Serialize,
-  ImportReport,
+  ImportOutcome,
   ImportSession_Serialize,
   NewProtectionInput,
 } from "@/ipc/bindings";
@@ -49,7 +49,7 @@ export function ImportDialog({ open, onOpenChange }: { open: boolean; onOpenChan
 type Step =
   | { kind: "file"; error: unknown }
   | { kind: "preview"; session: ImportSession_Serialize }
-  | { kind: "report"; report: ImportReport; needKey: KeyFix[] };
+  | { kind: "report"; outcome: ImportOutcome; needKey: KeyFix[] };
 
 /** An imported connection whose SSH key file is not on this machine. */
 interface KeyFix {
@@ -90,13 +90,13 @@ function ImportFlow({ onClose }: { onClose: () => void }) {
           session={step.session}
           // Apply consumes the token, whatever its outcome.
           onApplying={() => (pendingToken.current = null)}
-          onDone={(report, needKey) => setStep({ kind: "report", report, needKey })}
+          onDone={(outcome, needKey) => setStep({ kind: "report", outcome, needKey })}
           // The backend drops the bundle on any failed apply: the file must be read again.
           onFailed={(error) => setStep({ kind: "file", error })}
         />
       );
     case "report":
-      return <ReportStep report={step.report} needKey={step.needKey} onClose={onClose} />;
+      return <ReportStep outcome={step.outcome} needKey={step.needKey} onClose={onClose} />;
   }
 }
 
@@ -193,7 +193,7 @@ type Protection = "os" | "passphrase";
 function PreviewStep(props: {
   session: ImportSession_Serialize;
   onApplying: () => void;
-  onDone: (report: ImportReport, needKey: KeyFix[]) => void;
+  onDone: (outcome: ImportOutcome, needKey: KeyFix[]) => void;
   onFailed: (error: unknown) => void;
 }) {
   const { t } = useTranslation();
@@ -239,7 +239,7 @@ function PreviewStep(props: {
         resolutions: sent,
       },
       {
-        onSuccess: (report) => props.onDone(report, needKey),
+        onSuccess: (outcome) => props.onDone(outcome, needKey),
         onError: props.onFailed,
         onSettled: () => {
           setPassphrase("");
@@ -423,8 +423,9 @@ function ResolutionOptions() {
 
 const REPORT_KEYS = ["imported", "overwritten", "copied", "skipped"] as const;
 
-function ReportStep(props: { report: ImportReport; needKey: KeyFix[]; onClose: () => void }) {
+function ReportStep(props: { outcome: ImportOutcome; needKey: KeyFix[]; onClose: () => void }) {
   const { t } = useTranslation();
+  const { report, closed } = props.outcome;
   const connections = useConnections().data ?? [];
   const openForm = useConnectionsUi((s) => s.openForm);
 
@@ -442,10 +443,11 @@ function ReportStep(props: { report: ImportReport; needKey: KeyFix[]; onClose: (
       <div role="status" className="grid gap-1">
         <p className="text-sm font-medium">{t("transfer.import.report.title")}</p>
         <ul className="list-disc pl-5 text-sm">
-          {REPORT_KEYS.filter((k) => props.report[k] > 0 || k === "imported").map((k) => (
-            <li key={k}>{t(`transfer.import.report.${k}`, { count: props.report[k] })}</li>
+          {REPORT_KEYS.filter((k) => report[k] > 0 || k === "imported").map((k) => (
+            <li key={k}>{t(`transfer.import.report.${k}`, { count: report[k] })}</li>
           ))}
         </ul>
+        {closed.length > 0 ? <p className="text-sm">{t("transfer.import.report.closed", { count: closed.length })}</p> : null}
       </div>
       {props.needKey.length > 0 ? (
         <div className="grid gap-2">

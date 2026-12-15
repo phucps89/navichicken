@@ -118,21 +118,56 @@ impl StatementKind {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum DangerReason {
-    DropDatabase { name: String },
-    DropTable { name: String },
-    DropOther { kind: String, name: String },
-    Truncate { name: String },
-    DeleteWithoutWhere { table: String },
-    UpdateWithoutWhere { table: String },
+    DropDatabase {
+        name: String,
+    },
+    DropTable {
+        name: String,
+    },
+    DropOther {
+        kind: String,
+        name: String,
+    },
+    Truncate {
+        name: String,
+    },
+    DeleteWithoutWhere {
+        table: String,
+    },
+    UpdateWithoutWhere {
+        table: String,
+    },
+    /// Redis `FLUSHDB` on database `db`.
+    FlushDb {
+        db: u32,
+    },
+    /// Redis `FLUSHALL`. `name` is the connection's name, filled in by the
+    /// classifier's caller: the whole server is the object, so on Prod the
+    /// user types the connection name back.
+    FlushAll {
+        name: String,
+    },
+    /// Deleting keys from the Redis key browser.
+    DeleteKeys {
+        count: u64,
+    },
+    /// Deleting documents from a Mongo collection.
+    DeleteDocuments {
+        collection: String,
+        count: u64,
+    },
 }
 
 impl DangerReason {
     /// The name the user must type back to confirm this on Prod (spec §10:
-    /// dropping a database, a table, or a Postgres schema), or `None` when a
-    /// plain confirmation is enough.
+    /// dropping a database, a table, or a Postgres schema; Redis `FLUSHALL`,
+    /// whose name is the connection's), or `None` when a plain confirmation is
+    /// enough.
     pub fn confirm_name(&self) -> Option<&str> {
         match self {
-            Self::DropDatabase { name } | Self::DropTable { name } => Some(name),
+            Self::DropDatabase { name } | Self::DropTable { name } | Self::FlushAll { name } => {
+                Some(name)
+            }
             Self::DropOther { kind, name } if kind == "schema" => Some(name),
             _ => None,
         }
@@ -141,7 +176,9 @@ impl DangerReason {
     /// Mutable access to the name [`Self::confirm_name`] returns.
     fn confirm_name_mut(&mut self) -> Option<&mut String> {
         match self {
-            Self::DropDatabase { name } | Self::DropTable { name } => Some(name),
+            Self::DropDatabase { name } | Self::DropTable { name } | Self::FlushAll { name } => {
+                Some(name)
+            }
             Self::DropOther { kind, name } if kind == "schema" => Some(name),
             _ => None,
         }

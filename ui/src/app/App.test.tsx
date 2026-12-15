@@ -1,8 +1,8 @@
 import { QueryClient } from "@tanstack/react-query";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { i18n } from "@/i18n";
 import { setMacForTests } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
@@ -17,13 +17,14 @@ import type {
   ProfilesView_Serialize,
 } from "@/ipc/bindings";
 import { App } from "./App";
+import { useTabs } from "./tabsStore";
 
 const info: AppInfo = {
   version: "0.1.0",
   os: "macos",
   drivers: [
-    { kind: "MySql", display_name: "MySQL", default_port: 3306, capabilities: ["query"] },
-    { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, capabilities: ["query"] },
+    { kind: "MySql", display_name: "MySQL", default_port: 3306, paradigm: "sql", capabilities: ["query"] },
+    { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, paradigm: "sql", capabilities: ["query"] },
   ],
 };
 
@@ -287,5 +288,105 @@ describe("Profiles in the shell", () => {
     expect(dialog).toHaveTextContent("⌘S");
     expect(dialog).toHaveTextContent("⌘⇧Z");
     setMacForTests(null);
+  });
+});
+
+describe("New query follows the connection's paradigm", () => {
+  const cache: ConnectionView_Serialize = {
+    ...prodConnection,
+    config: { ...prodConnection.config, id: "r1", name: "cache", kind: "Redis", environment: "Dev", read_only: false },
+  };
+  const docs: ConnectionView_Serialize = {
+    ...prodConnection,
+    config: { ...prodConnection.config, id: "m1", name: "docs", kind: "Mongo", environment: "Dev", read_only: false },
+  };
+  const opened = (id: string) =>
+    act(() => useSessions.getState().opened({ conn_id: id, server: { product: "x", version: "1" }, via_tunnel: false, warnings: [] }));
+  const newQueryKey = () => fireEvent.keyDown(window, { key: "t", ctrlKey: true });
+  const newQueryButton = () => screen.getByRole("button", { name: vi("toolbar.new_query") });
+  const kinds = () => useTabs.getState().tabs.map((t) => [t.kind, t.connId]);
+  const sqlDrivers = info.drivers;
+
+  beforeEach(async () => {
+    info.drivers = [
+      { kind: "MySql", display_name: "MySQL", default_port: 3306, paradigm: "sql", capabilities: ["query"] },
+      { kind: "Redis", display_name: "Redis", default_port: 6379, paradigm: "key_value", capabilities: [] },
+      { kind: "Mongo", display_name: "MongoDB", default_port: 27017, paradigm: "document", capabilities: [] },
+    ];
+    profiles = { profiles: [work], active: "p1", os_keychain_available: true };
+    connections = [prodConnection, cache, docs];
+    renderApp();
+    await screen.findByRole("treeitem", { name: /orders-prod/ });
+    await waitFor(() => expect(useTabs.getState().profileId).toBe("p1"));
+  });
+
+  afterEach(() => {
+    info.drivers = sqlDrivers;
+  });
+
+  it("on a SQL connection it opens a SQL tab, as before", async () => {
+    opened("c1");
+    await waitFor(() => expect(newQueryButton()).toBeEnabled());
+    newQueryKey();
+    await waitFor(() => expect(kinds()).toEqual([["sql", "c1"]]));
+  });
+
+  it("on a Redis connection it opens (or shows) that connection's Redis tab, never a SQL tab", async () => {
+    opened("r1");
+    await waitFor(() => expect(newQueryButton()).toBeEnabled());
+    newQueryKey();
+    await waitFor(() => expect(kinds()).toEqual([["redis", "r1"]]));
+    expect(useTabs.getState().tabs[0]).toMatchObject({ redisDb: 0 });
+    // Again: the open tab is shown, not a second one.
+    newQueryKey();
+    expect(kinds()).toEqual([["redis", "r1"]]);
+    // From an active db3 tab: that database's tab.
+    act(() => {
+      useTabs.getState().open({ kind: "redis", title: "db3", connId: "r1", redisDb: 3 });
+    });
+    const db3 = useTabs.getState().activeId;
+    await userEvent.click(newQueryButton());
+    expect(useTabs.getState().tabs).toHaveLength(2);
+    expect(useTabs.getState().activeId).toBe(db3);
+  });
+
+  it("on a MongoDB tab it opens a find query on that tab's collection", async () => {
+    opened("m1");
+    act(() => {
+      useTabs.getState().open({
+        kind: "mongo_collection",
+        title: "orders",
+        connId: "m1",
+        database: "shop",
+        target: { database: "shop", collection: "orders" },
+      });
+    });
+    newQueryKey();
+    await waitFor(() => expect(kinds()).toEqual([["mongo_collection", "m1"], ["mongo_query", "m1"]]));
+    expect(useTabs.getState().tabs[1]).toMatchObject({
+      target: { database: "shop", collection: "orders" },
+      mongoState: { mode: "find" },
+      title: vi("tabs.mongo_query_title", { n: 1, collection: "orders" }),
+    });
+  });
+
+  it("on a MongoDB connection without a collection it falls back to an open SQL connection", async () => {
+    opened("c1");
+    opened("m1"); // opened last, no Mongo tab: no collection to query
+    newQueryKey();
+    await waitFor(() => expect(kinds()).toEqual([["sql", "c1"]]));
+  });
+
+  it("with no connection it can open a query on, the button is disabled and says why", async () => {
+    opened("m1");
+    const button = newQueryButton();
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(button.closest("[title]")).toHaveAttribute("title", vi("toolbar.new_query_unavailable"));
+    newQueryKey();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(useTabs.getState().tabs).toEqual([]);
+    // A SQL connection opened: available again.
+    opened("c1");
+    await waitFor(() => expect(button).toBeEnabled());
   });
 });

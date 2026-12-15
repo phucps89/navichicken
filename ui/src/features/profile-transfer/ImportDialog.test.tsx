@@ -2,7 +2,9 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi as vitest } from "vitest";
+import { act } from "react";
 import { useConnectionsUi } from "@/features/connections/connectionsStore";
+import { useSessions } from "@/features/connections/sessionStore";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, ImportSession_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
@@ -48,11 +50,15 @@ const session: ImportSession_Serialize = {
 };
 
 let calls: { cmd: string; args: Record<string, unknown> }[];
+/** The `closed` list of the next `apply_import` reply. */
+let closedByImport: string[];
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   calls = [];
+  closedByImport = [];
   useConnectionsUi.setState({ form: null });
+  useSessions.getState().reset();
   mockIPC((cmd, args) => {
     calls.push({ cmd, args: args as Record<string, unknown> });
     switch (cmd) {
@@ -69,7 +75,7 @@ beforeEach(async () => {
       case "read_import":
         return session;
       case "apply_import":
-        return { imported: 1, skipped: 0, overwritten: 1, copied: 1 };
+        return { report: { imported: 1, skipped: 0, overwritten: 1, copied: 1 }, closed: closedByImport };
       case "discard_import":
         return null;
       default:
@@ -137,6 +143,47 @@ describe("ImportDialog", () => {
     await user.click(await screen.findByRole("button", { name: t("transfer.import.choose_key", { name: "via bastion" }) }));
     expect(useConnectionsUi.getState().form).toEqual({ mode: "edit", connection: tunnel });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("an open connection whose safety settings the import changed is shown closed, and the report says why", async () => {
+    closedByImport = ["c1"];
+    const server = { product: "Redis", version: "7.2" };
+    act(() => {
+      useSessions.getState().opened({ conn_id: "c1", server, via_tunnel: false, warnings: [] });
+      useSessions.getState().opened({ conn_id: "c2", server, via_tunnel: false, warnings: [] });
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<ImportDialog open onOpenChange={() => undefined} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    await screen.findByText("/home/me/Team.ncprofile");
+    await user.type(screen.getByLabelText(t("transfer.import.passphrase")), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.read") }));
+    await screen.findByRole("table");
+    await user.selectOptions(screen.getByRole("combobox", { name: t("transfer.import.apply_all_label") }), "overwrite");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.apply_all") }));
+    await user.click(screen.getByRole("button", { name: t("transfer.import.submit") }));
+
+    await screen.findByText(t("transfer.import.report.closed", { count: 1 }));
+    const sessions = useSessions.getState();
+    expect(sessions.open.c1).toBeUndefined();
+    expect(sessions.closedBecause.c1).toBe("settings_changed");
+    // Overwritten without a safety change: still open.
+    expect(sessions.open.c2).toBeDefined();
+    expect(sessions.closedBecause.c2).toBeUndefined();
+  });
+
+  it("the report has no closed line when the import closed nothing", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ImportDialog open onOpenChange={() => undefined} />);
+    await user.click(screen.getByRole("button", { name: t("transfer.import.choose_file") }));
+    await screen.findByText("/home/me/Team.ncprofile");
+    await user.type(screen.getByLabelText(t("transfer.import.passphrase")), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.read") }));
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: t("transfer.import.submit") }));
+    await screen.findByText(t("transfer.import.report.title"));
+    expect(screen.queryByText(t("transfer.import.report.closed", { count: 0 }))).not.toBeInTheDocument();
+    expect(useSessions.getState().closedBecause).toEqual({});
   });
 
   it("imports into a new profile with its own protection", async () => {

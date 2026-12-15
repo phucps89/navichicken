@@ -17,11 +17,14 @@ export const commands = {
 	openProfile: (id: ProfileId, passphrase: SecretInput | null, options?: InvokeOptions) => typedError<ProfileMeta, IpcError_Serialize>(__TAURI_INVOKE("open_profile", { id, passphrase }, options)),
 	exportProfile: (opts: ExportOptions_Deserialize, passphrase: SecretInput, path: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("export_profile", { opts, passphrase, path }, options)),
 	readImport: (path: string, passphrase: SecretInput, options?: InvokeOptions) => typedError<ImportSession_Serialize, IpcError_Serialize>(__TAURI_INVOKE("read_import", { path, passphrase }, options)),
-	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportReport, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
+	/** See [`apply`] and [`close_changed`]. */
+	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportOutcome, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
 	discardImport: (token: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("discard_import", { token }, options)),
 	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
+	/** See [`save`] and [`apply_saved`]. */
 	saveConnection: (input: ConnectionInput_Deserialize, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_connection", { input }, options)),
 	duplicateConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<ConnectionView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("duplicate_connection", { id }, options)),
+	/** See [`delete`]. */
 	deleteConnection: (id: ConnectionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_connection", { id }, options)),
 	listGroups: (options?: InvokeOptions) => typedError<Group_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_groups", undefined, options)),
 	saveGroup: (group: Group_Deserialize, options?: InvokeOptions) => typedError<Group_Serialize, IpcError_Serialize>(__TAURI_INVOKE("save_group", { group }, options)),
@@ -56,12 +59,99 @@ export const commands = {
 	 * again since is refused with `run.result_reordered`.
 	 */
 	fetchCell: (resultId: ResultId, row: number, col: number, generation: number, options?: InvokeOptions) => typedError<IpcFullValue, IpcError_Serialize>(__TAURI_INVOKE("fetch_cell", { resultId, row, col, generation }, options)),
+	/**
+	 * The cells of buffered results (`parts`, their rows concatenated in this
+	 * order) whose displayed text contains `query.text`: case-insensitive
+	 * unless `match_case`, in one column or all, NULL never matching; at most
+	 * 10,000 (`capped` past that). Each part names the display order the grid
+	 * shows; a result sorted again since: `run.result_reordered`.
+	 */
+	findInResults: (parts: FindPart[], query: FindQuery_Deserialize, options?: InvokeOptions) => typedError<FindResult, IpcError_Serialize>(__TAURI_INVOKE("find_in_results", { parts, query }, options)),
 	releaseResult: (resultId: ResultId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("release_result", { resultId }, options)),
 	cancelQuery: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("cancel_query", { sessionId }, options)),
 	setManualTransaction: (sessionId: SessionId, on: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_manual_transaction", { sessionId, on }, options)),
 	commit: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("commit", { sessionId }, options)),
 	rollback: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("rollback", { sessionId }, options)),
 	sessionState: (sessionId: SessionId, options?: InvokeOptions) => typedError<SessionStateView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("session_state", { sessionId }, options)),
+	/** Mode, nodes, databases (with key counts) and the key separator. */
+	redisOverview: (connId: ConnectionId, options?: InvokeOptions) => typedError<KvOverview, IpcError_Serialize>(__TAURI_INVOKE("redis_overview", { connId }, options)),
+	/**
+	 * One page of keys (`SCAN` only); pass the returned cursor back for the
+	 * next page.
+	 */
+	redisScan: (connId: ConnectionId, req: ScanRequest_Deserialize, options?: InvokeOptions) => typedError<ScanPage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("redis_scan", { connId, req }, options)),
+	/**
+	 * Type, TTL, length, encoding and memory of a key; `null` when it does not
+	 * exist.
+	 */
+	redisKeyInfo: (connId: ConnectionId, db: number, key: IpcBytes, options?: InvokeOptions) => typedError<KeyInfo_Serialize | null, IpcError_Serialize>(__TAURI_INVOKE("redis_key_info", { connId, db, key }, options)),
+	/** A window of a key's value (items over 64 KiB arrive as previews). */
+	redisReadValue: (connId: ConnectionId, db: number, key: IpcBytes, req: ValueRequest_Deserialize, options?: InvokeOptions) => typedError<ValuePage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("redis_read_value", { connId, db, key, req }, options)),
+	/**
+	 * Applies one edit behind the safety gate: it runs, is blocked, or needs
+	 * the user to confirm (then call again with the returned token).
+	 */
+	redisApply: (connId: ConnectionId, db: number, op: KvOp_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<KvReply>, IpcError_Serialize>(__TAURI_INVOKE("redis_apply", { connId, db, op, confirmToken }, options)),
+	/** Opens a console (its own server connection) in database `db`. */
+	redisOpenConsole: (connId: ConnectionId, db: number, options?: InvokeOptions) => typedError<SessionId, IpcError_Serialize>(__TAURI_INVOKE("redis_open_console", { connId, db }, options)),
+	redisCloseConsole: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("redis_close_console", { sessionId }, options)),
+	/**
+	 * Runs one console line behind the safety gate (and records it in the
+	 * history); confirm like [`redis_apply`].
+	 */
+	redisConsoleRun: (sessionId: SessionId, line: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<ConsoleReply_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("redis_console_run", { sessionId, line, confirmToken }, options)),
+	/**
+	 * Stops the console's running line at once by abandoning its connection;
+	 * the next line reopens the console.
+	 */
+	redisConsoleStop: (sessionId: SessionId, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("redis_console_stop", { sessionId }, options)),
+	/** `INFO` of `node` (`null`: the default node). */
+	redisServerInfo: (connId: ConnectionId, node: string | null, options?: InvokeOptions) => typedError<InfoSection[], IpcError_Serialize>(__TAURI_INVOKE("redis_server_info", { connId, node }, options)),
+	/** `CLIENT LIST` of `node` (`null`: the default node). */
+	redisClientList: (connId: ConnectionId, node: string | null, options?: InvokeOptions) => typedError<ClientEntry[], IpcError_Serialize>(__TAURI_INVOKE("redis_client_list", { connId, node }, options)),
+	/** The last `count` `SLOWLOG` entries of `node` (`null`: the default node). */
+	redisSlowlog: (connId: ConnectionId, node: string | null, count: number, options?: InvokeOptions) => typedError<SlowlogEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("redis_slowlog", { connId, node, count }, options)),
+	mongoListDatabases: (connId: ConnectionId, options?: InvokeOptions) => typedError<string[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_databases", { connId }, options)),
+	/** Collections, views and time-series collections of `db`. */
+	mongoListCollections: (connId: ConnectionId, db: string, options?: InvokeOptions) => typedError<CollectionInfo[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_collections", { connId, db }, options)),
+	mongoListIndexes: (connId: ConnectionId, target: DocTarget, options?: InvokeOptions) => typedError<IndexInfo_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("mongo_list_indexes", { connId, target }, options)),
+	/**
+	 * Runs a find. `op_id` (a UUID the UI makes) lets `mongo_cancel` stop it.
+	 * `collection`: one page of 500 (`has_more` says the server has more; not
+	 * recorded); `editor`: buffered up to the result caps and recorded in the
+	 * history.
+	 */
+	mongoFind: (connId: ConnectionId, req: FindRequest_Deserialize, opId: string, origin: FindOrigin, options?: InvokeOptions) => typedError<DocResultView_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_find", { connId, req, opId, origin }, options)),
+	/**
+	 * Runs an aggregation behind the safety gate (a `$out` / `$merge`
+	 * pipeline is a write): it runs, is blocked, or needs the user to confirm
+	 * (then call again with the returned token). Recorded in the history.
+	 */
+	mongoAggregate: (connId: ConnectionId, req: AggregateRequest, opId: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DocResultView_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("mongo_aggregate", { connId, req, opId, confirmToken }, options)),
+	/** The query plan as pretty relaxed Extended JSON. */
+	mongoExplain: (connId: ConnectionId, target: ExplainTarget_Deserialize, verbosity: ExplainVerbosity, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("mongo_explain", { connId, target, verbosity }, options)),
+	mongoCount: (connId: ConnectionId, target: DocTarget, filter: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("mongo_count", { connId, target, filter }, options)),
+	/** Buffered documents of a find / aggregate result. */
+	mongoFetchDocs: (resultId: ResultId, offset: number, limit: number, options?: InvokeOptions) => typedError<DocPage_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_fetch_docs", { resultId, offset, limit }, options)),
+	/** One buffered document, whole, as the editor's text. */
+	mongoDocumentText: (resultId: ResultId, index: number, options?: InvokeOptions) => typedError<string, IpcError_Serialize>(__TAURI_INVOKE("mongo_document_text", { resultId, index }, options)),
+	/** Checks an editor's text without running anything. */
+	mongoCheckJson: (connId: ConnectionId, text: string, what: JsonInput, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("mongo_check_json", { connId, text, what }, options)),
+	/**
+	 * Stops the find / aggregate running under `op_id`; does nothing when none
+	 * does.
+	 */
+	mongoCancel: (opId: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("mongo_cancel", { opId }, options)),
+	/**
+	 * Applies one write behind the safety gate; confirm like
+	 * [`mongo_aggregate`].
+	 */
+	mongoWrite: (connId: ConnectionId, target: DocTarget, op: DocWrite_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DocWriteSummary_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("mongo_write", { connId, target, op, confirmToken }, options)),
+	/**
+	 * Writes every buffered document of the result to `path` (from the save
+	 * dialog): JSON as canonical Extended JSON, CSV for spreadsheets.
+	 */
+	mongoExport: (resultId: ResultId, format: ExportFormat, path: string, options?: InvokeOptions) => typedError<ExportSummary_Serialize, IpcError_Serialize>(__TAURI_INVOKE("mongo_export", { resultId, format, path }, options)),
 	/**
 	 * One page of a table (`limit` rows from `offset`, sorted and filtered on
 	 * the server) on the connection's data session.
@@ -106,8 +196,11 @@ export const commands = {
 	listSavedQueries: (connId: ConnectionId | null, options?: InvokeOptions) => typedError<SavedQuery_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_saved_queries", { connId }, options)),
 	saveQuery: (query: SavedQuery_Deserialize, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_query", { query }, options)),
 	deleteSavedQuery: (id: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("delete_saved_query", { id }, options)),
-	/** History entries whose SQL contains `text` (empty: all), newest first. */
-	searchHistory: (text: string, limit: number, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit }, options)),
+	/**
+	 * History entries whose text contains `text` (empty: all), newest first,
+	 * of one `language` (`None`: every language).
+	 */
+	searchHistory: (text: string, limit: number, language: HistoryLanguage | null, options?: InvokeOptions) => typedError<HistoryEntry_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("search_history", { text, limit, language }, options)),
 	clearHistory: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("clear_history", undefined, options)),
 	getHistoryEnabled: (options?: InvokeOptions) => typedError<boolean, IpcError_Serialize>(__TAURI_INVOKE("get_history_enabled", undefined, options)),
 	setHistoryEnabled: (enabled: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_history_enabled", { enabled }, options)),
@@ -154,6 +247,12 @@ export const tauriEvents = {
 };
 
 /* Types */
+export type AggregateRequest = {
+	target: DocTarget,
+	/**  A shell-JSON array of stages. */
+	pipeline: string,
+};
+
 export type AppInfo = {
 	/**  App version from Cargo (`CARGO_PKG_VERSION`). */
 	version: string,
@@ -233,6 +332,18 @@ export type CellChangeInput = {
  *  or NULL.
  */
 export type CellInput = { t: "null" } | { t: "text"; v: string };
+
+/**  One `CLIENT LIST` line. */
+export type ClientEntry = {
+	fields: ([string, string])[],
+};
+
+export type CollectionInfo = {
+	name: string,
+	kind: CollectionKind,
+};
+
+export type CollectionKind = "collection" | "view" | "time_series";
 
 export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_Deserialize;
 
@@ -331,14 +442,17 @@ export type CompletionTable_Serialize = {
 	columns: string[],
 };
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem = ConfirmItem_Serialize | ConfirmItem_Deserialize;
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem_Deserialize = {
-	/**  Index among the statements being run. */
+	/**  Index among the statements (or operation items) being run. */
 	statement_index: number,
-	/**  The statement, at most [`SQL_PREVIEW_CHARS`] characters. */
+	/**
+	 *  The statement, at most [`SQL_PREVIEW_CHARS`] characters. For a Redis
+	 *  or MongoDB operation: its redis-cli or mongosh-like preview.
+	 */
 	sql_preview: string,
 	reason: ConfirmReasonView,
 	/**
@@ -348,11 +462,14 @@ export type ConfirmItem_Deserialize = {
 	type_name?: string | null,
 };
 
-/**  One statement the user must confirm. */
+/**  One statement (or typed operation) the user must confirm. */
 export type ConfirmItem_Serialize = {
-	/**  Index among the statements being run. */
+	/**  Index among the statements (or operation items) being run. */
 	statement_index: number,
-	/**  The statement, at most [`SQL_PREVIEW_CHARS`] characters. */
+	/**
+	 *  The statement, at most [`SQL_PREVIEW_CHARS`] characters. For a Redis
+	 *  or MongoDB operation: its redis-cli or mongosh-like preview.
+	 */
 	sql_preview: string,
 	reason: ConfirmReasonView,
 	/**
@@ -525,6 +642,49 @@ export type ConnectionView_Serialize = {
 	secrets: SecretFlags,
 };
 
+/**  What one console line returned. */
+export type ConsoleReply = ConsoleReply_Serialize | ConsoleReply_Deserialize;
+
+/**  What one console line returned. */
+export type ConsoleReply_Deserialize = {
+	reply: KvReply,
+	/**
+	 *  The database the next line runs in (follows `SELECT`, also a queued
+	 *  one inside `MULTI`).
+	 */
+	db: number,
+	/**  Whether a `MULTI` is open. */
+	in_multi: boolean,
+	elapsed_ms: number,
+	/**
+	 *  E.g. `session.reopened_transaction_lost` (the console had to be
+	 *  reopened after its connection was lost inside `MULTI`) or
+	 *  `redis.reply_truncated` (the reply was cut to
+	 *  [`CONSOLE_REPLY_MAX_BYTES`]).
+	 */
+	warnings: IpcError_Deserialize[],
+};
+
+/**  What one console line returned. */
+export type ConsoleReply_Serialize = {
+	reply: KvReply,
+	/**
+	 *  The database the next line runs in (follows `SELECT`, also a queued
+	 *  one inside `MULTI`).
+	 */
+	db: number,
+	/**  Whether a `MULTI` is open. */
+	in_multi: boolean,
+	elapsed_ms: number,
+	/**
+	 *  E.g. `session.reopened_transaction_lost` (the console had to be
+	 *  reopened after its connection was lost inside `MULTI`) or
+	 *  `redis.reply_truncated` (the reply was cut to
+	 *  [`CONSOLE_REPLY_MAX_BYTES`]).
+	 */
+	warnings: IpcError_Serialize[],
+};
+
 /**  What `copy_rows` writes. */
 export type CopyFormat = 
 /**  Tab-separated, as spreadsheets paste it; optional header row. */
@@ -588,23 +748,317 @@ export type DangerReason = { t: "drop_database"; v: {
 	table: string,
 } } | { t: "update_without_where"; v: {
 	table: string,
+} } | 
+/**  Redis `FLUSHDB` on database `db`. */
+{ t: "flush_db"; v: {
+	db: number,
+} } | 
+/**
+ *  Redis `FLUSHALL`. `name` is the connection's name, filled in by the
+ *  classifier's caller: the whole server is the object, so on Prod the
+ *  user types the connection name back.
+ */
+{ t: "flush_all"; v: {
+	name: string,
+} } | 
+/**  Deleting keys from the Redis key browser. */
+{ t: "delete_keys"; v: {
+	count: number,
+} } | 
+/**  Deleting documents from a Mongo collection. */
+{ t: "delete_documents"; v: {
+	collection: string,
+	count: number,
 } };
 
-export type DataSourceKind = "MySql" | "Postgres";
+export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
+
+/**  A page of documents as grid columns and rows. */
+export type DocPage = DocPage_Serialize | DocPage_Deserialize;
+
+/**  A page of documents as grid columns and rows. */
+export type DocPage_Deserialize = {
+	/**
+	 *  `_id` first (when any document of the page has one), then the other
+	 *  top-level keys in first-seen order.
+	 */
+	columns: string[],
+	rows: DocRow_Deserialize[],
+	/**
+	 *  Collection tab first page: the server has documents past this page
+	 *  (or the buffer cap cut it). Otherwise: more buffered documents
+	 *  follow this page.
+	 */
+	has_more: boolean,
+};
+
+/**  A page of documents as grid columns and rows. */
+export type DocPage_Serialize = {
+	/**
+	 *  `_id` first (when any document of the page has one), then the other
+	 *  top-level keys in first-seen order.
+	 */
+	columns: string[],
+	rows: DocRow_Serialize[],
+	/**
+	 *  Collection tab first page: the server has documents past this page
+	 *  (or the buffer cap cut it). Otherwise: more buffered documents
+	 *  follow this page.
+	 */
+	has_more: boolean,
+};
+
+/**  What a find or an aggregation returned. */
+export type DocResultView = DocResultView_Serialize | DocResultView_Deserialize;
+
+/**  What a find or an aggregation returned. */
+export type DocResultView_Deserialize = {
+	/**
+	 *  Pass to `mongo_fetch_docs` / `mongo_document_text` / `mongo_export`
+	 *  / `release_result`. Owned by the connection.
+	 */
+	result_id: ResultId,
+	/**  Up to [`DOC_PAGE_SIZE`] documents. */
+	page: DocPage_Deserialize,
+	/**  Documents held in the buffer. */
+	total_buffered: number,
+	/**  The buffer's cap was hit: the server had more documents. */
+	truncated: boolean,
+	elapsed_ms: number,
+	/**
+	 *  Why the documents cannot be edited (an error code), the first that
+	 *  applies: `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `mongo.result_reshaped` for an
+	 *  aggregation's output or a find with a projection, `edit.missing_key`
+	 *  when a document lacks `_id`; `None` when they can.
+	 */
+	read_only_reason?: string | null,
+};
+
+/**  What a find or an aggregation returned. */
+export type DocResultView_Serialize = {
+	/**
+	 *  Pass to `mongo_fetch_docs` / `mongo_document_text` / `mongo_export`
+	 *  / `release_result`. Owned by the connection.
+	 */
+	result_id: ResultId,
+	/**  Up to [`DOC_PAGE_SIZE`] documents. */
+	page: DocPage_Serialize,
+	/**  Documents held in the buffer. */
+	total_buffered: number,
+	/**  The buffer's cap was hit: the server had more documents. */
+	truncated: boolean,
+	elapsed_ms: number,
+	/**
+	 *  Why the documents cannot be edited (an error code), the first that
+	 *  applies: `safety.read_only_blocked` on a read-only connection,
+	 *  `mongo.view_read_only` for a view, `mongo.result_reshaped` for an
+	 *  aggregation's output or a find with a projection, `edit.missing_key`
+	 *  when a document lacks `_id`; `None` when they can.
+	 */
+	read_only_reason: string | null,
+};
+
+/**  One document of a page. */
+export type DocRow = DocRow_Serialize | DocRow_Deserialize;
+
+/**  One document of a page. */
+export type DocRow_Deserialize = {
+	/**  Canonical Extended JSON of `_id`; `None` when the document has none. */
+	id?: string | null,
+	/**
+	 *  One cell per [`DocPage::columns`] entry (`missing` when the document
+	 *  lacks the field; documents and arrays as JSON previews).
+	 */
+	cells: IpcValue[],
+	/**
+	 *  The whole document as canonical Extended JSON, only when its text
+	 *  is at most [`INLINE_DOC_MAX_BYTES`] serialized for IPC and it holds
+	 *  no `$binary` payload over [`INLINE_BINARY_MAX_BYTES`] (spec §7.1);
+	 *  otherwise `None`: load it with `mongo_document_text`.
+	 */
+	ejson?: string | null,
+	/**  Bytes of the document's canonical Extended JSON text. */
+	len: number,
+};
+
+/**  One document of a page. */
+export type DocRow_Serialize = {
+	/**  Canonical Extended JSON of `_id`; `None` when the document has none. */
+	id: string | null,
+	/**
+	 *  One cell per [`DocPage::columns`] entry (`missing` when the document
+	 *  lacks the field; documents and arrays as JSON previews).
+	 */
+	cells: IpcValue[],
+	/**
+	 *  The whole document as canonical Extended JSON, only when its text
+	 *  is at most [`INLINE_DOC_MAX_BYTES`] serialized for IPC and it holds
+	 *  no `$binary` payload over [`INLINE_BINARY_MAX_BYTES`] (spec §7.1);
+	 *  otherwise `None`: load it with `mongo_document_text`.
+	 */
+	ejson: string | null,
+	/**  Bytes of the document's canonical Extended JSON text. */
+	len: number,
+};
+
+/**  A collection (or view) in a database. */
+export type DocTarget = {
+	database: string,
+	collection: string,
+};
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite = DocWrite_Serialize | DocWrite_Deserialize;
+
+export type DocWriteResult = { t: "inserted"; v: {
+	count: number,
+} } | { t: "updated"; v: {
+	matched: number,
+	modified: number,
+} } | { t: "deleted"; v: {
+	count: number,
+} } | { t: "index_created"; v: {
+	name: string,
+} } | { t: "index_dropped" };
+
+/**  What a write did. */
+export type DocWriteSummary = DocWriteSummary_Serialize | DocWriteSummary_Deserialize;
+
+/**  What a write did. */
+export type DocWriteSummary_Deserialize = {
+	result: DocWriteResult,
+	/**
+	 *  E.g. `mongo.documents_missing` when fewer documents were deleted than
+	 *  selected.
+	 */
+	warnings: IpcError_Deserialize[],
+};
+
+/**  What a write did. */
+export type DocWriteSummary_Serialize = {
+	result: DocWriteResult,
+	/**
+	 *  E.g. `mongo.documents_missing` when fewer documents were deleted than
+	 *  selected.
+	 */
+	warnings: IpcError_Serialize[],
+};
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite_Deserialize = 
+/**  One document or an array of documents. */
+{ t: "insert"; v: {
+	documents: string,
+} } | 
+/**
+ *  Replaces the document whose `_id` is exactly `id` by `document`.
+ *  `expected`: the whole document the edit started from, as canonical
+ *  Extended JSON (a row's `ejson`) or shell-JSON (the text
+ *  `mongo_document_text` gave); when given, the document is replaced only if it is still
+ *  that one (same fields, order and values), so a change made meanwhile
+ *  (by anyone) is never reverted: it is `edit.affected_rows_mismatch`
+ *  instead.
+ */
+{ t: "replace_by_id"; v: {
+	id: string,
+	document: string,
+	expected?: string | null,
+} } | 
+/**
+ *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds
+ *  dotted paths. A top-level key containing `.` or starting with `$`
+ *  cannot be addressed this way: such documents are edited with
+ *  [`DocWrite::ReplaceById`].
+ */
+{ t: "set_fields"; v: {
+	id: string,
+	set: ([string, string])[],
+	unset: string[],
+} } | { t: "delete_by_ids"; v: {
+	ids: string[],
+} } | { t: "create_index"; v: {
+	keys: string,
+	options: IndexOptions_Deserialize,
+} } | { t: "drop_index"; v: {
+	name: string,
+} };
+
+/**
+ *  One write made from the document browser. `id` / `ids` are the canonical
+ *  Extended JSON of `_id`; the other texts are shell-JSON.
+ */
+export type DocWrite_Serialize = 
+/**  One document or an array of documents. */
+{ t: "insert"; v: {
+	documents: string,
+} } | 
+/**
+ *  Replaces the document whose `_id` is exactly `id` by `document`.
+ *  `expected`: the whole document the edit started from, as canonical
+ *  Extended JSON (a row's `ejson`) or shell-JSON (the text
+ *  `mongo_document_text` gave); when given, the document is replaced only if it is still
+ *  that one (same fields, order and values), so a change made meanwhile
+ *  (by anyone) is never reverted: it is `edit.affected_rows_mismatch`
+ *  instead.
+ */
+{ t: "replace_by_id"; v: {
+	id: string,
+	document: string,
+	expected: string | null,
+} } | 
+/**
+ *  `set` pairs are a dotted path and a shell-JSON value; `unset` holds
+ *  dotted paths. A top-level key containing `.` or starting with `$`
+ *  cannot be addressed this way: such documents are edited with
+ *  [`DocWrite::ReplaceById`].
+ */
+{ t: "set_fields"; v: {
+	id: string,
+	set: ([string, string])[],
+	unset: string[],
+} } | { t: "delete_by_ids"; v: {
+	ids: string[],
+} } | { t: "create_index"; v: {
+	keys: string,
+	options: IndexOptions_Serialize,
+} } | { t: "drop_index"; v: {
+	name: string,
+} };
 
 /**
  *  A registered driver as the UI sees it. Capabilities are lower-case names
  *  (`query`, `browse`, `edit_data`, ...), so the UI can enable features by
- *  capability instead of by database kind.
+ *  capability instead of by database kind; `paradigm` (`sql`, `key_value`,
+ *  `document`) says which kind of workspace its connections open.
  */
 export type DriverInfoView = {
 	kind: DataSourceKind,
 	display_name: string,
 	default_port: number,
+	paradigm: Paradigm,
 	capabilities: string[],
 };
 
 export type EditorTab = EditorTab_Serialize | EditorTab_Deserialize;
+
+/**  What an editor tab edits, which decides how `content` is read. */
+export type EditorTabKind = 
+/**  A SQL editor: `content` is the SQL text. Every tab before Phase 2. */
+"sql" | 
+/**  A MongoDB query editor: `content` is its editor state as JSON. */
+"mongo_query" | 
+/**
+ *  A MongoDB collection view: `content` is its query bar state (filter,
+ *  projection, sort, skip, limit) as JSON.
+ */
+"mongo_collection";
 
 export type EditorTab_Deserialize = {
 	id: string,
@@ -624,6 +1078,8 @@ export type EditorTab_Deserialize = {
 	missing_database?: string | null,
 	/**  The warning about `missing_database` was dismissed. */
 	missing_dismissed: boolean,
+	/**  What the tab edits; SQL when absent (tabs sent before Phase 2). */
+	kind?: EditorTabKind,
 };
 
 export type EditorTab_Serialize = {
@@ -644,6 +1100,8 @@ export type EditorTab_Serialize = {
 	missing_database: string | null,
 	/**  The warning about `missing_database` was dismissed. */
 	missing_dismissed: boolean,
+	/**  What the tab edits; SQL when absent (tabs sent before Phase 2). */
+	kind: EditorTabKind,
 };
 
 export type Endpoint = ({ Tcp: {
@@ -658,6 +1116,14 @@ export type Endpoint = ({ Tcp: {
 } }) & { Tcp?: never; UnixSocket?: never };
 
 export type Environment = "Dev" | "Staging" | "Prod" | "Other";
+
+export type ExplainTarget = ExplainTarget_Serialize | ExplainTarget_Deserialize;
+
+export type ExplainTarget_Deserialize = { t: "find"; v: FindRequest_Deserialize } | { t: "aggregate"; v: AggregateRequest };
+
+export type ExplainTarget_Serialize = { t: "find"; v: FindRequest_Serialize } | { t: "aggregate"; v: AggregateRequest };
+
+export type ExplainVerbosity = "query_planner" | "execution_stats";
 
 export type ExportFormat = 
 /**  RFC 4180, UTF-8 with a BOM, header row, NULL as an empty field. */
@@ -713,6 +1179,126 @@ export type FilterOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" | "Like" | "IsNul
 /**  `col NOT IN (..)` over [`ColumnFilter::values`]. */
 "NotIn";
 
+/**  One matching cell. */
+export type FindMatch = {
+	/**
+	 *  Row position across the parts, in display order: the rows of the
+	 *  first part, then those of the next, and so on.
+	 */
+	row: number,
+	col: number,
+};
+
+/**
+ *  Who runs a find: the collection tab (server-side pages, not recorded)
+ *  or the query editor (buffered, recorded in the history).
+ */
+export type FindOrigin = "collection" | "editor";
+
+/**  One buffered result to search, in the display order the grid shows. */
+export type FindPart = {
+	result_id: ResultId,
+	/**
+	 *  The display order the grid shows (0, or `SortedResult::generation`
+	 *  of the last sort). A result sorted again since is refused with
+	 *  `run.result_reordered`.
+	 */
+	generation: number,
+};
+
+/**  What to look for. */
+export type FindQuery = FindQuery_Serialize | FindQuery_Deserialize;
+
+/**  What to look for. */
+export type FindQuery_Deserialize = {
+	/**  The text to find; empty finds nothing. */
+	text: string,
+	/**  Compare case-sensitively (default: Unicode lower-case on both sides). */
+	match_case: boolean,
+	/**  Only this column (index in the result); `None`: every column. */
+	column?: number | null,
+};
+
+/**  What to look for. */
+export type FindQuery_Serialize = {
+	/**  The text to find; empty finds nothing. */
+	text: string,
+	/**  Compare case-sensitively (default: Unicode lower-case on both sides). */
+	match_case: boolean,
+	/**  Only this column (index in the result); `None`: every column. */
+	column: number | null,
+};
+
+export type FindRequest = FindRequest_Serialize | FindRequest_Deserialize;
+
+export type FindRequest_Deserialize = {
+	target: DocTarget,
+	filter: string,
+	projection: string,
+	sort: string,
+	skip: number,
+	limit?: number | null,
+};
+
+export type FindRequest_Serialize = {
+	target: DocTarget,
+	filter: string,
+	projection: string,
+	sort: string,
+	skip: number,
+	limit: number | null,
+};
+
+/**  The matching cells, row by row and left to right. */
+export type FindResult = {
+	/**  At most [`MAX_FIND_MATCHES`] (10,000). */
+	matches: FindMatch[],
+	/**  More cells match than `matches` holds (the search stopped there). */
+	capped: boolean,
+};
+
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome<T> = GatedOutcome_Serialize<T> | GatedOutcome_Deserialize<T>;
+
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome_Deserialize<T> = 
+/**  It ran; `value` is what it returned. */
+{ kind: "done"; value: T } | 
+/**
+ *  Confirm `items`, then send the same operation again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Deserialize[] } | 
+/**
+ *  It may not run on this connection (`safety.read_only_blocked`);
+ *  nothing was executed.
+ */
+{ kind: "blocked"; code: string };
+
+/**
+ *  How a typed (Redis / MongoDB) operation that went through [`gated`]
+ *  ended.
+ */
+export type GatedOutcome_Serialize<T> = 
+/**  It ran; `value` is what it returned. */
+{ kind: "done"; value: T } | 
+/**
+ *  Confirm `items`, then send the same operation again with `token`.
+ *  Nothing was executed.
+ */
+{ kind: "needs_confirmation"; token: string; items: ConfirmItem_Serialize[] } | 
+/**
+ *  It may not run on this connection (`safety.read_only_blocked`);
+ *  nothing was executed.
+ */
+{ kind: "blocked"; code: string };
+
 export type Group = Group_Serialize | Group_Deserialize;
 
 export type GroupId = string;
@@ -742,6 +1328,11 @@ export type HistoryEntry_Deserialize = {
 	duration_ms: number,
 	ok: boolean,
 	rows?: number | null,
+	/**
+	 *  What the entry was run as; SQL when absent (`.ncprofile` files
+	 *  written before Phase 2).
+	 */
+	language?: HistoryLanguage,
 };
 
 export type HistoryEntry_Serialize = {
@@ -753,7 +1344,21 @@ export type HistoryEntry_Serialize = {
 	duration_ms: number,
 	ok: boolean,
 	rows: number | null,
+	/**
+	 *  What the entry was run as; SQL when absent (`.ncprofile` files
+	 *  written before Phase 2).
+	 */
+	language: HistoryLanguage,
 };
+
+/**  The language of a history entry: what the line was run as. */
+export type HistoryLanguage = 
+/**  A SQL statement (MySQL, PostgreSQL, SQLite); every entry before Phase 2. */
+"sql" | 
+/**  A Redis console line. */
+"redis" | 
+/**  A MongoDB operation (its structured JSON form). */
+"mongo";
 
 /**  Asks the user whether to trust a host key seen for the first time. */
 export type HostKeyPrompt = {
@@ -791,6 +1396,16 @@ export type ImportItem_Serialize = {
 	conflict: boolean,
 	/**  SSH key file the connection points at that does not exist on this machine. */
 	missing_ssh_key_path: string | null,
+};
+
+/**  What the import dialog gets back from [`apply_import`]. */
+export type ImportOutcome = {
+	report: ImportReport,
+	/**
+	 *  Open connections closed because the import changed their environment
+	 *  or read-only flag ([`close_changed`]).
+	 */
+	closed: ConnectionId[],
 };
 
 export type ImportPreview = ImportPreview_Serialize | ImportPreview_Deserialize;
@@ -847,6 +1462,63 @@ export type ImportTargetInput =
 { kind: "new_profile"; name: string; protection: NewProtectionInput } | 
 /**  Merged into the open profile. */
 { kind: "current" };
+
+export type IndexInfo = IndexInfo_Serialize | IndexInfo_Deserialize;
+
+export type IndexInfo_Deserialize = {
+	name: string,
+	/**  The key document, as canonical Extended JSON. */
+	keys: string,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` of a TTL index. */
+	ttl_secs?: number | null,
+};
+
+export type IndexInfo_Serialize = {
+	name: string,
+	/**  The key document, as canonical Extended JSON. */
+	keys: string,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` of a TTL index. */
+	ttl_secs: number | null,
+};
+
+export type IndexOptions = IndexOptions_Serialize | IndexOptions_Deserialize;
+
+export type IndexOptions_Deserialize = {
+	/**  `None`: the server's default name (`a_1_b_-1`). */
+	name?: string | null,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` (TTL index). */
+	ttl_secs?: number | null,
+};
+
+export type IndexOptions_Serialize = {
+	/**  `None`: the server's default name (`a_1_b_-1`). */
+	name: string | null,
+	unique: boolean,
+	sparse: boolean,
+	/**  `expireAfterSeconds` (TTL index). */
+	ttl_secs: number | null,
+};
+
+/**  One `INFO` section. */
+export type InfoSection = {
+	name: string,
+	entries: ([string, string])[],
+};
+
+/**
+ *  Binary-safe bytes across IPC (Redis keys, fields, members and values):
+ *  text when the bytes are valid UTF-8, base64 otherwise, so nothing is ever
+ *  decoded lossily.
+ */
+export type IpcBytes = { t: "utf8"; v: string } | 
+/**  Standard base64 with padding. */
+{ t: "base64"; v: string };
 
 /**
  *  Error returned by every command. `code` is a stable `group.name` key the UI
@@ -912,6 +1584,47 @@ export type IpcValue = { t: "null" } | { t: "bool"; v: boolean } | { t: "int"; v
 	text: string,
 } };
 
+/**  What a JSON text must be (checked by [`DocumentConnection::check_json`]). */
+export type JsonInput = "filter" | "projection" | "sort" | "pipeline" | "document" | "documents" | "index_keys" | "value";
+
+export type KeyEntry = {
+	key: IpcBytes,
+	key_type: KeyType,
+};
+
+export type KeyInfo = KeyInfo_Serialize | KeyInfo_Deserialize;
+
+export type KeyInfo_Deserialize = {
+	key: IpcBytes,
+	key_type: KeyType,
+	/**  Remaining time to live; `None` when the key does not expire. */
+	ttl_ms?: number | null,
+	/**
+	 *  Bytes of a string, else the number of fields, elements, members or
+	 *  entries.
+	 */
+	length: number,
+	encoding?: string | null,
+	memory_bytes?: number | null,
+};
+
+export type KeyInfo_Serialize = {
+	key: IpcBytes,
+	key_type: KeyType,
+	/**  Remaining time to live; `None` when the key does not expire. */
+	ttl_ms: number | null,
+	/**
+	 *  Bytes of a string, else the number of fields, elements, members or
+	 *  entries.
+	 */
+	length: number,
+	encoding: string | null,
+	memory_bytes: number | null,
+};
+
+/**  The type of a key (`TYPE`). Module types keep their own name in `Other`. */
+export type KeyType = { t: "string" } | { t: "hash" } | { t: "list" } | { t: "set" } | { t: "zset" } | { t: "stream" } | { t: "other"; v: string };
+
 /**  A key column of an edited row and its value as the grid received it. */
 export type KeyValueInput = {
 	/**  The table's column name (the source column, never a display alias). */
@@ -926,6 +1639,217 @@ export type KnownHost = {
 	fingerprint_sha256: string,
 	public_key_b64: string,
 };
+
+export type KvDatabase = {
+	index: number,
+	keys: number,
+};
+
+/**
+ *  One item of a value (a string, a field, an element, a member...), maybe
+ *  cut to a preview.
+ */
+export type KvItem = {
+	bytes: IpcBytes,
+	/**  Full length in bytes; more than `bytes` holds when this is a preview. */
+	len: number,
+};
+
+export type KvMode = "standalone" | "cluster";
+
+/**  One server of the deployment (a cluster lists every node). */
+export type KvNode = {
+	id: string,
+	/**  `host:port`. */
+	addr: string,
+	primary: boolean,
+};
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp = KvOp_Serialize | KvOp_Deserialize;
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp_Deserialize = { t: "set_string"; v: {
+	key: IpcBytes,
+	value: IpcBytes,
+	keep_ttl: boolean,
+} } | { t: "hash_set"; v: {
+	key: IpcBytes,
+	field: IpcBytes,
+	value: IpcBytes,
+} } | { t: "hash_del"; v: {
+	key: IpcBytes,
+	fields: IpcBytes[],
+} } | 
+/**  Replaces the element at `index` if it still is `expected`. */
+{ t: "list_set"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+	value: IpcBytes,
+} } | { t: "list_push"; v: {
+	key: IpcBytes,
+	values: IpcBytes[],
+	head: boolean,
+} } | 
+/**  Removes the element at `index` if it still is `expected`. */
+{ t: "list_remove_at"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+} } | { t: "set_add"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_rem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_replace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+} } | { t: "zadd"; v: {
+	key: IpcBytes,
+	member: IpcBytes,
+	score: string,
+} } | { t: "zrem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "zreplace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+	score: string,
+} } | 
+/**  `id: None` lets the server pick (`*`). */
+{ t: "stream_add"; v: {
+	key: IpcBytes,
+	id?: string | null,
+	fields: ([IpcBytes, IpcBytes])[],
+} } | { t: "stream_del"; v: {
+	key: IpcBytes,
+	ids: string[],
+} } | { t: "expire"; v: {
+	key: IpcBytes,
+	ttl_ms: number,
+} } | { t: "persist"; v: {
+	key: IpcBytes,
+} } | 
+/**  Never overwrites an existing `new_key`. */
+{ t: "rename"; v: {
+	key: IpcBytes,
+	new_key: IpcBytes,
+} } | { t: "delete"; v: {
+	keys: IpcBytes[],
+} } | 
+/**  Fails when `key` already exists. */
+{ t: "create"; v: {
+	key: IpcBytes,
+	value: NewKeyValue,
+	ttl_ms?: number | null,
+} };
+
+/**  One edit made from the key browser or a value viewer. */
+export type KvOp_Serialize = { t: "set_string"; v: {
+	key: IpcBytes,
+	value: IpcBytes,
+	keep_ttl: boolean,
+} } | { t: "hash_set"; v: {
+	key: IpcBytes,
+	field: IpcBytes,
+	value: IpcBytes,
+} } | { t: "hash_del"; v: {
+	key: IpcBytes,
+	fields: IpcBytes[],
+} } | 
+/**  Replaces the element at `index` if it still is `expected`. */
+{ t: "list_set"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+	value: IpcBytes,
+} } | { t: "list_push"; v: {
+	key: IpcBytes,
+	values: IpcBytes[],
+	head: boolean,
+} } | 
+/**  Removes the element at `index` if it still is `expected`. */
+{ t: "list_remove_at"; v: {
+	key: IpcBytes,
+	index: number,
+	expected: IpcBytes,
+} } | { t: "set_add"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_rem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "set_replace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+} } | { t: "zadd"; v: {
+	key: IpcBytes,
+	member: IpcBytes,
+	score: string,
+} } | { t: "zrem"; v: {
+	key: IpcBytes,
+	members: IpcBytes[],
+} } | { t: "zreplace"; v: {
+	key: IpcBytes,
+	old: IpcBytes,
+	new: IpcBytes,
+	score: string,
+} } | 
+/**  `id: None` lets the server pick (`*`). */
+{ t: "stream_add"; v: {
+	key: IpcBytes,
+	id: string | null,
+	fields: ([IpcBytes, IpcBytes])[],
+} } | { t: "stream_del"; v: {
+	key: IpcBytes,
+	ids: string[],
+} } | { t: "expire"; v: {
+	key: IpcBytes,
+	ttl_ms: number,
+} } | { t: "persist"; v: {
+	key: IpcBytes,
+} } | 
+/**  Never overwrites an existing `new_key`. */
+{ t: "rename"; v: {
+	key: IpcBytes,
+	new_key: IpcBytes,
+} } | { t: "delete"; v: {
+	keys: IpcBytes[],
+} } | 
+/**  Fails when `key` already exists. */
+{ t: "create"; v: {
+	key: IpcBytes,
+	value: NewKeyValue,
+	ttl_ms: number | null,
+} };
+
+/**  What the key browser shows before any key is read. */
+export type KvOverview = {
+	mode: KvMode,
+	nodes: KvNode[],
+	databases: KvDatabase[],
+	/**  Key tree separator ([`DEFAULT_KEY_SEPARATOR`] unless configured). */
+	separator: string,
+};
+
+/**  A Redis reply, as the console shows it. */
+export type KvReply = { t: "nil" } | { t: "int"; v: number } | { t: "simple"; v: string } | { t: "bulk"; v: KvItem } | { t: "double"; v: string } | { t: "bool"; v: boolean } | { t: "error"; v: string } | { t: "array"; v: KvReply[] } | { t: "map"; v: ([KvReply, KvReply])[] } | { t: "set"; v: KvReply[] } | 
+/**  Elements left out past [`CONSOLE_MAX_ELEMENTS`]. */
+{ t: "omitted"; v: {
+	count: number,
+} };
+
+/**  The value of a key created from the browser. */
+export type NewKeyValue = { t: "string"; v: IpcBytes } | { t: "hash"; v: ([IpcBytes, IpcBytes])[] } | { t: "list"; v: IpcBytes[] } | { t: "set"; v: IpcBytes[] } | 
+/**  Members with their scores as typed. */
+{ t: "zset"; v: ([IpcBytes, string])[] } | 
+/**  Fields of the first entry (id `*`). */
+{ t: "stream"; v: ([IpcBytes, IpcBytes])[] };
 
 /**  How a new profile's key is protected. `Debug` never shows the passphrase. */
 export type NewProtectionInput = 
@@ -993,6 +1917,8 @@ export type PageRequestInput_Serialize = {
 	/**  A `WHERE` body typed by the user (must keep the query a plain read). */
 	raw_where: string | null,
 };
+
+export type Paradigm = "sql" | "key_value" | "document";
 
 /**
  *  Result of `parse_connection_uri`. `password` is returned only so the form
@@ -1159,6 +2085,49 @@ export type SavedQuery_Serialize = {
 	updated_at: string,
 };
 
+export type ScanPage = ScanPage_Serialize | ScanPage_Deserialize;
+
+export type ScanPage_Deserialize = {
+	keys: KeyEntry[],
+	/**  Where the next page starts; `None` when the scan is finished. */
+	cursor?: string | null,
+};
+
+export type ScanPage_Serialize = {
+	keys: KeyEntry[],
+	/**  Where the next page starts; `None` when the scan is finished. */
+	cursor: string | null,
+};
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest = ScanRequest_Serialize | ScanRequest_Deserialize;
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest_Deserialize = {
+	db: number,
+	/**  `None` starts a new scan; otherwise the cursor of the previous page. */
+	cursor?: string | null,
+	/**  `MATCH` glob pattern. */
+	pattern?: IpcBytes | null,
+	/**  `TYPE` filter. */
+	key_type?: KeyType | null,
+	/**  Keys wanted (at most [`MAX_SCAN_LIMIT`]). */
+	limit: number,
+};
+
+/**  One key-browser scan (`SCAN` only, never `KEYS`). */
+export type ScanRequest_Serialize = {
+	db: number,
+	/**  `None` starts a new scan; otherwise the cursor of the previous page. */
+	cursor: string | null,
+	/**  `MATCH` glob pattern. */
+	pattern: IpcBytes | null,
+	/**  `TYPE` filter. */
+	key_type: KeyType | null,
+	/**  Keys wanted (at most [`MAX_SCAN_LIMIT`]). */
+	limit: number,
+};
+
 /**  Which secrets are stored for a connection. Never the values. */
 export type SecretFlags = {
 	db_password: boolean,
@@ -1226,6 +2195,31 @@ export type SessionStateView_Serialize = {
 	in_transaction: boolean,
 	manual_tx: boolean,
 	database: string | null,
+};
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry = SlowlogEntry_Serialize | SlowlogEntry_Deserialize;
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry_Deserialize = {
+	id: number,
+	/**  Unix seconds. */
+	timestamp: number,
+	duration_us: number,
+	args: string[],
+	client?: string | null,
+	client_name?: string | null,
+};
+
+/**  One `SLOWLOG GET` entry. */
+export type SlowlogEntry_Serialize = {
+	id: number,
+	/**  Unix seconds. */
+	timestamp: number,
+	duration_us: number,
+	args: string[],
+	client: string | null,
+	client_name: string | null,
 };
 
 export type SortSpec = {
@@ -1380,6 +2374,18 @@ export type StatementResults_Serialize = {
 	 *  `Error`) view.
 	 */
 	results: StatementResultView_Serialize[],
+};
+
+export type StreamEntry = {
+	id: string,
+	fields: ([KvItem, KvItem])[],
+};
+
+export type StreamGroup = {
+	name: string,
+	consumers: number,
+	pending: number,
+	last_delivered_id: string,
 };
 
 /**  Keys that identify a row: the primary key, and unique keys whose columns are all NOT NULL. */
@@ -1558,6 +2564,163 @@ export type TlsConfig_Serialize = {
 };
 
 export type TlsMode = "Disable" | "Prefer" | "Require" | "VerifyCa" | "VerifyFull";
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage = ValuePage_Serialize | ValuePage_Deserialize;
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage_Deserialize = { t: "string"; v: {
+	value: KvItem,
+} } | { t: "field"; v: {
+	value: KvItem,
+} } | { t: "hash"; v: {
+	entries: ([KvItem, KvItem])[],
+	cursor?: string | null,
+} } | { t: "list"; v: {
+	start: number,
+	items: KvItem[],
+	total: number,
+} } | { t: "set"; v: {
+	members: KvItem[],
+	cursor?: string | null,
+} } | { t: "zset"; v: {
+	start: number,
+	items: ZItem[],
+	total: number,
+} } | { t: "stream"; v: {
+	entries: StreamEntry[],
+	/**  Id of the entry after this window, if any. */
+	next?: string | null,
+	total: number,
+	groups: StreamGroup[],
+} };
+
+/**  The window [`ValueRequest`] asked for. */
+export type ValuePage_Serialize = { t: "string"; v: {
+	value: KvItem,
+} } | { t: "field"; v: {
+	value: KvItem,
+} } | { t: "hash"; v: {
+	entries: ([KvItem, KvItem])[],
+	cursor: string | null,
+} } | { t: "list"; v: {
+	start: number,
+	items: KvItem[],
+	total: number,
+} } | { t: "set"; v: {
+	members: KvItem[],
+	cursor: string | null,
+} } | { t: "zset"; v: {
+	start: number,
+	items: ZItem[],
+	total: number,
+} } | { t: "stream"; v: {
+	entries: StreamEntry[],
+	/**  Id of the entry after this window, if any. */
+	next: string | null,
+	total: number,
+	groups: StreamGroup[],
+} };
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest = ValueRequest_Serialize | ValueRequest_Deserialize;
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest_Deserialize = 
+/**
+ *  `full`: the whole value (up to [`KV_FULL_VALUE_MAX`]) instead of a
+ *  preview.
+ */
+{ t: "string"; v: {
+	full: boolean,
+} } | 
+/**
+ *  One field's value: a preview, or with `full` the whole value (up to
+ *  [`KV_FULL_VALUE_MAX`]).
+ */
+{ t: "hash_field"; v: {
+	field: IpcBytes,
+	full: boolean,
+} } | { t: "hash"; v: {
+	cursor?: string | null,
+	count: number,
+	pattern?: IpcBytes | null,
+} } | { t: "list"; v: {
+	start: number,
+	count: number,
+} } | { t: "set"; v: {
+	cursor?: string | null,
+	count: number,
+	pattern?: IpcBytes | null,
+} } | { t: "zset"; v: {
+	start: number,
+	count: number,
+	rev: boolean,
+} } | { t: "stream"; v: {
+	/**
+	 *  First entry id (the newest end when `rev`); `None` starts at the
+	 *  oldest (newest when `rev`) entry.
+	 */
+	from?: string | null,
+	count: number,
+	rev: boolean,
+} };
+
+/**
+ *  Which window of a value to read. Collections are always read in windows
+ *  (`HSCAN`, `SSCAN`, `LRANGE`, `ZRANGE`, `XRANGE` with a count), never whole.
+ */
+export type ValueRequest_Serialize = 
+/**
+ *  `full`: the whole value (up to [`KV_FULL_VALUE_MAX`]) instead of a
+ *  preview.
+ */
+{ t: "string"; v: {
+	full: boolean,
+} } | 
+/**
+ *  One field's value: a preview, or with `full` the whole value (up to
+ *  [`KV_FULL_VALUE_MAX`]).
+ */
+{ t: "hash_field"; v: {
+	field: IpcBytes,
+	full: boolean,
+} } | { t: "hash"; v: {
+	cursor: string | null,
+	count: number,
+	pattern: IpcBytes | null,
+} } | { t: "list"; v: {
+	start: number,
+	count: number,
+} } | { t: "set"; v: {
+	cursor: string | null,
+	count: number,
+	pattern: IpcBytes | null,
+} } | { t: "zset"; v: {
+	start: number,
+	count: number,
+	rev: boolean,
+} } | { t: "stream"; v: {
+	/**
+	 *  First entry id (the newest end when `rev`); `None` starts at the
+	 *  oldest (newest when `rev`) entry.
+	 */
+	from: string | null,
+	count: number,
+	rev: boolean,
+} };
+
+/**  A sorted-set member; `score` is the server's text (`inf`, `1.5`, ...). */
+export type ZItem = {
+	member: KvItem,
+	score: string,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

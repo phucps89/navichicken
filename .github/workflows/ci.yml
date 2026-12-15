@@ -48,9 +48,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo llvm-cov -p nc-core -p nc-secrets -p nc-profile --fail-under-lines 80
 
-  # Container-backed tests. Only nc-testkit has the `integration` feature for now;
-  # other crates will forward theirs to nc-testkit/integration. `--workspace` is
-  # accepted by cargo as long as at least one member defines the feature.
+  # Container-backed tests (MySQL, Postgres, Redis 7 + 6.2, Redis Cluster, MongoDB
+  # 7.0 + 5.0, OpenSSH). Every driver crate (and nc-tunnel) forwards its
+  # `integration` feature to nc-testkit/integration. The images that are not
+  # pulled (OpenSSH, nc-test-redis-cluster) are built first by the script.
   integration:
     name: integration (docker)
     runs-on: ubuntu-latest
@@ -60,7 +61,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-test-images.sh
-      - run: cargo test --workspace --features integration
+      - run: cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo
+      # Every Redis / MongoDB test starts its own containers: one test at a
+      # time, as in the README and the recorded runs.
+      - run: cargo test -p nc-driver-redis --features integration -- --test-threads=1
+      - run: cargo test -p nc-driver-mongo --features integration -- --test-threads=1
 
   frontend:
     name: frontend
@@ -103,7 +108,7 @@ jobs:
         working-directory: .
 
   # WebdriverIO + tauri-driver against the real app (ui/wdio.conf.ts). tauri-driver
-  # has no macOS support: macOS is checked by hand (docs/acceptance/phase-1.md).
+  # has no macOS support: macOS is checked by hand (docs/acceptance/phase-*.md).
   e2e:
     name: e2e (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -115,13 +120,19 @@ jobs:
             postgres: 16
             # setup-postgres's superuser (trusted on 127.0.0.1).
             pg-admin: runner
+            skip-specs: ""
           # setup-postgres supports only PostgreSQL 17 on windows-2025.
+          # actions-setup-redis has no Windows build: redis.e2e.ts runs on Linux
+          # only, Windows Redis is covered by docs/acceptance/phase-2.md.
           - os: windows-latest
             postgres: 17
             pg-admin: postgres
+            skip-specs: redis
     env:
       # Throwaway password of the test users (also ui/e2e/env.ts's default).
       NC_E2E_DB_PASSWORD: ncE2ePassw0rd7319
+      # Specs left out on this runner (ui/wdio.conf.ts).
+      NC_E2E_SKIP: ${{ matrix.skip-specs }}
     steps:
       - uses: actions/checkout@v4
       - uses: ankane/setup-mysql@v1
@@ -142,6 +153,32 @@ jobs:
           psql -h 127.0.0.1 -U "$PG_ADMIN" -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE nc_e2e LOGIN PASSWORD '$NC_E2E_DB_PASSWORD'" \
             -c "CREATE DATABASE nc_e2e OWNER nc_e2e"
+      # Redis 7, no password, on 127.0.0.1:6379 (ui/e2e/env.ts's default).
+      - if: runner.os == 'Linux'
+        uses: shogo82148/actions-setup-redis@v1
+        with:
+          redis-version: "7.2"
+      # MongoDB 7.0, no auth, on 127.0.0.1:27017. setup-mongodb starts the
+      # runner's preinstalled 7.0 service on Windows, but offers 7.0 on Ubuntu
+      # 22.04 only (ubuntu-latest is newer): Linux runs the official image.
+      - if: runner.os == 'Windows'
+        uses: ankane/setup-mongodb@v1
+        with:
+          mongodb-version: "7.0"
+      - if: runner.os == 'Linux'
+        name: Start MongoDB 7.0
+        run: docker run -d --name nc-e2e-mongo -p 127.0.0.1:27017:27017 mongo:7.0
+      # The app cannot create a collection: mongo.e2e.ts writes to this one.
+      - name: Create the E2E Mongo collection
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then mongosh=(docker exec nc-e2e-mongo mongosh); else mongosh=(mongosh); fi
+          for _ in $(seq 1 60); do
+            "${mongosh[@]}" --quiet --eval 'db.runCommand({ping: 1}).ok' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          "${mongosh[@]}" --quiet mongodb://127.0.0.1:27017/nc_e2e \
+            --eval 'if (!db.getCollectionNames().includes("e2e_items")) db.createCollection("e2e_items")'
       # webkit2gtk-driver: the native WebDriver tauri-driver drives; xvfb: a display.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS webkit2gtk-driver xvfb

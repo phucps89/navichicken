@@ -8,12 +8,14 @@ use crate::engine::EngineCtx;
 use crate::engine::host_keys::tests::FakeVerifierSink;
 use crate::engine::{ConnectionStatus, StatusSink};
 use crate::state::AppState;
+use nc_core::document::{DocTarget, DocWrite};
+use nc_core::kv::{KvBytes, KvOp, KvReply};
 use nc_core::{
     AuthConfig, AuthMethod, ColumnInfo, ConnectionConfig, DataSourceKind, Endpoint, Environment,
     SecretKind, Timeouts, TlsConfig, Value, codes,
 };
 use nc_profile::{ConnectionRepo, HistoryRepo, ProfileSettingsRepo};
-use nc_testkit::{FakeDriver, TxEvent};
+use nc_testkit::{FakeDocs, FakeDriver, FakeKv, TxEvent};
 use secrecy::SecretString;
 use std::time::Duration;
 
@@ -32,12 +34,22 @@ pub(crate) struct H {
 }
 
 pub(crate) fn harness_with(fake: FakeDriver, limits: Option<(usize, usize)>) -> H {
+    harness_on(fake, limits, |_| {})
+}
+
+/// [`harness_with`], with more drivers registered by `extra`.
+fn harness_on(
+    fake: FakeDriver,
+    limits: Option<(usize, usize)>,
+    extra: impl FnOnce(&mut nc_core::DriverRegistry),
+) -> H {
     let dir = tempfile::tempdir().unwrap();
     let st = state(dir.path());
     let meta = profile::create(&st, "Work", NewProtectionInput::Os).unwrap();
     profile::open(&st, meta.id, None).unwrap();
     let mut registry = nc_core::DriverRegistry::new();
     registry.register(Arc::new(fake.clone()));
+    extra(&mut registry);
     let mut engine = Engine::new(Arc::new(FakeVerifierSink::default()), Arc::new(NoStatus));
     if let Some((rows, bytes)) = limits {
         engine = engine.with_result_limits(rows, bytes);
@@ -180,8 +192,8 @@ impl H {
             .0
     }
 
-    fn history(&self) -> Vec<nc_profile::HistoryEntry> {
-        let mut h = HistoryRepo::search(&self.ctx.profile.db, "", 100).unwrap();
+    pub(crate) fn history(&self) -> Vec<nc_profile::HistoryEntry> {
+        let mut h = HistoryRepo::search(&self.ctx.profile.db, "", 100, None).unwrap();
         h.reverse();
         h
     }
@@ -1772,4 +1784,308 @@ async fn copy_and_fetch_cell_refuse_an_order_the_result_no_longer_has() {
     assert_eq!(restored.generation, 2);
     assert_eq!(copy(1).await.unwrap_err().code, codes::RUN_RESULT_REORDERED);
     assert_eq!(copy(2).await.unwrap(), "0\t2");
+}
+
+// ------------------------------------------------------------ typed operations
+
+/// A harness that also knows Redis (`kv`) and MongoDB (`docs`) connections.
+pub(crate) fn typed_harness(kv: &FakeKv, docs: &FakeDocs) -> H {
+    typed_harness_with(kv, docs, None)
+}
+
+/// [`typed_harness`] with these result buffer caps (rows, bytes).
+pub(crate) fn typed_harness_with(
+    kv: &FakeKv,
+    docs: &FakeDocs,
+    limits: Option<(usize, usize)>,
+) -> H {
+    let (kv, docs) = (kv.clone(), docs.clone());
+    harness_on(FakeDriver::new(), limits, move |r| {
+        r.register(Arc::new(kv));
+        r.register(Arc::new(docs));
+    })
+}
+
+/// Opens a connection of `kind` with these settings.
+pub(crate) async fn open_typed(
+    h: &H,
+    kind: DataSourceKind,
+    environment: Environment,
+    read_only: bool,
+) -> Arc<OpenConnection> {
+    let cfg = config(kind, environment, read_only);
+    h.open(&cfg).await;
+    h.engine.connection(cfg.id).unwrap()
+}
+
+fn set_string(key: &str, value: &str) -> KvOp {
+    KvOp::SetString {
+        key: KvBytes(key.as_bytes().to_vec()),
+        value: KvBytes(value.as_bytes().to_vec()),
+        keep_ttl: false,
+    }
+}
+
+/// A key-browser edit of database 0 through the gate.
+async fn gated_apply(
+    conn: &OpenConnection,
+    op: &KvOp,
+    token: Option<String>,
+) -> NcResult<GatedOutcome<KvReply>> {
+    let items = vec![(op.preview(), op.kind())];
+    gated(conn, "kv_apply", &(0u32, op), items, token, async {
+        conn.kv()?.apply(0, op).await
+    })
+    .await
+}
+
+/// A console line in database 0, classified by the driver, through the gate.
+async fn gated_console(
+    conn: &OpenConnection,
+    line: &str,
+    token: Option<String>,
+) -> NcResult<GatedOutcome<KvReply>> {
+    let argv: Vec<Vec<u8>> = line
+        .split_whitespace()
+        .map(|a| a.as_bytes().to_vec())
+        .collect();
+    let kind = conn.kv()?.classify(0, &argv).await?;
+    gated(
+        conn,
+        "kv_console",
+        &(0u32, &argv),
+        vec![(line.to_owned(), kind)],
+        token,
+        async {
+            let mut console = conn.kv()?.open_console(0).await?;
+            console.run(&argv).await
+        },
+    )
+    .await
+}
+
+fn gated_token<T: std::fmt::Debug>(out: &GatedOutcome<T>) -> (String, Vec<ConfirmItem>) {
+    match out {
+        GatedOutcome::NeedsConfirmation { token, items } => (token.clone(), items.clone()),
+        other => panic!("expected NeedsConfirmation, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn gated_prod_write_needs_token_then_runs_once() {
+    let (kv, docs) = (FakeKv::new(), FakeDocs::new());
+    let h = typed_harness(&kv, &docs);
+    let conn = open_typed(&h, DataSourceKind::Redis, Environment::Prod, false).await;
+    let op = set_string("k", "v");
+
+    let out = gated_apply(&conn, &op, None).await.unwrap();
+    let (token, items) = gated_token(&out);
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        items,
+        [ConfirmItem {
+            statement_index: 0,
+            sql_preview: op.preview(),
+            reason: ConfirmReasonView::ProdWrite,
+            type_name: None,
+        }]
+    );
+    assert!(kv.ops().is_empty(), "nothing runs before confirmation");
+
+    let out = gated_apply(&conn, &op, Some(token.clone())).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    assert_eq!(kv.ops(), std::slice::from_ref(&op));
+
+    // The token was used up: the same call needs confirming again.
+    let out = gated_apply(&conn, &op, Some(token)).await.unwrap();
+    gated_token(&out);
+    assert_eq!(kv.ops().len(), 1, "the write ran once");
+
+    // A read on Prod runs without confirmation.
+    let out = gated_console(&conn, "GET k", None).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+
+    // An operation without items is never let through unjudged.
+    let err = gated(&conn, "kv_apply", &op, vec![], None, async {
+        conn.kv()?.apply(0, &op).await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::APP_INTERNAL);
+    assert_eq!(kv.ops().len(), 1);
+}
+
+#[tokio::test]
+async fn flushall_on_prod_requires_type_name_connection_name() {
+    let (kv, docs) = (FakeKv::new(), FakeDocs::new());
+    let h = typed_harness(&kv, &docs);
+    let cfg = ConnectionConfig {
+        name: "orders-cache".into(),
+        ..config(DataSourceKind::Redis, Environment::Prod, false)
+    };
+    h.open(&cfg).await;
+    let conn = h.engine.connection(cfg.id).unwrap();
+
+    let out = gated_console(&conn, "FLUSHALL", None).await.unwrap();
+    let (token, items) = gated_token(&out);
+    assert_eq!(items[0].type_name.as_deref(), Some("orders-cache"));
+    assert_eq!(items[0].sql_preview, "FLUSHALL");
+    assert_eq!(
+        items[0].reason,
+        ConfirmReasonView::Dangerous {
+            reason: DangerReason::FlushAll {
+                name: "orders-cache".into()
+            }
+        }
+    );
+    assert!(kv.console_lines().is_empty());
+
+    let out = gated_console(&conn, "FLUSHALL", Some(token)).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    assert_eq!(kv.console_lines(), [vec![b"FLUSHALL".to_vec()]]);
+}
+
+#[tokio::test]
+async fn flushdb_confirms_in_dev_and_blocks_read_only() {
+    let (kv, docs) = (FakeKv::new(), FakeDocs::new());
+    let h = typed_harness(&kv, &docs);
+    let dev = open_typed(&h, DataSourceKind::Redis, Environment::Dev, false).await;
+    let out = gated_console(&dev, "flushdb", None).await.unwrap();
+    let (_, items) = gated_token(&out);
+    assert_eq!(
+        items[0].type_name, None,
+        "typing a name back is for FLUSHALL on Prod"
+    );
+    assert_eq!(
+        items[0].reason,
+        ConfirmReasonView::Dangerous {
+            reason: DangerReason::FlushDb { db: 0 }
+        }
+    );
+    // FLUSHALL off Prod: a plain confirmation.
+    let out = gated_console(&dev, "FLUSHALL", None).await.unwrap();
+    assert_eq!(gated_token(&out).1[0].type_name, None);
+
+    let read_only = open_typed(&h, DataSourceKind::Redis, Environment::Dev, true).await;
+    for line in ["FLUSHDB", "SET k v", "SOMEMODULE.CMD x"] {
+        let out = gated_console(&read_only, line, None).await.unwrap();
+        assert_eq!(
+            out,
+            GatedOutcome::Blocked {
+                code: codes::SAFETY_READ_ONLY_BLOCKED.into()
+            },
+            "{line}"
+        );
+    }
+    // Reads still run on a read-only connection.
+    let out = gated_console(&read_only, "GET k", None).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    assert_eq!(kv.console_lines(), [vec![b"GET".to_vec(), b"k".to_vec()]]);
+
+    // A command the classifier refuses is an error, never a run.
+    let err = gated_console(&dev, "SUBSCRIBE ch", None).await.unwrap_err();
+    assert_eq!(err.code, codes::REDIS_COMMAND_REFUSED);
+    assert_eq!(kv.console_lines().len(), 1);
+}
+
+#[tokio::test]
+async fn op_token_bound_to_payload_and_single_use() {
+    let (kv, docs) = (FakeKv::new(), FakeDocs::new());
+    let h = typed_harness(&kv, &docs);
+    let conn = open_typed(&h, DataSourceKind::Mongo, Environment::Dev, false).await;
+    let target = DocTarget {
+        database: "shop".into(),
+        collection: "orders".into(),
+    };
+    let delete = |id: &str| DocWrite::DeleteByIds {
+        ids: vec![format!("{{\"$oid\": \"{id}\"}}")],
+    };
+    let write = |op: DocWrite, token: Option<String>| {
+        let (conn, target) = (&conn, &target);
+        async move {
+            let items = vec![(op.preview(target), op.kind(target))];
+            gated(conn, "doc_write", &(target, &op), items, token, async {
+                conn.doc()?.write(target, &op).await
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let a = delete("64b000000000000000000001");
+    let b = delete("64b000000000000000000002");
+
+    let (t_a, items) = gated_token(&write(a.clone(), None).await);
+    assert_eq!(
+        items[0].reason,
+        ConfirmReasonView::Dangerous {
+            reason: DangerReason::DeleteDocuments {
+                collection: "orders".into(),
+                count: 1
+            }
+        }
+    );
+    // The token of `a` does not confirm `b`: a new confirmation is asked.
+    let (t_b, _) = gated_token(&write(b.clone(), Some(t_a.clone())).await);
+    assert_ne!(t_a, t_b);
+    // Presenting it used up the pending token: `a` needs confirming again.
+    let (t_a2, _) = gated_token(&write(a.clone(), Some(t_a.clone())).await);
+    assert!(docs.writes().is_empty());
+    let out = write(a.clone(), Some(t_a2.clone())).await;
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    assert_eq!(docs.writes(), [(target.clone(), a.clone())]);
+    // Single use.
+    gated_token(&write(a.clone(), Some(t_a2)).await);
+    assert_eq!(docs.writes().len(), 1);
+
+    // Bound to the purpose, the connection and the exact payload.
+    let id = conn.config.id;
+    assert_eq!(op_token(id, "doc_write", &a), op_token(id, "doc_write", &a));
+    assert_ne!(op_token(id, "doc_write", &a), op_token(id, "kv_apply", &a));
+    assert_ne!(op_token(id, "doc_write", &a), op_token(id, "doc_write", &b));
+    assert_ne!(
+        op_token(id, "doc_write", &a),
+        op_token(ConnectionId::new(), "doc_write", &a)
+    );
+}
+
+#[tokio::test]
+async fn read_between_confirmation_and_confirm_keeps_token() {
+    let (kv, docs) = (FakeKv::new(), FakeDocs::new());
+    let h = typed_harness(&kv, &docs);
+    let conn = open_typed(&h, DataSourceKind::Redis, Environment::Prod, false).await;
+    let op = set_string("k", "v");
+    let (token, _) = gated_token(&gated_apply(&conn, &op, None).await.unwrap());
+
+    // Another tab reads meanwhile: allowed, and the pending token stays.
+    let out = gated_console(&conn, "GET k", None).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    // So does a call that fails before it reaches the gate.
+    assert!(gated_console(&conn, "SUBSCRIBE ch", None).await.is_err());
+
+    let out = gated_apply(&conn, &op, Some(token)).await.unwrap();
+    assert!(matches!(out, GatedOutcome::Done { .. }), "{out:?}");
+    assert_eq!(kv.ops(), [op]);
+}
+
+#[test]
+fn gated_outcome_ipc_shape() {
+    assert_eq!(
+        serde_json::to_value(GatedOutcome::Done { value: 3 }).unwrap(),
+        serde_json::json!({"kind": "done", "value": 3})
+    );
+    assert_eq!(
+        serde_json::to_value(GatedOutcome::<u8>::Blocked {
+            code: codes::SAFETY_READ_ONLY_BLOCKED.into()
+        })
+        .unwrap(),
+        serde_json::json!({"kind": "blocked", "code": "safety.read_only_blocked"})
+    );
+    assert_eq!(
+        serde_json::to_value(GatedOutcome::<u8>::NeedsConfirmation {
+            token: "t".into(),
+            items: vec![]
+        })
+        .unwrap(),
+        serde_json::json!({"kind": "needs_confirmation", "token": "t", "items": []})
+    );
 }

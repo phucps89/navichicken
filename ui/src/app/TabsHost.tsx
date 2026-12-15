@@ -1,7 +1,19 @@
-import { X } from "lucide-react";
+import { Braces, X } from "lucide-react";
+import { type PointerEvent as ReactPointerEvent, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
+import { CollectionKindIcon, ObjectKindIcon, objectKindIcon } from "@/features/explorer/objectKindIcon";
+import { MongoCollectionTab } from "@/features/mongo/MongoCollectionTab";
+import { MongoQueryTab } from "@/features/mongo/MongoQueryTab";
+import { RedisTab } from "@/features/redis/RedisTab";
 import { envStyles } from "@/features/safety/envStyles";
 import { useWindowTitle } from "@/features/safety/useWindowTitle";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
@@ -9,8 +21,11 @@ import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { TabErrorBoundary } from "./ErrorBoundary";
+import { TabIdContext, tabsWithUnsavedWork, useTabGuards } from "./tabGuards";
 import { type Tab, useTabs } from "./tabsStore";
-import { ObjectKindIcon } from "@/features/explorer/objectKindIcon";
+import { useTabDrag } from "./useTabDrag";
 
 /**
  * The workspace tabs: a tab strip (environment colour on each tab) and the
@@ -28,14 +43,70 @@ export function TabsHost() {
   const activeConnId = tabs.find((tab) => tab.id === activeId)?.connId;
   const activeEnv = connections?.find((c) => c.config.id === activeConnId)?.config.environment ?? null;
   useWindowTitle(activeEnv);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const drag = useTabDrag(stripRef);
+  // "Close others / to the right / to the left / all": asked first when a
+  // tab to close would lose work (text, an open transaction, pending edits).
+  const [closeMany, setCloseMany] = useState<{ count: number; atRisk: number; run: () => void } | null>(null);
+  const requestCloseMany = (ids: string[], run: () => void) => {
+    const closing = useTabs.getState().tabs.filter((tab) => ids.includes(tab.id));
+    const atRisk = tabsWithUnsavedWork(closing, useTabGuards.getState().guards).length;
+    if (atRisk === 0) run();
+    else setCloseMany({ count: closing.length, atRisk, run });
+  };
+  const draggedIndex = tabs.findIndex((tab) => tab.id === drag.draggingId);
+  const dragged = draggedIndex >= 0 ? tabs[draggedIndex] : undefined;
+  // No marker where dropping would leave the tab where it is.
+  const dropIndex =
+    dragged && drag.dropIndex !== null && drag.dropIndex !== draggedIndex && drag.dropIndex !== draggedIndex + 1
+      ? drag.dropIndex
+      : null;
 
   return (
     <main aria-label={t("tabs.title")} className="flex h-full flex-col">
-      <div role="tablist" aria-label={t("tabs.title")} className="flex h-9 shrink-0 items-end gap-px overflow-x-auto border-b px-1">
-        {tabs.map((tab) => (
-          <TabButton key={tab.id} tab={tab} active={tab.id === activeId} />
+      <div
+        ref={stripRef}
+        role="tablist"
+        aria-label={t("tabs.title")}
+        className={cn(
+          "flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b bg-muted/40 px-1",
+          drag.draggingId && "cursor-grabbing select-none",
+        )}
+      >
+        {tabs.map((tab, index) => (
+          <TabButton
+            key={tab.id}
+            tab={tab}
+            active={tab.id === activeId}
+            index={index}
+            count={tabs.length}
+            dragging={drag.draggingId === tab.id}
+            dropMarker={
+              dropIndex === null
+                ? null
+                : dropIndex === index
+                  ? "before"
+                  : dropIndex === tabs.length && index === tabs.length - 1
+                    ? "after"
+                    : null
+            }
+            onPointerDown={(e) => drag.onPointerDown(e, tab.id)}
+            onCloseMany={requestCloseMany}
+          />
         ))}
       </div>
+      {dragged && drag.pointerX !== null ? (
+        // A floating copy of the dragged tab that follows the pointer.
+        <div
+          aria-hidden
+          data-testid="tab-drag-ghost"
+          className="pointer-events-none fixed z-50 flex h-8 max-w-60 items-center gap-1 truncate rounded-t-md border border-b-0 border-blue-500 bg-background px-2 text-xs font-semibold text-foreground opacity-95 shadow-lg ring-2 ring-blue-500/40"
+          style={{ left: drag.pointerX + 12, top: drag.stripTop + 16 }}
+        >
+          <TabIcon tab={dragged} />
+          <span className="truncate">{dragged.title}</span>
+        </div>
+      ) : null}
       {autosave.error ? (
         <p role="alert" className="border-b px-2 py-1 text-xs text-destructive">
           {autosave.phase === "load"
@@ -55,9 +126,29 @@ export function TabsHost() {
           hidden={tab.id !== activeId}
           className="min-h-0 flex-1"
         >
-          <TabContent tab={tab} active={tab.id === activeId} />
+          {/* An error in one tab stays in that tab. */}
+          <TabIdContext.Provider value={tab.id}>
+            <TabErrorBoundary tabId={tab.id}>
+              <TabContent tab={tab} active={tab.id === activeId} />
+            </TabErrorBoundary>
+          </TabIdContext.Provider>
         </div>
       ))}
+      <ConfirmDialog
+        open={closeMany !== null}
+        title={t("tabs.close_many.title", { count: closeMany?.count ?? 0 })}
+        description={t("tabs.close_many.description", { count: closeMany?.atRisk ?? 0 })}
+        confirmLabel={t("tabs.close_many.confirm")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          closeMany?.run();
+          setCloseMany(null);
+        }}
+        onOpenChange={(open) => {
+          if (!open) setCloseMany(null);
+        }}
+      />
     </main>
   );
 }
@@ -70,28 +161,91 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
       return <DdlViewer tab={tab} active={active} />;
     case "table":
       return <TableDataTab tab={tab} active={active} />;
+    case "redis":
+      return <RedisTab tab={tab} />;
+    case "mongo_collection":
+      return <MongoCollectionTab tab={tab} />;
+    case "mongo_query":
+      return <MongoQueryTab tab={tab} />;
   }
 }
 
-function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
+/** The icon of what a tab shows (none for SQL editors). */
+function TabIcon({ tab }: { tab: Tab }) {
+  switch (tab.kind) {
+    case "table":
+      return <ObjectKindIcon kind="Table" className="size-3.5" />;
+    case "ddl":
+      return tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null;
+    case "redis": {
+      const { icon: Icon, className } = objectKindIcon("Database");
+      return <Icon aria-hidden data-tab-kind="redis" className={cn("size-3.5 shrink-0", className)} />;
+    }
+    case "mongo_collection":
+      return <CollectionKindIcon kind="collection" className="size-3.5" />;
+    case "mongo_query":
+      return <Braces aria-hidden data-tab-kind="mongo_query" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />;
+    case "sql":
+      return null;
+  }
+}
+
+interface TabButtonProps {
+  tab: Tab;
+  active: boolean;
+  index: number;
+  count: number;
+  /** This tab is being dragged. */
+  dragging: boolean;
+  /** Draws the drop position of the dragged tab before or after this tab. */
+  dropMarker: "before" | "after" | null;
+  onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+  /** Closes tabs `ids` with `run` (the host asks first when one of them would lose work). */
+  onCloseMany: (ids: string[], run: () => void) => void;
+}
+
+function TabButton({ tab, active, index, count, dragging, dropMarker, onPointerDown, onCloseMany }: TabButtonProps) {
   const { t } = useTranslation();
   const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
   const env = connection ? envStyles(connection.config.environment) : null;
   const close = () => useTabs.getState().close(tab.id);
+  /** Some of the tab ids, picked from all of them in strip order. */
+  const tabIds = (pick: (ids: string[]) => string[]) => pick(useTabs.getState().tabs.map((other) => other.id));
   const label = connection ? t("tabs.label", { title: tab.title, connection: connection.config.name }) : tab.title;
   return (
-    <div
-      className={cn(
-        "group flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 border-t-2 pr-1 pl-2 text-xs",
-        env?.border ?? "border-t-transparent",
-        active ? "bg-background" : "bg-muted/50 text-muted-foreground",
-      )}
-      onAuxClick={(e) => {
-        if (e.button === 1) close();
-      }}
-    >
-      {tab.kind === "table" ? <ObjectKindIcon kind="Table" className="size-3.5" /> : null}
-      {tab.kind === "ddl" && tab.object ? <ObjectKindIcon kind={tab.object.kind} className="size-3.5" /> : null}
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          data-tab-id={tab.id}
+          // The environment colour is only the top bar: strong on the active tab,
+          // faded on the others. The active tab is also the only white one, with
+          // bold text, so it stands out from the grey inactive tabs.
+          className={cn(
+            "group relative flex h-8 max-w-60 shrink-0 items-center gap-1 rounded-t-md border border-b-0 pr-1 pl-2 text-xs transition-colors",
+            active
+              ? cn("border-x-border border-t-[3px] bg-background font-semibold text-foreground shadow-sm", env?.tabTop ?? "border-t-primary")
+              : cn(
+                  "border-x-transparent border-t-2 bg-muted text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  env?.tabTopMuted ?? "border-t-transparent",
+                ),
+            dragging && "border-dashed border-blue-400 opacity-40",
+          )}
+          onPointerDown={onPointerDown}
+          onAuxClick={(e) => {
+            if (e.button === 1) close();
+          }}
+        >
+          {dropMarker ? (
+            <span
+              aria-hidden
+              data-testid="tab-drop-marker"
+              className={cn(
+                "pointer-events-none absolute -inset-y-0.5 z-10 w-1 rounded-full bg-blue-500 shadow-[0_0_0_2px_rgb(59_130_246/0.35)]",
+                dropMarker === "before" ? "-left-1" : "-right-1",
+              )}
+            />
+          ) : null}
+      <TabIcon tab={tab} />
       <button
         type="button"
         role="tab"
@@ -106,6 +260,7 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
       </button>
       <button
         type="button"
+        data-no-drag
         aria-label={t("tabs.close", { title: tab.title })}
         title={t("tabs.close", { title: tab.title })}
         className="rounded-sm p-0.5 opacity-60 hover:bg-accent hover:opacity-100"
@@ -113,6 +268,33 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
       >
         <X className="size-3" />
       </button>
-    </div>
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuItem onSelect={close}>{t("tabs.menu.close")}</ContextMenuItem>
+        <ContextMenuItem
+          disabled={count < 2}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.filter((id) => id !== tab.id)), () => useTabs.getState().closeOthers(tab.id))}
+        >
+          {t("tabs.menu.close_others")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={index === count - 1}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.slice(index + 1)), () => useTabs.getState().closeToRight(tab.id))}
+        >
+          {t("tabs.menu.close_right")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={index === 0}
+          onSelect={() => onCloseMany(tabIds((ids) => ids.slice(0, index)), () => useTabs.getState().closeToLeft(tab.id))}
+        >
+          {t("tabs.menu.close_left")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={() => onCloseMany(tabIds((ids) => ids), () => useTabs.getState().closeAll())}>
+          {t("tabs.menu.close_all")}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

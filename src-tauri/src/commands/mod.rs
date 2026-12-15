@@ -10,13 +10,15 @@ pub mod explorer;
 pub mod export;
 pub mod history;
 pub mod known_hosts;
+pub mod mongo;
 pub mod profile;
 pub mod query;
+pub mod redis;
 pub mod saved;
 pub mod session;
 pub mod tabs;
 pub mod transfer;
-mod uri;
+pub(crate) mod uri;
 
 use crate::ipc::error::IpcError;
 use crate::state::AppState;

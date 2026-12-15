@@ -38,9 +38,17 @@ interface SessionsState {
   active: string | null;
   failure: OpenFailure | null;
   lost: LostConnection | null;
+  /**
+   * Connections the app closed for a reason the user should hear until they
+   * open it again: `settings_changed`, its environment or read-only flag was
+   * saved while it was open (the backend closed it to apply them).
+   */
+  closedBecause: Record<string, "settings_changed">;
   setOpening: (id: string, opening: boolean) => void;
   opened: (view: ConnectionStatusView_Serialize) => void;
   closed: (id: string) => void;
+  /** Closed by the backend because its safety settings were saved while it was open. */
+  closedForSettings: (id: string) => void;
   applyStatus: (event: ConnectionStatus_Serialize) => void;
   setFailure: (failure: OpenFailure | null) => void;
   setLost: (lost: LostConnection | null) => void;
@@ -60,6 +68,7 @@ export const useSessions = create<SessionsState>((set) => ({
   active: null,
   failure: null,
   lost: null,
+  closedBecause: {},
   setOpening: (id, opening) =>
     set((s) => ({ opening: opening ? { ...s.opening, [id]: true } : without(s.opening, id) })),
   opened: (view) =>
@@ -71,13 +80,20 @@ export const useSessions = create<SessionsState>((set) => ({
       return {
         open: { ...s.open, [view.conn_id]: { view, link: "connected", downError: null, generation } },
         active: view.conn_id,
+        closedBecause: without(s.closedBecause, view.conn_id),
       };
     }),
   closed: (id) =>
     set((s) => {
       const open = without(s.open, id);
       const active = s.active === id ? (Object.keys(open).at(-1) ?? null) : s.active;
-      return { open, active };
+      return { open, active, closedBecause: without(s.closedBecause, id) };
+    }),
+  closedForSettings: (id) =>
+    set((s) => {
+      const open = without(s.open, id);
+      const active = s.active === id ? (Object.keys(open).at(-1) ?? null) : s.active;
+      return { open, active, closedBecause: { ...s.closedBecause, [id]: "settings_changed" } };
     }),
   applyStatus: ({ conn_id, status }) =>
     set((s) => {
@@ -97,5 +113,5 @@ export const useSessions = create<SessionsState>((set) => ({
     }),
   setFailure: (failure) => set({ failure }),
   setLost: (lost) => set({ lost }),
-  reset: () => set({ open: {}, opening: {}, active: null, failure: null, lost: null }),
+  reset: () => set({ open: {}, opening: {}, active: null, failure: null, lost: null, closedBecause: {} }),
 }));

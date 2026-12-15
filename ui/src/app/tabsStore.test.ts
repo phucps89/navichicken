@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { defaultTabState } from "@/features/mongo/mongoTabState";
 import { useTabs } from "./tabsStore";
 
 const users = { database: "shop", schema: null, name: "users" };
@@ -47,10 +48,120 @@ describe("tabsStore", () => {
     expect(s().activeId).toBeNull();
   });
 
+  it("tabsStore_reuses_redis_and_collection_tabs", () => {
+    const s = () => useTabs.getState();
+    // One Redis tab per (connection, database).
+    const db0 = s().open({ kind: "redis", title: "db0", connId: "r1", redisDb: 0 });
+    const db1 = s().open({ kind: "redis", title: "db1", connId: "r1", redisDb: 1 });
+    const other = s().open({ kind: "redis", title: "db0", connId: "r2", redisDb: 0 });
+    expect(new Set([db0, db1, other]).size).toBe(3);
+    s().activate(db1);
+    expect(s().open({ kind: "redis", title: "db0", connId: "r1", redisDb: 0 })).toBe(db0);
+    expect(s().activeId).toBe(db0);
+
+    // One collection tab per (connection, target), whatever the key order of the target.
+    const orders = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { database: "shop", collection: "orders" } });
+    const again = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { collection: "orders", database: "shop" } });
+    expect(again).toBe(orders);
+    const otherDb = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: { database: "crm", collection: "orders" } });
+    const otherConn = s().open({ kind: "mongo_collection", title: "orders", connId: "m2", target: { database: "shop", collection: "orders" } });
+    expect(new Set([orders, otherDb, otherConn]).size).toBe(3);
+
+    // Query tabs are never reused, even on the same collection.
+    const target = { database: "shop", collection: "orders" };
+    const q1 = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", target });
+    const q2 = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", target });
+    expect(q1).not.toBe(q2);
+    expect(s().tabs).toHaveLength(8);
+  });
+
   it("restore replaces the tabs and remembers whose they are", () => {
     useTabs.getState().open({ kind: "sql", title: "Query 1", connId: "c1" });
     useTabs.getState().restore("p2", [{ id: "x", kind: "sql", title: "Old", connId: null, content: "SELECT 2" }]);
     expect(useTabs.getState()).toMatchObject({ profileId: "p2", activeId: "x" });
     expect(useTabs.getState().tabs.map((t) => t.id)).toEqual(["x"]);
+  });
+});
+
+describe("closing several tabs", () => {
+  const s = () => useTabs.getState();
+  const ids = () => s().tabs.map((t) => t.title);
+  beforeEach(() => {
+    for (const title of ["A", "B", "C", "D"]) s().open({ kind: "sql", title, connId: "c1" });
+  });
+  const idOf = (title: string) => s().tabs.find((t) => t.title === title)!.id;
+
+  it("close others keeps only that tab and activates it", () => {
+    s().activate(idOf("D"));
+    s().closeOthers(idOf("B"));
+    expect(ids()).toEqual(["B"]);
+    expect(s().activeId).toBe(idOf("B"));
+  });
+
+  it("close to the right keeps the active tab when it survives, else activates the clicked one", () => {
+    s().activate(idOf("A"));
+    s().closeToRight(idOf("B"));
+    expect(ids()).toEqual(["A", "B"]);
+    expect(s().activeId).toBe(idOf("A"));
+
+    s().open({ kind: "sql", title: "E", connId: "c1" }); // E is active
+    s().closeToRight(idOf("A"));
+    expect(ids()).toEqual(["A"]);
+    expect(s().activeId).toBe(idOf("A"));
+  });
+
+  it("close to the left keeps the clicked tab and those after it", () => {
+    s().activate(idOf("A"));
+    s().closeToLeft(idOf("C"));
+    expect(ids()).toEqual(["C", "D"]);
+    expect(s().activeId).toBe(idOf("C"));
+  });
+
+  it("move puts a tab at the given position, clamped; the active tab is unchanged", () => {
+    s().activate(idOf("B"));
+    s().move(idOf("A"), 2);
+    expect(ids()).toEqual(["B", "C", "A", "D"]);
+    s().move(idOf("D"), 0);
+    expect(ids()).toEqual(["D", "B", "C", "A"]);
+    s().move(idOf("B"), 99);
+    expect(ids()).toEqual(["D", "C", "A", "B"]);
+    s().move("nope", 0);
+    expect(ids()).toEqual(["D", "C", "A", "B"]);
+    expect(s().activeId).toBe(idOf("B"));
+  });
+
+  it("close all empties the strip; unknown ids change nothing", () => {
+    s().closeOthers("nope");
+    s().closeToRight("nope");
+    s().closeToLeft("nope");
+    expect(ids()).toEqual(["A", "B", "C", "D"]);
+    s().closeAll();
+    expect(s().tabs).toEqual([]);
+    expect(s().activeId).toBeNull();
+  });
+  it("a Mongo tab's target is kept in one place: tab.target and mongoState.target never drift", () => {
+    const s = () => useTabs.getState();
+    const orders = { database: "shop", collection: "orders" };
+    const items = { database: "crm", collection: "items" };
+    const id = s().open({ kind: "mongo_query", title: "Query 1", connId: "m1", database: "shop", target: orders, mongoState: defaultTabState(orders) });
+    const tab = () => s().tabs.find((t) => t.id === id)!;
+
+    // Query bar edits: only the texts change.
+    s().updateMongoState(id, { filter: "{a: 1}", skip: 5 });
+    expect(tab().mongoState).toMatchObject({ filter: "{a: 1}", skip: 5, target: orders });
+    expect(tab().target).toEqual(orders);
+
+    // A new target, however it is set, lands in both (and the tab's database follows).
+    s().updateMongoState(id, { target: items });
+    expect(tab()).toMatchObject({ target: items, database: "crm", mongoState: { target: items, filter: "{a: 1}" } });
+    s().update(id, { mongoState: { ...tab().mongoState!, target: orders } });
+    expect(tab()).toMatchObject({ target: orders, database: "shop", mongoState: { target: orders } });
+    s().update(id, { target: items });
+    expect(tab()).toMatchObject({ target: items, database: "crm", mongoState: { target: items } });
+
+    // A tab opened with only a target gets a state on it.
+    const bare = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: orders });
+    s().updateMongoState(bare, { filter: "{b: 2}" });
+    expect(s().tabs.find((t) => t.id === bare)!.mongoState).toEqual({ ...defaultTabState(orders), filter: "{b: 2}" });
   });
 });

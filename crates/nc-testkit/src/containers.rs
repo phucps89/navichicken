@@ -15,16 +15,22 @@
 //!   serving a certificate the test supplies.
 //! * [`sshd`] / [`sshd_with_host_key_b`] start the `nc-test-sshd:latest` image
 //!   (build it with `scripts/build-test-images.sh`).
+//! * [`redis`] starts a stock Redis image (optionally with a password, TLS on
+//!   a second port and `DEBUG` enabled); [`redis_cluster`] (Linux only) starts
+//!   the `nc-test-redis-cluster:latest` image (`scripts/build-test-images.sh`).
+//! * [`mongo`] starts a stock MongoDB image (optionally with a root user, TLS
+//!   or as a one-node replica set).
 
 use std::any::Any;
 use std::fmt;
 use std::path::PathBuf;
 
 use mysql_async::prelude::Queryable;
+use testcontainers::core::wait::LogWaitStrategy;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-use testcontainers_modules::{mysql::Mysql, postgres::Postgres};
+use testcontainers_modules::{mongo::Mongo, mysql::Mysql, postgres::Postgres};
 
 /// Shared Docker network, so that sshd can reach databases by alias.
 pub const NETWORK: &str = "nc-test-net";
@@ -39,6 +45,8 @@ const MYSQL57_TLS_IMAGE: &str = "nc-test-mysql57-tls";
 /// tests use it as the *expected* name while dialling the container by its
 /// unique `network_alias` (e.g. through an SSH tunnel).
 pub const MYSQL57_TLS_SAN_HOST: &str = "mysql57-tls";
+#[cfg(target_os = "linux")]
+const REDIS_CLUSTER_IMAGE: &str = "nc-test-redis-cluster";
 const CONTAINER_HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
 
 /// OpenSSH SHA256 fingerprint of `docker/sshd/host_key_a.pub` (from
@@ -438,6 +446,300 @@ async fn start_sshd(host_key: Option<PathBuf>) -> TestSshd {
         client_key_path: sshd_dir().join("client_key"),
         client_key_passphrase: "key-pass".into(),
         host_key_fingerprint_a: HOST_KEY_A_FINGERPRINT.into(),
+        network_alias: alias,
+        _container: Box::new(container),
+    }
+}
+
+/// A server certificate (PEM, leaf first), its private key (PEM) and the CA
+/// (PEM) that signed it. Tests generate these themselves (e.g. with `rcgen`)
+/// to choose the names the certificate covers.
+#[derive(Clone, Copy)]
+pub struct TlsFixture<'a> {
+    pub cert_pem: &'a str,
+    pub key_pem: &'a str,
+    pub ca_pem: &'a str,
+}
+
+/// Where the TLS files land inside Redis and Mongo containers.
+const TLS_DIR: &str = "/nc-tls";
+
+/// Options for [`redis`].
+#[derive(Clone, Copy)]
+pub struct RedisOpts<'a> {
+    /// Image tag of `redis` (e.g. "7.2", "6.2").
+    pub version: &'a str,
+    /// `requirepass` (the `default` user's password) when set.
+    pub password: Option<&'a str>,
+    /// TLS on port 6380 next to plaintext 6379; client certificates are not
+    /// required.
+    pub tls: Option<TlsFixture<'a>>,
+    /// `--enable-debug-command yes` (Redis 7+), e.g. for `DEBUG POPULATE`.
+    pub debug_command: bool,
+}
+
+impl Default for RedisOpts<'_> {
+    fn default() -> Self {
+        Self {
+            version: "7.2",
+            password: None,
+            tls: None,
+            debug_command: false,
+        }
+    }
+}
+
+/// A running Redis server.
+pub struct TestRedis {
+    pub host: String,
+    /// Host port mapped to plaintext 6379.
+    pub port: u16,
+    /// Host port mapped to TLS 6380, when TLS is on.
+    pub tls_port: Option<u16>,
+    pub password: Option<String>,
+    /// Alias (and container name) on `nc-test-net`: 6379 plaintext, 6380 TLS.
+    pub network_alias: String,
+    _container: Guard,
+}
+
+impl fmt::Debug for TestRedis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestRedis")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls_port", &self.tls_port)
+            .field("network_alias", &self.network_alias)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Redis `opts.version` on `nc-test-net`. The container name equals
+/// `network_alias`, usable with `docker exec` (TLS files are in `/nc-tls`:
+/// `server.crt`, `server.key`, `ca.pem`).
+pub async fn redis(opts: RedisOpts<'_>) -> TestRedis {
+    ensure_network().await;
+    let alias = unique("nc-redis");
+    let mut cmd: Vec<String> = vec!["redis-server".into(), "--port".into(), "6379".into()];
+    if let Some(password) = opts.password {
+        cmd.extend(["--requirepass".into(), password.into()]);
+    }
+    if opts.tls.is_some() {
+        cmd.extend([
+            "--tls-port".into(),
+            "6380".into(),
+            "--tls-cert-file".into(),
+            format!("{TLS_DIR}/server.crt"),
+            "--tls-key-file".into(),
+            format!("{TLS_DIR}/server.key"),
+            "--tls-ca-cert-file".into(),
+            format!("{TLS_DIR}/ca.pem"),
+            "--tls-auth-clients".into(),
+            "no".into(),
+        ]);
+    }
+    if opts.debug_command {
+        cmd.extend(["--enable-debug-command".into(), "yes".into()]);
+    }
+    // The testcontainers Redis module cannot expose a second port (6380), so
+    // the stock image is started as a GenericImage.
+    let mut image = GenericImage::new("redis", opts.version)
+        .with_exposed_port(6379.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"));
+    if opts.tls.is_some() {
+        image = image.with_exposed_port(6380.tcp());
+    }
+    let mut request = image
+        .with_cmd(cmd)
+        .with_container_name(&alias)
+        .with_network(NETWORK);
+    if let Some(tls) = opts.tls {
+        request = request
+            .with_copy_to(
+                format!("{TLS_DIR}/server.crt"),
+                tls.cert_pem.as_bytes().to_vec(),
+            )
+            .with_copy_to(
+                format!("{TLS_DIR}/server.key"),
+                tls.key_pem.as_bytes().to_vec(),
+            )
+            .with_copy_to(format!("{TLS_DIR}/ca.pem"), tls.ca_pem.as_bytes().to_vec());
+    }
+    let container = request.start().await.expect("start redis container");
+    let host = container.get_host().await.expect("redis host").to_string();
+    let port = host_port(&container, 6379).await;
+    let tls_port = match opts.tls {
+        Some(_) => Some(host_port(&container, 6380).await),
+        None => None,
+    };
+    TestRedis {
+        host,
+        port,
+        tls_port,
+        password: opts.password.map(str::to_owned),
+        network_alias: alias,
+        _container: Box::new(container),
+    }
+}
+
+/// A running three-primary Redis Cluster.
+#[cfg(target_os = "linux")]
+pub struct TestRedisCluster {
+    /// `(container IP, port)` of each primary (ports 7000–7002). The nodes
+    /// announce the container IP, which only a Linux Docker host routes.
+    pub seeds: Vec<(String, u16)>,
+    /// Alias (and container name) on `nc-test-net`.
+    pub network_alias: String,
+    _container: Guard,
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Debug for TestRedisCluster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestRedisCluster")
+            .field("seeds", &self.seeds)
+            .field("network_alias", &self.network_alias)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Redis 7.2 Cluster (three primaries, no replicas, no password) from the
+/// `nc-test-redis-cluster:latest` image (`scripts/build-test-images.sh`).
+/// Linux only: clients follow the nodes' announced container IPs, which
+/// Docker Desktop (macOS/Windows) does not route to the host.
+#[cfg(target_os = "linux")]
+pub async fn redis_cluster() -> TestRedisCluster {
+    ensure_network().await;
+    let alias = unique("nc-redis-cluster");
+    let container = GenericImage::new(REDIS_CLUSTER_IMAGE, "latest")
+        .with_wait_for(WaitFor::message_on_stdout("nc-redis-cluster ready"))
+        .with_container_name(&alias)
+        .with_network(NETWORK)
+        .with_startup_timeout(std::time::Duration::from_secs(60))
+        .start()
+        .await
+        .expect("start redis cluster container (did you run scripts/build-test-images.sh?)");
+    // The address on `nc-test-net`, which start.sh announces to clients.
+    let ip = container
+        .get_bridge_ip_address()
+        .await
+        .expect("redis cluster container ip")
+        .to_string();
+    TestRedisCluster {
+        seeds: (7000..=7002).map(|port| (ip.clone(), port)).collect(),
+        network_alias: alias,
+        _container: Box::new(container),
+    }
+}
+
+/// Options for [`mongo`].
+#[derive(Clone, Copy)]
+pub struct MongoOpts<'a> {
+    /// Image tag of `mongo` (e.g. "7.0", "5.0").
+    pub version: &'a str,
+    /// Root user `(name, password)` in `admin`; access control is on when set.
+    pub root: Option<(&'a str, &'a str)>,
+    /// `--tlsMode allowTLS` (plaintext still accepted); client certificates
+    /// are not required.
+    pub tls: Option<TlsFixture<'a>>,
+    /// One-node replica set `rs`, initiated before [`mongo`] returns. Cannot
+    /// be combined with `root` (auth + replica set needs a key file).
+    pub repl_set: bool,
+}
+
+impl Default for MongoOpts<'_> {
+    fn default() -> Self {
+        Self {
+            version: "7.0",
+            root: None,
+            tls: None,
+            repl_set: false,
+        }
+    }
+}
+
+/// A running MongoDB server.
+pub struct TestMongo {
+    pub host: String,
+    /// Host port mapped to 27017.
+    pub port: u16,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// Alias (and container name) on `nc-test-net`, port 27017.
+    pub network_alias: String,
+    _container: Guard,
+}
+
+impl fmt::Debug for TestMongo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestMongo")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("network_alias", &self.network_alias)
+            .finish_non_exhaustive()
+    }
+}
+
+/// MongoDB `opts.version` on `nc-test-net`. The container name equals
+/// `network_alias`, usable with `docker exec` (TLS files are in `/nc-tls`:
+/// `server.pem` = certificate + key, `ca.pem`).
+pub async fn mongo(opts: MongoOpts<'_>) -> TestMongo {
+    assert!(
+        !(opts.repl_set && opts.root.is_some()),
+        "nc-testkit: MongoOpts.repl_set cannot be combined with root (needs a key file)"
+    );
+    ensure_network().await;
+    let alias = unique("nc-mongo");
+    let image = if opts.repl_set {
+        Mongo::repl_set()
+    } else {
+        Mongo::default()
+    };
+    let mut request = image
+        .with_tag(opts.version)
+        .with_container_name(&alias)
+        .with_network(NETWORK)
+        .with_startup_timeout(std::time::Duration::from_secs(120));
+    if let Some(tls) = opts.tls {
+        // Overrides the module's command, so repeat `--replSet` here.
+        let mut cmd: Vec<String> = Vec::new();
+        if opts.repl_set {
+            cmd.extend(["--replSet".into(), "rs".into()]);
+        }
+        cmd.extend([
+            "--tlsMode".into(),
+            "allowTLS".into(),
+            "--tlsCertificateKeyFile".into(),
+            format!("{TLS_DIR}/server.pem"),
+            "--tlsCAFile".into(),
+            format!("{TLS_DIR}/ca.pem"),
+            "--tlsAllowConnectionsWithoutCertificates".into(),
+        ]);
+        // mongod reads the certificate and its key from one file.
+        let combined = format!("{}\n{}", tls.cert_pem.trim_end(), tls.key_pem);
+        request = request
+            .with_cmd(cmd)
+            .with_copy_to(format!("{TLS_DIR}/server.pem"), combined.into_bytes())
+            .with_copy_to(format!("{TLS_DIR}/ca.pem"), tls.ca_pem.as_bytes().to_vec());
+    }
+    if let Some((user, password)) = opts.root {
+        // The image creates the user on a temporary mongod that logs to
+        // stdout too, so the final server's banner is the second one.
+        request = request
+            .with_env_var("MONGO_INITDB_ROOT_USERNAME", user)
+            .with_env_var("MONGO_INITDB_ROOT_PASSWORD", password)
+            .with_ready_conditions(vec![WaitFor::log(
+                LogWaitStrategy::stdout("Waiting for connections").with_times(2),
+            )]);
+    }
+    let container = request.start().await.expect("start mongo container");
+    let host = container.get_host().await.expect("mongo host").to_string();
+    let port = host_port(&container, 27017).await;
+    TestMongo {
+        host,
+        port,
+        user: opts.root.map(|(user, _)| user.to_owned()),
+        password: opts.root.map(|(_, password)| password.to_owned()),
         network_alias: alias,
         _container: Box::new(container),
     }

@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import type { Tab } from "@/app/tabsStore";
 import { Button } from "@/components/ui/button";
 import { useConnections } from "@/features/connections/queries";
-import { useSessions } from "@/features/connections/sessionStore";
+import { ConnectionClosedBar, useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { baseExtensions, sqlLanguage } from "@/features/sql-editor/editorSetup";
@@ -19,7 +19,7 @@ export function DdlViewer({ tab, active }: { tab: Tab; active: boolean }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
-  const open = useSessions((s) => (tab.connId ? s.open[tab.connId] !== undefined : false));
+  const open = useConnectionUsable(tab.connId);
   const ddl = useDdl(tab.connId, tab.object, open && active);
   const host = useRef<HTMLDivElement | null>(null);
   const view = useRef<EditorView | null>(null);
@@ -79,7 +79,7 @@ export function DdlViewer({ tab, active }: { tab: Tab; active: boolean }) {
           </Button>
         </span>
       </div>
-      {!open ? <p className="px-2 py-1 text-sm text-muted-foreground">{t("ddl.not_open")}</p> : null}
+      <ConnectionClosedBar connId={tab.connId} />
       {ddl.error ? (
         <p role="alert" className="px-2 py-1 text-sm text-destructive">
           {errorText(ddl.error)}

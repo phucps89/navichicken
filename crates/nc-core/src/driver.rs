@@ -2,8 +2,10 @@
 //! only talks to these traits, so they must stay object-safe.
 
 use crate::config::{ConnectionConfig, DataSourceKind};
+use crate::document::DocumentConnection;
 use crate::error::{NcError, NcResult};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
+use crate::kv::KeyValueConnection;
 use crate::schema::{ColumnInfo, CompletionTable, ObjectRef, ObjectScope, TableKeys, TableRef};
 use crate::secret::ResolvedSecrets;
 use crate::sql::{LexerMode, SqlFlavor};
@@ -15,7 +17,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
 pub enum Paradigm {
     Sql,
     KeyValue,
@@ -89,6 +93,14 @@ pub trait Connection: Send + Sync {
         Vec::new()
     }
     fn as_sql(&self) -> Option<&dyn SqlConnection> {
+        None
+    }
+    /// The Redis-style API, for [`Paradigm::KeyValue`] drivers.
+    fn as_key_value(&self) -> Option<&dyn KeyValueConnection> {
+        None
+    }
+    /// The MongoDB-style API, for [`Paradigm::Document`] drivers.
+    fn as_document(&self) -> Option<&dyn DocumentConnection> {
         None
     }
 }
@@ -266,6 +278,26 @@ mod tests {
         let c: Box<dyn Connection> = Box::new(NoWarnings);
         assert!(c.warnings().is_empty());
         assert!(c.as_sql().is_none());
+    }
+
+    #[test]
+    fn connection_paradigm_accessors_default_none() {
+        let c: Box<dyn Connection> = Box::new(NoWarnings);
+        assert!(c.as_key_value().is_none());
+        assert!(c.as_document().is_none());
+    }
+
+    #[test]
+    fn paradigm_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_value(Paradigm::KeyValue).unwrap(),
+            "key_value"
+        );
+        assert_eq!(
+            serde_json::to_value(Paradigm::Document).unwrap(),
+            "document"
+        );
+        assert_eq!(serde_json::to_value(Paradigm::Sql).unwrap(), "sql");
     }
 
     #[test]

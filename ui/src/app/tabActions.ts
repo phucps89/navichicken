@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
-import type { ObjectRef_Serialize } from "@/ipc/bindings";
+import { defaultTabState } from "@/features/mongo/mongoTabState";
+import type { DocTarget, ObjectRef_Serialize } from "@/ipc/bindings";
 import { useTabs } from "./tabsStore";
 
 /**
@@ -52,4 +53,39 @@ export function openDdlTab(connId: string, obj: ObjectRef_Serialize): string {
 /** Whether double-clicking an object of this kind opens its data. */
 export function hasData(obj: ObjectRef_Serialize): boolean {
   return obj.kind === "Table" || obj.kind === "View";
+}
+
+/** Opens (or activates) the Redis tab of database `db` of a connection. */
+export function openRedisTab(t: TFunction, connId: string, db: number): string {
+  return useTabs.getState().open({ kind: "redis", title: t("tabs.redis_title", { db }), connId, redisDb: db });
+}
+
+/**
+ * Opens (or activates) the tab of a Mongo collection (or view), showing
+ * `view` when given (a tab already open switches to it).
+ */
+export function openMongoCollectionTab(connId: string, target: DocTarget, view?: "documents" | "indexes"): string {
+  const id = useTabs.getState().open({
+    kind: "mongo_collection",
+    title: target.collection,
+    connId,
+    database: target.database,
+    target,
+    mongoState: defaultTabState(target),
+  });
+  if (view) useTabs.getState().update(id, { mongoView: view });
+  return id;
+}
+
+/** Opens a new Mongo query tab (find mode) on a collection, titled "Query N · <collection>". */
+export function openMongoQueryTab(t: TFunction, connId: string, target: DocTarget): string {
+  const n = useTabs.getState().tabs.filter((tab) => tab.kind === "mongo_query").length + 1;
+  return useTabs.getState().open({
+    kind: "mongo_query",
+    title: t("tabs.mongo_query_title", { n, collection: target.collection }),
+    connId,
+    database: target.database,
+    target,
+    mongoState: defaultTabState(target),
+  });
 }

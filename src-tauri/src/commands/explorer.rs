@@ -17,16 +17,13 @@ use std::sync::Arc;
 use tauri::State;
 
 /// The introspector of an open SQL connection (`session.connection_not_open`
-/// when it is not open).
+/// when it is not open, `session.wrong_paradigm` with `expected = sql` on
+/// another kind of connection).
 fn introspector(engine: &Engine, conn_id: ConnectionId) -> NcResult<Arc<dyn SchemaIntrospector>> {
     let conn = engine.connection(conn_id).ok_or_else(|| {
         NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id)
     })?;
-    let sql = conn
-        .conn
-        .as_sql()
-        .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
-    Ok(sql.introspector())
+    Ok(conn.sql()?.introspector())
 }
 
 pub async fn databases(engine: &Engine, conn_id: ConnectionId) -> Result<Vec<String>, IpcError> {

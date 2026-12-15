@@ -23,6 +23,8 @@ allow = [
     "blessing",
     "WTFPL",
     "OpenSSL",
+    # Boost Software License 1.0: permissive (xxhash-rust, a redis 1.x dependency).
+    "BSL-1.0",
 ]
 
 [bans]

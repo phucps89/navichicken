@@ -8,7 +8,9 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Highest bundle format this build reads and the format it writes.
+/// Highest bundle format this build reads and the format it writes. Phase 2
+/// fields are additive with defaults (a history entry's `language` is SQL when
+/// missing), so Phase 1 bundles stay format 1 and import unchanged.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Decrypted contents of a `.ncprofile` file. Secret values are `SecretString`s:
@@ -31,6 +33,7 @@ pub struct ProfileBundle {
     pub known_hosts: Vec<KnownHost>,
     #[serde(default)]
     pub saved_queries: Vec<SavedQuery>,
+    /// Every language (SQL, Redis, Mongo), redacted like the profile's history.
     #[serde(default)]
     pub query_history: Vec<HistoryEntry>,
 }

@@ -3,7 +3,8 @@
 //! lives there, so no command can send SQL around it.
 
 use crate::engine::{
-    IpcFullValue, ResultSort, RunEvent, RunMode, RunOutcome, SessionStateView, SortedResult,
+    FindPart, FindQuery, FindResult, IpcFullValue, ResultSort, RunEvent, RunMode, RunOutcome,
+    SessionStateView, SortedResult,
 };
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
@@ -68,6 +69,20 @@ pub async fn fetch_cell(
     generation: u64,
 ) -> Result<IpcFullValue, IpcError> {
     Ok(state.engine.fetch_cell(result_id, row, col, generation)?)
+}
+
+/// The cells of buffered results (`parts`, their rows concatenated in this
+/// order) whose displayed text contains `query.text`: case-insensitive
+/// unless `match_case`, in one column or all, NULL never matching; at most
+/// 10,000 (`capped` past that). Each part names the display order the grid
+/// shows; a result sorted again since: `run.result_reordered`.
+#[tauri::command]
+pub async fn find_in_results(
+    state: State<'_, AppState>,
+    parts: Vec<FindPart>,
+    query: FindQuery,
+) -> Result<FindResult, IpcError> {
+    Ok(state.engine.find_in_results(parts, query).await?)
 }
 
 #[tauri::command]

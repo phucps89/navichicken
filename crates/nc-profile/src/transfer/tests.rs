@@ -4,9 +4,9 @@ use super::import::missing_key_path_with;
 use super::key_path::expand_key_path;
 use super::*;
 use crate::{
-    ConnectionRepo, Group, GroupRepo, HistoryEntry, HistoryRepo, KnownHost, KnownHostRepo,
-    NewProtection, OpenProfile, ProfileDb, ProfileDbSecretStore, ProfileManager, ProfileMeta,
-    ProfileSettingsRepo, ProtectionKind, SavedQuery, SavedQueryRepo,
+    ConnectionRepo, Group, GroupRepo, HistoryEntry, HistoryLanguage, HistoryRepo, KnownHost,
+    KnownHostRepo, NewProtection, OpenProfile, ProfileDb, ProfileDbSecretStore, ProfileManager,
+    ProfileMeta, ProfileSettingsRepo, ProtectionKind, SavedQuery, SavedQueryRepo,
 };
 use chrono::Utc;
 use nc_core::{
@@ -119,6 +119,7 @@ fn hist(sql: &str, c: Option<ConnectionId>) -> HistoryEntry {
         duration_ms: 1,
         ok: true,
         rows: None,
+        language: HistoryLanguage::Sql,
     }
 }
 
@@ -315,7 +316,7 @@ fn export_history_excluded_by_default() {
     assert_eq!(bundle.query_history.len(), 1);
     let b = profile(dir.path(), "b");
     apply_import(bundle, &b, &HashMap::new()).unwrap();
-    let got = HistoryRepo::search(&b.db, "", 10).unwrap();
+    let got = HistoryRepo::search(&b.db, "", 10, None).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].sql, "SELECT 42");
     assert_eq!(got[0].connection_id, Some(c.id));
@@ -956,10 +957,90 @@ fn reimport_does_not_duplicate_history() {
         let bundle = read_bundle(&bytes, &pass(PASS)).unwrap();
         apply_import(bundle, &b, &HashMap::new()).unwrap();
     }
-    let got = HistoryRepo::search(&b.db, "", 100).unwrap();
+    let got = HistoryRepo::search(&b.db, "", 100, None).unwrap();
     assert_eq!(got.len(), 3);
     assert_eq!(got.iter().filter(|h| h.sql == "SELECT 1").count(), 1);
     assert_eq!(got.iter().filter(|h| h.sql == "SELECT 2").count(), 2);
+}
+
+#[test]
+fn export_bundle_includes_every_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = profile(dir.path(), "a");
+    let c = conn("one");
+    add(&a, &c, &[]);
+    for (language, line) in [
+        (HistoryLanguage::Sql, "SELECT 1"),
+        (HistoryLanguage::Redis, "GET user:1"),
+        (HistoryLanguage::Mongo, r#"{"find":"users"}"#),
+    ] {
+        let h = HistoryEntry {
+            language,
+            ..hist(line, Some(c.id))
+        };
+        HistoryRepo::record(&a.db, h).unwrap();
+    }
+    let opts = ExportOptions {
+        include_history: true,
+        ..Default::default()
+    };
+    let bytes = export(&a, &opts);
+    let bundle = read_bundle(&bytes, &pass(PASS)).unwrap();
+    let v = serde_json::to_value(bundle.plaintext()).unwrap();
+    let langs: Vec<_> = v["query_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["language"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(langs, ["mongo", "redis", "sql"]);
+
+    let b = profile(dir.path(), "b");
+    apply_import(bundle, &b, &HashMap::new()).unwrap();
+    let got: Vec<_> = HistoryRepo::search(&b.db, "", 10, None)
+        .unwrap()
+        .into_iter()
+        .map(|h| (h.language, h.sql))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (HistoryLanguage::Mongo, r#"{"find":"users"}"#.to_owned()),
+            (HistoryLanguage::Redis, "GET user:1".to_owned()),
+            (HistoryLanguage::Sql, "SELECT 1".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn import_phase1_bundle_without_language_defaults_sql() {
+    // A Phase 1 bundle: format 1, history entries without `language`.
+    let mut entry = serde_json::to_value(hist("SELECT 'phase 1'", None)).unwrap();
+    entry.as_object_mut().unwrap().remove("language");
+    let json = serde_json::json!({
+        "format_version": 1,
+        "app_version": "0.1.0",
+        "exported_at": "2026-12-01T10:00:00Z",
+        "profile": { "name": "Old" },
+        "query_history": [entry],
+    });
+    let bytes = encrypt(
+        &serde_json::to_vec(&json).unwrap(),
+        &pass(PASS),
+        Some(TEST_WF),
+    )
+    .unwrap();
+    let bundle = read_bundle(&bytes, &pass(PASS)).unwrap();
+    assert_eq!(bundle.format_version, FORMAT_VERSION);
+    assert_eq!(bundle.query_history[0].language, HistoryLanguage::Sql);
+
+    let dir = tempfile::tempdir().unwrap();
+    let b = profile(dir.path(), "b");
+    apply_import(bundle, &b, &HashMap::new()).unwrap();
+    let got = HistoryRepo::search(&b.db, "", 10, Some(HistoryLanguage::Sql)).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].sql, "SELECT 'phase 1'");
+    assert_eq!(got[0].language, HistoryLanguage::Sql);
 }
 
 /// `true` when `$t: Serialize`, decided at compile time without requiring it

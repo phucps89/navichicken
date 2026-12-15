@@ -4,6 +4,41 @@ use nc_core::{ConnectionId, NcResult};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+/// What an editor tab edits, which decides how `content` is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTabKind {
+    /// A SQL editor: `content` is the SQL text. Every tab before Phase 2.
+    #[default]
+    Sql,
+    /// A MongoDB query editor: `content` is its editor state as JSON.
+    MongoQuery,
+    /// A MongoDB collection view: `content` is its query bar state (filter,
+    /// projection, sort, skip, limit) as JSON.
+    MongoCollection,
+}
+
+impl EditorTabKind {
+    /// The value stored in `editor_tabs.kind` (same as the serde name).
+    fn as_db(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::MongoQuery => "mongo_query",
+            Self::MongoCollection => "mongo_collection",
+        }
+    }
+
+    fn from_db(s: &str) -> NcResult<Self> {
+        match s {
+            "sql" => Ok(Self::Sql),
+            "mongo_query" => Ok(Self::MongoQuery),
+            "mongo_collection" => Ok(Self::MongoCollection),
+            other => Err(db_err(format!("unknown editor tab kind `{other}`"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct EditorTab {
@@ -22,6 +57,9 @@ pub struct EditorTab {
     pub missing_database: Option<String>,
     /// The warning about `missing_database` was dismissed.
     pub missing_dismissed: bool,
+    /// What the tab edits; SQL when absent (tabs sent before Phase 2).
+    #[serde(default)]
+    pub kind: EditorTabKind,
 }
 
 pub struct TabRepo;
@@ -36,8 +74,8 @@ impl TabRepo {
             tx.execute(
                 "INSERT INTO editor_tabs
                    (id, position, title, connection_id, database, content, cursor, saved_query_id,
-                    missing_database, missing_dismissed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    missing_database, missing_dismissed, kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     t.id,
                     t.position,
@@ -48,7 +86,8 @@ impl TabRepo {
                     t.cursor,
                     t.saved_query_id,
                     t.missing_database,
-                    t.missing_dismissed
+                    t.missing_dismissed,
+                    t.kind.as_db()
                 ],
             )
             .map_err(db_err)?;
@@ -61,7 +100,7 @@ impl TabRepo {
         let mut stmt = conn
             .prepare(
                 "SELECT id, position, title, connection_id, database, content, cursor, saved_query_id,
-                        missing_database, missing_dismissed
+                        missing_database, missing_dismissed, kind
                  FROM editor_tabs ORDER BY position, id",
             )
             .map_err(db_err)?;
@@ -79,16 +118,19 @@ impl TabRepo {
                         saved_query_id: r.get(7)?,
                         missing_database: r.get(8)?,
                         missing_dismissed: r.get(9)?,
+                        kind: EditorTabKind::Sql,
                     },
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(10)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for r in rows {
-            let (tab, cid) = r.map_err(db_err)?;
+            let (tab, cid, kind) = r.map_err(db_err)?;
             out.push(EditorTab {
                 connection_id: cid.as_deref().map(parse_conn_id).transpose()?,
+                kind: EditorTabKind::from_db(&kind)?,
                 ..tab
             });
         }

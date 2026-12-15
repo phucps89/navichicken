@@ -201,6 +201,108 @@ pub mod codes {
     /// which the app never sends. The session is closed like a lost one (the
     /// next run opens a new session).
     pub const RUN_LOCAL_INFILE_UNSUPPORTED: &str = "run.local_infile_unsupported";
+    /// A connection option is unknown or malformed for the connection's
+    /// kind; `params.key`, `params.value`.
+    pub const CONFIG_INVALID_OPTION: &str = "config.invalid_option";
+    /// The TLS mode cannot be honoured by this connection; `params.reason`:
+    /// `cluster` (Redis Cluster TLS is either fully verified or not at all),
+    /// `driver` (the driver cannot skip only the host-name check) or
+    /// `via_ssh` (the certificate cannot match the tunnel's `127.0.0.1`).
+    pub const CONFIG_TLS_MODE_UNSUPPORTED: &str = "config.tls_mode_unsupported";
+    /// A Redis Cluster connection cannot go through an SSH tunnel (the
+    /// cluster redirects to node addresses the tunnel does not forward). No
+    /// params.
+    pub const CONFIG_REDIS_CLUSTER_VIA_SSH_UNSUPPORTED: &str =
+        "config.redis_cluster_via_ssh_unsupported";
+    /// A Redis Cluster has only database 0, and another one was configured.
+    /// No params.
+    pub const CONFIG_REDIS_CLUSTER_SINGLE_DB: &str = "config.redis_cluster_single_db";
+    /// MongoDB connections do not take a TLS client certificate (the driver
+    /// would need its private key in a plain file). No params.
+    pub const CONFIG_MONGO_CLIENT_CERT_UNSUPPORTED: &str = "config.mongo_client_cert_unsupported";
+    /// A MongoDB connection through SSH reaches one node only, so it needs
+    /// `directConnection=true`. No params.
+    pub const CONFIG_MONGO_SSH_NEEDS_DIRECT_CONNECTION: &str =
+        "config.mongo_ssh_needs_direct_connection";
+    /// The operation belongs to another kind of database than the connection
+    /// (for example a SQL editor on a Redis connection); `params.expected` is
+    /// the paradigm it needs (`sql`, `key_value`, `document`).
+    pub const SESSION_WRONG_PARADIGM: &str = "session.wrong_paradigm";
+    /// Bytes sent by the UI as base64 (`IpcBytes::Base64`) are not valid
+    /// base64; `detail` holds the decoder message.
+    pub const IPC_INVALID_BYTES: &str = "ipc.invalid_bytes";
+    /// A Redis console line cannot be split into arguments (unbalanced
+    /// quotes); `params.position` is the UTF-16 offset of the problem.
+    pub const REDIS_PARSE_ERROR: &str = "redis.parse_error";
+    /// The Redis console never sends this command (`params.command`), for
+    /// example `MONITOR`, `AUTH` or `KEYS`.
+    pub const REDIS_COMMAND_REFUSED: &str = "redis.command_refused";
+    /// Inside a Redis console `MULTI`, a queued `SELECT` could not be checked
+    /// against the server's database count (`CONFIG GET databases` is not
+    /// allowed), so the dangerous command `params.command` queued after it is
+    /// not sent: the database it would run in is uncertain.
+    pub const REDIS_SELECT_UNVERIFIED: &str = "redis.select_unverified";
+    /// The key holds another type than the operation needs (`WRONGTYPE`);
+    /// `detail` keeps the server text.
+    pub const REDIS_WRONG_TYPE: &str = "redis.wrong_type";
+    /// The key (a new key, or a rename target) already exists; nothing was
+    /// changed. No params.
+    pub const REDIS_KEY_EXISTS: &str = "redis.key_exists";
+    /// The key, or the hash field asked for, does not exist (any more). No
+    /// params.
+    pub const REDIS_KEY_NOT_FOUND: &str = "redis.key_not_found";
+    /// The list element at the edited index is no longer the one shown (the
+    /// list changed since it was read); nothing was changed. No params.
+    pub const REDIS_LIST_CHANGED: &str = "redis.list_changed";
+    /// Redis Cluster refused a command whose keys live in different slots
+    /// (`CROSSSLOT`); `detail` keeps the server text.
+    pub const REDIS_CROSSSLOT: &str = "redis.crossslot";
+    /// The Redis ACL user may not run this command or touch this key
+    /// (`NOPERM`); `detail` keeps the server text.
+    pub const REDIS_NOPERM: &str = "redis.noperm";
+    /// A Redis console reply was larger than the app sends at once (64 MB):
+    /// the elements past `params.limit_mb` megabytes were left out (shown as
+    /// omitted). A warning of a reply that was shown; the command ran.
+    pub const REDIS_REPLY_TRUNCATED: &str = "redis.reply_truncated";
+    /// The SRV/TXT lookup of a `mongodb+srv://` URI failed; `detail` holds the
+    /// resolver message. The UI suggests a `mongodb://` URI with a host list.
+    pub const MONGO_SRV_LOOKUP_FAILED: &str = "mongo.srv_lookup_failed";
+    /// A Mongo query or document text is not valid; `params.what` (`filter`,
+    /// `projection`, `sort`, `pipeline`, `document`, `documents`,
+    /// `index_keys`, `value`), `params.line` and `params.column` (1-based).
+    /// A dotted field path of an update that addresses no field (an empty
+    /// segment, or one starting with `$`) has `what` = `path`, the text in
+    /// `params.path`, and the column of the bad segment.
+    pub const MONGO_JSON_INVALID: &str = "mongo.json_invalid";
+    /// A replaced document's `_id` differs from the edited document's; nothing
+    /// was changed. No params.
+    pub const MONGO_ID_CHANGED: &str = "mongo.id_changed";
+    /// The `_id_` index cannot be dropped. No params.
+    pub const MONGO_CANNOT_DROP_ID_INDEX: &str = "mongo.cannot_drop_id_index";
+    /// Warning: fewer documents were deleted than selected (the others were
+    /// already gone); `params.expected`, `params.actual`.
+    pub const MONGO_DOCUMENTS_MISSING: &str = "mongo.documents_missing";
+    /// The stored document holds a sub-document shell-JSON cannot spell (one
+    /// with an Extended JSON wrapper key such as `$oid` or `$date`): saving
+    /// its text would change it, so it is not replaced; nothing was changed.
+    /// Its other fields can still be edited one by one. No params.
+    pub const MONGO_DOCUMENT_NOT_EDITABLE: &str = "mongo.document_not_editable";
+    /// A view's documents cannot be edited. No params.
+    pub const MONGO_VIEW_READ_ONLY: &str = "mongo.view_read_only";
+    /// The server refused a command the MongoDB user is not authorized to
+    /// run (`Unauthorized`, also what a connection without credentials gets
+    /// from a server with access control); `detail` keeps the server text.
+    pub const MONGO_UNAUTHORIZED: &str = "mongo.unauthorized";
+    /// A MongoDB find or aggregation was started under an op id that
+    /// another running operation already uses (two operations sharing a
+    /// cancel tag could not be stopped apart); nothing was sent.
+    /// `params.op_id`.
+    pub const MONGO_OP_ID_IN_USE: &str = "mongo.op_id_in_use";
+    /// The documents of a result are a projection or a pipeline's output,
+    /// not the stored documents, so they cannot be edited: saving one would
+    /// drop the fields left out or write computed ones. Edit the collection
+    /// without a projection instead. No params.
+    pub const MONGO_RESULT_RESHAPED: &str = "mongo.result_reshaped";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

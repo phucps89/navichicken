@@ -293,15 +293,13 @@ enum ReadEnd {
 }
 
 impl Engine {
-    /// An open SQL connection (`session.connection_not_open`,
-    /// `db.not_implemented`).
+    /// An open SQL connection (`session.connection_not_open`;
+    /// `session.wrong_paradigm` with `expected = sql` on another kind).
     fn sql_conn(&self, conn_id: ConnectionId) -> NcResult<Arc<OpenConnection>> {
         let conn = self.connection(conn_id).ok_or_else(|| {
             NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id)
         })?;
-        if conn.conn.as_sql().is_none() {
-            return Err(NcError::new(codes::DB_NOT_IMPLEMENTED));
-        }
+        conn.sql()?;
         Ok(conn)
     }
 
@@ -315,10 +313,7 @@ impl Engine {
         database: Option<String>,
         sql: &str,
     ) -> NcResult<BufferedResult> {
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let mut sessions = conn.data.sessions.lock().await;
         let session = match sessions.entry(database.clone()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -406,10 +401,7 @@ impl Engine {
         mut req: PageRequest,
     ) -> NcResult<TablePage> {
         let conn = self.sql_conn(conn_id)?;
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let dialect = sql_conn.dialect();
         let introspector = sql_conn.introspector();
         let (keys, edit) =
@@ -458,11 +450,7 @@ impl Engine {
         raw_where: Option<&str>,
     ) -> NcResult<u64> {
         let conn = self.sql_conn(conn_id)?;
-        let dialect = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?
-            .dialect();
+        let dialect = conn.sql()?.dialect();
         let sql = build_count_select(dialect.as_ref(), table, filters, raw_where)?;
         let result = self.data_read(&conn, session_database(table), &sql).await?;
         let count = result.rows.first().and_then(|r| r.first());
@@ -484,10 +472,7 @@ impl Engine {
         only: bool,
     ) -> NcResult<Vec<String>> {
         let conn = self.sql_conn(conn_id)?;
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let planned = plan_checked(sql_conn, table, edits, only).await?;
         Ok(planned.into_iter().map(|p| p.sql).collect())
     }
@@ -514,10 +499,7 @@ impl Engine {
     ) -> NcResult<ApplyOutcome> {
         let conn = self.sql_conn(conn_id)?;
         let issued = conn.data.take_confirm();
-        let sql_conn = conn
-            .conn
-            .as_sql()
-            .ok_or_else(|| NcError::new(codes::DB_NOT_IMPLEMENTED))?;
+        let sql_conn = conn.sql()?;
         let planned = plan_checked(sql_conn, table, edits, only).await?;
         if planned.is_empty() {
             return Err(NcError::new(codes::EDIT_NO_CHANGES));
@@ -613,21 +595,12 @@ impl Engine {
         path: PathBuf,
     ) -> NcResult<ExportSummary> {
         let result = self.results.get(result_id)?;
-        if !path.is_absolute() || path.file_name().is_none() {
-            return Err(NcError::new(codes::EXPORT_INVALID_PATH));
-        }
+        check_export_path(&path)?;
         // In the order the grid shows (after a `sort_result`).
         let view = blocking(move || write_export(&result, format, &path).map(|()| result)).await?;
-        let warnings = if view.result.truncated {
-            vec![IpcError::from(
-                NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", view.len()),
-            )]
-        } else {
-            Vec::new()
-        };
         Ok(ExportSummary {
             rows: view.len() as u64,
-            warnings,
+            warnings: export_warnings(&view),
         })
     }
 }
@@ -667,6 +640,40 @@ fn io_error(e: &std::io::Error) -> NcError {
 /// Writes the export to a temporary file next to `path`, then renames it
 /// over `path`; the temporary file is removed on failure.
 fn write_export(result: &ResultView, format: ExportFormat, path: &Path) -> NcResult<()> {
+    write_file_atomically(path, |out| match format {
+        ExportFormat::Csv => write_csv(out, result),
+        ExportFormat::Json => write_json(out, result),
+    })
+}
+
+/// Checks an export target from the save dialog: an absolute path naming a
+/// file (`export.invalid_path` otherwise).
+pub(super) fn check_export_path(path: &Path) -> NcResult<()> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(NcError::new(codes::EXPORT_INVALID_PATH));
+    }
+    Ok(())
+}
+
+/// `export.result_truncated` (with the rows written) when the exported
+/// result had hit the buffer cap.
+pub(super) fn export_warnings(result: &ResultView) -> Vec<IpcError> {
+    if result.result.truncated {
+        vec![IpcError::from(
+            NcError::new(codes::EXPORT_RESULT_TRUNCATED).with_param("rows", result.len()),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Writes a file with `write` into a temporary file next to `path`, then
+/// renames it over `path`; the temporary file is removed on failure
+/// (`export.io`).
+pub(super) fn write_file_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> NcResult<()> {
     let name = path
         .file_name()
         .ok_or_else(|| NcError::new(codes::EXPORT_INVALID_PATH))?
@@ -675,10 +682,7 @@ fn write_export(result: &ResultView, format: ExportFormat, path: &Path) -> NcRes
     let written = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp)?;
         let mut out = std::io::BufWriter::new(file);
-        match format {
-            ExportFormat::Csv => write_csv(&mut out, result)?,
-            ExportFormat::Json => write_json(&mut out, result)?,
-        }
+        write(&mut out)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
@@ -700,7 +704,7 @@ fn csv_field(out: &mut impl Write, text: &str) -> std::io::Result<()> {
     }
 }
 
-fn csv_record<'a>(
+pub(super) fn csv_record<'a>(
     out: &mut impl Write,
     fields: impl Iterator<Item = std::borrow::Cow<'a, str>>,
 ) -> std::io::Result<()> {
@@ -788,8 +792,8 @@ fn json_value(v: &Value) -> serde_json::Value {
     }
 }
 
-/// A row as a JSON object with its keys in column order (`serde_json::Map`
-/// would sort them).
+/// A row as a JSON object with its keys in column order, serialised
+/// directly (no `serde_json::Map` built per row).
 struct JsonRow<'a> {
     keys: &'a [String],
     values: Vec<serde_json::Value>,
@@ -924,11 +928,15 @@ struct CopyOptions {
 }
 
 /// The SQL dialect of a connection kind (stateless: literals read the same
-/// under any `sql_mode` / `standard_conforming_strings`).
-fn dialect_of(kind: DataSourceKind) -> Box<dyn SqlDialect> {
+/// under any `sql_mode` / `standard_conforming_strings`);
+/// `session.wrong_paradigm` for kinds that do not speak SQL.
+fn dialect_of(kind: DataSourceKind) -> NcResult<Box<dyn SqlDialect>> {
     match kind {
-        DataSourceKind::MySql => Box::new(nc_driver_mysql::MySqlDialect),
-        DataSourceKind::Postgres => Box::new(nc_driver_postgres::PgDialect),
+        DataSourceKind::MySql => Ok(Box::new(nc_driver_mysql::MySqlDialect)),
+        DataSourceKind::Postgres => Ok(Box::new(nc_driver_postgres::PgDialect)),
+        DataSourceKind::Redis | DataSourceKind::Mongo => {
+            Err(NcError::new(codes::SESSION_WRONG_PARADIGM).with_param("expected", "sql"))
+        }
     }
 }
 
@@ -939,7 +947,7 @@ fn copy_text(parts: &[(ResultView, Vec<u64>)], options: &CopyOptions) -> NcResul
         return Ok(String::new());
     };
     let insert = match (format, &options.target) {
-        (CopyFormat::Insert, Some(target)) => Some(target),
+        (CopyFormat::Insert, Some(target)) => Some((target, dialect_of(target.kind)?)),
         (CopyFormat::Insert, None) => {
             return Err(NcError::new(codes::APP_INTERNAL).with_detail("INSERT needs a target"));
         }
@@ -1006,10 +1014,9 @@ fn copy_text(parts: &[(ResultView, Vec<u64>)], options: &CopyOptions) -> NcResul
                 Ok(())
             }
             CopyFormat::Insert => {
-                let Some(target) = insert else {
+                let Some((target, dialect)) = &insert else {
                     return Ok(());
                 };
-                let dialect = dialect_of(target.kind);
                 let table = target.table.as_ref().map_or_else(
                     || INSERT_TABLE_PLACEHOLDER.to_owned(),
                     |t| dialect.qualified(t),

@@ -205,6 +205,84 @@ describe("ConnectionTree", () => {
   });
 });
 
+describe("explorer per paradigm", () => {
+  const cache: ConnectionView_Serialize = {
+    ...conn,
+    config: { ...conn.config, id: "r1", name: "cache", kind: "Redis", endpoint: { Tcp: { host: "cache", port: 6379 } } },
+  };
+  const docs: ConnectionView_Serialize = {
+    ...conn,
+    config: { ...conn.config, id: "m1", name: "docs", kind: "Mongo", endpoint: { Tcp: { host: "docs", port: 27017 } } },
+  };
+
+  beforeEach(() => {
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as Record<string, unknown> });
+      switch (cmd) {
+        case "list_profiles":
+          return { profiles: [], active: "p1", os_keychain_available: true };
+        case "get_app_info":
+          return {
+            version: "0.2.0",
+            os: "macos",
+            drivers: [
+              { kind: "Postgres", display_name: "PostgreSQL", default_port: 5432, paradigm: "sql", capabilities: [] },
+              { kind: "Redis", display_name: "Redis", default_port: 6379, paradigm: "key_value", capabilities: [] },
+              { kind: "Mongo", display_name: "MongoDB", default_port: 27017, paradigm: "document", capabilities: [] },
+            ],
+          };
+        case "list_connections":
+          return [conn, cache, docs];
+        case "list_groups":
+          return [];
+        case "list_databases":
+          return ["pg_shop"];
+        case "redis_overview":
+          return { mode: "standalone", nodes: [], databases: [{ index: 0, keys: 3 }], separator: ":" };
+        case "mongo_list_databases":
+          return ["mongo_shop"];
+        default:
+          throw { code: "test.unknown_command", params: {}, detail: cmd };
+      }
+    });
+    for (const id of ["c1", "r1", "m1"]) {
+      useSessions.getState().opened({ conn_id: id, server: { product: "x", version: "1" }, via_tunnel: false, warnings: [] });
+    }
+    useExplorerUi.setState({ expanded: { c1: true, r1: true, m1: true } });
+  });
+
+  it("ConnectionTree_picks_tree_by_paradigm", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ConnectionTree />);
+    const objectsOf = (name: string) => screen.findByRole("group", { name: t("explorer.objects_of", { name }) });
+    // SQL: databases from the SQL explorer.
+    expect(await within(await objectsOf("orders")).findByRole("treeitem", { name: "pg_shop" })).toBeInTheDocument();
+    // Key-value: Redis databases with their key counts.
+    expect(await within(await objectsOf("cache")).findByRole("treeitem", { name: "db0 (3)" })).toBeInTheDocument();
+    // Document: MongoDB databases.
+    expect(await within(await objectsOf("docs")).findByRole("treeitem", { name: "mongo_shop" })).toBeInTheDocument();
+
+    // Each tree reads with its own commands only.
+    const argsOf = (cmd: string) => calls.filter((c) => c.cmd === cmd).map((c) => c.args.connId);
+    expect(argsOf("list_databases")).toEqual(["c1"]);
+    expect(argsOf("redis_overview")).toEqual(["r1"]);
+    expect(argsOf("mongo_list_databases")).toEqual(["m1"]);
+
+    // A SQL "New query" is offered on SQL connections only.
+    const row = (name: string) =>
+      screen.getAllByRole("treeitem").find((el) => el.hasAttribute("draggable") && el.textContent?.includes(name))!;
+    fireEvent.contextMenu(row("orders"));
+    expect(await screen.findByRole("menuitem", { name: t("explorer.menu.new_query") })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    for (const name of ["cache", "docs"]) {
+      fireEvent.contextMenu(row(name));
+      await screen.findByRole("menuitem", { name: t("tree.menu.edit") });
+      expect(screen.queryByRole("menuitem", { name: t("explorer.menu.new_query") })).not.toBeInTheDocument();
+      await user.keyboard("{Escape}");
+    }
+  });
+});
+
 describe("the quick filter", () => {
   const khach: ConnectionView_Serialize = {
     ...conn,

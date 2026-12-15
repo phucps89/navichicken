@@ -1,13 +1,12 @@
 import { ChevronDown, ChevronRight, FileCode, Unlink } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { type SavedQueryTarget, useSavedQueryTarget } from "@/app/newQuery";
 import { openQueryTab } from "@/app/tabActions";
 import { useTabs } from "@/app/tabsStore";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { NameDialog } from "@/components/NameDialog";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
-import { useConnections } from "@/features/connections/queries";
-import { useSessions } from "@/features/connections/sessionStore";
 import type { SavedQuery_Serialize } from "@/ipc/bindings";
 import { useDeleteSavedQuery, useSavedQueries, useSaveQuery } from "./queries";
 import { useSavedQueriesUi } from "./savedQueriesStore";
@@ -96,32 +95,30 @@ function QueryFolder(props: {
 
 /**
  * Opens a saved query in a new SQL tab (an already open tab of it is shown
- * instead) on its connection and database; a database that no longer exists
- * falls back to the connection's default (the editor says so). A query
- * without a connection opens on the active tab's connection, else the one
- * opened last, else the first connection.
+ * instead) on `target` ([`useSavedQueryTarget`]: never a Redis or MongoDB
+ * connection); a database that no longer exists falls back to the
+ * connection's default (the editor says so).
  */
 function useOpenSavedQuery() {
   const { t } = useTranslation();
-  const connections = useConnections().data;
-  return (q: SavedQuery_Serialize) => {
+  return (q: SavedQuery_Serialize, target: SavedQueryTarget | null) => {
     const open = useTabs.getState().tabs.find((tab) => tab.kind === "sql" && tab.savedQueryId === q.id);
     if (open) {
       useTabs.getState().activate(open.id);
       return;
     }
-    const { tabs, activeId } = useTabs.getState();
-    const activeConn = tabs.find((tab) => tab.id === activeId)?.connId;
-    const connId = q.connection_id ?? activeConn ?? useSessions.getState().active ?? connections?.[0]?.config.id;
-    if (!connId) return;
-    const database = q.database ?? connections?.find((c) => c.config.id === connId)?.config.default_database ?? null;
-    openQueryTab(t, connId, database, q.sql, { id: q.id, name: q.name, verifyDatabase: q.database !== null });
+    if (!target) return;
+    openQueryTab(t, target.connId, target.database, q.sql, { id: q.id, name: q.name, verifyDatabase: target.verifyDatabase });
   };
 }
 
 function QueryRow({ query, depth, showDatabase }: { query: SavedQuery_Serialize; depth: number; showDatabase?: boolean }) {
   const { t } = useTranslation();
-  const open = useOpenSavedQuery();
+  const openQuery = useOpenSavedQuery();
+  const target = useSavedQueryTarget(query);
+  const open = (q: SavedQuery_Serialize) => openQuery(q, target);
+  // Without a SQL connection there is nowhere to open it: the reason is on the row and the menu.
+  const unavailable = target ? null : t("saved.no_sql_connection");
   const show = useSavedQueriesUi((s) => s.show);
   return (
     <ContextMenu>
@@ -133,7 +130,7 @@ function QueryRow({ query, depth, showDatabase }: { query: SavedQuery_Serialize;
           tabIndex={0}
           className={rowClass}
           style={{ paddingLeft: `${depth * 12 + 4 + 20}px` }}
-          title={query.sql.slice(0, 300)}
+          title={unavailable ? `${unavailable}\n\n${query.sql.slice(0, 300)}` : query.sql.slice(0, 300)}
           onDoubleClick={() => open(query)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -149,7 +146,12 @@ function QueryRow({ query, depth, showDatabase }: { query: SavedQuery_Serialize;
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem onSelect={() => open(query)}>{t("saved.menu.open")}</ContextMenuItem>
+        {/* A disabled item gets no hover: the reason is on a wrapper. */}
+        <div title={unavailable ?? undefined}>
+          <ContextMenuItem disabled={unavailable !== null} onSelect={() => open(query)}>
+            {t("saved.menu.open")}
+          </ContextMenuItem>
+        </div>
         <ContextMenuItem onSelect={() => show({ kind: "rename", query })}>{t("saved.menu.rename")}</ContextMenuItem>
         <ContextMenuItem variant="destructive" onSelect={() => show({ kind: "delete", query })}>
           {t("saved.menu.delete")}

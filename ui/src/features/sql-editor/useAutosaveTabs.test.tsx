@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTabs } from "@/app/tabsStore";
 import type { EditorTab_Deserialize } from "@/ipc/bindings";
+import { defaultTabState, parseTabState, serializeTabState } from "@/features/mongo/mongoTabState";
 import { AUTOSAVE_MAX_WAIT_MS, AUTOSAVE_MS, EXIT_REQUESTED_EVENT, useAutosaveError, useAutosaveTabs } from "./useAutosaveTabs";
 
 /** The handler the hook registers for the window's close request. */
@@ -44,7 +45,37 @@ const stored: EditorTab_Deserialize = {
   saved_query_id: null,
   missing_database: null,
   missing_dismissed: false,
+  kind: "sql",
 };
+
+/** A stored Mongo collection tab: its query bar state is its content. */
+const storedMongo: EditorTab_Deserialize = {
+  ...stored,
+  id: "t2",
+  position: 1,
+  title: "orders",
+  content: serializeTabState({ ...defaultTabState({ database: "shop", collection: "orders" }), filter: '{status: "paid"}' }),
+  cursor: 0,
+  kind: "mongo_collection",
+};
+
+/** A stored Mongo query tab, in aggregate mode. */
+const storedQuery: EditorTab_Deserialize = {
+  ...stored,
+  id: "t3",
+  position: 2,
+  title: "Query 1 · orders",
+  content: serializeTabState({
+    ...defaultTabState({ database: "shop", collection: "orders" }),
+    mode: "aggregate",
+    pipeline: "[{$match: {}}]",
+  }),
+  cursor: 0,
+  kind: "mongo_query",
+};
+
+/** What `load_tabs` returns (each test may change it). */
+let loaded: EditorTab_Deserialize[];
 
 let saves: EditorTab_Deserialize[][];
 /** Commands in call order. */
@@ -59,6 +90,7 @@ function wrapper({ children }: { children: ReactNode }) {
 beforeEach(() => {
   saves = [];
   order = [];
+  loaded = [stored, storedMongo];
   loadFails = false;
   closeHandler = null;
   useTabs.getState().restore(null, []);
@@ -69,7 +101,7 @@ beforeEach(() => {
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "load_tabs":
         if (loadFails) throw { code: "profile.db", params: {}, detail: null };
-        return [stored];
+        return loaded;
       case "exit_ready":
         return null;
       case "save_tabs":
@@ -90,7 +122,7 @@ describe("useAutosaveTabs", () => {
     renderHook(() => useAutosaveTabs(), { wrapper });
 
     // Restored from the profile at start, without saving them back.
-    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(2));
     expect(useTabs.getState()).toMatchObject({ profileId: "p1", activeId: "t1" });
     expect(useTabs.getState().tabs[0]).toMatchObject({
       id: "t1",
@@ -110,7 +142,7 @@ describe("useAutosaveTabs", () => {
     await act(() => vi.advanceTimersByTimeAsync(AUTOSAVE_MS - 1));
     expect(saves).toHaveLength(0);
     await act(() => vi.advanceTimersByTimeAsync(1));
-    expect(saves).toEqual([[{ ...stored, content: "SELECT 2", cursor: 8 }]]);
+    expect(saves).toEqual([[{ ...stored, content: "SELECT 2", cursor: 8 }, storedMongo]]);
 
     // ...each edit restarts the wait, but never past 3 s after the first unsaved change.
     expect(AUTOSAVE_MAX_WAIT_MS).toBe(3000);
@@ -148,7 +180,7 @@ describe("useAutosaveTabs", () => {
 
   it("quitting saves pending edits, then lets the app exit", async () => {
     renderHook(() => useAutosaveTabs(), { wrapper });
-    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(2));
     await waitFor(() => expect(listeners[EXIT_REQUESTED_EVENT]).toBeDefined());
     act(() => useTabs.getState().update("t1", { content: "SELECT 'quit'" }));
     order = [];
@@ -172,6 +204,7 @@ describe("useAutosaveTabs", () => {
   });
 
   it("saves only editor tabs, in order", async () => {
+    loaded = [stored];
     renderHook(() => useAutosaveTabs(), { wrapper });
     await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
     await waitFor(() => expect(closeHandler).not.toBeNull());
@@ -186,5 +219,70 @@ describe("useAutosaveTabs", () => {
       ["Query 1", 0, "c1"],
       ["Query 2", 1, "c2"],
     ]);
+  });
+
+  it("autosave_persists_and_restores_mongo_query_and_collection_tabs", async () => {
+    /** A row this build cannot restore: a kind from a newer build. */
+    const unknown = { ...stored, id: "t9", position: 3, title: "later", content: "x", kind: "redis_console" } as unknown as EditorTab_Deserialize;
+    /** A collection row whose state is garbled (its collection is lost). */
+    const garbled: EditorTab_Deserialize = { ...storedMongo, id: "t8", position: 4, content: "{not json" };
+    loaded = [stored, storedMongo, storedQuery, unknown, garbled];
+    const first = renderHook(() => useAutosaveTabs(), { wrapper });
+
+    // Load: both Mongo kinds come back as real tabs, with their state; the
+    // unusable rows are skipped and the others kept, in order.
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(3));
+    const [, collection, query] = useTabs.getState().tabs;
+    expect(collection).toMatchObject({
+      id: "t2",
+      kind: "mongo_collection",
+      title: "orders",
+      connId: "c1",
+      database: "shop",
+      target: { database: "shop", collection: "orders" },
+      mongoState: { mode: "find", filter: '{status: "paid"}' },
+    });
+    expect(query).toMatchObject({
+      id: "t3",
+      kind: "mongo_query",
+      target: { database: "shop", collection: "orders" },
+      mongoState: { mode: "aggregate", pipeline: "[{$match: {}}]" },
+    });
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    // Nothing is saved back by the restore itself.
+    expect(saves).toHaveLength(0);
+
+    // Edit both Mongo tabs, then save.
+    vi.useFakeTimers();
+    act(() => {
+      useTabs.getState().update("t2", { mongoState: { ...collection!.mongoState!, filter: "{total: {$gt: 10}}", skip: 500 } });
+      useTabs.getState().update("t3", { mongoState: { ...query!.mongoState!, pipeline: "[{$count: 'n'}]" } });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(AUTOSAVE_MS));
+    expect(saves).toHaveLength(1);
+    const saved = saves[0]!;
+    // Every restored tab is saved back (the stored Mongo tabs are not lost).
+    expect(saved.map((t) => [t.id, t.position, t.kind, t.database, t.connection_id])).toEqual([
+      ["t1", 0, "sql", "shop", "c1"],
+      ["t2", 1, "mongo_collection", "shop", "c1"],
+      ["t3", 2, "mongo_query", "shop", "c1"],
+    ]);
+    const fallback = { database: "", collection: "" };
+    expect(parseTabState(saved[1]!.content, fallback)).toMatchObject({
+      target: { database: "shop", collection: "orders" },
+      filter: "{total: {$gt: 10}}",
+      skip: 500,
+    });
+    expect(parseTabState(saved[2]!.content, fallback)).toMatchObject({ mode: "aggregate", pipeline: "[{$count: 'n'}]" });
+
+    // What was saved restores to the same tabs (the next start).
+    vi.useRealTimers();
+    loaded = saved;
+    const before = useTabs.getState().tabs;
+    first.unmount();
+    const { unmount } = renderHook(() => useAutosaveTabs(), { wrapper });
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(3));
+    expect(useTabs.getState().tabs).toEqual(before);
+    unmount();
   });
 });

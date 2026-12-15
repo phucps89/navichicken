@@ -19,7 +19,8 @@
     "compare": "So sánh",
     "clone": "Nhân bản",
     "settings": "Cài đặt",
-    "new_query_hint": "Query mới trên kết nối đang chọn"
+    "new_query_hint": "Query mới trên kết nối đang chọn",
+    "new_query_unavailable": "Hãy mở một kết nối SQL hoặc một collection MongoDB để tạo query mới."
   },
   "tree": {
     "title": "Kết nối",
@@ -45,7 +46,9 @@
     "connecting": "Đang kết nối…",
     "driver_short": {
       "MySql": "MY",
-      "Postgres": "PG"
+      "Postgres": "PG",
+      "Redis": "RD",
+      "Mongo": "MG"
     }
   },
   "tabs": {
@@ -55,7 +58,29 @@
     "label": "{{title}} · {{connection}}",
     "close": "Đóng {{title}}",
     "save_failed": "Không lưu được các tab editor: {{message}}",
-    "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile."
+    "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile.",
+    "close_many": {
+      "title_one": "Đóng {{count}} tab?",
+      "title_other": "Đóng {{count}} tab?",
+      "description_one": "{{count}} tab trong số đó có câu truy vấn chưa lưu, giao dịch đang mở hoặc chỉnh sửa chưa áp dụng. Những thứ này sẽ mất.",
+      "description_other": "{{count}} tab trong số đó có câu truy vấn chưa lưu, giao dịch đang mở hoặc chỉnh sửa chưa áp dụng. Những thứ này sẽ mất.",
+      "confirm": "Đóng các tab"
+    },
+    "menu": {
+      "close": "Đóng",
+      "close_others": "Đóng các tab khác",
+      "close_right": "Đóng các tab bên phải",
+      "close_left": "Đóng các tab bên trái",
+      "close_all": "Đóng tất cả tab"
+    },
+    "redis_title": "db{{db}}",
+    "mongo_query_title": "Query {{n}} · {{collection}}",
+    "disconnected": {
+      "closed": "“{{name}}” chưa được mở.",
+      "lost": "Đã mất kết nối tới “{{name}}”.",
+      "deleted": "Kết nối của tab này không còn nữa.",
+      "settings_changed": "“{{name}}” đã được đóng vì môi trường hoặc chế độ chỉ đọc của nó vừa thay đổi. Hãy mở lại để làm việc với thiết lập mới."
+    }
   },
   "status": {
     "not_connected": "Chưa kết nối",
@@ -88,6 +113,9 @@
     "details_label": "Chi tiết:",
     "config": {
       "invalid_uri": "URI kết nối không hợp lệ.",
+      "invalid_uri_password_in_uri": "URI kết nối đã lưu vẫn còn mật khẩu. Hãy sửa kết nối và lưu lại: khi đó mật khẩu được chuyển vào kho mã hoá.",
+      "invalid_uri_unencoded_char": "URI kết nối có ký tự phải được mã hoá phần trăm: trong tên người dùng và mật khẩu, viết @ thành {{at}} và / thành {{slash}}; trong tuỳ chọn, viết @ thành {{at}}.",
+      "invalid_uri_tls_conflict": "Các tuỳ chọn TLS trong URI kết nối mâu thuẫn nhau (ví dụ tls=false cùng với một tuỳ chọn tls khác).",
       "missing_host": "Hãy nhập địa chỉ máy chủ.",
       "unix_socket_unsupported": "Hệ thống này không hỗ trợ Unix socket.",
       "tls_unsupported_on_socket": "Không dùng được TLS qua Unix socket. Hãy tắt TLS hoặc kết nối qua TCP.",
@@ -96,7 +124,13 @@
       "group_cycle": "Không thể chuyển một nhóm vào chính nó hoặc vào nhóm con của nó.",
       "uri_secret_param_unsupported": "URI có tham số bí mật ({{param}}) không thể lưu an toàn. Hãy xoá tham số này khỏi URI và dùng các ô trong tab TLS.",
       "ssh_needs_tcp": "SSH tunnel cần host và port (hoặc URI chỉ có một host). Không thể đi qua tunnel bằng Unix socket.",
-      "connection_not_found": "Kết nối này không còn trong profile."
+      "connection_not_found": "Kết nối này không còn trong profile.",
+      "invalid_option": "Tuỳ chọn kết nối {{key}} = {{value}} không được hỗ trợ hoặc không hợp lệ.",
+      "tls_mode_unsupported": "Không dùng được chế độ TLS này cho kết nối này. Hãy chọn chế độ TLS khác.",
+      "redis_cluster_via_ssh_unsupported": "Không thể kết nối Redis Cluster qua SSH tunnel. Hãy kết nối trực tiếp.",
+      "redis_cluster_single_db": "Redis Cluster chỉ có database 0.",
+      "mongo_client_cert_unsupported": "Kết nối MongoDB không dùng được chứng chỉ TLS phía client. Hãy bỏ chứng chỉ client.",
+      "mongo_ssh_needs_direct_connection": "Qua SSH tunnel, MongoDB chỉ tới được một máy chủ: hãy bật directConnection."
     },
     "driver": {
       "not_registered": "Không có driver cho {{kind}}."
@@ -113,12 +147,14 @@
       "not_implemented": "Tính năng này chưa được hỗ trợ."
     },
     "session": {
-      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại.",
+      "connection_lost": "Mất kết nối tới máy chủ. Câu lệnh không được chạy lại, nên không rõ nó đã được thực hiện hay chưa.",
+      "connection_lost_not_sent": "Mất kết nối tới máy chủ. Câu lệnh chưa được gửi đi, nên nó chưa chạy.",
       "in_transaction": "Hãy commit hoặc rollback transaction đang mở trước đã.",
       "reopened_transaction_lost": "Kết nối đã bị mất khi transaction đang mở. Đã mở session mới; các thay đổi của transaction đó không còn nữa.",
       "not_found": "Session của editor này đã đóng.",
       "connection_not_open": "Kết nối chưa được mở.",
-      "closed": "Kết nối đã bị đóng trong lúc đang mở."
+      "closed": "Kết nối đã bị đóng trong lúc đang mở.",
+      "wrong_paradigm": "Thao tác này không dùng được với loại kết nối này."
     },
     "safety": {
       "read_only_blocked": "Đã chặn: kết nối này ở chế độ chỉ đọc mà câu lệnh có thể làm thay đổi dữ liệu."
@@ -218,6 +254,36 @@
       "filter_value_required": "Bộ lọc trên cột {{column}} cần ít nhất một giá trị.",
       "not_in_null": "Bộ lọc NOT IN trên cột {{column}} có NULL trong danh sách nên sẽ không khớp dòng nào. Hãy bỏ NULL khỏi danh sách.",
       "filter_too_many_values": "Bộ lọc trên cột {{column}} có quá nhiều giá trị (tối đa {{max}})."
+    },
+    "ipc": {
+      "invalid_bytes": "Giá trị nhị phân do ứng dụng gửi không hợp lệ."
+    },
+    "redis": {
+      "parse_error": "Không đọc được lệnh. Hãy kiểm tra các dấu nháy.",
+      "command_refused": "Console không chạy lệnh {{command}}. Hãy dùng trình duyệt key để tìm key.",
+      "command_refused_invalid_index": "Trong transaction, console không xếp hàng lệnh {{command}} với chỉ số không phải số database: lệnh sẽ lỗi khi transaction chạy, sau các lệnh đứng trước nó.",
+      "select_unverified": "Trong transaction này console không kiểm tra được lệnh SELECT đã xếp hàng (server không cho phép CONFIG GET databases), nên không xếp hàng {{command}} sau nó: không chắc lệnh sẽ chạy trên database nào. Hãy chạy SELECT trước MULTI.",
+      "wrong_type": "Key này chứa kiểu giá trị khác với kiểu thao tác cần.",
+      "key_exists": "Đã có key trùng tên. Chưa có gì bị thay đổi.",
+      "key_not_found": "Key (hoặc field) này không còn tồn tại.",
+      "list_changed": "List đã thay đổi kể từ lúc đọc. Hãy tải lại rồi thử lại.",
+      "crossslot": "Các key của lệnh này nằm ở các slot khác nhau trong cluster.",
+      "noperm": "User Redis không có quyền chạy lệnh này hoặc truy cập key này.",
+      "reply_truncated": "Kết quả trả về lớn hơn {{limit_mb}} MB nên chỉ hiển thị phần đầu; phần còn lại được đánh dấu là bị lược bỏ. Lệnh đã chạy."
+    },
+    "mongo": {
+      "srv_lookup_failed": "Không phân giải được địa chỉ mongodb+srv://. Hãy nhập URI mongodb:// kèm danh sách host.",
+      "json_invalid": "Đoạn JSON không hợp lệ (dòng {{line}}, cột {{column}}).",
+      "id_changed": "Không được đổi _id của document. Chưa có gì được lưu.",
+      "cannot_drop_id_index": "Không thể xoá index _id.",
+      "documents_missing": "Đã xoá {{actual}} trên {{expected}} document; số còn lại không còn tồn tại.",
+      "document_not_editable": "Document này có sub-document chứa key Extended JSON (như $oid hoặc $date) mà trình soạn thảo không ghi lại nguyên vẹn được, nên không thể lưu cả document. Chưa có gì bị thay đổi. Hãy sửa từng field khác thay vào đó.",
+      "document_not_editable_duplicate_keys": "Document này có tên field bị lặp, nên không thể sửa ở đây: dạng văn bản chỉ giữ được giá trị cuối, và MongoDB không định nghĩa việc cập nhật một document như vậy sẽ ra sao, nên cũng không thể sửa từng field. Chưa có gì bị thay đổi.",
+      "document_not_editable_not_round_trippable": "Không thể sửa document này dưới dạng văn bản: dạng văn bản của nó không ghi lại đúng từng byte (chẳng hạn một giá trị NaN có payload, hoặc key của mảng không theo thứ tự). Chưa có gì bị thay đổi. Vẫn có thể sửa từng trường của nó trong bảng.",
+      "view_read_only": "Không sửa được document của view.",
+      "unauthorized": "User MongoDB không có quyền thực hiện thao tác này, hoặc kết nối chưa có thông tin đăng nhập. Hãy kiểm tra tên đăng nhập, mật khẩu và database xác thực.",
+      "op_id_in_use": "Một thao tác khác cùng id vẫn đang chạy. Hãy chờ nó xong hoặc huỷ nó rồi thử lại.",
+      "result_reshaped": "Kết quả này hiển thị projection hoặc đầu ra của pipeline, không phải document đang lưu, nên không sửa được. Để sửa document, hãy mở document của collection bằng find thông thường, không dùng projection hay pipeline."
     }
   },
   "env": {
@@ -240,10 +306,23 @@
         "drop_other": "xoá {{kind}} {{name}}",
         "truncate": "xoá sạch dữ liệu bảng {{name}} (TRUNCATE)",
         "delete_without_where": "xoá mọi dòng của bảng {{table}} (DELETE không có WHERE)",
-        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)"
+        "update_without_where": "sửa mọi dòng của bảng {{table}} (UPDATE không có WHERE)",
+        "flush_db": "xoá mọi key của database {{db}} (FLUSHDB)",
+        "flush_all": "xoá mọi key của mọi database trên {{name}} (FLUSHALL)",
+        "delete_keys_one": "xoá {{count}} key",
+        "delete_keys_other": "xoá {{count}} key",
+        "delete_documents_one": "xoá {{count}} document khỏi {{collection}}",
+        "delete_documents_other": "xoá {{count}} document khỏi {{collection}}"
       },
       "type_name": "Gõ {{name}} để xác nhận",
-      "confirm": "Xác nhận và chạy"
+      "confirm": "Xác nhận và chạy",
+      "description_operations_one": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "description_operations_other": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
+      "operations": "Các thao tác cần xác nhận",
+      "item_operation": "Thao tác {{n}}: {{reason}}"
+    },
+    "blocked": {
+      "title": "Không chạy"
     }
   },
   "profile": {
@@ -305,6 +384,8 @@
       "rds_hint": "Đây là máy chủ Amazon RDS. Nên kiểm tra máy chủ bằng bộ chứng chỉ RDS có sẵn trong app (Kiểm tra CA và tên máy chủ).",
       "rds_apply": "Dùng thiết lập cho RDS",
       "prod_tls_warning": "Đây là kết nối production nhưng TLS đang tắt hoặc có thể quay về kết nối không mã hoá.",
+      "rename_open_notice": "Kết nối này đang mở. Tên mới có hiệu lực sau khi kết nối lại: trước đó, các hộp xác nhận yêu cầu gõ tên kết nối vẫn dùng tên cũ.",
+      "safety_open_notice": "Kết nối này đang mở. Khi lưu, kết nối sẽ được đóng để môi trường hoặc chế độ chỉ đọc mới có hiệu lực khi bạn mở lại.",
       "tab_general": "Chung",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",
@@ -350,6 +431,11 @@
       "ssh_key_passphrase": "Passphrase của key",
       "keepalive_secs": "Keepalive (giây)",
       "tls_mode": "Chế độ TLS",
+      "tls_reason": {
+        "verify_ca_cluster": "Redis Cluster không dùng được Kiểm tra CA: hãy chọn Kiểm tra CA và tên máy chủ, hoặc Bắt buộc.",
+        "verify_ca_mongo": "MongoDB không dùng được Kiểm tra CA: hãy chọn Kiểm tra CA và tên máy chủ, hoặc Bắt buộc.",
+        "verify_full_ssh": "MongoDB qua SSH tunnel không dùng được Kiểm tra CA và tên máy chủ: địa chỉ của tunnel (127.0.0.1) không có trong chứng chỉ máy chủ. Hãy chọn Bắt buộc."
+      },
       "use_rds_bundle": "Dùng bộ chứng chỉ Amazon RDS có sẵn",
       "ca_cert": "File chứng chỉ CA",
       "client_cert": "File chứng chỉ client",
@@ -360,6 +446,26 @@
       "query_timeout_hint": "Để trống nếu không giới hạn.",
       "options": "Tuỳ chọn driver",
       "options_hint": "Mỗi dòng một cặp key=value.",
+      "redis": {
+        "uri_placeholder": "redis://user:password@host:6379/0",
+        "db": "Chỉ số database",
+        "db_cluster_hint": "Redis Cluster chỉ có database 0.",
+        "mode": "Chế độ",
+        "mode_standalone": "Máy chủ đơn",
+        "mode_cluster": "Cluster",
+        "key_separator": "Ký tự phân tách key",
+        "cluster_ssh_error": "Không dùng được chế độ Cluster với SSH tunnel: hãy tắt tunnel hoặc chọn Máy chủ đơn.",
+        "cluster_ssh_warning": "Redis Cluster không hoạt động qua SSH tunnel: các node của cluster trả về địa chỉ nội bộ, mà tunnel không tới được."
+      },
+      "mongo": {
+        "uri_placeholder": "mongodb+srv://user:password@cluster0.example.net/database",
+        "uri_hint": "URI mongodb:// hoặc mongodb+srv://, không kèm mật khẩu. Nếu không phân giải được tên mongodb+srv://, hãy liệt kê các host: mongodb://h1:27017,h2:27017/?replicaSet=rs0.",
+        "auth_source": "Database xác thực (authSource)",
+        "replica_set": "Replica set (replicaSet)",
+        "direct_connection": "Chỉ kết nối tới máy chủ này (directConnection)",
+        "direct_ssh_hint": "Luôn bật khi đi qua SSH tunnel.",
+        "ssh_warning": "Qua SSH tunnel, MongoDB chỉ tới được một máy chủ: directConnection=true được bật, và các thành viên khác của replica set không được dùng."
+      },
       "save": "Lưu"
     },
     "open_failed": "Không mở được “{{name}}”",
@@ -448,15 +554,24 @@
       "view_ddl": "Xem DDL",
       "new_query": "Query mới tại đây",
       "copy_name": "Copy tên",
-      "refresh": "Làm mới"
+      "refresh": "Làm mới",
+      "open": "Mở",
+      "manage_indexes": "Quản lý chỉ mục"
+    },
+    "redis": {
+      "db": "db{{db}} ({{keys}})",
+      "db_cluster": "db0 (cluster)"
+    },
+    "mongo": {
+      "indexes": "Chỉ mục",
+      "indexes_count": "Chỉ mục ({{count}})"
     }
   },
   "ddl": {
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Làm mới",
-    "not_open": "Mở kết nối để đọc DDL."
+    "refresh": "Làm mới"
   },
   "quick_open": {
     "title": "Tìm đối tượng",
@@ -580,6 +695,24 @@
       "done_other": "Đã xuất {{count}} dòng",
       "truncated": "chỉ gồm các dòng trong bộ đệm: kết quả đã bị cắt vì vượt giới hạn bộ đệm",
       "default_name": "ket-qua-{{n}}"
+    },
+    "find": {
+      "label": "Tìm trong dữ liệu",
+      "text": "Nội dung cần tìm",
+      "placeholder": "Tìm…",
+      "scope_hint": "Tìm trong mọi dòng kết quả đang giữ (giá trị đầy đủ, như đang hiển thị), không chỉ các dòng trên màn hình. Enter: kết quả sau, Shift+Enter: kết quả trước, Esc: đóng.",
+      "counter": "{{current}}/{{total}}",
+      "counter_capped": "{{current}}/{{total}}+",
+      "no_results": "0 kết quả",
+      "previous": "Kết quả trước (Shift+Enter)",
+      "next": "Kết quả sau (Enter)",
+      "match_case": "Phân biệt hoa thường",
+      "column": "Cột cần tìm",
+      "all_columns": "Tất cả các cột",
+      "loaded_rows_only": "chỉ các dòng đã tải",
+      "pending_short": "không tìm trong thay đổi chưa áp dụng",
+      "pending_hint": "Tìm kiếm dùng giá trị đọc từ máy chủ: các thay đổi chưa áp dụng và dòng mới thêm không được tìm.",
+      "close": "Đóng (Esc)"
     }
   },
   "edit": {
@@ -659,6 +792,7 @@
   "saved": {
     "title": "Query đã lưu",
     "unbound": "Không gắn kết nối",
+    "no_sql_connection": "Không có kết nối SQL nào để mở truy vấn này: hãy thêm hoặc mở một kết nối MySQL hoặc PostgreSQL.",
     "save_title": "Lưu query",
     "name": "Tên query",
     "rename_title": "Đổi tên query",
@@ -771,7 +905,9 @@
         "overwritten_one": "Ghi đè {{count}} kết nối đã tồn tại",
         "overwritten_other": "Ghi đè {{count}} kết nối đã tồn tại",
         "copied_one": "Thêm {{count}} kết nối dưới dạng bản sao",
-        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao"
+        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao",
+        "closed_one": "Đã đóng {{count}} kết nối đang mở vì bản import đã thay đổi môi trường hoặc chế độ chỉ đọc của nó. Hãy mở lại để làm việc với thiết lập mới.",
+        "closed_other": "Đã đóng {{count}} kết nối đang mở vì bản import đã thay đổi môi trường hoặc chế độ chỉ đọc của chúng. Hãy mở lại để làm việc với thiết lập mới."
       },
       "fix_keys": "Các kết nối này trỏ tới file SSH key không có trên máy này. Hãy chọn lại file key trong phần cài đặt của từng kết nối:",
       "choose_key": "Chọn file key cho {{name}}",
@@ -810,7 +946,8 @@
       "editor_run_all": "Chạy toàn bộ script",
       "editor_format": "Định dạng SQL",
       "editor_save": "Lưu query",
-      "editor_toggle_comment": "Bật/tắt comment dòng"
+      "editor_toggle_comment": "Bật/tắt comment dòng",
+      "grid_find": "Tìm trong dữ liệu của lưới"
     }
   },
   "temporal": {
@@ -825,5 +962,423 @@
     "offset": "Lệch múi giờ",
     "year": "Năm",
     "use": "Chọn"
+  },
+  "redis": {
+    "tab": {
+      "views": "Các khung của db{{db}}",
+      "keys": "Key",
+      "console": "Console",
+      "server": "Máy chủ"
+    },
+    "type": {
+      "string": "String",
+      "hash": "Hash",
+      "list": "List",
+      "set": "Set",
+      "zset": "Sorted set",
+      "stream": "Stream"
+    },
+    "keys": {
+      "pattern": "Mẫu",
+      "type_filter": "Kiểu",
+      "all_types": "Mọi kiểu",
+      "scan": "Quét",
+      "load_more": "Tải thêm",
+      "loading": "Đang quét…",
+      "tree": "Key",
+      "new_key": "Key mới",
+      "not_scanned": "Bấm Quét để liệt kê các key khớp mẫu. Key được đọc bằng SCAN, mỗi lần bấm một trang.",
+      "none": "Không có key nào khớp mẫu.",
+      "total": "Database có {{total}} key",
+      "loaded": "Đã tải {{loaded}}",
+      "loaded_of": "Đã tải {{loaded}} trên {{total}} key của database",
+      "all_loaded": "Đã tải hết các key khớp mẫu.",
+      "folder": "{{name}} ({{keys}})"
+    },
+    "key": {
+      "details": "Thông tin key",
+      "type": "Kiểu",
+      "length": "Độ dài",
+      "encoding": "Encoding",
+      "memory": "Bộ nhớ",
+      "ttl": "TTL",
+      "no_ttl": "Không hết hạn",
+      "ttl_seconds_one": "{{count}} giây",
+      "ttl_seconds_other": "{{count}} giây",
+      "bytes_one": "{{count}} byte",
+      "bytes_other": "{{count}} byte",
+      "unknown": "Không rõ",
+      "ttl_input": "TTL (giây)",
+      "set_ttl": "Đặt TTL",
+      "remove_ttl": "Bỏ TTL",
+      "rename": "Đổi tên",
+      "delete": "Xoá",
+      "refresh": "Làm mới",
+      "ttl_invalid": "Hãy nhập số giây nguyên lớn hơn 0.",
+      "gone": "Key này không còn tồn tại.",
+      "loading": "Đang đọc key…",
+      "rename_title": "Đổi tên key",
+      "rename_to": "Tên mới",
+      "rename_submit": "Đổi tên",
+      "select_hint": "Chọn một key để xem."
+    },
+    "bytes": {
+      "mode": "Nhập dạng",
+      "text": "Văn bản",
+      "escaped": "Byte thoát (escape)",
+      "escaped_help": "Viết \\xhh cho một byte, \\\\ cho dấu gạch chéo ngược, \\\" cho dấu nháy kép, và \\n \\r \\t \\a \\b cho ký tự điều khiển.",
+      "error": {
+        "bad_escape": "Chuỗi thoát không hợp lệ ở vị trí {{position}}. Viết \\\\ cho dấu gạch chéo ngược.",
+        "trailing_backslash": "Văn bản kết thúc bằng dấu gạch chéo ngược (vị trí {{position}}). Viết \\\\ cho dấu gạch chéo ngược.",
+        "bad_hex": "\\x ở vị trí {{position}} phải theo sau bởi hai chữ số hex.",
+        "bare_quote": "Viết \\\" cho dấu nháy kép (vị trí {{position}}).",
+        "unclosed_quote": "Dấu nháy mở đầu chưa được đóng."
+      }
+    },
+    "new_key": {
+      "title": "Key mới",
+      "name": "Tên key",
+      "type": "Kiểu",
+      "value": "Giá trị",
+      "cell": "{{column}} {{row}}",
+      "col": {
+        "field": "Field",
+        "value": "Giá trị",
+        "element": "Phần tử",
+        "member": "Member",
+        "score": "Score"
+      },
+      "add_row": "Thêm dòng",
+      "remove_row": "Xoá dòng {{row}}",
+      "ttl": "TTL (giây, không bắt buộc)",
+      "create": "Tạo",
+      "key_required": "Hãy nhập tên key.",
+      "score_invalid": "Dòng {{row}}: score phải là một số, inf hoặc -inf.",
+      "value_error": "{{field}}: {{message}}"
+    },
+    "value": {
+      "section": "Giá trị",
+      "refresh": "Đọc lại giá trị",
+      "reload": "Đọc lại",
+      "loading": "Đang đọc giá trị…",
+      "other_type": "Không thể hiển thị giá trị kiểu {{type}} ở đây.",
+      "value": "Giá trị",
+      "mode_of": "{{field}}: nhập dưới dạng",
+      "text_refused": "Các byte này chỉ có thể sửa ở dạng thoát (escaped).",
+      "save": "Lưu",
+      "filter": "Lọc",
+      "load_more": "Tải thêm",
+      "empty": "(trống)",
+      "edit_item": "Sửa {{name}}",
+      "delete_item": "Xoá {{name}}",
+      "load_full": "Tải đầy đủ",
+      "load_full_item": "Tải đầy đủ giá trị của {{name}}",
+      "load_full_value": "Tải đầy đủ giá trị",
+      "item_preview": "(bản xem trước của {{total}} byte)",
+      "preview": "Đang hiển thị {{shown}} byte đầu trong {{total}} byte. Hãy tải đầy đủ giá trị để sửa.",
+      "cut_readonly": "Đã bị cắt thành bản xem trước: không thể sửa ở đây.",
+      "too_long": "Quá lớn để sửa ở đây.",
+      "too_large": "Giá trị này quá lớn để sửa ở đây (hơn 4 MiB dạng văn bản). Chế độ Văn bản và JSON hiển thị 64 KiB đầu; chế độ Hex hiển thị toàn bộ.",
+      "cell_error": "{{field}}: {{message}}",
+      "range": "{{from}}–{{to}} trong {{total}}",
+      "prev": "Trước",
+      "next": "Sau",
+      "view": {
+        "label": "Xem dưới dạng",
+        "text": "Văn bản",
+        "json": "JSON",
+        "hex": "Hex"
+      },
+      "json_hint": "Định dạng lại chỉ để dễ đọc. Nếu bạn sửa ở đây, Lưu sẽ ghi đúng nguyên văn nội dung trong trình soạn thảo.",
+      "json_invalid": "Không phải JSON hợp lệ: hiển thị nguyên trạng. Vẫn có thể lưu dưới dạng văn bản.",
+      "json_needs_text": "Giá trị này chứa các byte phải sửa ở dạng thoát. Hãy dùng chế độ Văn bản để sửa.",
+      "json_editor": "Giá trị JSON",
+      "hex_readonly": "Chế độ hex chỉ để xem.",
+      "hex": {
+        "table": "Bảng hex",
+        "offset": "Vị trí",
+        "bytes": "Byte",
+        "ascii": "ASCII"
+      },
+      "hash": {
+        "table": "Trường",
+        "field": "Trường",
+        "filter": "Mẫu tên trường",
+        "add": "Thêm trường",
+        "add_title": "Thêm trường",
+        "edit_title": "Sửa giá trị của {{name}}"
+      },
+      "set": {
+        "table": "Phần tử",
+        "member": "Phần tử",
+        "filter": "Mẫu phần tử",
+        "add": "Thêm phần tử",
+        "add_title": "Thêm phần tử",
+        "edit_title": "Đổi phần tử"
+      },
+      "list": {
+        "table": "Phần tử",
+        "index": "Chỉ số",
+        "jump": "Đến chỉ số",
+        "go": "Đến",
+        "push_head": "Thêm vào đầu",
+        "push_tail": "Thêm vào cuối",
+        "edit": "Sửa phần tử {{index}}",
+        "remove": "Xoá phần tử {{index}}",
+        "edit_title": "Sửa phần tử {{index}}"
+      },
+      "zset": {
+        "table": "Phần tử",
+        "rank": "Hạng",
+        "member": "Phần tử",
+        "score": "Điểm",
+        "order": "Thứ tự",
+        "asc": "Điểm tăng dần",
+        "desc": "Điểm giảm dần",
+        "add": "Thêm phần tử",
+        "add_title": "Thêm phần tử",
+        "edit_score": "Sửa điểm của {{name}}",
+        "rename": "Đổi tên {{name}}",
+        "score_invalid": "Điểm phải là một số (1.5, -2, 1e10), inf hoặc -inf."
+      },
+      "stream": {
+        "table": "Bản ghi",
+        "id": "ID bản ghi (* để máy chủ tự chọn)",
+        "id_header": "ID",
+        "fields": "Trường",
+        "field": "Trường",
+        "total": "{{total}} bản ghi, mới nhất trước",
+        "older": "Tải cũ hơn",
+        "add": "Thêm bản ghi",
+        "add_title": "Thêm bản ghi",
+        "add_row": "Thêm trường",
+        "remove_row": "Xoá trường {{row}}",
+        "cell": "{{column}} {{row}}",
+        "select": "Chọn bản ghi {{id}}",
+        "delete_selected": "Xoá các bản ghi đã chọn",
+        "id_invalid": "Nhập * hoặc một ID như 1700000000000-0.",
+        "groups": "Nhóm consumer",
+        "group": "Nhóm",
+        "consumers": "Consumer",
+        "pending": "Đang chờ",
+        "last_delivered": "ID đã giao gần nhất",
+        "no_groups": "Không có nhóm consumer nào."
+      }
+    },
+    "console": {
+      "toolbar": "Console",
+      "input": "Lệnh",
+      "output": "Kết quả console",
+      "prompt": "db{{db}}>",
+      "prompt_multi": "db{{db}}(TX)>",
+      "placeholder": "Gõ một lệnh Redis rồi nhấn Enter",
+      "stop": "Dừng",
+      "clear": "Xoá màn hình",
+      "running": "Đang chạy…",
+      "elapsed": "{{ms}} ms",
+      "not_run": "Không chạy.",
+      "at_column": "Tại cột {{column}}.",
+      "one_line_paste": "Mỗi lần chạy một lệnh: chỉ dòng đầu tiên được dán.",
+      "reply": "Kết quả",
+      "reopened": "Session của console đã mất: lệnh tiếp theo chạy trong một session console mới ở db{{db}}.",
+      "reopened_tx_lost": "Session của console đã mất: lệnh tiếp theo chạy trong một session console mới ở db{{db}}. Transaction đang mở đã bị mất."
+    },
+    "reply": {
+      "nil": "(nil)",
+      "int": "(integer) {{v}}",
+      "double": "(double) {{v}}",
+      "true": "(true)",
+      "false": "(false)",
+      "error": "(error) {{v}}",
+      "array_one": "mảng, {{count}} phần tử",
+      "array_other": "mảng, {{count}} phần tử",
+      "set_one": "set, {{count}} member",
+      "set_other": "set, {{count}} member",
+      "map_one": "map, {{count}} cặp",
+      "map_other": "map, {{count}} cặp",
+      "key": "key",
+      "value": "giá trị",
+      "omitted": "… còn {{count}} phần tử",
+      "show_more": "Hiện thêm (còn {{left}})",
+      "preview": "(bản xem trước của {{total}} byte)"
+    },
+    "server": {
+      "node": "Node",
+      "node_primary": "{{addr}} (primary)",
+      "node_replica": "{{addr}} (replica)",
+      "refresh": "Làm mới",
+      "info": "Thông tin máy chủ",
+      "filter": "Lọc trường",
+      "no_match": "Không có trường nào khớp bộ lọc.",
+      "field": "Trường",
+      "value": "Giá trị",
+      "clients": "Client",
+      "slowlog": "Slow log",
+      "slowlog_hint": "{{count}} lệnh chậm gần nhất, mới nhất trước.",
+      "slowlog_empty": "Slow log đang trống.",
+      "clients_empty": "Không có client nào.",
+      "loading": "Đang đọc…",
+      "id": "ID",
+      "time": "Thời điểm",
+      "duration": "Thời gian chạy",
+      "duration_us": "{{us}} µs",
+      "command": "Lệnh",
+      "client": "Client"
+    }
+  },
+  "mongo": {
+    "query": {
+      "filter": "Bộ lọc",
+      "projection": "Projection",
+      "sort": "Sắp xếp",
+      "filter_placeholder": "Bộ lọc, ví dụ {status: \"paid\"}",
+      "projection_placeholder": "Projection, ví dụ {name: 1}",
+      "sort_placeholder": "Sắp xếp, ví dụ {created: -1}",
+      "skip": "Bỏ qua",
+      "limit": "Giới hạn",
+      "limit_placeholder": "Giới hạn (không)",
+      "run": "Chạy",
+      "run_hint": "Chạy (⌘/Ctrl+Enter)",
+      "cancel": "Huỷ",
+      "count": "Đếm",
+      "counted_one": "{{count}} document khớp",
+      "counted_other": "{{count}} document khớp"
+    },
+    "result": {
+      "view": "Chế độ xem",
+      "table": "Bảng",
+      "json": "JSON",
+      "range": "Document {{from}}–{{to}}",
+      "empty": "Không có document",
+      "previous": "Trang trước",
+      "next": "Trang sau",
+      "elapsed": "{{ms}} ms",
+      "truncated": "Chỉ đọc được một phần kết quả: đã chạm giới hạn bộ đệm.",
+      "documents": "Document",
+      "loading": "Đang tải document…"
+    },
+    "doc": {
+      "insert": "Thêm",
+      "edit": "Sửa",
+      "delete": "Xoá",
+      "edit_title": "Sửa document",
+      "insert_title": "Thêm document",
+      "editor": "Document (shell JSON)",
+      "loading": "Đang tải document…",
+      "not_editable_as_text": "Không thể sửa document này dưới dạng văn bản: dạng văn bản của nó không ghi lại nguyên vẹn được (nó có sub-document trông như một giá trị Extended JSON, chẳng hạn {$oid: …} hoặc {$date: …}). Chưa có gì bị thay đổi. Vẫn có thể sửa từng trường của nó trong bảng."
+    },
+    "write": {
+      "review": "Xem lại",
+      "review_hint": "Thao tác sau sẽ được chạy:",
+      "preview": "Xem trước thao tác",
+      "save": "Lưu",
+      "back": "Quay lại",
+      "reloaded": "Đã đọc lại các document.",
+      "saved": "Đã lưu.",
+      "inserted_one": "Đã thêm {{count}} document.",
+      "inserted_other": "Đã thêm {{count}} document.",
+      "deleted_one": "Đã xoá {{count}} document.",
+      "deleted_other": "Đã xoá {{count}} document."
+    },
+    "grid": {
+      "value": "Giá trị",
+      "edit_title": "Sửa trường {{field}}",
+      "cannot_replace": "Không đọc được văn bản của document đã lưu để đổi trường này. Chưa có gì bị thay đổi. Hãy dùng Sửa để đổi cả document.",
+      "invalid": {
+        "bool": "Hãy nhập true hoặc false.",
+        "int32": "Hãy nhập số nguyên từ -2147483648 đến 2147483647 (trường là Int32). Muốn đổi kiểu, hãy sửa document.",
+        "int64": "Hãy nhập số nguyên từ -9223372036854775808 đến 9223372036854775807 (trường là Int64). Muốn đổi kiểu, hãy sửa document.",
+        "double": "Hãy nhập một số, NaN, Infinity hoặc -Infinity (trường là Double). Muốn đổi kiểu, hãy sửa document.",
+        "decimal": "Hãy nhập số thập phân (trường là Decimal128). Muốn đổi kiểu, hãy sửa document.",
+        "date": "Hãy nhập ngày giờ kèm múi giờ, ví dụ 2024-01-02T03:04:05.006Z."
+      }
+    },
+    "json": {
+      "tree": "Document dạng JSON",
+      "document": "Document {{n}}",
+      "expand": "Mở rộng",
+      "collapse": "Thu gọn",
+      "no_id": "(không có _id)",
+      "unreadable": "Không đọc được document này."
+    },
+    "export": {
+      "button": "Xuất",
+      "json": "JSON (Extended JSON)…",
+      "csv": "CSV (Excel)…",
+      "json_filter": "Tệp JSON",
+      "csv_filter": "Tệp CSV",
+      "running": "Đang xuất…",
+      "done_one": "Đã xuất {{count}} document",
+      "done_other": "Đã xuất {{count}} document",
+      "truncated": "chỉ gồm các document trong bộ đệm: kết quả đã chạm giới hạn bộ đệm",
+      "json_page": "Xuất trang này (JSON)…",
+      "csv_page": "Xuất trang này (CSV)…",
+      "done_page_one": "Đã xuất {{count}} document (trang này)",
+      "done_page_other": "Đã xuất {{count}} document (trang này)"
+    },
+    "editor": {
+      "database": "Database",
+      "collection": "Collection",
+      "choose_collection": "Chọn một collection…",
+      "choose_hint": "Chọn một collection của {{db}} để truy vấn.",
+      "mode": "Kiểu truy vấn",
+      "find": "Find",
+      "aggregate": "Aggregate",
+      "pipeline": "Pipeline (mảng các stage, dạng shell JSON)",
+      "pipeline_short": "Pipeline",
+      "running": "Đang chạy…"
+    },
+    "explain": {
+      "button": "Explain",
+      "verbosity": "Mức chi tiết của explain",
+      "query_planner": "Kế hoạch truy vấn",
+      "execution_stats": "Thống kê thực thi",
+      "not_cancellable": "Đang explain… Không thể huỷ một lệnh explain.",
+      "title": "Kế hoạch truy vấn",
+      "winning_plan": "Kế hoạch được chọn",
+      "plan": "Kế hoạch",
+      "raw": "JSON gốc",
+      "raw_output": "Kết quả explain",
+      "index": "chỉ mục {{name}}",
+      "n_returned": "nReturned {{count}}",
+      "stage_time": "≈{{ms}} ms",
+      "total_time": "Thời gian thực thi: {{ms}} ms",
+      "total_returned": "Số document trả về: {{count}}",
+      "docs_examined": "Số document đã duyệt: {{count}}",
+      "keys_examined": "Số khoá chỉ mục đã duyệt: {{count}}",
+      "pipeline": "Sau đó là các stage của pipeline:",
+      "no_plan": "Không đọc được kế hoạch được chọn từ kết quả này. Kết quả explain gốc được hiển thị thay thế."
+    },
+    "index": {
+      "title": "Chỉ mục",
+      "documents": "Document",
+      "sub_view": "Hiển thị",
+      "list": "Chỉ mục",
+      "name": "Tên",
+      "keys": "Khoá",
+      "options": "Tuỳ chọn",
+      "unique": "Duy nhất",
+      "sparse": "Sparse",
+      "ttl": "TTL (giây)",
+      "ttl_value": "TTL {{secs}} giây",
+      "drop_label": "Xoá chỉ mục {{name}}",
+      "create": "Tạo chỉ mục",
+      "create_title": "Chỉ mục mới",
+      "keys_placeholder": "Khoá, ví dụ {status: 1, created: -1}",
+      "name_placeholder": "Tên (mặc định: theo các khoá)",
+      "ttl_placeholder": "Số giây TTL (không)",
+      "ttl_invalid": "TTL phải là một số giây nguyên, từ 0 trở lên.",
+      "created": "Đã tạo chỉ mục {{name}}.",
+      "dropped": "Đã xoá chỉ mục {{name}}.",
+      "empty": "Collection này không có chỉ mục.",
+      "loading": "Đang tải chỉ mục…"
+    }
+  },
+  "crash": {
+    "app_title": "Đã có lỗi khi hiển thị ứng dụng.",
+    "tab_title": "Không hiển thị được tab này.",
+    "reload_view": "Tải lại tab",
+    "close_tab": "Đóng tab",
+    "reload_app": "Tải lại giao diện"
   }
 }

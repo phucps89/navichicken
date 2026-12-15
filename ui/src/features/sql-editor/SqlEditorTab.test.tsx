@@ -13,7 +13,7 @@ import { I18nextProvider } from "react-i18next";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, EditorTab_Serialize, RunMode, RunOutcome_Serialize, SavedQuery_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
-import { fromEditorTab, toEditorTabs } from "./autosave";
+import { fromEditorTabs, toEditorTabs } from "./autosave";
 import { SqlEditorTab } from "./SqlEditorTab";
 
 const t = i18n.getFixedT("en");
@@ -658,7 +658,7 @@ describe("SqlEditorTab", () => {
       // What autosave stores, read back after the app restarts.
       const stored = JSON.parse(JSON.stringify(toEditorTabs(useTabs.getState().tabs))) as EditorTab_Serialize[];
       first.unmount();
-      useTabs.getState().restore("p1", stored.map(fromEditorTab));
+      useTabs.getState().restore("p1", fromEditorTabs(stored));
       expect(useTabs.getState().tabs[0]).toMatchObject({ database: null, missingDatabase: "gone" });
 
       const view = await mounted();

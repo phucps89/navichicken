@@ -4,11 +4,13 @@
 //! [`TestStep`] so Test Connection can say which one failed.
 
 use crate::commands::connections::{SecretUpdate, SecretsUpdate};
+use crate::commands::uri::{is_mongo_socket, mongo_host_port};
 use crate::ipc::error::IpcError;
 use async_trait::async_trait;
 use nc_core::{
     ConnectParams, Connection, ConnectionConfig, ConnectionId, Driver, Endpoint, NcError, NcResult,
-    ResolvedSecrets, SecretKey, SecretKind, ServerInfo, TlsMaterial, codes,
+    ResolvedSecrets, SecretKey, SecretKind, ServerInfo, TlsMaterial, codes, split_mongo_uri,
+    split_uri_password,
 };
 use nc_profile::{ProfileDb, ProfileDbSecretStore};
 use nc_secrets::SecretStore;
@@ -140,12 +142,28 @@ pub(crate) fn input_secrets(
 }
 
 /// Host and port the SSH tunnel forwards to: the configured TCP endpoint, or
-/// the single host of a URI endpoint.
+/// the single host of a URI endpoint. A `mongodb://` URI is read with
+/// [`split_mongo_uri`] (the `url` crate rejects its host lists); a host list,
+/// a `mongodb+srv://` name or a socket is `config.ssh_needs_tcp`.
 pub(crate) fn tunnel_target(endpoint: &Endpoint, default_port: u16) -> NcResult<(String, u16)> {
     let unsupported = || NcError::new(codes::CONFIG_SSH_NEEDS_TCP);
     match endpoint {
         Endpoint::Tcp { host, port } => Ok((host.clone(), *port)),
         Endpoint::UnixSocket { .. } => Err(unsupported()),
+        Endpoint::Uri { uri } if is_mongo_uri(uri) => {
+            let parts = split_mongo_uri(uri)?;
+            let [entry] = parts.hosts.as_slice() else {
+                return Err(unsupported());
+            };
+            if parts.srv {
+                return Err(unsupported());
+            }
+            let (host, port) = mongo_host_port(entry)?;
+            if host.is_empty() || is_mongo_socket(&host) {
+                return Err(unsupported());
+            }
+            Ok((host, port.unwrap_or(default_port)))
+        }
         Endpoint::Uri { uri } => {
             let url = url::Url::parse(uri)
                 .map_err(|e| NcError::new(codes::CONFIG_INVALID_URI).with_detail(e.to_string()))?;
@@ -162,6 +180,27 @@ pub(crate) fn tunnel_target(endpoint: &Endpoint, default_port: u16) -> NcResult<
             Ok((host, url.port().unwrap_or(default_port)))
         }
     }
+}
+
+/// Whether `uri` is a `mongodb://` or `mongodb+srv://` URI (any case).
+fn is_mongo_uri(uri: &str) -> bool {
+    uri.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("mongodb") || scheme.eq_ignore_ascii_case("mongodb+srv")
+    })
+}
+
+/// Refuses a URI endpoint that still holds a password. Saving and Test
+/// Connection move such a password to the secret store, but a configuration
+/// written another way (an imported file) could keep one, which the drivers
+/// would ignore: `config.invalid_uri` with `params.reason = password_in_uri`
+/// (saving the connection again moves it out).
+fn refuse_uri_password(endpoint: &Endpoint) -> NcResult<()> {
+    if let Endpoint::Uri { uri } = endpoint
+        && split_uri_password(uri)?.1.is_some()
+    {
+        return Err(NcError::new(codes::CONFIG_INVALID_URI).with_param("reason", "password_in_uri"));
+    }
+    Ok(())
 }
 
 /// How far the tunnel's host key check got.
@@ -325,6 +364,7 @@ pub(crate) async fn establish(input: ConnectInput, log: &mut StepLog) -> NcResul
         rds_ca,
         verifier,
     } = input;
+    refuse_uri_password(&config.endpoint)?;
     let limit = Duration::from_secs(u64::from(config.timeouts.connect_secs.max(1)));
     let started = Instant::now();
     let mut budget = Budget {
@@ -456,6 +496,49 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn tunnel_target_multi_host_mongo_needs_tcp() {
+        let uri = |u: &str| Endpoint::Uri { uri: u.into() };
+        for bad in [
+            uri("mongodb://u@h1:27017,h2:27017/db?replicaSet=rs0"),
+            uri("mongodb://h1,h2"),
+            uri("mongodb+srv://cluster0.example.net/shop"),
+            uri("mongodb://%2Ftmp%2Fmongodb-27017.sock/"),
+        ] {
+            assert_eq!(
+                tunnel_target(&bad, 27017).unwrap_err().code,
+                codes::CONFIG_SSH_NEEDS_TCP,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            tunnel_target(&uri("MongoDB://u@[::1]:27018/db?w=1"), 27017).unwrap(),
+            ("::1".into(), 27018)
+        );
+        assert_eq!(
+            tunnel_target(&uri("mongodb://u:p%40ss@h1,h2/"), 27017)
+                .unwrap_err()
+                .code,
+            codes::CONFIG_SSH_NEEDS_TCP
+        );
+    }
+
+    #[test]
+    fn tunnel_target_uses_driver_default_ports() {
+        let uri = |u: &str| Endpoint::Uri { uri: u.into() };
+        let redis_port = nc_driver_redis::driver().info().default_port;
+        let mongo_port = nc_driver_mongo::driver().info().default_port;
+        assert_eq!((redis_port, mongo_port), (6379, 27017));
+        assert_eq!(
+            tunnel_target(&uri("rediss://u@cache.internal/2"), redis_port).unwrap(),
+            ("cache.internal".into(), 6379)
+        );
+        assert_eq!(
+            tunnel_target(&uri("mongodb://u@mongo.internal/shop"), mongo_port).unwrap(),
+            ("mongo.internal".into(), 27017)
+        );
     }
 
     #[test]

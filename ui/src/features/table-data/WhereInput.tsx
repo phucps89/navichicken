@@ -27,7 +27,8 @@ interval key keys lag lead match mod option range rank read release row rows sch
 const PG_RESERVED = `${COMMON_RESERVED} analyse analyze array asymmetric authorization binary concurrently
 deferrable do freeze ilike initially isnull lateral localtime localtimestamp notnull only overlaps placing
 returning session_user similar symmetric tablesample user variadic verbose`;
-const RESERVED: Record<DataSourceKind, Set<string>> = {
+/** Reserved words of the SQL kinds (other kinds have no SQL `WHERE`). */
+const RESERVED: Partial<Record<DataSourceKind, Set<string>>> = {
   MySql: new Set(MYSQL_RESERVED.split(/\s+/)),
   Postgres: new Set(PG_RESERVED.split(/\s+/)),
 };
@@ -39,7 +40,7 @@ const RESERVED: Record<DataSourceKind, Set<string>> = {
  */
 export function sqlIdent(name: string, kind: DataSourceKind): string {
   const plain = kind === "Postgres" ? /^[a-z_][a-z0-9_$]*$/ : /^[A-Za-z_][A-Za-z0-9_$]*$/;
-  return plain.test(name) && !RESERVED[kind].has(name.toLowerCase()) ? name : quoteIdent(name, kind);
+  return plain.test(name) && !RESERVED[kind]?.has(name.toLowerCase()) ? name : quoteIdent(name, kind);
 }
 
 /** Offered after the column names. */

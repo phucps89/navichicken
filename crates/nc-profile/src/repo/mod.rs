@@ -12,13 +12,13 @@ mod tests;
 pub use connections::ConnectionRepo;
 pub(crate) use connections::copy_name;
 pub use groups::{Group, GroupRepo};
-pub use history::{HistoryEntry, HistoryRepo};
+pub use history::{HistoryEntry, HistoryLanguage, HistoryRepo};
 pub use known_hosts::{KnownHost, KnownHostRepo};
 pub use saved_queries::{SavedQuery, SavedQueryRepo};
 pub use secrets::ProfileDbSecretStore;
 pub(crate) use secrets::{delete_secret_on, secrets_for_on, set_secret_on};
 pub use settings::ProfileSettingsRepo;
-pub use tabs::{EditorTab, TabRepo};
+pub use tabs::{EditorTab, EditorTabKind, TabRepo};
 
 #[cfg(test)]
 use crate::ProfileDb;

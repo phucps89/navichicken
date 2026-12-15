@@ -115,6 +115,8 @@ fn flavor_of(kind: DataSourceKind) -> SqlFlavor {
     match kind {
         DataSourceKind::MySql => SqlFlavor::MySql,
         DataSourceKind::Postgres => SqlFlavor::Postgres,
+        // The SQL fake is never built with these (see `FakeKv` / `FakeDocs`).
+        DataSourceKind::Redis | DataSourceKind::Mongo => SqlFlavor::MySql,
     }
 }
 
@@ -125,6 +127,8 @@ fn info_for(kind: DataSourceKind) -> DriverInfo {
         default_port: match kind {
             DataSourceKind::MySql => 3306,
             DataSourceKind::Postgres => 5432,
+            DataSourceKind::Redis => 6379,
+            DataSourceKind::Mongo => 27017,
         },
         paradigm: Paradigm::Sql,
         capabilities: Capabilities::QUERY

@@ -43,6 +43,8 @@ export const SHORTCUTS = {
   "grid.copy_insert": { area: "grid", combos: [{ key: "c", mod: true, shift: true }] },
   "grid.copy_rows": { area: "grid", combos: [{ key: "c", mod: true }] },
   "grid.select_all": { area: "grid", combos: [{ key: "a", mod: true }] },
+  // In a grid (the SQL editor keeps ⌘/Ctrl+F for its own search: its keys never reach the grid).
+  "grid.find": { area: "grid", combos: [{ key: "f", mod: true }] },
   "tree.refresh": { area: "tree", combos: [{ key: "F5" }, { key: "r", mod: true }] },
   "tree.open": { area: "tree", combos: [{ key: "Enter" }] },
   // Handled by the CodeMirror keymap (editorSetup.ts); listed for the dialog.

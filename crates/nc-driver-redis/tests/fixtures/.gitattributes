@@ -1,0 +1,2 @@
+# Captured Redis replies: RESP and INFO text use \r\n line ends; keep the bytes.
+* -text

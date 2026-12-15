@@ -1,6 +1,7 @@
 // Autosave of the editor tabs: debounced saves, run one at a time, and a flush.
 import { create } from "zustand";
 import { type Tab, useTabs } from "@/app/tabsStore";
+import { defaultTabState, type MongoTabState, parseTabState, serializeTabState } from "@/features/mongo/mongoTabState";
 import { commands, type EditorTab_Deserialize, type EditorTab_Serialize } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
 
@@ -9,29 +10,80 @@ export const AUTOSAVE_MS = 3000;
 /** ...and at the latest this long after the first unsaved change, so typing without a pause still saves every 3 s. */
 export const AUTOSAVE_MAX_WAIT_MS = 3000;
 
+/** Tab kinds that are autosaved, as their stored kind. */
+type StoredKind = "sql" | "mongo_query" | "mongo_collection";
+
+function isStored(tab: Tab): tab is Tab & { kind: StoredKind } {
+  return tab.kind === "sql" || tab.kind === "mongo_query" || tab.kind === "mongo_collection";
+}
+
+/** A Mongo tab's state: its own, else the defaults on its collection. */
+function mongoStateOf(tab: Tab): MongoTabState {
+  return tab.mongoState ?? defaultTabState(tab.target ?? { database: tab.database ?? "", collection: "" });
+}
+
 /**
- * The stored form of the editor tabs: SQL tabs only, in order, text and
- * cursor (never a secret), and a saved query's database found missing (a
- * re-save after a restart still keeps the query on it).
+ * The stored form of the editor tabs, in order (never a secret). SQL tabs:
+ * text and cursor, and a saved query's database found missing (a re-save
+ * after a restart still keeps the query on it). Mongo query and collection
+ * tabs: their state (collection, query texts) as `content`, on its database.
+ * Table, DDL and Redis tabs are not stored.
  */
 export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
-  return tabs
-    .filter((t) => t.kind === "sql")
-    .map((t, position) => ({
+  return tabs.filter(isStored).map((t, position) => {
+    const common = {
       id: t.id,
       position,
       title: t.title,
       connection_id: t.connId,
+      saved_query_id: null,
+      missing_database: null,
+      missing_dismissed: false,
+    };
+    if (t.kind !== "sql") {
+      const state = mongoStateOf(t);
+      return { ...common, database: state.target.database, content: serializeTabState(state), cursor: 0, kind: t.kind };
+    }
+    return {
+      ...common,
       database: t.database ?? null,
       content: t.content ?? "",
       cursor: t.cursor ?? 0,
       saved_query_id: t.savedQueryId ?? null,
       missing_database: t.missingDatabase ?? null,
       missing_dismissed: t.missingDismissed ?? false,
-    }));
+      kind: "sql",
+    };
+  });
 }
 
-export function fromEditorTab(t: EditorTab_Serialize): Tab {
+/**
+ * The stored tabs this build restores, in order. A row it cannot use (a
+ * kind it does not know, a Mongo tab whose collection cannot be read back)
+ * is skipped; the others are restored (and saved back on the next save).
+ */
+export function fromEditorTabs(tabs: EditorTab_Serialize[]): Tab[] {
+  return tabs.map(fromEditorTab).filter((t): t is Tab => t !== null);
+}
+
+/** A stored tab as an open tab; `null` when it cannot be restored. */
+export function fromEditorTab(t: EditorTab_Serialize): Tab | null {
+  // The kind as stored: it may come from a newer build.
+  const kind: string = t.kind;
+  if (kind === "mongo_query" || kind === "mongo_collection") {
+    const mongoState = parseTabState(t.content, { database: t.database ?? "", collection: "" });
+    if (mongoState.target.collection === "") return null;
+    return {
+      id: t.id,
+      kind,
+      title: t.title,
+      connId: t.connection_id,
+      database: mongoState.target.database,
+      target: mongoState.target,
+      mongoState,
+    };
+  }
+  if (kind !== "sql") return null;
   return {
     id: t.id,
     kind: "sql",

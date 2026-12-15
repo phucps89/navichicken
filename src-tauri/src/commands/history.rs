@@ -4,11 +4,16 @@ use super::{blocking, profile::current};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
 use nc_core::NcResult;
-use nc_profile::{HistoryEntry, HistoryRepo, ProfileSettingsRepo};
+use nc_profile::{HistoryEntry, HistoryLanguage, HistoryRepo, ProfileSettingsRepo};
 use tauri::AppHandle;
 
-pub fn search(state: &AppState, text: &str, limit: u32) -> NcResult<Vec<HistoryEntry>> {
-    HistoryRepo::search(&current(state)?.db, text, limit)
+pub fn search(
+    state: &AppState,
+    text: &str,
+    limit: u32,
+    language: Option<HistoryLanguage>,
+) -> NcResult<Vec<HistoryEntry>> {
+    HistoryRepo::search(&current(state)?.db, text, limit, language)
 }
 
 pub fn clear(state: &AppState) -> NcResult<()> {
@@ -24,14 +29,16 @@ pub fn set_enabled(state: &AppState, enabled: bool) -> NcResult<()> {
     ProfileSettingsRepo::set_history_enabled(&current(state)?.db, enabled)
 }
 
-/// History entries whose SQL contains `text` (empty: all), newest first.
+/// History entries whose text contains `text` (empty: all), newest first,
+/// of one `language` (`None`: every language).
 #[tauri::command]
 pub async fn search_history(
     app: AppHandle,
     text: String,
     limit: u32,
+    language: Option<HistoryLanguage>,
 ) -> Result<Vec<HistoryEntry>, IpcError> {
-    blocking(app, move |s| search(s, &text, limit)).await
+    blocking(app, move |s| search(s, &text, limit, language)).await
 }
 
 #[tauri::command]
@@ -67,6 +74,7 @@ mod tests {
             duration_ms: 3,
             ok: true,
             rows: Some(1),
+            language: HistoryLanguage::Sql,
         }
     }
 
@@ -76,7 +84,7 @@ mod tests {
         let st = state(dir.path());
         assert_eq!(is_enabled(&st).unwrap_err().code, codes::PROFILE_NOT_OPEN);
         assert_eq!(
-            search(&st, "", 10).unwrap_err().code,
+            search(&st, "", 10, None).unwrap_err().code,
             codes::PROFILE_NOT_OPEN
         );
         assert_eq!(clear(&st).unwrap_err().code, codes::PROFILE_NOT_OPEN);
@@ -86,22 +94,37 @@ mod tests {
 
         assert!(is_enabled(&st).unwrap(), "on by default");
         HistoryRepo::record(db, entry("SELECT 1")).unwrap();
-        assert_eq!(search(&st, "select", 10).unwrap().len(), 1);
+        assert_eq!(search(&st, "select", 10, None).unwrap().len(), 1);
+        // The language filter reaches the repository.
+        let redis = HistoryEntry {
+            language: HistoryLanguage::Redis,
+            ..entry("GET select")
+        };
+        HistoryRepo::record(db, redis).unwrap();
+        let only_sql = search(&st, "select", 10, Some(HistoryLanguage::Sql)).unwrap();
+        assert_eq!(only_sql.len(), 1);
+        assert_eq!(only_sql[0].sql, "SELECT 1");
+        let only_redis = search(&st, "select", 10, Some(HistoryLanguage::Redis)).unwrap();
+        assert_eq!(only_redis.len(), 1);
+        assert_eq!(only_redis[0].sql, "GET select");
+        assert_eq!(search(&st, "select", 10, None).unwrap().len(), 2);
+        clear(&st).unwrap();
+        HistoryRepo::record(db, entry("SELECT 1")).unwrap();
 
         set_enabled(&st, false).unwrap();
         assert!(!is_enabled(&st).unwrap());
         HistoryRepo::record(db, entry("SELECT 2")).unwrap();
         assert_eq!(
-            search(&st, "", 10).unwrap().len(),
+            search(&st, "", 10, None).unwrap().len(),
             1,
             "nothing recorded while off"
         );
 
         set_enabled(&st, true).unwrap();
         HistoryRepo::record(db, entry("SELECT 3")).unwrap();
-        assert_eq!(search(&st, "", 10).unwrap().len(), 2);
+        assert_eq!(search(&st, "", 10, None).unwrap().len(), 2);
 
         clear(&st).unwrap();
-        assert!(search(&st, "", 10).unwrap().is_empty());
+        assert!(search(&st, "", 10, None).unwrap().is_empty());
     }
 }

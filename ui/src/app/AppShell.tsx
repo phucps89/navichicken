@@ -1,5 +1,4 @@
 import { GitCompareArrows, Copy, Plus, Settings, SquareTerminal } from "lucide-react";
-import type { TFunction } from "i18next";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -11,13 +10,14 @@ import { useSessions } from "@/features/connections/sessionStore";
 import { QuickOpen } from "@/features/explorer/QuickOpen";
 import { ProfileSwitcher } from "@/features/profile/ProfileSwitcher";
 import { useActiveProfileId } from "@/features/profile/queries";
+import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useAutosaveTabs } from "@/features/sql-editor/useAutosaveTabs";
-import type { ConnectionView_Serialize } from "@/ipc/bindings";
 import { handleShortcuts, isWebviewKey, shortcutLabel } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
 import { ShortcutsDialog } from "./ShortcutsDialog";
 import { StatusBar } from "./StatusBar";
-import { openQueryTab } from "./tabActions";
+import { currentNewQueryTarget, openNewQuery, useNewQueryTarget } from "./newQuery";
+import { useAppInfo } from "./queries";
 import { TabsHost } from "./TabsHost";
 import { useTabs } from "./tabsStore";
 
@@ -40,30 +40,9 @@ export function AppShell() {
       <StatusBar />
       <QuickOpen />
       <ShortcutsDialog />
+      <GatedCallHost />
     </div>
   );
-}
-
-/**
- * The connection a new query tab opens on: the active tab's connection,
- * else the connection opened last; `null` when none is open.
- */
-function queryTarget(connections: ConnectionView_Serialize[] | undefined): { connId: string; database: string | null } | null {
-  const { tabs, activeId } = useTabs.getState();
-  const tab = tabs.find((t) => t.id === activeId);
-  const open = useSessions.getState();
-  const connId = tab?.connId && open.open[tab.connId] ? tab.connId : open.active;
-  if (!connId) return null;
-  const database =
-    tab?.connId === connId && tab.database
-      ? tab.database
-      : (connections?.find((c) => c.config.id === connId)?.config.default_database ?? null);
-  return { connId, database };
-}
-
-function newQuery(t: TFunction, connections: ConnectionView_Serialize[] | undefined) {
-  const target = queryTarget(connections);
-  if (target) openQueryTab(t, target.connId, target.database);
 }
 
 /**
@@ -74,6 +53,7 @@ function newQuery(t: TFunction, connections: ConnectionView_Serialize[] | undefi
 function useGlobalShortcuts() {
   const { t } = useTranslation();
   const connections = useConnections().data;
+  const drivers = useAppInfo().data?.drivers;
   const profileOpen = useActiveProfileId() !== null;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -83,7 +63,10 @@ function useGlobalShortcuts() {
         "global.shortcuts": inEditor ? undefined : () => useUiStore.getState().setShortcutsOpen(true),
         ...(profileOpen
           ? {
-              "global.new_query": () => newQuery(t, connections),
+              "global.new_query": () => {
+                const target = currentNewQueryTarget(connections, drivers);
+                if (target) openNewQuery(t, target);
+              },
               "global.close_tab": () => {
                 const { activeId, close } = useTabs.getState();
                 if (activeId) close(activeId);
@@ -104,7 +87,7 @@ function useGlobalShortcuts() {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keydown", keepFromWebview);
     };
-  }, [t, connections, profileOpen]);
+  }, [t, connections, drivers, profileOpen]);
 }
 
 function Toolbar() {
@@ -112,8 +95,13 @@ function Toolbar() {
   const openSettings = useUiStore((s) => s.setSettingsOpen);
   const openForm = useConnectionsUi((s) => s.openForm);
   const profileOpen = useActiveProfileId() !== null;
-  const connections = useConnections().data;
   const anyOpen = useSessions((s) => s.active !== null);
+  const queryTarget = useNewQueryTarget();
+  // Disabled buttons get no hover: the reason is on a wrapper.
+  const newQueryTitle =
+    profileOpen && anyOpen && !queryTarget
+      ? t("toolbar.new_query_unavailable")
+      : t("shortcuts.hint", { label: t("toolbar.new_query_hint"), keys: shortcutLabel("global.new_query") });
   // Compare and clone arrive with later tasks.
   return (
     <header role="toolbar" aria-label={t("toolbar.label")} className="flex items-center gap-1 border-b px-2 py-1.5">
@@ -122,16 +110,19 @@ function Toolbar() {
         <Plus />
         {t("toolbar.new_connection")}
       </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={!profileOpen || !anyOpen}
-        title={t("shortcuts.hint", { label: t("toolbar.new_query_hint"), keys: shortcutLabel("global.new_query") })}
-        onClick={() => newQuery(t, connections)}
-      >
-        <SquareTerminal />
-        {t("toolbar.new_query")}
-      </Button>
+      <span title={newQueryTitle} className="inline-flex">
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={!profileOpen || !queryTarget}
+          onClick={() => {
+            if (queryTarget) openNewQuery(t, queryTarget);
+          }}
+        >
+          <SquareTerminal />
+          {t("toolbar.new_query")}
+        </Button>
+      </span>
       <Button variant="ghost" size="sm" disabled>
         <GitCompareArrows />
         {t("toolbar.compare")}

@@ -46,11 +46,30 @@ function asIpcError(err: unknown): IpcError | null {
 }
 
 /**
+ * Codes with a sentence per `params.reason`, translated as
+ * `errors.<code>_<reason>`. Any other reason gets the code's own sentence.
+ */
+const REASON_MESSAGES: Partial<Record<string, readonly string[]>> = {
+  "config.invalid_uri": ["password_in_uri", "unencoded_char", "tls_conflict"],
+  "redis.command_refused": ["invalid_index"],
+  "mongo.document_not_editable": ["duplicate_keys", "not_round_trippable"],
+};
+
+/**
  * The translation key of an error. A query timeout whose statement could not
  * be stopped (`outcome_unknown`) gets its own message: it may have completed.
+ * A lost connection says the statement may have run unless the driver reports
+ * it was never sent (`outcome = not_sent`).
+ * Some codes pick their sentence by `params.reason` ([`REASON_MESSAGES`]).
  */
 function messageKey(e: IpcError): string {
   if (e.code === "run.timeout" && e.params.outcome_unknown === "true") return "errors.run.timeout_outcome_unknown";
+  // Any other outcome (none, "unknown", a value this UI does not know) may have run.
+  if (e.code === "session.connection_lost" && e.params.outcome === "not_sent") {
+    return "errors.session.connection_lost_not_sent";
+  }
+  const reason = e.params.reason;
+  if (reason && REASON_MESSAGES[e.code]?.includes(reason)) return `errors.${e.code}_${reason}`;
   return `errors.${e.code}`;
 }
 

@@ -1,5 +1,5 @@
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, FolderOpen, Lightbulb } from "lucide-react";
+import { AlertTriangle, FolderOpen, Info, Lightbulb } from "lucide-react";
 import { type ClipboardEvent, type FormEvent, type ReactNode, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
@@ -26,23 +25,32 @@ import type {
   SshConfig,
   TlsMode,
 } from "@/ipc/bindings";
+import { useAppInfo } from "@/app/queries";
 import { useErrorText } from "@/ipc/client";
 import { useConnectionsUi } from "./connectionsStore";
+import { Check, Field } from "./FormFields";
 import {
   EMPTY_SECRET,
   ENVIRONMENTS,
-  KINDS,
-  TLS_MODES,
   defaultPort,
+  hasOptionFields,
+  type KindChoice,
+  kindChoices,
   newConfig,
   optionsToText,
   prodWithoutTls,
   type SecretField,
   secretUpdate,
   suggestsRdsTls,
+  supportsClientCert,
+  supportsUnixSocket,
   textToOptions,
+  tlsChoices,
 } from "./formModel";
+import { MongoOptions } from "./MongoOptions";
 import { useGroups, useParseUri, useSaveConnection, useTestConnection } from "./queries";
+import { RedisOptions } from "./RedisOptions";
+import { useSessions } from "./sessionStore";
 import { TestConnectionPanel } from "./TestConnectionPanel";
 import { groupPaths } from "./tree";
 import { codeInputProps } from "@/lib/codeInput";
@@ -78,7 +86,19 @@ function kindOfUri(uri: string, fallback: DataSourceKind): DataSourceKind {
   const scheme = uri.trim().toLowerCase();
   if (scheme.startsWith("postgres")) return "Postgres";
   if (scheme.startsWith("mysql")) return "MySql";
+  if (scheme.startsWith("redis://") || scheme.startsWith("rediss://")) return "Redis";
+  if (scheme.startsWith("mongodb://") || scheme.startsWith("mongodb+srv://")) return "Mongo";
   return fallback;
+}
+
+/** Through an SSH tunnel MongoDB reaches one node only: `directConnection=true` (spec §8.3). */
+function withSshRules(c: ConnectionConfig_Serialize): ConnectionConfig_Serialize {
+  return c.kind === "Mongo" && c.ssh ? { ...c, options: { ...c.options, directConnection: "true" } } : c;
+}
+
+/** The kind list, plus the connection's own kind if no registered driver has it. */
+function kindsFor(choices: KindChoice[], kind: DataSourceKind): KindChoice[] {
+  return choices.some((k) => k.kind === kind) ? choices : [...choices, { kind, label: kind, port: 0 }];
 }
 
 type EndpointType = "tcp" | "socket" | "uri";
@@ -101,7 +121,7 @@ function shownSecrets(c: ConnectionConfig_Serialize): Record<SecretName, boolean
     ssh_password: ssh === "Password",
     ssh_private_key: ssh === "PrivateKeyStored",
     ssh_key_passphrase: ssh === "PrivateKeyFile" || ssh === "PrivateKeyStored",
-    tls_client_key: true,
+    tls_client_key: supportsClientCert(c.kind),
   };
 }
 
@@ -158,6 +178,15 @@ export function ConnectionForm({
   const test = useTestConnection();
   const parse = useParseUri();
   const { data: groups } = useGroups();
+  const { data: appInfo } = useAppInfo();
+  const kinds = kindChoices(appInfo?.drivers);
+  const isOpen = useSessions((s) => (initial ? s.open[initial.config.id] !== undefined : false));
+  // Saving closes an open connection whose environment or read-only flag changed (so they apply);
+  // a new name alone applies at the next open.
+  const safetyChangedWhileOpen =
+    isOpen &&
+    initial !== null &&
+    (config.environment !== initial.config.environment || config.read_only !== initial.config.read_only);
 
   const update = (patch: Partial<ConnectionConfig_Serialize>) => setConfig((c) => ({ ...c, ...patch }));
   const updateTls = (patch: Partial<ConnectionConfig_Serialize["tls"]>) =>
@@ -176,15 +205,17 @@ export function ConnectionForm({
       {
         onSuccess: (p) => {
           // The URI only describes where and how to connect; the rest of the form stays.
-          setConfig((c) => ({
-            ...p.config,
-            id: c.id,
-            name: c.name.trim() ? c.name : p.config.name,
-            group_id: c.group_id,
-            environment: c.environment,
-            read_only: c.read_only,
-            ssh: c.ssh,
-          }));
+          setConfig((c) =>
+            withSshRules({
+              ...p.config,
+              id: c.id,
+              name: c.name.trim() ? c.name : p.config.name,
+              group_id: c.group_id,
+              environment: c.environment,
+              read_only: c.read_only,
+              ssh: c.ssh,
+            }),
+          );
           setOptionsText(optionsToText(p.config.options));
           if (p.password) setSecret("db_password", { value: p.password, clear: false });
         },
@@ -200,19 +231,31 @@ export function ConnectionForm({
     applyUri(text);
   };
 
-  const setKind = (kind: DataSourceKind) =>
+  const setKind = (kind: DataSourceKind) => {
+    // Redis and MongoDB take their own options only: none carries over to or from them.
+    const resetOptions = kind !== config.kind && (hasOptionFields(kind) || hasOptionFields(config.kind));
+    if (resetOptions) setOptionsText("");
     setConfig((c) => {
       const tcp = c.endpoint.Tcp;
-      const endpoint: Endpoint =
-        tcp && tcp.port === defaultPort(c.kind) ? { Tcp: { ...tcp, port: defaultPort(kind) } } : c.endpoint;
-      return { ...c, kind, endpoint };
+      let endpoint: Endpoint =
+        tcp && tcp.port === defaultPort(c.kind, kinds) ? { Tcp: { ...tcp, port: defaultPort(kind, kinds) } } : c.endpoint;
+      if (endpoint.UnixSocket && !supportsUnixSocket(kind)) endpoint = { Tcp: { host: "", port: defaultPort(kind, kinds) } };
+      return withSshRules({
+        ...c,
+        kind,
+        endpoint,
+        // Redis has a database index (an option), not a database name.
+        default_database: kind === "Redis" ? null : c.default_database,
+        options: resetOptions ? {} : c.options,
+      });
     });
+  };
 
   const setEndpointType = (type: EndpointType) => {
     if (type === endpointType(config.endpoint)) return;
     const endpoint: Endpoint =
       type === "tcp"
-        ? { Tcp: { host: "", port: defaultPort(config.kind) } }
+        ? { Tcp: { host: "", port: defaultPort(config.kind, kinds) } }
         : type === "socket"
           ? { UnixSocket: { path: "" } }
           : { Uri: { uri: "" } };
@@ -230,7 +273,12 @@ export function ConnectionForm({
 
   /** The form as a save / test input: settings plus what to do with each secret. */
   const input = () => ({
-    config: { ...config, options: textToOptions(optionsText) },
+    config: {
+      ...config,
+      options: hasOptionFields(config.kind) ? config.options : textToOptions(optionsText),
+      // Not shown for a kind that refuses it: never sent either.
+      tls: supportsClientCert(config.kind) ? config.tls : { ...config.tls, client_cert_path: null },
+    },
     secrets: {
       db_password: secretToSend("db_password"),
       ssh_password: secretToSend("ssh_password"),
@@ -242,7 +290,14 @@ export function ConnectionForm({
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    save.mutate(input(), { onSuccess: onDone });
+    // Saved while open with new safety settings: the backend closed it (`apply_saved`).
+    const closes = safetyChangedWhileOpen;
+    save.mutate(input(), {
+      onSuccess: (view) => {
+        if (closes) useSessions.getState().closedForSettings(view.config.id);
+        onDone();
+      },
+    });
   };
 
   const secretProps = (name: SecretName) => ({
@@ -255,6 +310,11 @@ export function ConnectionForm({
   const tcp = config.endpoint.Tcp;
   const ssh = config.ssh;
   const sshAuth = ssh ? sshAuthType(ssh.auth) : "Password";
+  const tls = tlsChoices(config);
+  const tlsReasons = [...new Set(tls.flatMap((c) => (c.reason ? [c.reason] : [])))];
+  const tlsModeRefused = tls.find((c) => c.mode === config.tls.mode)?.reason ?? null;
+  const renamedWhileOpen =
+    isOpen && initial !== null && !safetyChangedWhileOpen && config.name.trim() !== initial.config.name.trim();
 
   return (
     <form className="grid gap-4" onSubmit={submit}>
@@ -276,6 +336,16 @@ export function ConnectionForm({
           {t("connections.form.prod_tls_warning")}
         </Notice>
       ) : null}
+      {config.kind === "Redis" && config.options.mode === "cluster" && ssh ? (
+        <Notice icon={<AlertTriangle />} warning>
+          {t("connections.form.redis.cluster_ssh_warning")}
+        </Notice>
+      ) : null}
+      {config.kind === "Mongo" && ssh ? (
+        <Notice icon={<AlertTriangle />}>{t("connections.form.mongo.ssh_warning")}</Notice>
+      ) : null}
+      {safetyChangedWhileOpen ? <Notice icon={<Info />}>{t("connections.form.safety_open_notice")}</Notice> : null}
+      {renamedWhileOpen ? <Notice icon={<Info />}>{t("connections.form.rename_open_notice")}</Notice> : null}
 
       <Tabs defaultValue="general">
         <TabsList>
@@ -292,7 +362,13 @@ export function ConnectionForm({
                 {...codeInputProps}
                 id={fid("uri")}
                 value={uri}
-                placeholder={t("connections.form.uri_placeholder")}
+                placeholder={t(
+                  config.kind === "Redis"
+                    ? "connections.form.redis.uri_placeholder"
+                    : config.kind === "Mongo"
+                      ? "connections.form.mongo.uri_placeholder"
+                      : "connections.form.uri_placeholder",
+                )}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(e) => setUri(e.target.value)}
@@ -320,7 +396,7 @@ export function ConnectionForm({
                 value={config.kind}
                 onChange={(e) => setKind(e.target.value as DataSourceKind)}
               >
-                {KINDS.map((k) => (
+                {kindsFor(kinds, config.kind).map((k) => (
                   <option key={k.kind} value={k.kind}>
                     {k.label}
                   </option>
@@ -362,7 +438,9 @@ export function ConnectionForm({
               onChange={(e) => setEndpointType(e.target.value as EndpointType)}
             >
               <option value="tcp">{t("connections.form.endpoint_tcp")}</option>
-              <option value="socket">{t("connections.form.endpoint_socket")}</option>
+              {supportsUnixSocket(config.kind) || config.endpoint.UnixSocket ? (
+                <option value="socket">{t("connections.form.endpoint_socket")}</option>
+              ) : null}
               <option value="uri">{t("connections.form.endpoint_uri")}</option>
             </NativeSelect>
           </Field>
@@ -402,7 +480,11 @@ export function ConnectionForm({
             </Field>
           ) : null}
           {config.endpoint.Uri ? (
-            <Field id={fid("uri-endpoint")} label={t("connections.form.endpoint_uri")} hint={t("connections.form.endpoint_uri_hint")}>
+            <Field
+              id={fid("uri-endpoint")}
+              label={t("connections.form.endpoint_uri")}
+              hint={t(config.kind === "Mongo" ? "connections.form.mongo.uri_hint" : "connections.form.endpoint_uri_hint")}
+            >
               <Input
                 {...codeInputProps}
                 id={fid("uri-endpoint")}
@@ -443,15 +525,23 @@ export function ConnectionForm({
               clearLabel={t("connections.form.clear_saved_password")}
             />
           ) : null}
-          <Field id={fid("db")} label={t("connections.form.database")}>
-            <Input
-              {...codeInputProps}
-              id={fid("db")}
-              value={config.default_database ?? ""}
-              spellCheck={false}
-              onChange={(e) => update({ default_database: e.target.value || null })}
-            />
-          </Field>
+          {config.kind !== "Redis" ? (
+            <Field id={fid("db")} label={t("connections.form.database")}>
+              <Input
+                {...codeInputProps}
+                id={fid("db")}
+                value={config.default_database ?? ""}
+                spellCheck={false}
+                onChange={(e) => update({ default_database: e.target.value || null })}
+              />
+            </Field>
+          ) : null}
+          {config.kind === "Redis" ? (
+            <RedisOptions idPrefix={id} options={config.options} ssh={ssh !== null} onChange={(options) => update({ options })} />
+          ) : null}
+          {config.kind === "Mongo" ? (
+            <MongoOptions idPrefix={id} options={config.options} ssh={ssh !== null} onChange={(options) => update({ options })} />
+          ) : null}
           <Check
             id={fid("ro")}
             label={t("connections.form.read_only")}
@@ -466,9 +556,12 @@ export function ConnectionForm({
             label={t("connections.form.ssh_enabled")}
             checked={ssh !== null}
             onChange={(on) =>
-              update({
-                ssh: on ? { host: "", port: 22, username: "", auth: "Password", keepalive_secs: 30 } : null,
-              })
+              setConfig((c) =>
+                withSshRules({
+                  ...c,
+                  ssh: on ? { host: "", port: 22, username: "", auth: "Password", keepalive_secs: 30 } : null,
+                }),
+              )
             }
           />
           {ssh ? (
@@ -572,14 +665,28 @@ export function ConnectionForm({
             <NativeSelect
               id={fid("tls-mode")}
               value={config.tls.mode}
+              aria-invalid={tlsModeRefused !== null || undefined}
               onChange={(e) => updateTls({ mode: e.target.value as TlsMode })}
             >
-              {TLS_MODES.map((m) => (
-                <option key={m} value={m}>
-                  {t(`connections.tls_mode.${m}`)}
+              {tls.map(({ mode, reason }) => (
+                <option
+                  key={mode}
+                  value={mode}
+                  disabled={reason !== null}
+                  title={reason ? t(`connections.form.tls_reason.${reason}`) : undefined}
+                >
+                  {t(`connections.tls_mode.${mode}`)}
                 </option>
               ))}
             </NativeSelect>
+            {tlsReasons.map((reason) => (
+              <p
+                key={reason}
+                className={reason === tlsModeRefused ? "text-sm text-destructive" : "text-xs text-muted-foreground"}
+              >
+                {t(`connections.form.tls_reason.${reason}`)}
+              </p>
+            ))}
           </Field>
           <Check
             id={fid("rds")}
@@ -594,19 +701,23 @@ export function ConnectionForm({
             onChange={(p) => updateTls({ ca_cert_path: p || null })}
             onBrowse={() => browse((p) => updateTls({ ca_cert_path: p }))}
           />
-          <PathField
-            id={fid("client-cert")}
-            label={t("connections.form.client_cert")}
-            value={config.tls.client_cert_path ?? ""}
-            onChange={(p) => updateTls({ client_cert_path: p || null })}
-            onBrowse={() => browse((p) => updateTls({ client_cert_path: p }))}
-          />
-          <SecretInput
-            {...secretProps("tls_client_key")}
-            label={t("connections.form.client_key")}
-            clearLabel={t("connections.form.clear_saved_value")}
-            multiline
-          />
+          {shown.tls_client_key ? (
+            <>
+              <PathField
+                id={fid("client-cert")}
+                label={t("connections.form.client_cert")}
+                value={config.tls.client_cert_path ?? ""}
+                onChange={(p) => updateTls({ client_cert_path: p || null })}
+                onBrowse={() => browse((p) => updateTls({ client_cert_path: p }))}
+              />
+              <SecretInput
+                {...secretProps("tls_client_key")}
+                label={t("connections.form.client_key")}
+                clearLabel={t("connections.form.clear_saved_value")}
+                multiline
+              />
+            </>
+          ) : null}
         </TabsContent>
 
         <TabsContent value="advanced" className="grid gap-3 pt-2">
@@ -653,16 +764,18 @@ export function ConnectionForm({
               />
             </Field>
           </div>
-          <Field id={fid("options")} label={t("connections.form.options")} hint={t("connections.form.options_hint")}>
-            <Textarea
-              {...codeInputProps}
-              id={fid("options")}
-              value={optionsText}
-              spellCheck={false}
-              className="font-mono"
-              onChange={(e) => setOptionsText(e.target.value)}
-            />
-          </Field>
+          {!hasOptionFields(config.kind) ? (
+            <Field id={fid("options")} label={t("connections.form.options")} hint={t("connections.form.options_hint")}>
+              <Textarea
+                {...codeInputProps}
+                id={fid("options")}
+                value={optionsText}
+                spellCheck={false}
+                className="font-mono"
+                onChange={(e) => setOptionsText(e.target.value)}
+              />
+            </Field>
+          ) : null}
         </TabsContent>
       </Tabs>
 
@@ -690,35 +803,6 @@ export function ConnectionForm({
         </Button>
       </DialogFooter>
     </form>
-  );
-}
-
-function Field({ id, label, hint, children }: { id: string; label: string; hint?: string; children: ReactNode }) {
-  return (
-    <div className="grid gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
-      {children}
-      {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
-    </div>
-  );
-}
-
-function Check({
-  id,
-  label,
-  checked,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <input id={id} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <Label htmlFor={id}>{label}</Label>
-    </div>
   );
 }
 
