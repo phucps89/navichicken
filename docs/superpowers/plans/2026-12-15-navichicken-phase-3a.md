@@ -309,7 +309,7 @@ navichicken/
 
 **Interfaces:**
 - Consumes: Task 1 `SchemaDiff`, `DdlStatement`, `DdlOptions`, `LockMode`, `ServerVersion`; Task 4 `normalize_mysql_type`; `MySqlDialect::quote_ident` / `qualified` / `render_literal`.
-- Produces `MySqlDialect::render_changes` for `CreateTable`, `DropTable`, `RenameTable` and the column/option `TableChange`s (keys in Task 6), one statement per change. Clause rule: `LockMode::Safe` appends `, ALGORITHM=INSTANT` when the operation supports INSTANT on this server, else `, ALGORITHM=INPLACE, LOCK=NONE` (also for predicted `Rewrite`/`Locking`: the server is the guard, design §4); `LockMode::AllowLocking` appends nothing (sole exception: Task 6's `AddForeignKey` keeps `ALGORITHM=COPY` in both modes, F18). The clause comes from per-operation server support (the "Clause (`Safe`)" column), and the `Impact` label is a separate prediction: an Instant label does not imply `ALGORITHM=INSTANT` (F07; the Global Constraints MySQL line reads the same). MySQL statements are `transactional = false`. Impact table (MySQL; MariaDB 10.6+ follows the 8.0.29 rows):
+- Produces `MySqlDialect::render_changes` for `CreateTable`, `DropTable`, `RenameTable` and the column/option `TableChange`s (keys in Task 6), one statement per change, or per change group (below; Task-2-review I3). Clause rule: `LockMode::Safe` appends `, ALGORITHM=INSTANT` when the operation supports INSTANT on this server, else `, ALGORITHM=INPLACE, LOCK=NONE` (also for predicted `Rewrite`/`Locking`: the server is the guard, design §4); `LockMode::AllowLocking` appends nothing (sole exception: Task 6's `AddForeignKey` keeps `ALGORITHM=COPY` in both modes, F18). The clause comes from per-operation server support (the "Clause (`Safe`)" column), and the `Impact` label is a separate prediction: an Instant label does not imply `ALGORITHM=INSTANT` (F07; the Global Constraints MySQL line reads the same). MySQL statements are `transactional = false`. Impact table (MySQL; MariaDB 10.6+ follows the 8.0.29 rows):
 
   | Change | Server | SQL shape (`ALTER TABLE \`db\`.\`t\` …`) | Clause (`Safe`) | Impact | data_loss |
   |---|---|---|---|---|---|
@@ -331,6 +331,14 @@ navichicken/
 
   INSTANT renders `, ALGORITHM=INSTANT`; INPLACE renders `, ALGORITHM=INPLACE, LOCK=NONE`.
 
+  - **Change groups (Task-2-review I3).** Consecutive `SchemaChange::AlterTable` entries with the same `group: Some(n)` (nc-diff sets them; they are adjacent and on one table) render as **one** `ALTER TABLE \`db\`.\`t\` <clause>, <clause>, …` statement, member clauses in diff order. The reason is MySQL error 1075: an `AUTO_INCREMENT` column must be keyed at the end of every statement. In 3a a group is a new `AUTO_INCREMENT` column + the `AddPrimaryKey`/`ReplacePrimaryKey`/`AddIndex` that keys it, or the `DropIndex` + `AddIndex` of a changed index that keys such a column. The statement's:
+    - impact is the strongest member's (`Instant` < `InPlace` < `Rewrite` < `Locking`);
+    - `data_loss` and `requires_lock` are the OR of the members';
+    - `explain_key` and `params` are the last member's;
+    - `Safe` clause is the weakest member's: `ALGORITHM=INSTANT` only when every member supports INSTANT on this server, otherwise `ALGORITHM=INPLACE, LOCK=NONE`.
+
+    `AllowLocking` appends nothing, as for single changes. A group member is never also rendered alone.
+
   - Column definition order: type, `CHARACTER SET`/`COLLATE` (when set), `GENERATED ALWAYS AS (…) VIRTUAL|STORED`, `NULL`/`NOT NULL`, `DEFAULT`, `ON UPDATE`, `AUTO_INCREMENT`, `COMMENT`. A change that must re-emit a column with a non-empty `unsupported` is not rendered: `validate_design` reports `ddl.unsupported_attribute {column, attribute}` (render returns `ddl.validation_failed` if called anyway).
   - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family), plus `ddl.unsupported_attribute`.
   - `MySqlDialect::ddl_session_setup(opts)` = `["SET SESSION lock_wait_timeout = <opts.lock_timeout_secs>"]`.
@@ -351,6 +359,7 @@ navichicken/
                                                      // Literal "C:\path" → "DEFAULT _utf8mb4 X'433A5C70617468'"; Literal "" → "DEFAULT ''"; Expression kept verbatim
   #[test] fn render_quotes_weird_identifiers_mysql() // `order`, `tên khách`, `a``b` in table/column names in every statement kind
   #[test] fn ddl_failure_maps_1845_1846_1205()
+  #[test] fn change_group_renders_as_one_alter_table() // two column changes sharing group Some(1) (e.g. AddColumn + AlterColumn type) → exactly one statement "ALTER TABLE `shop`.`orders` ADD COLUMN …, MODIFY COLUMN …, ALGORITHM=INPLACE, LOCK=NONE", impact = the stronger member's, data_loss = OR; an ungrouped change next to it stays its own statement (Task-2-review I3)
   #[test] fn render_snapshots_mysql_57_80_84()       // insta: one diff with every change kind, per version
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql ddl::`. Expected: FAIL.
@@ -381,7 +390,8 @@ navichicken/
   | AddCheck / DropCheck | `ADD CONSTRAINT \`c\` CHECK (…)` / `DROP CHECK \`c\`` (MariaDB `DROP CONSTRAINT`) | INPLACE / INSTANT | Locking / Instant | – |
 
   - `validate_design` adds `ddl.check_unsupported {version}` for any check on MySQL < 8.0.16.
-  - `CreateTable` renders PK and checks inline; secondary indexes and FKs arrive as separate changes (Task 2).
+  - `CreateTable` renders PK and checks inline; secondary indexes and FKs arrive as separate changes (Task 2). The exception is an index that keys an `AUTO_INCREMENT` column the PK does not start with: Task 2 leaves it in `CreateTable.table.indexes`, so render every index in `table.indexes` inline (`[UNIQUE] KEY \`ix\` (…)`) (Task-2-review I3).
+  - Change groups render as one statement, per Task 5's group rule. Example: `ALTER TABLE … ADD COLUMN \`id\` int NOT NULL AUTO_INCREMENT FIRST, ADD PRIMARY KEY (\`id\`), ALGORITHM=INPLACE, LOCK=NONE` (Rewrite), and `… DROP INDEX \`ix_id\`, ADD UNIQUE INDEX \`ix_id\` (\`id\`), …` (InPlace, data_loss from the unique drop) (Task-2-review I3).
 
 - [ ] **Step 1: Write failing tests**
   ```rust
@@ -392,6 +402,7 @@ navichicken/
   }
   #[test] fn fk_keeps_algorithm_copy_under_allow_locking() // has_rows Some(true) and Some(false), LockMode::AllowLocking → sql ends with ", ALGORITHM=COPY", no "LOCK=" (F18)
   #[test] fn replace_primary_key_is_one_statement()
+  #[test] fn auto_increment_key_groups_render_as_one_statement() // diff_table-shaped input: AddColumn id(AUTO_INCREMENT)+AddPrimaryKey(id) in group 1 → one statement, Impact::Rewrite; DropIndex+AddIndex of a changed index keying an AUTO_INCREMENT column in group 1 → one statement; CreateTable with PK (tenant_id, id) + KEY ix_id(id), id AUTO_INCREMENT → KEY inline in CREATE TABLE (Task-2-review I3)
   #[test] fn checks_refused_before_8_0_16()            // 8.0.15 → ddl.check_unsupported{version:"8.0.15"}
   // integration (versions!: 5.7 + 8.0)
   async fn mysql_render_create_with_fk_roundtrip(v: &str)   // render diff_table(None, orders-with-FK) → execute raw → load_model → fingerprint equals the draft's (ids aside)
@@ -483,6 +494,7 @@ navichicken/
 
   - `PgDialect::ddl_session_setup(opts)` = `["SET lock_timeout = '<n>s'", "SET statement_timeout = '<m>s'"]`, `statement_timeout = 0` when `statement_timeout_secs` is `None`.
   - `PgDialect::ddl_failure`: SQLSTATE `55P03` → `LockTimeout`.
+  - Change groups (`AlterTable.group`, set by nc-diff only for MySQL `AUTO_INCREMENT` keys) may render as separate statements, one per member in diff order: Postgres identity needs no key, and the members share the transaction anyway (Task-2-review I3).
   - `PgDialect::validate_design`: `ddl.reorder_unsupported`, `ddl.invalid_type` (type list mirror), `serial` family → `ddl.invalid_type` with `data_type` so the UI suggests identity, `ddl.unsupported_attribute` for redefinitions touching `unsupported`.
 
 - [ ] **Step 1: Write failing tests**
