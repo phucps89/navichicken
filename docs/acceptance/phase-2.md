@@ -6,10 +6,12 @@ kết nối và an toàn của Redis/MongoDB. Chạy checklist trên cả ba n�
 `v0.2.0`. Mỗi ô ghi **✓** (đạt) hoặc **✗** (không đạt, kèm ghi chú ở cuối file). Dòng nào
 chỉ áp dụng cho một nền tảng thì các ô còn lại ghi **—**.
 
-E2E trên CI (`ui/e2e`) đã tự động kiểm tra một phần: tạo key hash, sửa field rồi đọc lại
-bằng `HGET`, `SET` bị chặn trên kết nối Prod chỉ đọc (`redis.e2e.ts`, **chỉ chạy trên
-Linux** vì CI không có Redis cho Windows), insert document, chạy aggregate, sửa document
-rồi find lại (`mongo.e2e.ts`, Linux và Windows). Checklist này vẫn phải chạy tay: trên
+Các spec E2E trên CI (`ui/e2e`) được viết để tự động kiểm tra một phần: tạo key hash, sửa
+field rồi đọc lại bằng `HGET`, `SET` bị chặn trên kết nối Prod chỉ đọc (`redis.e2e.ts`,
+**chỉ chạy trên Linux** vì CI không có Redis cho Windows), insert document, chạy aggregate,
+sửa document rồi find lại (`mongo.e2e.ts`, Linux và Windows). Các spec này **chưa chạy lần
+nào** (chưa có lần chạy CI nào), nên chưa kiểm tra được gì: khi chúng chạy xanh trên CI thì
+ghi lại ở đây. Checklist này vẫn phải chạy tay: trên
 macOS (tauri-driver không hỗ trợ macOS), với Redis trên Windows, với server thật của team,
 và với bản đã đóng gói (`.dmg` / `.msi` / `.AppImage` / `.deb`) thay vì bản debug.
 
