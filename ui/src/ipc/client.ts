@@ -52,6 +52,7 @@ function asIpcError(err: unknown): IpcError | null {
 const REASON_MESSAGES: Partial<Record<string, readonly string[]>> = {
   "config.invalid_uri": ["password_in_uri", "unencoded_char", "tls_conflict"],
   "redis.command_refused": ["invalid_index"],
+  "mongo.document_not_editable": ["duplicate_keys", "not_round_trippable"],
 };
 
 /**

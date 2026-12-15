@@ -270,6 +270,8 @@
       "cannot_drop_id_index": "Không thể xoá index _id.",
       "documents_missing": "Đã xoá {{actual}} trên {{expected}} document; số còn lại không còn tồn tại.",
       "document_not_editable": "Document này có sub-document chứa key Extended JSON (như $oid hoặc $date) mà trình soạn thảo không ghi lại nguyên vẹn được, nên không thể lưu cả document. Chưa có gì bị thay đổi. Hãy sửa từng field khác thay vào đó.",
+      "document_not_editable_duplicate_keys": "Document này có tên field bị lặp, nên không thể sửa ở đây: dạng văn bản chỉ giữ được giá trị cuối, và MongoDB không định nghĩa việc cập nhật một document như vậy sẽ ra sao, nên cũng không thể sửa từng field. Chưa có gì bị thay đổi.",
+      "document_not_editable_not_round_trippable": "Không thể sửa document này dưới dạng văn bản: dạng văn bản của nó không ghi lại đúng từng byte (chẳng hạn một giá trị NaN có payload, hoặc key của mảng không theo thứ tự). Chưa có gì bị thay đổi. Vẫn có thể sửa từng trường của nó trong bảng.",
       "view_read_only": "Không sửa được document của view.",
       "unauthorized": "User MongoDB không có quyền thực hiện thao tác này, hoặc kết nối chưa có thông tin đăng nhập. Hãy kiểm tra tên đăng nhập, mật khẩu và database xác thực.",
       "op_id_in_use": "Một thao tác khác cùng id vẫn đang chạy. Hãy chờ nó xong hoặc huỷ nó rồi thử lại.",

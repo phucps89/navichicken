@@ -270,6 +270,8 @@
       "cannot_drop_id_index": "The _id index cannot be dropped.",
       "documents_missing": "{{actual}} of {{expected}} documents were deleted; the others no longer existed.",
       "document_not_editable": "This document contains a sub-document with an Extended JSON key (such as $oid or $date) that the editor cannot write back unchanged, so it cannot be saved as a whole. Nothing was changed. Edit its other fields one by one instead.",
+      "document_not_editable_duplicate_keys": "This document repeats a field name, so it cannot be edited here: as text only the last value would be kept, and MongoDB does not define what an update of such a document does, so its fields cannot be edited one by one either. Nothing was changed.",
+      "document_not_editable_not_round_trippable": "This document cannot be edited as text: its text form would not write it back byte for byte (for example a NaN with a payload, or array keys out of order). Nothing was changed. Its individual fields can still be edited in the table.",
       "view_read_only": "Documents of a view cannot be edited.",
       "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database.",
       "op_id_in_use": "Another operation with the same id is still running. Wait for it to finish or cancel it, then try again.",

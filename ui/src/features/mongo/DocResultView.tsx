@@ -13,7 +13,7 @@ import {
   type DocWriteSummary_Serialize,
   type ExportFormat,
 } from "@/ipc/bindings";
-import { call, useErrorText } from "@/ipc/client";
+import { call, IpcErrorException, useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { DocGrid } from "./DocGrid";
 import { type DocumentRequest, DocumentDialog, errorCode, useMongoWrite, type WriteResult } from "./DocumentDialog";
@@ -41,6 +41,15 @@ export interface DocWrites {
 
 /** Errors after which the shown documents may be stale: say so and read the page again (never retry). */
 const RELOAD_CODES = new Set(["mongo.document_not_editable", "mongo.id_changed", "edit.affected_rows_mismatch"]);
+
+/**
+ * A `mongo.document_not_editable` that names why (`duplicate_keys`,
+ * `not_round_trippable`: its text cannot write it back byte for byte) has
+ * its own sentence; without a reason it is the wrapper-shaped case.
+ */
+function hasReason(error: unknown): boolean {
+  return error instanceof IpcErrorException && Boolean(error.error.params.reason);
+}
 
 type Notice = { tone: "info" | "error"; text: string };
 
@@ -121,7 +130,12 @@ export function DocResultView({
       if (code === null || !RELOAD_CODES.has(code)) return { kind: "error", error };
       setNotice({
         tone: "error",
-        text: code === "mongo.document_not_editable" ? t("mongo.doc.not_editable_as_text") : `${errorText(error)} ${t("mongo.write.reloaded")}`,
+        text:
+          code !== "mongo.document_not_editable"
+            ? `${errorText(error)} ${t("mongo.write.reloaded")}`
+            : hasReason(error)
+              ? errorText(error)
+              : t("mongo.doc.not_editable_as_text"),
       });
       writes.reload();
       return { kind: "done" };

@@ -114,6 +114,24 @@ describe("DocumentDialog", () => {
     expect(calls.writes).toHaveLength(1);
   });
 
+  it.each(["duplicate_keys", "not_round_trippable"])(
+    "a document whose text cannot write it back (%s) is explained for what it is, not as changed",
+    async (reason) => {
+      const calls = setup({ documentText: () => DOC1_TEXT, write: () => Promise.reject(ipcError("mongo.document_not_editable", { reason })) });
+      await ready(calls);
+      const user = await openEditor();
+      const dialog = await screen.findByRole("dialog");
+      await waitFor(() => expect(editor().state.doc.toString()).toBe(DOC1_TEXT));
+      await user.click(within(dialog).getByRole("button", { name: t("mongo.write.review") }));
+      await user.click(await within(dialog).findByRole("button", { name: t("mongo.write.save") }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(await screen.findByText(t(`errors.mongo.document_not_editable_${reason}`))).toBeInTheDocument();
+      expect(screen.queryByText(t("mongo.doc.not_editable_as_text"))).toBeNull();
+      await waitFor(() => expect(calls.finds).toHaveLength(2));
+      expect(calls.writes).toHaveLength(1);
+    },
+  );
+
   it.each(["mongo.id_changed", "edit.affected_rows_mismatch"])("%s is shown and the page reloads, with no retry", async (code) => {
     const params: Record<string, string> = code === "edit.affected_rows_mismatch" ? { statement: "1", expected: "1", actual: "0" } : {};
     const calls = setup({ documentText: () => DOC1_TEXT, write: () => Promise.reject(ipcError(code, params)) });
