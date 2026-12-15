@@ -162,49 +162,38 @@ export const config: WebdriverIO.Config = {
       return copy.outerHTML;
     });
     fs.writeFileSync(path.join(failuresDir, `${name}.html`), html);
-    // TEMPORARY: why the grid's accessible table is missing (render loop? throttled timers?).
+    // TEMPORARY: why the grid's accessible table is missing. Glide builds it in a
+    // 200 ms debounce whose timer restarts whenever one of its inputs changes:
+    // count React commits, list the DataGrid props that change between renders,
+    // and catch errors thrown from timers.
     const probe = await browser.execute(async () => {
+      const errors: string[] = [];
+      const onError = (e: ErrorEvent) => errors.push(String(e.message));
+      window.addEventListener("error", onError);
       const canvas = document.querySelector('canvas[data-testid="data-grid-canvas"]');
-      const region = canvas?.closest('[role="region"]') ?? document.body;
-      let mutations = 0;
-      const seen: string[] = [];
-      const observer = new MutationObserver((records) => {
-        mutations += records.length;
-        for (const r of records) if (seen.length < 20) seen.push(`${r.type}:${(r.target as Element).tagName ?? "#text"}:${r.attributeName ?? ""}`);
-      });
-      observer.observe(region, { attributes: true, childList: true, subtree: true });
+      type Fiber = { tag: number; memoizedProps?: Record<string, unknown>; return?: Fiber; alternate?: Fiber; stateNode?: { current?: unknown } };
+      const key = canvas ? Object.keys(canvas).find((k) => k.startsWith("__reactFiber")) : undefined;
+      const start = key ? (canvas as unknown as Record<string, Fiber>)[key] : undefined;
+      let root: Fiber | undefined = start;
+      while (root && root.tag !== 3) root = root.return;
+      let commits = 0;
+      let last = root?.stateNode?.current;
       const t0 = performance.now();
-      await new Promise((r) => setTimeout(r, 200));
-      const timer200 = performance.now() - t0;
-      await new Promise((r) => setTimeout(r, 1000));
-      observer.disconnect();
-      // The grid component's props, read from React's fiber of the canvas.
-      let gridProps: Record<string, unknown> | null = null;
-      if (canvas) {
-        const key = Object.keys(canvas).find((k) => k.startsWith("__reactFiber"));
-        type Fiber = { memoizedProps?: Record<string, unknown>; return?: Fiber };
-        let fiber = key ? (canvas as unknown as Record<string, Fiber>)[key] : undefined;
-        while (fiber && !(fiber.memoizedProps && "accessibilityHeight" in fiber.memoizedProps)) fiber = fiber.return;
-        if (fiber?.memoizedProps) {
-          const { width, height, accessibilityHeight, rows, cellYOffset, cellXOffset, firstColAccessible, experimental } = fiber.memoizedProps;
-          gridProps = { width, height, accessibilityHeight, rows, cellYOffset, cellXOffset, firstColAccessible, experimental: JSON.stringify(experimental) };
+      while (performance.now() - t0 < 1500) {
+        await new Promise((r) => setTimeout(r, 4));
+        const now = root?.stateNode?.current;
+        if (now !== last) {
+          commits++;
+          last = now;
         }
       }
-      // After a scroll event (new offsets), does the table appear?
-      canvas?.parentElement?.parentElement?.querySelector(".dvn-scroller")?.dispatchEvent(new Event("scroll"));
-      (canvas as HTMLElement | null)?.focus();
-      await new Promise((r) => setTimeout(r, 1000));
-      return {
-        gridProps,
-        childrenAfterFocus: canvas?.children.length ?? -1,
-        visibility: document.visibilityState,
-        hasFocus: document.hasFocus(),
-        timer200,
-        canvasChildren: canvas?.children.length ?? -1,
-        canvasSize: canvas ? `${canvas.getAttribute("width")}x${canvas.getAttribute("height")}` : null,
-        mutations,
-        seen,
-      };
+      let grid: Fiber | undefined = start;
+      while (grid && !(grid.memoizedProps && "accessibilityHeight" in grid.memoizedProps)) grid = grid.return;
+      const a = grid?.memoizedProps ?? {};
+      const b = grid?.alternate?.memoizedProps ?? {};
+      const changed = Object.keys(a).filter((k) => a[k] !== b[k]);
+      window.removeEventListener("error", onError);
+      return { commits, changed, errors, canvasChildren: canvas?.children.length ?? -1, tables: document.querySelectorAll('table[role="grid"]').length };
     });
     console.log("grid probe:", JSON.stringify(probe));
   },
