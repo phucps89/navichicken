@@ -224,12 +224,16 @@ jobs:
         working-directory: ui
         env:
           NC_E2E_ROOT: ${{ runner.temp }}/navichicken-e2e
-      # The app logs of each spec (redacted; only test credentials exist here).
+      # The app logs of each spec (redacted; only test credentials exist here),
+      # the failed tests' screenshots and page HTML, msedgedriver's log (Windows).
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: e2e-logs-${{ matrix.os }}
-          path: ${{ runner.temp }}/navichicken-e2e/*/logs/
+          path: |
+            ${{ runner.temp }}/navichicken-e2e/*/logs/
+            ${{ runner.temp }}/navichicken-e2e/failures/
+            ${{ runner.temp }}/navichicken-e2e/driver-logs/
           if-no-files-found: ignore
 
   deny:

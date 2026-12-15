@@ -31,6 +31,11 @@ const application = process.env.NC_E2E_APP ?? path.join(repoDir, "target", "debu
 const tauriDriverBin = process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${exe}`);
 const e2eRoot = process.env.NC_E2E_ROOT ?? path.join(os.tmpdir(), "navichicken-e2e");
 const DRIVER_PORT = 4444;
+const isWindows = process.platform === "win32";
+/** Screenshots and page text of failed tests (uploaded by CI with the app logs). */
+const failuresDir = path.join(e2eRoot, "failures");
+/** msedgedriver's own verbose log (Windows), uploaded by CI on failure. */
+const driverLogsDir = path.join(e2eRoot, "driver-logs");
 
 let tauriDriver: ChildProcess | undefined;
 let stopping = false;
@@ -53,10 +58,28 @@ async function waitForPort(port: number, timeoutMs: number): Promise<void> {
   }
 }
 
+/**
+ * Windows: a wrapper around the msedgedriver on PATH that adds a verbose
+ * log, given to tauri-driver as its native driver. `undefined` when there
+ * is no msedgedriver on PATH (tauri-driver then reports it).
+ */
+function verboseEdgeDriver(): string | undefined {
+  const where = spawnSync("where", ["msedgedriver"], { encoding: "utf8" });
+  const driver = where.status === 0 ? where.stdout.split(/\r?\n/)[0]?.trim() : undefined;
+  if (!driver) return undefined;
+  fs.mkdirSync(driverLogsDir, { recursive: true });
+  const wrapper = path.join(e2eRoot, "msedgedriver-verbose.cmd");
+  const log = path.join(driverLogsDir, "msedgedriver.log");
+  fs.writeFileSync(wrapper, `@echo off\r\n"${driver}" %* --verbose --append-log --log-path="${log}"\r\n`);
+  return wrapper;
+}
+
 function stopTauriDriver() {
   stopping = true;
   tauriDriver?.kill();
   tauriDriver = undefined;
+  // Killing tauri-driver leaves the native driver (behind the wrapper) running.
+  if (isWindows) spawnSync("taskkill", ["/IM", "msedgedriver.exe", "/F", "/T"], { stdio: "ignore" });
 }
 
 export const config: WebdriverIO.Config = {
@@ -104,7 +127,8 @@ export const config: WebdriverIO.Config = {
     process.env.NC_DATA_DIR = dataDir;
     stopping = false;
     // The app inherits this environment through tauri-driver and the native driver.
-    tauriDriver = spawn(tauriDriverBin, [], {
+    const native = isWindows ? verboseEdgeDriver() : undefined;
+    tauriDriver = spawn(tauriDriverBin, native ? ["--native-driver", native] : [], {
       stdio: [null, process.stdout, process.stderr],
       env: { ...process.env, NC_DATA_DIR: dataDir },
     });
@@ -119,6 +143,25 @@ export const config: WebdriverIO.Config = {
       }
     });
     await waitForPort(DRIVER_PORT, 15_000);
+  },
+
+  /** A failed test leaves a screenshot and the page text (with the result grids' accessible tables). */
+  async afterTest(test, _context, { passed }) {
+    if (passed) return;
+    fs.mkdirSync(failuresDir, { recursive: true });
+    const name = `${test.parent} ${test.title}`.replace(/[^\w.-]+/g, "_").slice(0, 120);
+    try {
+      await browser.saveScreenshot(path.join(failuresDir, `${name}.png`));
+    } catch (e) {
+      console.error("no screenshot:", e);
+    }
+    // Password fields emptied: nothing typed into them is written out.
+    const html = await browser.execute(() => {
+      const copy = document.body.cloneNode(true) as HTMLElement;
+      for (const input of copy.querySelectorAll('input[type="password"]')) input.removeAttribute("value");
+      return copy.outerHTML;
+    });
+    fs.writeFileSync(path.join(failuresDir, `${name}.html`), html);
   },
 
   afterSession() {
