@@ -1675,6 +1675,141 @@ mod write {
         conn.close().await;
     }
 
+    /// Stored documents whose text form cannot write them back byte for
+    /// byte: duplicate keys (collapsed to the last value when decoded),
+    /// a NaN with a payload (the text reads back as the canonical NaN), and
+    /// an array with non-sequential keys (renumbered when encoded).
+    #[tokio::test]
+    async fn mongo_documents_not_round_trippable_are_refused_for_what_they_are() {
+        let m = containers::mongo(MongoOpts::default()).await;
+        let seed = seed_client(&m).await;
+        let t = target("shop", "odd");
+        let raw_coll = seed
+            .database(&t.database)
+            .collection::<RawDocumentBuf>(&t.collection);
+
+        let dup = ObjectId::new();
+        let mut nested = RawDocumentBuf::new();
+        nested.append("x", 1);
+        nested.append("x", 2);
+        let mut dup_nested = RawDocumentBuf::new();
+        let dup_nested_id = ObjectId::new();
+        dup_nested.append("_id", dup_nested_id);
+        dup_nested.append("sub", nested);
+        dup_nested.append("n", 1);
+        let mut dup_doc = RawDocumentBuf::new();
+        dup_doc.append("_id", dup);
+        dup_doc.append("a", 1);
+        dup_doc.append("b", 2);
+        dup_doc.append("a", 3);
+        let nan = ObjectId::new();
+        let mut nan_doc = RawDocumentBuf::new();
+        nan_doc.append("_id", nan);
+        nan_doc.append("x", f64::from_bits(0x7ff8_0000_0000_0001));
+        nan_doc.append("n", 1);
+        let arr = ObjectId::new();
+        // `list` written as a sub-document `{"1": 1, "0": 2}`, then its
+        // element type turned into an array: keys "1", "0" instead of "0", "1".
+        let mut list = RawDocumentBuf::new();
+        list.append("1", 1);
+        list.append("0", 2);
+        let mut arr_doc = RawDocumentBuf::new();
+        arr_doc.append("_id", arr);
+        arr_doc.append("list", list);
+        arr_doc.append("n", 1);
+        let mut bytes = arr_doc.into_bytes();
+        let at = bytes
+            .windows(6)
+            .position(|w| w == b"\x03list\x00")
+            .expect("the list element");
+        bytes[at] = 0x04;
+        let arr_doc = RawDocumentBuf::from_bytes(bytes).unwrap();
+        assert_eq!(arr_doc.get_array("list").unwrap().into_iter().count(), 2);
+        for d in [&dup_doc, &dup_nested, &nan_doc, &arr_doc] {
+            raw_coll.insert_one(d.clone()).await.expect("insert raw");
+            let id = d
+                .get("_id")
+                .unwrap()
+                .unwrap()
+                .to_raw_bson()
+                .try_into()
+                .unwrap();
+            assert_eq!(
+                stored_bytes(&seed, &t, id).await,
+                d.as_bytes(),
+                "stored as sent"
+            );
+        }
+
+        let conn = connect(params(&m)).await.expect("connect");
+        let api = docs_api(&conn);
+        for (oid, raw, reason) in [
+            (dup, &dup_doc, "duplicate_keys"),
+            (dup_nested_id, &dup_nested, "duplicate_keys"),
+            (nan, &nan_doc, "not_round_trippable"),
+            (arr, &arr_doc, "not_round_trippable"),
+        ] {
+            // The text the editor gets: the decoded document, formatted.
+            let decoded = Document::try_from(raw.clone()).unwrap();
+            let text = shell_json::format(&Bson::Document(decoded), true);
+            // Saved unchanged, with the editor's snapshot or without one:
+            // refused as not editable as text, not as "changed meanwhile".
+            for expected in [Some(text.clone()), None] {
+                let err = write_err(
+                    api,
+                    &t,
+                    &DocWrite::ReplaceById {
+                        id: id_text(oid),
+                        document: text.clone(),
+                        expected,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    err.code,
+                    codes::MONGO_DOCUMENT_NOT_EDITABLE,
+                    "{reason}: {err:?}"
+                );
+                assert_eq!(err.params["reason"], reason, "{err:?}");
+            }
+            assert_eq!(
+                stored_bytes(&seed, &t, oid.into()).await,
+                raw.as_bytes(),
+                "{reason}: nothing written"
+            );
+
+            let set_n = DocWrite::SetFields {
+                id: id_text(oid),
+                set: vec![("n".into(), "2".into())],
+                unset: vec![],
+            };
+            if reason == "duplicate_keys" {
+                // What `$set` does to a document with repeated names is
+                // undefined: refused too.
+                let err = write_err(api, &t, &set_n).await;
+                assert_eq!(err.code, codes::MONGO_DOCUMENT_NOT_EDITABLE, "{err:?}");
+                assert_eq!(err.params["reason"], "duplicate_keys", "{err:?}");
+                assert_eq!(stored_bytes(&seed, &t, oid.into()).await, raw.as_bytes());
+            } else {
+                // The other fields can still be set one by one; the odd
+                // value is left exactly as stored.
+                api.write(&t, &set_n).await.expect("set another field");
+                let after = stored_raw(&seed, &t, oid.into()).await;
+                assert_eq!(after.get_i32("n"), Ok(2), "{reason}");
+                if oid == nan {
+                    assert_eq!(after.get_f64("x").unwrap().to_bits(), 0x7ff8_0000_0000_0001);
+                } else {
+                    assert_eq!(
+                        after.get_array("list").unwrap().as_bytes(),
+                        raw.get_array("list").unwrap().as_bytes(),
+                        "untouched"
+                    );
+                }
+            }
+        }
+        conn.close().await;
+    }
+
     #[tokio::test]
     async fn mongo_set_fields_and_unset() {
         let m = containers::mongo(MongoOpts::default()).await;

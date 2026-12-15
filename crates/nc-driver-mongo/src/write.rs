@@ -23,7 +23,14 @@
 //!   an Extended JSON wrapper (`{"$oid": …}`, or with such a key among
 //!   others) is refused with `mongo.document_not_editable`, as its text,
 //!   saved unchanged, would alter it. `SetFields` still edits its other
-//!   fields.
+//!   fields. So is one whose text, read back, is not the stored bytes
+//!   (`reason = duplicate_keys`: a repeated field name, which decoding
+//!   collapses; `reason = not_round_trippable`: a NaN payload, array keys
+//!   out of order), whatever `expected` says.
+//! * `SetFields` reads the stored document first and refuses one that
+//!   repeats a field name (`mongo.document_not_editable`,
+//!   `reason = duplicate_keys`): MongoDB leaves updates of such a document
+//!   undefined.
 //! * With `expected` (the document the edit started from, as canonical
 //!   Extended JSON or shell-JSON), the replace also requires the stored document to still
 //!   be that one, byte for byte: the bytes read for the check above must be
@@ -112,6 +119,9 @@ pub(crate) async fn write(
         DocWrite::SetFields { id, set, unset } => {
             let id = parse_id(id)?;
             let update = field_update(set, unset)?;
+            if let Some(raw) = find_raw(&coll, &id).await? {
+                refuse_duplicate_keys(&raw)?;
+            }
             let res = coll
                 .update_one(by_id(&id), update)
                 .await
@@ -153,31 +163,83 @@ pub(crate) async fn write(
     }
 }
 
-/// Refuses to replace a stored document that shell-JSON cannot spell
-/// (`mongo.document_not_editable`): its text, saved unchanged, would turn a
-/// sub-document holding an Extended JSON wrapper key into the wrapped value
-/// (and drop that sub-document's other keys). The document is read raw and
-/// converted element by element, never through serde, which would make the
-/// same mistake. A document that is not there is left to the replace
+/// Refuses to replace a stored document that its text cannot write back
+/// unchanged (`mongo.document_not_editable`):
+/// - shell-JSON cannot spell it: its text, saved unchanged, would turn a
+///   sub-document holding an Extended JSON wrapper key into the wrapped
+///   value (and drop that sub-document's other keys);
+/// - `reason = duplicate_keys`: a document (at any depth) repeats a field
+///   name; decoded, only the last value is kept;
+/// - `reason = not_round_trippable`: its text, read back, is not the stored
+///   bytes for another reason (a NaN with a payload, array keys that are not
+///   `0`, `1`, …).
+///
+/// The document is read raw and converted element by element, never
+/// through serde, which would mistake a wrapper-shaped sub-document for the
+/// wrapped value. A document that is not there is left to the replace
 /// (`edit.affected_rows_mismatch`). Returns the stored bytes (`None`: no such
 /// document).
 async fn check_editable(
     coll: &Collection<Document>,
     id: &Bson,
 ) -> NcResult<Option<RawDocumentBuf>> {
-    let stored = coll
-        .clone_with_type::<RawDocumentBuf>()
-        .find_one(by_id(id))
-        .await
-        .map_err(|e| map_err(&e))?;
-    let Some(raw) = stored else {
+    let Some(raw) = find_raw(coll, id).await? else {
         return Ok(None);
     };
-    let doc = Document::try_from(raw.clone()).map_err(|e| map_err(&e.into()))?;
-    if !shell_json::round_trips(&Bson::Document(doc)) {
+    let doc = Bson::Document(Document::try_from(raw.clone()).map_err(|e| map_err(&e.into()))?);
+    if !shell_json::round_trips(&doc) {
         return Err(NcError::new(codes::MONGO_DOCUMENT_NOT_EDITABLE));
     }
+    let back = match shell_json::parse(&shell_json::format(&doc, true), JsonInput::Value)? {
+        Bson::Document(d) => d,
+        _ => return Err(internal("document")),
+    };
+    if to_bytes(&back)? != raw.as_bytes() {
+        refuse_duplicate_keys(&raw)?;
+        return Err(not_editable("not_round_trippable"));
+    }
     Ok(Some(raw))
+}
+
+/// The stored document with exact `_id` `id`, raw (`None`: not there).
+async fn find_raw(coll: &Collection<Document>, id: &Bson) -> NcResult<Option<RawDocumentBuf>> {
+    coll.clone_with_type::<RawDocumentBuf>()
+        .find_one(by_id(id))
+        .await
+        .map_err(|e| map_err(&e))
+}
+
+fn not_editable(reason: &str) -> NcError {
+    NcError::new(codes::MONGO_DOCUMENT_NOT_EDITABLE).with_param("reason", reason)
+}
+
+/// `mongo.document_not_editable` with `reason = duplicate_keys` when a
+/// document in `raw` (itself, or one nested at any depth, in arrays too)
+/// repeats a field name. MongoDB leaves queries and updates over such a
+/// document undefined, so it is neither replaced nor updated field by field.
+fn refuse_duplicate_keys(raw: &bson::RawDocument) -> NcResult<()> {
+    fn nested(value: bson::RawBsonRef<'_>) -> NcResult<()> {
+        match value {
+            bson::RawBsonRef::Document(d) => refuse_duplicate_keys(d),
+            bson::RawBsonRef::Array(a) => {
+                a.into_iter().try_for_each(|v| nested(v.map_err(raw_err)?))
+            }
+            _ => Ok(()),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for element in raw {
+        let (key, value) = element.map_err(raw_err)?;
+        if !seen.insert(key) {
+            return Err(not_editable("duplicate_keys"));
+        }
+        nested(value)?;
+    }
+    Ok(())
+}
+
+fn raw_err(e: bson::raw::Error) -> NcError {
+    NcError::new(codes::APP_INTERNAL).with_detail(e.to_string())
 }
 
 fn to_bytes(d: &Document) -> NcResult<Vec<u8>> {
@@ -391,6 +453,29 @@ fn updated(matched: u64, modified: u64) -> NcResult<DocWriteResult> {
 mod tests {
     use super::*;
     use bson::oid::ObjectId;
+
+    #[test]
+    fn duplicate_keys_are_found_at_any_depth() {
+        let mut dup = RawDocumentBuf::new();
+        dup.append("k", 1);
+        dup.append("k", 2);
+        let mut in_array = bson::RawArrayBuf::new();
+        in_array.push(1);
+        in_array.push(dup.clone());
+        let mut deep = RawDocumentBuf::new();
+        deep.append("a", 1);
+        deep.append("list", in_array);
+        for raw in [&dup, &deep] {
+            let err = refuse_duplicate_keys(raw).expect_err("duplicate keys");
+            assert_eq!(err.code, codes::MONGO_DOCUMENT_NOT_EDITABLE);
+            assert_eq!(err.params["reason"], "duplicate_keys");
+        }
+        let fine = RawDocumentBuf::from_document(&doc! {
+            "k": 1, "sub": { "k": 2, "list": [{ "k": 3 }, { "k": 4 }] }
+        })
+        .unwrap();
+        refuse_duplicate_keys(&fine).expect("no repeated name within one document");
+    }
 
     #[test]
     fn ids_are_canonical_extended_json() {
