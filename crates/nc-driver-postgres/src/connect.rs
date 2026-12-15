@@ -911,7 +911,12 @@ mod tests {
         let a = kept(&pools, "a");
         let b = kept(&pools, "b");
         let e = pools.client("missing").await.unwrap_err();
-        assert_eq!(e.code, codes::DB_CONNECT_FAILED, "{e:?}");
+        // Windows retries a refused TCP connect, which can outlast the 1 s
+        // timeout, so a closed port may surface as a timeout instead.
+        assert!(
+            [codes::DB_CONNECT_FAILED, codes::DB_TIMEOUT].contains(&e.code.as_str()),
+            "{e:?}"
+        );
         assert_eq!(pools.databases(), ["b", "a"]);
         assert!(!a.is_closed() && !b.is_closed());
     }
@@ -931,7 +936,12 @@ mod tests {
         );
         // The retry dials with a fresh pool: the error is the server's.
         let e = pools.client_or_retry("a", (a, true)).await.unwrap_err();
-        assert_eq!(e.code, codes::DB_CONNECT_FAILED, "{e:?}");
+        // Windows retries a refused TCP connect, which can outlast the 1 s
+        // timeout, so a closed port may surface as a timeout instead.
+        assert!(
+            [codes::DB_CONNECT_FAILED, codes::DB_TIMEOUT].contains(&e.code.as_str()),
+            "{e:?}"
+        );
         assert!(
             !e.detail.as_deref().unwrap_or("").contains("closed"),
             "{e:?}"
@@ -973,7 +983,12 @@ mod tests {
         let e = PgConnection::connect(local_params(port, TlsMode::Disable))
             .await
             .unwrap_err();
-        assert_eq!(e.code, codes::DB_CONNECT_FAILED, "{e:?}");
+        // Windows retries a refused TCP connect, which can outlast the 1 s
+        // timeout, so a closed port may surface as a timeout instead.
+        assert!(
+            [codes::DB_CONNECT_FAILED, codes::DB_TIMEOUT].contains(&e.code.as_str()),
+            "{e:?}"
+        );
         assert!(!format!("{e:?}").contains("s3cret"));
     }
 

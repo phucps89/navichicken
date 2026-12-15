@@ -34,10 +34,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The desktop app itself (dev mode: does not need ui/dist).
       - run: cargo build -p nc-app
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       # Real OS keychain tests: macOS and Windows only (Linux runners have no secret service).
       - if: runner.os != 'Linux'
-        run: cargo test -p nc-secrets -- --include-ignored
+        run: cargo test -p nc-secrets --no-fail-fast -- --include-ignored
         env:
           NC_TEST_OS_KEYCHAIN: "1"
       # Line coverage gate (>= 80%) for the core crates; one OS is enough.
@@ -224,12 +224,15 @@ jobs:
         working-directory: ui
         env:
           NC_E2E_ROOT: ${{ runner.temp }}/navichicken-e2e
-      # The app logs of each spec (redacted; only test credentials exist here).
+      # The app logs of each spec (redacted; only test credentials exist here),
+      # and the failed tests' screenshots and page HTML.
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: e2e-logs-${{ matrix.os }}
-          path: ${{ runner.temp }}/navichicken-e2e/*/logs/
+          path: |
+            ${{ runner.temp }}/navichicken-e2e/*/logs/
+            ${{ runner.temp }}/navichicken-e2e/failures/
           if-no-files-found: ignore
 
   deny:

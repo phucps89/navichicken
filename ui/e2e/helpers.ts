@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { $, $$, browser } from "@wdio/globals";
 import { type ChainablePromiseElement, Key } from "webdriverio";
 import { ACTIVE_TAB_PANEL_XPATH } from "../src/test/e2eSelectors.ts";
+import { buttonXpath, lit, pageWide, textXpath } from "../src/test/e2eXpath.ts";
 import type { TestDb } from "./env.ts";
 
 type Element = ChainablePromiseElement;
@@ -37,19 +38,14 @@ export function tPrefix(key: string, cut: string, vars: Vars = {}): string {
   return t(key, { ...vars, [cut]: marker }).split(marker)[0]!;
 }
 
-/** `text` as an XPath string literal. */
-export function lit(text: string): string {
-  if (!text.includes("'")) return `'${text}'`;
-  if (!text.includes('"')) return `"${text}"`;
-  return `concat('${text.split("'").join(`', "'", '`)}')`;
-}
+export { lit };
 
 const MOD = process.platform === "darwin" ? Key.Command : Key.Ctrl;
 
 /** A button whose visible text is exactly `text`, under `scope` (default: the page). */
 export function button(text: string, scope?: Element): Element {
-  const xpath = `.//button[normalize-space()=${lit(text)}]`;
-  return scope ? scope.$(xpath) : $(`/${xpath.slice(1)}`);
+  const xpath = buttonXpath(text);
+  return scope ? scope.$(xpath) : $(pageWide(xpath));
 }
 
 const DIALOG = '[role="dialog"]';
@@ -107,8 +103,8 @@ export async function typeInto(input: Element, value: string): Promise<void> {
 
 /** Waits until an element under `scope` has exactly this text (whitespace normalized). */
 export async function waitForText(text: string, scope?: Element): Promise<Element> {
-  const xpath = `.//*[normalize-space()=${lit(text)}]`;
-  const element = scope ? scope.$(xpath) : $(`/${xpath.slice(1)}`);
+  const xpath = textXpath(text);
+  const element = scope ? scope.$(xpath) : $(pageWide(xpath));
   await element.waitForDisplayed({ timeoutMsg: `"${text}" did not appear` });
   return element;
 }
@@ -244,18 +240,38 @@ export async function runSql(sql: string, mode: "statement" | "all" = "statement
   await run.click();
 }
 
+/** The text of a CodeMirror editor (its `.cm-content`), lines joined with `\n`. */
+async function codeText(editor: Element): Promise<string> {
+  const content = await editor;
+  return browser.execute(
+    (el: HTMLElement) => Array.from(el.querySelectorAll(".cm-line"), (line) => line.textContent ?? "").join("\n"),
+    content,
+  );
+}
+
 /**
  * Replaces the text of a CodeMirror editor (its `.cm-content`) by typing it
  * key by key: the editor closes brackets and quotes as they open and types
  * over the closing ones, so the text ends up as written. Never presses
  * Enter (it would accept an autocompletion), so `text` is one line.
+ *
+ * One key per WebDriver command: sent as one long key sequence, the keys
+ * reach the page faster than CodeMirror reads its DOM changes and some
+ * (spaces, a repeated letter, a closing bracket) are lost. The editor must
+ * then hold exactly `text`.
  */
 export async function typeCode(editor: Element, text: string): Promise<void> {
   await editor.waitForDisplayed();
   await editor.click();
   await browser.keys([MOD, "a"]);
   await browser.keys(Key.Backspace);
-  await browser.keys(text.split(""));
+  for (const key of text) await browser.keys(key);
+  let typed = "";
+  await browser
+    .waitUntil(async () => (typed = await codeText(editor)) === text, { timeout: 5_000 })
+    .catch(() => {
+      throw new Error(`the editor holds ${JSON.stringify(typed)} instead of ${JSON.stringify(text)}`);
+    });
 }
 
 /**
@@ -316,18 +332,28 @@ export async function waitForCell(column: string, row: number, expected: string)
 /**
  * Edits a cell in place: focusing it selects it, clicking it is Enter (the
  * grid's own accessible-table behaviour), which opens the overlay editor in
- * `#portal`; the new text is typed and committed with Enter.
+ * `#portal`; the new text is typed and committed with Enter. Enter acts on
+ * the grid's selection as last rendered, so the click waits until the cell
+ * shows as selected.
+ *
+ * The grid is focused first: focusing a grid that has no selection selects
+ * its first cell, and that focus handler also runs (with no selection yet)
+ * when a cell's focus bubbles up, overriding the cell's own selection.
  */
 export async function editCell(column: string, row: number, value: string): Promise<void> {
-  const cell = await gridCell(column, row);
-  await browser.execute((el: HTMLElement) => {
-    el.focus();
-    el.click();
-  }, cell);
+  const grid = activePanel().$('[role="region"] canvas[data-testid="data-grid-canvas"]');
+  await browser.execute((el: HTMLElement) => el.focus(), await grid);
+  await grid.$('td[aria-selected="true"]').waitForExist({ timeoutMsg: "focusing the grid selected no cell" });
+  await browser.execute((el: HTMLElement) => el.focus(), await gridCell(column, row));
+  await browser.waitUntil(async () => (await (await gridCell(column, row)).getAttribute("aria-selected")) === "true", {
+    timeoutMsg: `cell ${column}[${row}] is not selected`,
+  });
+  await browser.execute((el: HTMLElement) => el.click(), await gridCell(column, row));
   const editor = $("#portal textarea");
   await editor.waitForDisplayed({ timeoutMsg: "the cell editor did not open" });
   await browser.keys([MOD, "a"]);
-  await browser.keys(value.split(""));
+  // One key per command, as in typeCode.
+  for (const key of value) await browser.keys(key);
   await browser.keys(Key.Enter);
   await editor.waitForExist({ reverse: true });
 }

@@ -240,6 +240,9 @@ pub async fn mysql_container(version: &str) -> TestDb {
             .with_env_var("MYSQL_ROOT_PASSWORD", password)
             .with_container_name(&alias)
             .with_network(NETWORK)
+            // Many MySQL 8 containers initialise at once on a CI runner: the
+            // default 60 s is not always enough (as for 5.7 above).
+            .with_startup_timeout(std::time::Duration::from_secs(180))
             .start()
             .await
             .expect("start mysql container");

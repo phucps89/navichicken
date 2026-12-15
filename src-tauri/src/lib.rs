@@ -1,5 +1,6 @@
 //! Navichicken desktop app: the only crate that touches Tauri.
 
+pub mod app_windows;
 pub mod bindings;
 pub mod commands;
 pub mod engine;
@@ -164,7 +165,13 @@ pub fn run() {
             state.events.attach(app.handle().clone());
             app.manage(state);
             app.manage(exit_gate::ExitGate::default());
+            app_windows::create(app)?;
+            tracing::info!("setup done");
             Ok(())
+        })
+        // Startup tracing: the webview is up once its first page loads.
+        .on_page_load(|webview, payload| {
+            tracing::info!(webview = webview.label(), event = ?payload.event(), "page load");
         })
         .build(tauri::generate_context!())
         .expect("error while building the Tauri application")

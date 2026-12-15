@@ -622,8 +622,13 @@ mod tests {
         let c = canceller();
         let run = c.begin_run().await;
         // The KILL cannot be delivered (no server at 127.0.0.1:1).
+        // Windows retries a refused TCP connect, which can outlast the 1 s
+        // timeout, so the failure may surface as a timeout instead.
         let err = c.cancel().await.unwrap_err();
-        assert_eq!(err.code, codes::DB_CONNECT_FAILED, "{err:?}");
+        assert!(
+            [codes::DB_CONNECT_FAILED, codes::DB_TIMEOUT].contains(&err.code.as_str()),
+            "{err:?}"
+        );
         assert!(!run.finish(), "the statement was not stopped");
         assert!(c.state().cancelled.is_none());
     }

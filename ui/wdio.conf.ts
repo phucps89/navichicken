@@ -31,6 +31,8 @@ const application = process.env.NC_E2E_APP ?? path.join(repoDir, "target", "debu
 const tauriDriverBin = process.env.TAURI_DRIVER ?? path.join(os.homedir(), ".cargo", "bin", `tauri-driver${exe}`);
 const e2eRoot = process.env.NC_E2E_ROOT ?? path.join(os.tmpdir(), "navichicken-e2e");
 const DRIVER_PORT = 4444;
+/** Screenshots and page text of failed tests (uploaded by CI with the app logs). */
+const failuresDir = path.join(e2eRoot, "failures");
 
 let tauriDriver: ChildProcess | undefined;
 let stopping = false;
@@ -88,11 +90,15 @@ export const config: WebdriverIO.Config = {
     fs.mkdirSync(e2eRoot, { recursive: true });
     if (process.env.NC_E2E_SKIP_BUILD === "1") return;
     // `tauri build` runs `pnpm build` (beforeBuildCommand), which sees VITE_E2E.
+    // The wdio launcher sets NODE_ENV=test, which would make Vite bundle
+    // React's development build (StrictMode then mounts every effect twice,
+    // and Glide Data Grid never renders its accessible table): the UI is built
+    // for production, as shipped.
     const build = spawnSync("pnpm", ["tauri", "build", "--debug", "--no-bundle"], {
       cwd: uiDir,
       stdio: "inherit",
       shell: process.platform === "win32",
-      env: { ...process.env, VITE_E2E: "1" },
+      env: { ...process.env, VITE_E2E: "1", NODE_ENV: "production" },
     });
     if (build.status !== 0) throw new Error(`E2E build failed (exit ${build.status})`);
   },
@@ -119,6 +125,25 @@ export const config: WebdriverIO.Config = {
       }
     });
     await waitForPort(DRIVER_PORT, 15_000);
+  },
+
+  /** A failed test leaves a screenshot and the page text (with the result grids' accessible tables). */
+  async afterTest(test, _context, { passed }) {
+    if (passed) return;
+    fs.mkdirSync(failuresDir, { recursive: true });
+    const name = `${test.parent} ${test.title}`.replace(/[^\w.-]+/g, "_").slice(0, 120);
+    try {
+      await browser.saveScreenshot(path.join(failuresDir, `${name}.png`));
+    } catch (e) {
+      console.error("no screenshot:", e);
+    }
+    // Password fields emptied: nothing typed into them is written out.
+    const html = await browser.execute(() => {
+      const copy = document.body.cloneNode(true) as HTMLElement;
+      for (const input of copy.querySelectorAll('input[type="password"]')) input.removeAttribute("value");
+      return copy.outerHTML;
+    });
+    fs.writeFileSync(path.join(failuresDir, `${name}.html`), html);
   },
 
   afterSession() {
