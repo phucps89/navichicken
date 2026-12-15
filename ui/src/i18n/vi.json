@@ -71,7 +71,8 @@
     "disconnected": {
       "closed": "“{{name}}” chưa được mở.",
       "lost": "Đã mất kết nối tới “{{name}}”.",
-      "deleted": "Kết nối của tab này không còn nữa."
+      "deleted": "Kết nối của tab này không còn nữa.",
+      "settings_changed": "“{{name}}” đã được đóng vì môi trường hoặc chế độ chỉ đọc của nó vừa thay đổi. Hãy mở lại để làm việc với thiết lập mới."
     }
   },
   "status": {
@@ -377,6 +378,7 @@
       "rds_apply": "Dùng thiết lập cho RDS",
       "prod_tls_warning": "Đây là kết nối production nhưng TLS đang tắt hoặc có thể quay về kết nối không mã hoá.",
       "rename_open_notice": "Kết nối này đang mở. Tên mới có hiệu lực sau khi kết nối lại: trước đó, các hộp xác nhận yêu cầu gõ tên kết nối vẫn dùng tên cũ.",
+      "safety_open_notice": "Kết nối này đang mở. Khi lưu, kết nối sẽ được đóng để môi trường hoặc chế độ chỉ đọc mới có hiệu lực khi bạn mở lại.",
       "tab_general": "Chung",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",

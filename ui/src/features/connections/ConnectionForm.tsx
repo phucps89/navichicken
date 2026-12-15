@@ -181,6 +181,12 @@ export function ConnectionForm({
   const { data: appInfo } = useAppInfo();
   const kinds = kindChoices(appInfo?.drivers);
   const isOpen = useSessions((s) => (initial ? s.open[initial.config.id] !== undefined : false));
+  // Saving closes an open connection whose environment or read-only flag changed (so they apply);
+  // a new name alone applies at the next open.
+  const safetyChangedWhileOpen =
+    isOpen &&
+    initial !== null &&
+    (config.environment !== initial.config.environment || config.read_only !== initial.config.read_only);
 
   const update = (patch: Partial<ConnectionConfig_Serialize>) => setConfig((c) => ({ ...c, ...patch }));
   const updateTls = (patch: Partial<ConnectionConfig_Serialize["tls"]>) =>
@@ -284,7 +290,14 @@ export function ConnectionForm({
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    save.mutate(input(), { onSuccess: onDone });
+    // Saved while open with new safety settings: the backend closed it (`apply_saved`).
+    const closes = safetyChangedWhileOpen;
+    save.mutate(input(), {
+      onSuccess: (view) => {
+        if (closes) useSessions.getState().closedForSettings(view.config.id);
+        onDone();
+      },
+    });
   };
 
   const secretProps = (name: SecretName) => ({
@@ -300,7 +313,8 @@ export function ConnectionForm({
   const tls = tlsChoices(config);
   const tlsReasons = [...new Set(tls.flatMap((c) => (c.reason ? [c.reason] : [])))];
   const tlsModeRefused = tls.find((c) => c.mode === config.tls.mode)?.reason ?? null;
-  const renamedWhileOpen = isOpen && initial !== null && config.name.trim() !== initial.config.name.trim();
+  const renamedWhileOpen =
+    isOpen && initial !== null && !safetyChangedWhileOpen && config.name.trim() !== initial.config.name.trim();
 
   return (
     <form className="grid gap-4" onSubmit={submit}>
@@ -330,6 +344,7 @@ export function ConnectionForm({
       {config.kind === "Mongo" && ssh ? (
         <Notice icon={<AlertTriangle />}>{t("connections.form.mongo.ssh_warning")}</Notice>
       ) : null}
+      {safetyChangedWhileOpen ? <Notice icon={<Info />}>{t("connections.form.safety_open_notice")}</Notice> : null}
       {renamedWhileOpen ? <Notice icon={<Info />}>{t("connections.form.rename_open_notice")}</Notice> : null}
 
       <Tabs defaultValue="general">

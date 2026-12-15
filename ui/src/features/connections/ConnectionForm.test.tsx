@@ -11,6 +11,7 @@ import type {
   ParsedUri_Serialize,
 } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
+import { ConnectionClosedBar } from "./ConnectionClosed";
 import { ConnectionForm } from "./ConnectionForm";
 import { KINDS, kindChoices, newConfig } from "./formModel";
 import { useSessions } from "./sessionStore";
@@ -105,6 +106,8 @@ beforeEach(async () => {
         return { profiles: [], active: "p1", os_keychain_available: true };
       case "parse_connection_uri":
         return parsed;
+      case "list_connections":
+        return [{ config: redisConfig(), secrets: noSecrets }];
       case "test_connection":
         return {
           steps: [
@@ -584,5 +587,54 @@ describe("ConnectionForm for Redis and MongoDB", () => {
     await user.clear(name);
     await user.type(name, "cache");
     expect(screen.queryByText(t("connections.form.rename_open_notice"))).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["environment", async (user: ReturnType<typeof userEvent.setup>) => user.selectOptions(screen.getByLabelText(t("connections.form.environment")), "Prod")],
+    ["read-only", async (user: ReturnType<typeof userEvent.setup>) => user.click(screen.getByLabelText(t("connections.form.read_only")))],
+  ] as const)("saving a changed %s of an open connection closes it and says why", async (_what, change) => {
+    const user = userEvent.setup();
+    act(() =>
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] }),
+    );
+    const onDone = vitest.fn();
+    renderWithProviders(
+      <>
+        <ConnectionForm initial={{ config: redisConfig(), secrets: noSecrets }} onDone={onDone} />
+        <ConnectionClosedBar connId="c1" />
+      </>,
+    );
+    expect(screen.queryByText(t("connections.form.safety_open_notice"))).not.toBeInTheDocument();
+    await change(user);
+    // Before saving: saving will close it.
+    expect(await screen.findByText(t("connections.form.safety_open_notice"))).toBeInTheDocument();
+    expect(screen.queryByText(t("connections.form.rename_open_notice"))).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    // After: shown as closed, with the reason and a way to open it again.
+    expect(useSessions.getState().open.c1).toBeUndefined();
+    const bar = await screen.findByRole("status");
+    expect(bar).toHaveTextContent(t("tabs.disconnected.settings_changed", { name: "cache" }));
+    expect(bar).toContainElement(screen.getByRole("button", { name: t("editor.open_connection") }));
+    // Opened again: the reason is gone with the closed state.
+    act(() =>
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] }),
+    );
+    act(() => useSessions.getState().closed("c1"));
+    expect(await screen.findByRole("status")).toHaveTextContent(t("tabs.disconnected.closed", { name: "cache" }));
+  });
+
+  it("a name-only change of an open connection keeps it open", async () => {
+    const user = userEvent.setup();
+    act(() =>
+      useSessions.getState().opened({ conn_id: "c1", server: { product: "Redis", version: "7.2" }, via_tunnel: false, warnings: [] }),
+    );
+    const onDone = edit({ config: redisConfig(), secrets: noSecrets });
+    await user.type(screen.getByLabelText(t("connections.form.name")), "-2");
+    expect(screen.getByText(t("connections.form.rename_open_notice"))).toBeInTheDocument();
+    expect(screen.queryByText(t("connections.form.safety_open_notice"))).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: t("connections.form.save") }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(useSessions.getState().open.c1).toBeDefined();
   });
 });

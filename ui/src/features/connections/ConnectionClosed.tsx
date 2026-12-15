@@ -15,7 +15,8 @@ export function useConnectionUsable(connId: string | null | undefined): boolean 
 
 /**
  * The line a tab shows while its connection cannot be used: not open
- * (closed by the user, or never opened), lost (tunnel down) or deleted.
+ * (closed by the user, never opened, or closed because its safety settings
+ * were saved while it was open), lost (tunnel down) or deleted.
  * Offers to open it (again) unless it was deleted. Renders nothing while
  * the connection is usable.
  */
@@ -25,10 +26,17 @@ export function ConnectionClosedBar({ connId }: { connId: string | null }) {
   const connection = connections.data?.find((c) => c.config.id === connId);
   const info = useSessions((s) => (connId ? s.open[connId] : undefined));
   const opening = useSessions((s) => (connId ? s.opening[connId] === true : false));
+  const closedBecause = useSessions((s) => (connId ? s.closedBecause[connId] : undefined));
   const openConnection = useOpenConnection();
   if (isUsable(info)) return null;
   const deleted = connId === null || (connections.data !== undefined && connection === undefined);
-  const message = deleted ? "tabs.disconnected.deleted" : info?.link === "down" ? "tabs.disconnected.lost" : "tabs.disconnected.closed";
+  const message = deleted
+    ? "tabs.disconnected.deleted"
+    : info?.link === "down"
+      ? "tabs.disconnected.lost"
+      : closedBecause === "settings_changed"
+        ? "tabs.disconnected.settings_changed"
+        : "tabs.disconnected.closed";
   return (
     <div role="status" className="flex items-center gap-2 border-b bg-muted/40 px-2 py-1 text-xs text-muted-foreground">
       <span>{t(message, { name: connection?.config.name ?? "" })}</span>

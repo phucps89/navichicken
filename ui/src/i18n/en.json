@@ -71,7 +71,8 @@
     "disconnected": {
       "closed": "“{{name}}” is not open.",
       "lost": "The connection to “{{name}}” was lost.",
-      "deleted": "The connection of this tab no longer exists."
+      "deleted": "The connection of this tab no longer exists.",
+      "settings_changed": "“{{name}}” was closed because its environment or read-only setting changed. Open it again to work under the new settings."
     }
   },
   "status": {
@@ -377,6 +378,7 @@
       "rds_apply": "Use RDS settings",
       "prod_tls_warning": "This is a production connection, but TLS is off or may fall back to an unencrypted connection.",
       "rename_open_notice": "This connection is open. The new name applies after you reconnect: until then, confirmations that ask you to type the connection name still expect the old one.",
+      "safety_open_notice": "This connection is open. Saving closes it, so that the new environment or read-only setting applies when you open it again.",
       "tab_general": "General",
       "tab_ssh": "SSH",
       "tab_tls": "TLS",
