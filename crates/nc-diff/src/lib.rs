@@ -5,6 +5,11 @@
 //! only, so a rename stays a rename. Depends on `nc-core` only, never on a
 //! driver; Phase 4 (schema compare) reuses [`order_changes`].
 //!
+//! Before a draft is diffed, [`validate_table`] reports what no server would
+//! accept or what the designer must not change; when the table is read
+//! again (a concurrent change, a partly applied MySQL change, a restart),
+//! [`merge_draft`] carries the draft over to it, keeping the ids.
+//!
 //! **Change groups.** Most changes render to their own statement. A few must
 //! take effect together, because MySQL requires an `AUTO_INCREMENT` column
 //! to be the first part of a key at the end of every statement (error 1075):
@@ -17,10 +22,14 @@
 //! a column inside its `CreateTable` instead.
 
 mod diff;
+mod merge;
 mod order;
+mod validate;
 
 pub use diff::diff_table;
+pub use merge::{MergeOutcome, merge_draft};
 pub use order::order_changes;
+pub use validate::validate_table;
 
 /// Tables and helpers shared by the test modules.
 #[cfg(test)]

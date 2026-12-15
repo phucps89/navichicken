@@ -46,7 +46,7 @@ jobs:
       - if: runner.os == 'Linux'
         uses: taiki-e/install-action@cargo-llvm-cov
       - if: runner.os == 'Linux'
-        run: cargo llvm-cov -p nc-core -p nc-secrets -p nc-profile --fail-under-lines 80
+        run: cargo llvm-cov -p nc-core -p nc-secrets -p nc-profile -p nc-diff --fail-under-lines 80
 
   # Container-backed tests (MySQL, Postgres, Redis 7 + 6.2, Redis Cluster, MongoDB
   # 7.0 + 5.0, OpenSSH). Every driver crate (and nc-tunnel) forwards its
