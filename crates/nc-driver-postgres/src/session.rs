@@ -853,8 +853,6 @@ impl PgCanceller {
                         .await
                         .map_err(|e| connect_error(&e))
                 }
-                #[cfg(not(unix))]
-                Dial::Unix { .. } => Err(NcError::new(codes::CONFIG_UNIX_SOCKET_UNSUPPORTED)),
             }
         };
         match tokio::time::timeout(self.timeout, send).await {
