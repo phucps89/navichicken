@@ -4,7 +4,7 @@
 use nc_core::model::{
     Check, Column, ColumnDefault, ConflictReason, ElementId, ElementKind, FkAction, ForeignKey,
     GeneratedColumn, IdentityKind, Index, IndexPart, MergeConflict, PrimaryKey, Table,
-    TableOptions,
+    TableOptions, table_fingerprint,
 };
 use nc_core::schema::TableRef;
 use std::collections::{HashMap, HashSet};
@@ -27,13 +27,26 @@ pub struct MergeOutcome {
 /// restart (design §5). Per element kind (columns, primary key, indexes,
 /// foreign keys, checks):
 ///
-/// 1. Each `fresh` element gets the id of the draft element with the same
-///    name and definition (the change already ran on the server), else of
-///    the draft element with the same name when the draft renames it and
-///    the server no longer has the old name (the rename ran, a later edit of
-///    the element did not), else of the `original` element with the same
-///    name, else a new id (added on the server). The primary key matches whatever its name: a table has one.
-///    An id goes to one element only.
+/// 1. Each `fresh` element gets a session id (Task-3-review C1/I1):
+///    - when the whole table is the draft again (ids, `auto_increment` and
+///      `has_rows` aside) and not the original, the draft fully ran: the
+///      draft's ids, and the outcome's draft is the server table with
+///      nothing pending, without conflicts;
+///    - per kind, when the server holds the same elements as `original`
+///      (nothing of this kind ran), the original's ids, else when it holds
+///      the draft's (all of it ran), the draft's;
+///    - else per element: the original's id when the server element equals
+///      the original element of its name (its pending change has not run,
+///      so a pending swap or rename survives a reopen); else the draft
+///      element's of the same name and definition (the change ran); else
+///      the draft element's of the same name that renames an original
+///      element, when every field of the server element is the original's
+///      or the draft's value (the rename ran, a later edit did not); else
+///      the original element's of the same name; else a new id (added on
+///      the server).
+///
+///    The primary key matches whatever its name: a table has one. An id
+///    goes to one element only.
 /// 2. [`MergeOutcome::original`] is `fresh` with those ids (and the table id
 ///    of `original`), so a pending rename is still a rename.
 /// 3. [`MergeOutcome::draft`] replays the draft on it:
@@ -49,6 +62,8 @@ pub struct MergeOutcome {
 ///    - an element the draft adds: added, with a `NameTakenOnServer` when a
 ///      server element now has its name (it is kept with its name, so
 ///      validation reports the clash; a second primary key is not kept);
+///      the same conflict for a pending rename into a name an element the
+///      server added now has (the rename stays pending);
 ///    - an element the server added: kept.
 ///
 ///    Columns keep the draft's order when the draft reorders them, else the
@@ -59,10 +74,12 @@ pub struct MergeOutcome {
 ///    name, inbound foreign keys, `has_rows` and `unsupported` come from
 ///    `fresh`.
 ///
-/// Names compare exactly. A clash in case only (MySQL), or a draft rename
-/// into a name a server element now has, is left to validation
-/// (`ddl.duplicate_name`).
+/// Names compare exactly; a clash in case only (MySQL) is left to
+/// validation (`ddl.duplicate_name`).
 pub fn merge_draft(original: &Table, draft: &Table, fresh: &Table) -> MergeOutcome {
+    if let Some(applied) = fully_applied(original, draft, fresh) {
+        return applied;
+    }
     let mut conflicts = Vec::new();
     let columns = merge_elements(
         &original.columns,
@@ -164,6 +181,12 @@ fn merge_elements<T: Element>(
         reason,
     };
 
+    // Names of the elements the server added (no session id before).
+    let server_added: HashSet<&str> = merged_original
+        .iter()
+        .filter(|f| !originals.contains_key(f.id()) && !drafts.contains_key(f.id()))
+        .map(|f| f.key())
+        .collect();
     let mut merged: HashMap<ElementId, T> = HashMap::new();
     for f in &merged_original {
         let kept = match (originals.get(f.id()), drafts.get(f.id())) {
@@ -175,6 +198,10 @@ fn merge_elements<T: Element>(
                     let field = field.to_owned();
                     conflict(d, ConflictReason::ChangedOnServer { field, draft_value })
                 }));
+                // A pending rename into a name the server now uses.
+                if o.key() != d.key() && m.key() == d.key() && server_added.contains(d.key()) {
+                    conflicts.push(conflict(d, ConflictReason::NameTakenOnServer));
+                }
                 Some(m)
             }
             // Dropped by the draft: holds unless the server changed it.
@@ -220,56 +247,114 @@ fn merge_elements<T: Element>(
     }
 }
 
-/// `fresh` with ids: the draft element's of the same name and definition,
-/// else the draft element's of the same name when the draft renames it and
-/// the server no longer has the old name, else the original element's of
-/// the same name (key), else a new one.
+/// `fresh` under the session's ids (design §5, Task-3-review C1/I1).
+///
+/// When the server holds the same elements as `original` (by name, compared
+/// without ids), nothing of this kind ran: the original's ids. Else, when it
+/// holds the draft's, everything ran: the draft's ids. Else per element, in
+/// this order, each id going to one element only:
+/// 1. the original element of the same name when the server element equals
+///    it (its pending change, if any, has not run);
+/// 2. the draft element of the same name and definition (the change ran);
+/// 3. the draft element of the same name that renames an original element,
+///    when every field of the server element is the original's or the
+///    draft's value (the rename ran, a later edit did not: MySQL stops at
+///    the first failing statement);
+/// 4. the original element of the same name (changed on the server);
+/// 5. a new id (added on the server).
 fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T]) -> Vec<T> {
+    if let Some(same) = relabel(original, fresh).or_else(|| relabel(draft, fresh)) {
+        return same;
+    }
+    let originals = by_id(original);
     let mut claimed: HashSet<&ElementId> = HashSet::new();
     let mut ids: Vec<Option<ElementId>> = vec![None; fresh.len()];
-    for (slot, f) in ids.iter_mut().zip(fresh) {
-        let same = |d: &&T| d.with_id(f.id()) == *f;
-        if let Some(d) = draft
-            .iter()
-            .filter(same)
-            .find(|d| !claimed.contains(d.id()))
-        {
-            claimed.insert(d.id());
-            *slot = Some(d.id().clone());
-        }
-    }
-    // A draft rename that ran while a later edit of the element did not
-    // (MySQL stops at the first failing statement): the server has the new
-    // name and no longer the old one.
-    let originals = by_id(original);
-    let renamed_on_server = |d: &T| {
-        originals
-            .get(d.id())
-            .is_some_and(|o| o.key() != d.key() && !fresh.iter().any(|f| f.key() == o.key()))
-    };
-    for (slot, f) in ids.iter_mut().zip(fresh).filter(|(slot, _)| slot.is_none()) {
-        if let Some(d) = draft
-            .iter()
-            .find(|d| d.key() == f.key() && !claimed.contains(d.id()) && renamed_on_server(d))
-        {
-            claimed.insert(d.id());
-            *slot = Some(d.id().clone());
-        }
-    }
-    for (slot, f) in ids.iter_mut().zip(fresh).filter(|(slot, _)| slot.is_none()) {
-        if let Some(o) = original
-            .iter()
-            .find(|o| o.key() == f.key() && !claimed.contains(o.id()))
-        {
-            claimed.insert(o.id());
-            *slot = Some(o.id().clone());
-        }
-    }
+    let unchanged = |f: &T, o: &T| o.key() == f.key() && f.with_id(o.id()) == *o;
+    claim(fresh, &mut ids, &mut claimed, original, unchanged);
+    claim(fresh, &mut ids, &mut claimed, draft, |f, d| {
+        f.with_id(d.id()) == *d
+    });
+    claim(fresh, &mut ids, &mut claimed, draft, |f, d| {
+        d.key() == f.key()
+            && originals
+                .get(d.id())
+                .is_some_and(|o| o.key() != d.key() && T::explained(f, o, d))
+    });
+    claim(fresh, &mut ids, &mut claimed, original, |f, o| {
+        o.key() == f.key()
+    });
     fresh
         .iter()
         .zip(ids)
         .map(|(f, id)| f.with_id(&id.unwrap_or_else(ElementId::new)))
         .collect()
+}
+
+/// Gives each server element without an id yet the id of the first
+/// unclaimed candidate that `fits` it.
+fn claim<'a, T: Element>(
+    fresh: &[T],
+    ids: &mut [Option<ElementId>],
+    claimed: &mut HashSet<&'a ElementId>,
+    candidates: &'a [T],
+    fits: impl Fn(&T, &T) -> bool,
+) {
+    for (slot, f) in ids.iter_mut().zip(fresh).filter(|(slot, _)| slot.is_none()) {
+        if let Some(c) = candidates
+            .iter()
+            .find(|c| !claimed.contains(c.id()) && fits(f, c))
+        {
+            claimed.insert(c.id());
+            *slot = Some(c.id().clone());
+        }
+    }
+}
+
+/// `fresh` under the ids of `reference` when both hold the same elements
+/// (matched by name, compared without ids), else `None`.
+fn relabel<T: Element>(reference: &[T], fresh: &[T]) -> Option<Vec<T>> {
+    if reference.len() != fresh.len() {
+        return None;
+    }
+    let mut used: HashSet<&ElementId> = HashSet::new();
+    let mut relabelled = Vec::with_capacity(fresh.len());
+    for f in fresh {
+        let r = reference
+            .iter()
+            .find(|r| r.key() == f.key() && !used.contains(r.id()) && f.with_id(r.id()) == **r)?;
+        used.insert(r.id());
+        relabelled.push(f.with_id(r.id()));
+    }
+    Some(relabelled)
+}
+
+/// When `fresh` is the draft (ids, `auto_increment` and `has_rows` aside)
+/// and not the original, the draft fully ran: `fresh` under the draft's
+/// ids, with nothing pending.
+fn fully_applied(original: &Table, draft: &Table, fresh: &Table) -> Option<MergeOutcome> {
+    let server = table_fingerprint(fresh);
+    if server != table_fingerprint(draft) || server == table_fingerprint(original) {
+        return None;
+    }
+    let applied = Table {
+        id: original.id.clone(),
+        columns: relabel(&draft.columns, &fresh.columns)?,
+        primary_key: relabel(draft.primary_key.as_slice(), fresh.primary_key.as_slice())?
+            .into_iter()
+            .next(),
+        indexes: relabel(&draft.indexes, &fresh.indexes)?,
+        foreign_keys: relabel(&draft.foreign_keys, &fresh.foreign_keys)?,
+        checks: relabel(&draft.checks, &fresh.checks)?,
+        ..fresh.clone()
+    };
+    Some(MergeOutcome {
+        draft: Table {
+            id: draft.id.clone(),
+            ..applied.clone()
+        },
+        original: applied,
+        conflicts: Vec::new(),
+    })
 }
 
 /// The ids of `merged` in draft order: the draft's when it reorders the
@@ -394,6 +479,8 @@ trait Fields: Sized {
     fn merge(o: &Self, f: &Self, d: &Self, changed: &mut Vec<(&'static str, String)>) -> Self;
     /// The fields in which `a` and `b` differ.
     fn differing(a: &Self, b: &Self) -> Vec<&'static str>;
+    /// Whether every field of `f` has `o`'s or `d`'s value.
+    fn explained(f: &Self, o: &Self, d: &Self) -> bool;
 }
 
 /// `fields!(T [not merged..]; merged..)`: every field of `T` is listed
@@ -427,6 +514,10 @@ macro_rules! fields {
                     }
                 )+
                 fields
+            }
+
+            fn explained(f: &Self, o: &Self, d: &Self) -> bool {
+                $( (f.$field == o.$field || f.$field == d.$field) )&&+
             }
         }
     };
@@ -660,16 +751,194 @@ mod tests {
         assert_eq!(m.draft.columns[1], draft.columns[1]);
         assert_eq!(diff_kinds(&m), ["AlterColumn"]);
 
-        // While the old name is still there, the rename has not run: a
-        // server column of the new name is someone else's (the clash is
-        // left to validation, `ddl.duplicate_name`).
+        // While the old name is still there unchanged, the rename has not
+        // run: a server column of the new name is someone else's, and the
+        // pending rename now collides with it.
         let mut server = orig.clone();
         server.columns.push(column("customer", "int"));
         let m = merge_draft(&orig, &draft, &reload(&server));
-        assert!(m.conflicts.is_empty());
+        assert_eq!(
+            m.conflicts,
+            [conflict(
+                ElementKind::Column,
+                &orig.columns[1].id,
+                "customer",
+                ConflictReason::NameTakenOnServer
+            )]
+        );
         assert_eq!(m.original.columns[1].id, orig.columns[1].id);
         assert_ne!(m.original.columns[3].id, draft.columns[1].id);
         assert_eq!(names(&m.draft), ["id", "customer", "note", "customer"]);
+    }
+
+    /// `orders` plus `first_name` and `last_name`, both `varchar(50)`, and a
+    /// draft that swaps their names.
+    fn name_swap() -> (Table, Table) {
+        let (mut orig, _) = orders();
+        orig.columns.push(column("first_name", "varchar(50)"));
+        orig.columns.push(column("last_name", "varchar(50)"));
+        let mut draft = orig.clone();
+        draft.columns[3].name = "last_name".into();
+        draft.columns[4].name = "first_name".into();
+        (orig, draft)
+    }
+
+    #[test]
+    fn merge_keeps_a_same_type_swap_on_reopen() {
+        // (Task-3-review C1)
+        let (orig, draft) = name_swap();
+        let m = merge_draft(&orig, &draft, &reload(&orig));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.original, orig);
+        assert_eq!(m.draft, draft);
+        assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+
+        // Also when the server changed something else meanwhile.
+        let mut server = orig.clone();
+        server.indexes = vec![index("ix_note", "note")];
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.original.columns[3].id, orig.columns[3].id);
+        assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+    }
+
+    #[test]
+    fn merge_keeps_an_index_swap_on_reopen() {
+        // (Task-3-review C1)
+        let (mut orig, _) = orders();
+        orig.indexes = vec![index("ix_a", "note"), index("ix_b", "note")];
+        let mut draft = orig.clone();
+        draft.indexes[0].name = "ix_b".into();
+        draft.indexes[1].name = "ix_a".into();
+        let m = merge_draft(&orig, &draft, &reload(&orig));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+
+        let mut server = orig.clone();
+        server.columns.push(column("remark", "text"));
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+    }
+
+    #[test]
+    fn merge_keeps_rename_to_old_plus_a_new_column_of_the_old_name() {
+        // (Task-3-review C1) note → note_old, and a new `note` of the same type.
+        let (orig, mut draft) = orders();
+        draft.columns[2].name = "note_old".into();
+        draft.columns.push(column("note", "varchar(20)"));
+        let m = merge_draft(&orig, &draft, &reload(&orig));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.draft, draft);
+        assert_eq!(diff_kinds(&m), ["RenameColumn", "AddColumn"]);
+
+        let mut server = orig.clone();
+        server.checks = vec![check("ck_id", "id > 0")];
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.original.columns[2].id, orig.columns[2].id);
+        assert_eq!(diff_kinds(&m), ["RenameColumn", "AddColumn"]);
+    }
+
+    #[test]
+    fn merge_colleague_column_with_the_rename_target_is_a_conflict() {
+        // (Task-3-review C1) The draft renames note → remark; a colleague
+        // added `remark` with the same definition, `note` is still there.
+        let (orig, mut draft) = orders();
+        draft.columns[2].name = "remark".into();
+        let mut server = orig.clone();
+        server.columns.push(column("remark", "varchar(20)"));
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert_eq!(
+            m.conflicts,
+            [conflict(
+                ElementKind::Column,
+                &orig.columns[2].id,
+                "remark",
+                ConflictReason::NameTakenOnServer
+            )]
+        );
+        // The rename is still pending (validation reports the clash).
+        assert_eq!(m.original.columns[2].id, orig.columns[2].id);
+        assert_eq!(m.draft.columns[2].name, "remark");
+        assert_eq!(names(&m.draft), ["id", "customer_id", "remark", "remark"]);
+    }
+
+    #[test]
+    fn merge_does_not_adopt_an_unrelated_column_under_the_new_name() {
+        // (Task-3-review I1) The draft renames note → remark; someone dropped
+        // `note` and created an unrelated `remark text`.
+        let (orig, mut draft) = orders();
+        draft.columns[2].name = "remark".into();
+        let mut server = orig.clone();
+        server.columns.remove(2);
+        let mut remark = column("remark", "text");
+        remark.comment = Some("someone else's".into());
+        server.columns.push(remark);
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert_eq!(
+            m.conflicts,
+            [conflict(
+                ElementKind::Column,
+                &orig.columns[2].id,
+                "remark",
+                ConflictReason::RemovedOnServer
+            )]
+        );
+        assert_ne!(m.original.columns[2].id, orig.columns[2].id);
+        assert!(diff_kinds(&m).is_empty());
+    }
+
+    #[test]
+    fn merge_reopen_after_a_full_apply_has_no_pending_changes() {
+        // (Task-3-review C1)
+        let (orig, mut draft) = orders_with_keys();
+        draft.columns[2].name = "remark".into();
+        draft.columns[1].data_type = "bigint".into();
+        draft.columns.push(column("total", "int"));
+        draft.indexes.clear();
+        let mut server = draft.clone();
+        server.options.auto_increment = Some(77);
+        let m = merge_draft(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert!(diff_kinds(&m).is_empty());
+        assert_eq!(
+            m.draft,
+            Table {
+                id: draft.id.clone(),
+                ..m.original.clone()
+            }
+        );
+        assert_eq!(m.original.columns[2].id, draft.columns[2].id);
+        assert_eq!(m.draft.options.auto_increment, Some(77));
+
+        // A swap that ran.
+        let (orig, draft) = name_swap();
+        let m = merge_draft(&orig, &draft, &reload(&draft));
+        assert!(diff_kinds(&m).is_empty());
+        assert_eq!(m.original.columns[3].id, draft.columns[3].id);
+    }
+
+    #[test]
+    fn merge_reopen_when_nothing_ran_returns_the_draft() {
+        // (Task-3-review C1)
+        let (orig, mut draft) = orders_with_keys();
+        draft.columns[2].name = "remark".into();
+        draft.columns[1].data_type = "bigint".into();
+        draft.columns.push(column("total", "int"));
+        draft.indexes.clear();
+        let m = merge_draft(&orig, &draft, &reload(&orig));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.original, orig);
+        assert_eq!(m.draft, draft);
+        assert_eq!(
+            diff_kinds(&m),
+            diff_table(Some(&orig), &draft, None)
+                .changes
+                .iter()
+                .map(|c| kinds(std::slice::from_ref(c))[0])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
