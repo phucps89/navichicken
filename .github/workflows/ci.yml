@@ -34,10 +34,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The desktop app itself (dev mode: does not need ui/dist).
       - run: cargo build -p nc-app
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       # Real OS keychain tests: macOS and Windows only (Linux runners have no secret service).
       - if: runner.os != 'Linux'
-        run: cargo test -p nc-secrets -- --include-ignored
+        run: cargo test -p nc-secrets --no-fail-fast -- --include-ignored
         env:
           NC_TEST_OS_KEYCHAIN: "1"
       # Line coverage gate (>= 80%) for the core crates; one OS is enough.
