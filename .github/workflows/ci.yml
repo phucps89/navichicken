@@ -224,31 +224,8 @@ jobs:
         working-directory: ui
         env:
           NC_E2E_ROOT: ${{ runner.temp }}/navichicken-e2e
-      # TEMPORARY diagnostics (DevToolsActivePort on Windows): start the app with
-      # the WebView2 arguments msedgedriver uses but a fixed debugging port,
-      # check that port, and collect every DevToolsActivePort / WebView2 log.
-      - if: failure() && runner.os == 'Windows'
-        name: WebView2 diagnostics
-        shell: pwsh
-        run: |
-          $out = "$env:RUNNER_TEMP/navichicken-e2e/driver-logs/webview2"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          $env:NC_DATA_DIR = "$env:RUNNER_TEMP/navichicken-e2e/data-manual"
-          New-Item -ItemType Directory -Force $env:NC_DATA_DIR | Out-Null
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--enable-automation --enable-logging --log-level=0 --remote-debugging-port=9333"
-          $app = Start-Process -PassThru "$env:GITHUB_WORKSPACE\target\debug\navichicken.exe"
-          Start-Sleep 25
-          "app alive: $(-not $app.HasExited)"
-          Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select-Object -First 3 -ExpandProperty CommandLine
-          try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9333/json/version -TimeoutSec 5).Content } catch { "port 9333: $_" }
-          Stop-Process -Force -Id $app.Id -ErrorAction SilentlyContinue
-          Get-ChildItem -Recurse -Force -ErrorAction SilentlyContinue -Include DevToolsActivePort,chrome_debug.log,debug.log "$env:LOCALAPPDATA\dev.navichicken.desktop", $env:TEMP | ForEach-Object {
-            $_.FullName
-            Copy-Item $_.FullName (Join-Path $out ($_.FullName -replace '[:\\/]', '_'))
-          }
-          Get-ChildItem -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\dev.navichicken.desktop", "$env:LOCALAPPDATA\dev.navichicken.desktop\EBWebView" | Out-String
       # The app logs of each spec (redacted; only test credentials exist here),
-      # the failed tests' screenshots and page HTML, msedgedriver's log (Windows).
+      # and the failed tests' screenshots and page HTML.
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -256,7 +233,6 @@ jobs:
           path: |
             ${{ runner.temp }}/navichicken-e2e/*/logs/
             ${{ runner.temp }}/navichicken-e2e/failures/
-            ${{ runner.temp }}/navichicken-e2e/driver-logs/
           if-no-files-found: ignore
 
   deny:
