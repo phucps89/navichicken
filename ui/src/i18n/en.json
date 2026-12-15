@@ -905,7 +905,9 @@
         "overwritten_one": "{{count}} existing connection overwritten",
         "overwritten_other": "{{count}} existing connections overwritten",
         "copied_one": "{{count}} connection added as a copy",
-        "copied_other": "{{count}} connections added as copies"
+        "copied_other": "{{count}} connections added as copies",
+        "closed_one": "{{count}} open connection was closed because the import changed its environment or read-only setting. Open it again to work under the new settings.",
+        "closed_other": "{{count}} open connections were closed because the import changed their environment or read-only setting. Open them again to work under the new settings."
       },
       "fix_keys": "These connections point to an SSH key file that is not on this computer. Choose the key file again in their settings:",
       "choose_key": "Choose key file for {{name}}",

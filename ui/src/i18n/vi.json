@@ -905,7 +905,9 @@
         "overwritten_one": "Ghi đè {{count}} kết nối đã tồn tại",
         "overwritten_other": "Ghi đè {{count}} kết nối đã tồn tại",
         "copied_one": "Thêm {{count}} kết nối dưới dạng bản sao",
-        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao"
+        "copied_other": "Thêm {{count}} kết nối dưới dạng bản sao",
+        "closed_one": "Đã đóng {{count}} kết nối đang mở vì bản import đã thay đổi môi trường hoặc chế độ chỉ đọc của nó. Hãy mở lại để làm việc với thiết lập mới.",
+        "closed_other": "Đã đóng {{count}} kết nối đang mở vì bản import đã thay đổi môi trường hoặc chế độ chỉ đọc của chúng. Hãy mở lại để làm việc với thiết lập mới."
       },
       "fix_keys": "Các kết nối này trỏ tới file SSH key không có trên máy này. Hãy chọn lại file key trong phần cài đặt của từng kết nối:",
       "choose_key": "Chọn file key cho {{name}}",

@@ -17,7 +17,8 @@ export const commands = {
 	openProfile: (id: ProfileId, passphrase: SecretInput | null, options?: InvokeOptions) => typedError<ProfileMeta, IpcError_Serialize>(__TAURI_INVOKE("open_profile", { id, passphrase }, options)),
 	exportProfile: (opts: ExportOptions_Deserialize, passphrase: SecretInput, path: string, options?: InvokeOptions) => typedError<number, IpcError_Serialize>(__TAURI_INVOKE("export_profile", { opts, passphrase, path }, options)),
 	readImport: (path: string, passphrase: SecretInput, options?: InvokeOptions) => typedError<ImportSession_Serialize, IpcError_Serialize>(__TAURI_INVOKE("read_import", { path, passphrase }, options)),
-	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportReport, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
+	/** See [`apply`] and [`close_changed`]. */
+	applyImport: (token: string, target: ImportTargetInput, resolutions: { [key in ConnectionId]: ConflictResolution }, options?: InvokeOptions) => typedError<ImportOutcome, IpcError_Serialize>(__TAURI_INVOKE("apply_import", { token, target, resolutions }, options)),
 	discardImport: (token: string, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("discard_import", { token }, options)),
 	listConnections: (options?: InvokeOptions) => typedError<ConnectionView_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("list_connections", undefined, options)),
 	/** See [`save`] and [`apply_saved`]. */
@@ -1395,6 +1396,16 @@ export type ImportItem_Serialize = {
 	conflict: boolean,
 	/**  SSH key file the connection points at that does not exist on this machine. */
 	missing_ssh_key_path: string | null,
+};
+
+/**  What the import dialog gets back from [`apply_import`]. */
+export type ImportOutcome = {
+	report: ImportReport,
+	/**
+	 *  Open connections closed because the import changed their environment
+	 *  or read-only flag ([`close_changed`]).
+	 */
+	closed: ConnectionId[],
 };
 
 export type ImportPreview = ImportPreview_Serialize | ImportPreview_Deserialize;

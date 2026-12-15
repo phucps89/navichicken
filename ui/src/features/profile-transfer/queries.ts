@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
+import { useSessions } from "@/features/connections/sessionStore";
 import { flushTabs } from "@/features/sql-editor/autosave";
 import { commands, type ConflictResolution, type ExportOptions_Deserialize, type ImportTargetInput } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
@@ -71,6 +72,10 @@ export function useApplyImport() {
       // A new profile is opened by the import: pending tab edits belong to the one being left.
       if (target.kind === "new_profile") await flushTabs();
       return call(commands.applyImport(token, target, resolutions));
+    },
+    // Open connections whose environment or read-only flag the import changed were closed by the backend.
+    onSuccess: ({ closed }) => {
+      for (const id of closed) useSessions.getState().closedForSettings(id);
     },
     // Connections changed, or a new profile is open (also when the import failed halfway).
     onSettled: () => client.invalidateQueries(),
