@@ -6,7 +6,7 @@ use nc_core::model::{
     Column, ColumnPosition, ElementId, ForeignKey, Index, PrimaryKey, SchemaChange, SchemaDiff,
     Table, TableChange, TableOption,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The changes that turn `original` into `draft`, ordered by
 /// [`order_changes`].
@@ -26,6 +26,19 @@ use std::collections::HashMap;
 ///   the adds (which run after the renames) the new ones.
 /// - `convert` adds a `ConvertCharset` listing the existing columns that set
 ///   their own collation.
+/// - Renames run in dependency order (a rename takes a name only once its
+///   holder has left it); a cycle (`a`↔`b`) goes through a temporary name
+///   `__nc_tmp_<n>` (the smallest `n` no current or draft name uses), shown
+///   in the preview like any other rename.
+/// - A primary key that loses a dropped column is dropped before the column
+///   and the draft's key added after the columns it needs, never replaced
+///   (dropping the column already removes or alters the key). A dropped
+///   `AUTO_INCREMENT` column whose key is dropped loses `AUTO_INCREMENT`
+///   first (MySQL error 1075).
+/// - An `AUTO_INCREMENT` column must stay keyed: a new table keeps inline the
+///   index that keys it (when the primary key does not start with it), and
+///   the drop and add of a changed index that keys it share a group (see
+///   [`order_changes`] for groups).
 pub fn diff_table(
     original: Option<&Table>,
     draft: &Table,
@@ -34,10 +47,11 @@ pub fn diff_table(
     let changes = match original {
         None => create_table(draft),
         Some(original) => {
-            let alter = |change| SchemaChange::AlterTable {
+            let alter = |(change, group)| SchemaChange::AlterTable {
                 table: original.table.clone(),
                 has_rows: original.has_rows,
                 change,
+                group,
             };
             alter_table(original, draft, convert)
                 .into_iter()
@@ -55,13 +69,31 @@ fn create_table(draft: &Table) -> Vec<SchemaChange> {
         table: draft.table.clone(),
         has_rows: Some(false),
         change,
+        group: None,
     };
+    // An AUTO_INCREMENT column the primary key does not start with keeps
+    // the first index that does inline (MySQL error 1075 otherwise).
+    let pk_first = draft.primary_key.as_ref().and_then(|pk| pk.columns.first());
+    let inline: HashSet<&ElementId> = draft
+        .columns
+        .iter()
+        .filter(|c| c.auto_increment && pk_first != Some(&c.name))
+        .filter_map(|c| {
+            draft
+                .indexes
+                .iter()
+                .find(|i| first_part(i) == Some(c.name.as_str()))
+        })
+        .map(|i| &i.id)
+        .collect();
+    let (inline, separate): (Vec<&Index>, Vec<&Index>) =
+        draft.indexes.iter().partition(|i| inline.contains(&i.id));
     let mut table = draft.clone();
-    table.indexes.clear();
+    table.indexes = inline.into_iter().cloned().collect();
     table.foreign_keys.clear();
     table.has_rows = Some(false);
     let mut changes = vec![SchemaChange::CreateTable { table }];
-    changes.extend(draft.indexes.iter().map(|index| {
+    changes.extend(separate.into_iter().map(|index| {
         alter(TableChange::AddIndex {
             index: index.clone(),
         })
@@ -120,6 +152,45 @@ fn by_id<T>(items: &[T], id: impl Fn(&T) -> &ElementId) -> HashMap<&ElementId, &
     items.iter().map(|item| (id(item), item)).collect()
 }
 
+/// The column an index starts with (`None` for an expression).
+fn first_part(index: &Index) -> Option<&str> {
+    index.parts.first().and_then(|p| p.column.as_deref())
+}
+
+/// Rename steps `(id, from, to)` for one namespace, in an order where each
+/// step takes a name nobody holds at that point (drops have run, adds have
+/// not): a rename waits until the rename of the current holder of its target
+/// has run. When every remaining rename waits (a cycle), the first one goes
+/// to `__nc_tmp_<n>` first, `n` the smallest number whose name is not in
+/// `taken` (every current and draft name) nor held by a pending rename.
+/// Input order is kept where the dependencies allow, so the output is
+/// deterministic.
+fn rename_steps<'a>(
+    mut pending: Vec<(&'a ElementId, String, String)>,
+    taken: &HashSet<&str>,
+) -> Vec<(&'a ElementId, String, String)> {
+    let mut steps = Vec::new();
+    while !pending.is_empty() {
+        let free = pending
+            .iter()
+            .position(|(_, _, to)| !pending.iter().any(|(_, from, _)| from == to));
+        match free {
+            Some(i) => steps.push(pending.remove(i)),
+            None => {
+                let temp = (1..)
+                    .map(|n| format!("__nc_tmp_{n}"))
+                    .find(|t| {
+                        !taken.contains(t.as_str()) && !pending.iter().any(|(_, from, _)| from == t)
+                    })
+                    .expect("an unused temp name exists");
+                let from = std::mem::replace(&mut pending[0].1, temp.clone());
+                steps.push((pending[0].0, from, temp));
+            }
+        }
+    }
+    steps
+}
+
 /// Table changes in an order that is already right within each phase of
 /// [`order_changes`] (it sorts stably): drops of checks, then indexes, then
 /// the primary key; adds of the primary key, then indexes, then checks;
@@ -128,7 +199,7 @@ fn alter_table(
     original: &Table,
     draft: &Table,
     convert: Option<&CharsetChoice>,
-) -> Vec<TableChange> {
+) -> Vec<(TableChange, Option<u32>)> {
     let draft_columns = by_id(&draft.columns, |c| &c.id);
     let original_columns = by_id(&original.columns, |c| &c.id);
     let renames = Renames(
@@ -200,7 +271,19 @@ fn alter_table(
     // Indexes: renamed in place when nothing else changed.
     let draft_indexes = by_id(&draft.indexes, |i| &i.id);
     let original_indexes = by_id(&original.indexes, |i| &i.id);
-    let mut renamed_indexes = Vec::new();
+    // A changed index that keys a column which keeps AUTO_INCREMENT is
+    // dropped and added in one group (the column is never left unkeyed).
+    let keeps_auto_increment = |index: &Index| {
+        let name = first_part(index);
+        original.columns.iter().any(|c| {
+            Some(c.name.as_str()) == name
+                && c.auto_increment
+                && draft_columns.get(&c.id).is_some_and(|d| d.auto_increment)
+        })
+    };
+    let mut groups = 0;
+    let mut grouped = Vec::new();
+    let mut index_renames = Vec::new();
     let mut index_adds = Vec::new();
     for index in &original.indexes {
         match draft_indexes.get(&index.id) {
@@ -209,7 +292,21 @@ fn alter_table(
                     name: d.name.clone(),
                     ..renames.index(index)
                 };
-                if mapped != **d {
+                if mapped != **d && keeps_auto_increment(index) {
+                    groups += 1;
+                    grouped.push((
+                        TableChange::DropIndex {
+                            index: index.clone(),
+                        },
+                        Some(groups),
+                    ));
+                    grouped.push((
+                        TableChange::AddIndex {
+                            index: (*d).clone(),
+                        },
+                        Some(groups),
+                    ));
+                } else if mapped != **d {
                     drops.push(TableChange::DropIndex {
                         index: index.clone(),
                     });
@@ -217,10 +314,7 @@ fn alter_table(
                         index: (*d).clone(),
                     });
                 } else if d.name != index.name {
-                    renamed_indexes.push(TableChange::RenameIndex {
-                        from: index.name.clone(),
-                        index: (*d).clone(),
-                    });
+                    index_renames.push((&index.id, index.name.clone(), d.name.clone()));
                 }
             }
             None => drops.push(TableChange::DropIndex {
@@ -228,6 +322,28 @@ fn alter_table(
             }),
         }
     }
+    let index_names: HashSet<&str> = original
+        .indexes
+        .iter()
+        .chain(&draft.indexes)
+        .map(|i| i.name.as_str())
+        .chain(
+            [&original.primary_key, &draft.primary_key]
+                .into_iter()
+                .flatten()
+                .filter_map(|pk| pk.name.as_deref()),
+        )
+        .collect();
+    let renamed_indexes: Vec<TableChange> = rename_steps(index_renames, &index_names)
+        .into_iter()
+        .map(|(id, from, to)| TableChange::RenameIndex {
+            from,
+            index: Index {
+                name: to,
+                ..draft_indexes[id].clone()
+            },
+        })
+        .collect();
     for index in draft
         .indexes
         .iter()
@@ -239,8 +355,20 @@ fn alter_table(
     }
 
     // Primary key: at most one, compared without its id.
+    let dropped: HashSet<&str> = original
+        .columns
+        .iter()
+        .filter(|c| !draft_columns.contains_key(&c.id))
+        .map(|c| c.name.as_str())
+        .collect();
     let mut pk_adds = Vec::new();
     match (&original.primary_key, &draft.primary_key) {
+        // Dropping the column removes or alters the key: drop it first,
+        // add the new one once its columns exist.
+        (Some(o), Some(d)) if o.columns.iter().any(|c| dropped.contains(c.as_str())) => {
+            drops.push(TableChange::DropPrimaryKey { key: o.clone() });
+            pk_adds.push(TableChange::AddPrimaryKey { key: d.clone() });
+        }
         (Some(o), Some(d)) => {
             let from = renames.primary_key(o);
             let same = PrimaryKey {
@@ -267,24 +395,59 @@ fn alter_table(
             });
         }
     }
-    let mut renamed_columns = Vec::new();
-    for column in &original.columns {
-        if let Some(d) = draft_columns
-            .get(&column.id)
-            .filter(|d| d.name != column.name)
-        {
-            // The old definition under the new name (MySQL 5.7 `CHANGE
-            // COLUMN` restates it); any other change is an `AlterColumn`.
-            renamed_columns.push(TableChange::RenameColumn {
-                from: column.name.clone(),
-                column: Column {
-                    name: d.name.clone(),
+    let column_renames = original
+        .columns
+        .iter()
+        .filter_map(|o| {
+            let d = draft_columns.get(&o.id)?;
+            (d.name != o.name).then(|| (&o.id, o.name.clone(), d.name.clone()))
+        })
+        .collect();
+    let column_names: HashSet<&str> = original
+        .columns
+        .iter()
+        .chain(&draft.columns)
+        .map(|c| c.name.as_str())
+        .collect();
+    // The old definition under the new name (MySQL 5.7 `CHANGE COLUMN`
+    // restates it); any other change is an `AlterColumn`.
+    let renamed_columns: Vec<TableChange> = rename_steps(column_renames, &column_names)
+        .into_iter()
+        .map(|(id, from, to)| TableChange::RenameColumn {
+            from,
+            column: Column {
+                name: to,
+                ..original_columns[id].clone()
+            },
+        })
+        .collect();
+    let mut altered_columns = alter_columns(original, draft, &draft_columns);
+    // A dropped AUTO_INCREMENT column whose key is dropped loses
+    // AUTO_INCREMENT first; `order_changes` puts that before the key drop.
+    for column in original
+        .columns
+        .iter()
+        .filter(|c| c.auto_increment && dropped.contains(c.name.as_str()))
+    {
+        let in_dropped_key = drops.iter().any(|d| match d {
+            TableChange::DropPrimaryKey { key } => key.columns.contains(&column.name),
+            TableChange::DropIndex { index } => index
+                .parts
+                .iter()
+                .any(|p| p.column.as_deref() == Some(&column.name)),
+            _ => false,
+        });
+        if in_dropped_key {
+            altered_columns.push(TableChange::AlterColumn {
+                from: column.clone(),
+                to: Column {
+                    auto_increment: false,
                     ..column.clone()
                 },
+                position: None,
             });
         }
     }
-    let altered_columns = alter_columns(original, draft, &draft_columns);
     let mut column_adds = Vec::new();
     for (i, column) in draft.columns.iter().enumerate() {
         if original_columns.contains_key(&column.id) {
@@ -329,6 +492,8 @@ fn alter_table(
     changes.extend(index_adds);
     changes.extend(check_adds);
     changes.extend(fk_adds);
+    let mut changes: Vec<_> = changes.into_iter().map(|c| (c, None)).collect();
+    changes.extend(grouped);
     changes
 }
 
@@ -975,5 +1140,371 @@ mod tests {
         let draft = orig.clone();
         assert!(diff_table(Some(&orig), &draft, None).is_empty());
         assert!(diff_table(Some(&orig), &orig, None).is_empty());
+    }
+
+    /// Replays the renames of `diff` on `names` (one namespace), failing
+    /// when a rename takes a name that is still in use.
+    fn replay_renames(mut names: Vec<String>, steps: &[(String, String)]) -> Vec<String> {
+        for (from, to) in steps {
+            assert!(!names.contains(to), "{from} -> {to}: {to} is taken");
+            let at = names.iter().position(|n| n == from).expect("source exists");
+            names[at] = to.clone();
+        }
+        names
+    }
+
+    fn column_renames(diff: &[SchemaChange]) -> Vec<(String, String)> {
+        table_changes(diff)
+            .into_iter()
+            .filter_map(|c| match c {
+                TableChange::RenameColumn { from, column } => {
+                    Some((from.clone(), column.name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn names(columns: &[Column]) -> Vec<String> {
+        columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    fn pair(from: &str, to: &str) -> (String, String) {
+        (from.into(), to.into())
+    }
+
+    /// Task-2-review I1.
+    #[test]
+    fn rename_chain_runs_in_dependency_order() {
+        let (orig, mut draft) = orders();
+        draft.columns[1].name = "note".into();
+        draft.columns[2].name = "remark".into();
+        let diff = changes(Some(&orig), &draft);
+        let steps = column_renames(&diff);
+        assert_eq!(steps, [pair("note", "remark"), pair("customer_id", "note")]);
+        assert_eq!(
+            replay_renames(names(&orig.columns), &steps),
+            names(&draft.columns)
+        );
+        // Each rename keeps the old definition under its new name.
+        let TableChange::RenameColumn { column, .. } = table_changes(&diff)[1] else {
+            unreachable!()
+        };
+        assert_eq!(column, &draft.columns[1]);
+    }
+
+    /// Task-2-review I1.
+    #[test]
+    fn rename_swap_goes_through_a_temp_name() {
+        let (orig, mut draft) = orders();
+        draft.columns[1].name = "note".into();
+        draft.columns[2].name = "customer_id".into();
+        let diff = changes(Some(&orig), &draft);
+        let steps = column_renames(&diff);
+        assert_eq!(
+            steps,
+            [
+                pair("customer_id", "__nc_tmp_1"),
+                pair("note", "customer_id"),
+                pair("__nc_tmp_1", "note"),
+            ]
+        );
+        assert_eq!(
+            replay_renames(names(&orig.columns), &steps),
+            names(&draft.columns)
+        );
+        let tc = table_changes(&diff);
+        let TableChange::RenameColumn { column, .. } = tc[2] else {
+            unreachable!()
+        };
+        assert_eq!(column, &draft.columns[1]);
+        // Deterministic.
+        assert_eq!(diff, changes(Some(&orig), &draft));
+    }
+
+    /// Task-2-review I1.
+    #[test]
+    fn rename_three_cycle_goes_through_one_temp_name() {
+        let (mut orig, _) = orders();
+        orig.primary_key = None;
+        let mut draft = orig.clone();
+        draft.columns[0].name = "customer_id".into();
+        draft.columns[1].name = "note".into();
+        draft.columns[2].name = "id".into();
+        let steps = column_renames(&changes(Some(&orig), &draft));
+        assert_eq!(
+            steps,
+            [
+                pair("id", "__nc_tmp_1"),
+                pair("note", "id"),
+                pair("customer_id", "note"),
+                pair("__nc_tmp_1", "customer_id"),
+            ]
+        );
+        assert_eq!(
+            replay_renames(names(&orig.columns), &steps),
+            names(&draft.columns)
+        );
+    }
+
+    /// Task-2-review I1: the temp name collides with no current or draft name.
+    #[test]
+    fn rename_temp_name_avoids_existing_names() {
+        let (mut orig, _) = orders();
+        orig.columns.push(column("__nc_tmp_1", "int"));
+        let mut draft = orig.clone();
+        draft.columns[1].name = "note".into();
+        draft.columns[2].name = "customer_id".into();
+        draft.columns[0].name = "__nc_tmp_2".into();
+        draft.primary_key.as_mut().unwrap().columns = vec!["__nc_tmp_2".into()];
+        let steps = column_renames(&changes(Some(&orig), &draft));
+        assert_eq!(
+            steps,
+            [
+                pair("id", "__nc_tmp_2"),
+                pair("customer_id", "__nc_tmp_3"),
+                pair("note", "customer_id"),
+                pair("__nc_tmp_3", "note"),
+            ]
+        );
+        assert_eq!(
+            replay_renames(names(&orig.columns), &steps),
+            names(&draft.columns)
+        );
+    }
+
+    /// Task-2-review I1.
+    #[test]
+    fn index_swap_goes_through_a_temp_name() {
+        let (mut orig, _) = orders();
+        orig.indexes = vec![index("ix_a", "customer_id"), index("ix_b", "note")];
+        let mut draft = orig.clone();
+        draft.indexes[0].name = "ix_b".into();
+        draft.indexes[1].name = "ix_a".into();
+        let diff = changes(Some(&orig), &draft);
+        let tc = table_changes(&diff);
+        let steps: Vec<_> = tc
+            .iter()
+            .map(|c| match c {
+                TableChange::RenameIndex { from, index } => (from.clone(), index.name.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                pair("ix_a", "__nc_tmp_1"),
+                pair("ix_b", "ix_a"),
+                pair("__nc_tmp_1", "ix_b"),
+            ]
+        );
+        let original_names = vec!["ix_a".to_string(), "ix_b".to_string()];
+        assert_eq!(replay_renames(original_names, &steps), ["ix_b", "ix_a"]);
+        assert_eq!(
+            tc[2],
+            &TableChange::RenameIndex {
+                from: "__nc_tmp_1".into(),
+                index: draft.indexes[0].clone(),
+            }
+        );
+    }
+
+    /// Task-2-review I2: the key goes before its column, the new key comes
+    /// after the column it needs, never a `ReplacePrimaryKey`.
+    #[test]
+    fn dropping_a_pk_column_with_a_new_pk_drops_then_adds_the_key() {
+        let (orig, mut draft) = orders();
+        draft.columns.remove(0);
+        draft.columns.push(column("uuid", "char(36)"));
+        draft.primary_key = Some(primary_key(&["uuid"]));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            ["DropPrimaryKey", "DropColumn", "AddColumn", "AddPrimaryKey"]
+        );
+        let tc = table_changes(&diff);
+        assert_eq!(
+            tc[0],
+            &TableChange::DropPrimaryKey {
+                key: orig.primary_key.clone().unwrap()
+            }
+        );
+        assert_eq!(
+            tc[3],
+            &TableChange::AddPrimaryKey {
+                key: draft.primary_key.clone().unwrap()
+            }
+        );
+    }
+
+    /// Task-2-review I2: an AUTO_INCREMENT key column loses it before its key
+    /// is dropped (MySQL 1075).
+    #[test]
+    fn dropping_an_auto_increment_pk_column_turns_it_off_first() {
+        let (mut orig, _) = orders();
+        orig.columns[0].auto_increment = true;
+        let mut draft = orig.clone();
+        draft.columns.remove(0);
+        draft.primary_key = None;
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            ["AlterColumn", "DropPrimaryKey", "DropColumn"]
+        );
+        let mut off = orig.columns[0].clone();
+        off.auto_increment = false;
+        assert_eq!(
+            table_changes(&diff)[0],
+            &TableChange::AlterColumn {
+                from: orig.columns[0].clone(),
+                to: off,
+                position: None,
+            }
+        );
+
+        // Also with a new key, and when the column is not the key's first part.
+        let (mut orig, _) = orders();
+        orig.columns[1].auto_increment = true;
+        orig.primary_key = Some(primary_key(&["id", "customer_id"]));
+        let mut draft = orig.clone();
+        draft.columns.remove(1);
+        draft.primary_key = Some(primary_key(&["id"]));
+        assert_eq!(
+            kinds(&changes(Some(&orig), &draft)),
+            [
+                "AlterColumn",
+                "DropPrimaryKey",
+                "DropColumn",
+                "AddPrimaryKey"
+            ]
+        );
+    }
+
+    /// Task-2-review I2.
+    #[test]
+    fn dropping_one_column_of_a_two_column_pk() {
+        let (mut orig, _) = orders();
+        orig.primary_key = Some(primary_key(&["id", "customer_id"]));
+        let mut draft = orig.clone();
+        draft.columns.remove(1);
+        draft.primary_key = Some(primary_key(&["id"]));
+        assert_eq!(
+            kinds(&changes(Some(&orig), &draft)),
+            ["DropPrimaryKey", "DropColumn", "AddPrimaryKey"]
+        );
+    }
+
+    /// Task-2-review I3: an AUTO_INCREMENT column and the key that must exist
+    /// with it form one group, next to each other.
+    #[test]
+    fn new_auto_increment_column_is_grouped_with_its_new_key() {
+        let (mut orig, _) = orders();
+        orig.columns.remove(0);
+        orig.primary_key = None;
+        let mut draft = orig.clone();
+        let mut id = column("id", "int");
+        id.nullable = false;
+        id.auto_increment = true;
+        draft.columns.insert(0, id);
+        draft.columns.insert(1, column("code", "int"));
+        draft.primary_key = Some(primary_key(&["id"]));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["AddColumn", "AddColumn", "AddPrimaryKey"]);
+        assert_eq!(groups(&diff), [None, Some(1), Some(1)]);
+        let tc = table_changes(&diff);
+        // `code` was to go after `id`, which now comes later: it takes
+        // `id`'s place, and `id` goes in front of it.
+        assert_eq!(
+            tc[0],
+            &TableChange::AddColumn {
+                column: draft.columns[1].clone(),
+                position: ColumnPosition::First,
+            }
+        );
+        assert_eq!(
+            tc[1],
+            &TableChange::AddColumn {
+                column: draft.columns[0].clone(),
+                position: ColumnPosition::First,
+            }
+        );
+
+        // Keyed by a new secondary index instead.
+        let mut by_index = orig.clone();
+        let mut seq = column("seq", "int");
+        seq.auto_increment = true;
+        by_index.columns.push(seq);
+        by_index.indexes.push(index("ix_seq", "seq"));
+        by_index.checks.push(check("ck_seq", "seq > 0"));
+        let diff = changes(Some(&orig), &by_index);
+        assert_eq!(kinds(&diff), ["AddColumn", "AddIndex", "AddCheck"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1), None]);
+    }
+
+    /// Task-2-review I3.
+    #[test]
+    fn create_table_keeps_the_index_that_keys_an_auto_increment_column() {
+        let (_, mut draft) = orders();
+        draft.columns[0].auto_increment = true;
+        draft.primary_key = Some(primary_key(&["customer_id", "id"]));
+        draft.indexes = vec![index("ix_note", "note"), index("ix_id", "id")];
+        let diff = changes(None, &draft);
+        assert_eq!(kinds(&diff), ["CreateTable", "AddIndex"]);
+        let SchemaChange::CreateTable { table } = &diff[0] else {
+            unreachable!()
+        };
+        assert_eq!(table.indexes, [draft.indexes[1].clone()]);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::AddIndex {
+                index: draft.indexes[0].clone()
+            }]
+        );
+
+        // Keyed by the primary key's first part: nothing stays inline.
+        draft.primary_key = Some(primary_key(&["id"]));
+        let SchemaChange::CreateTable { table } = &changes(None, &draft)[0] else {
+            unreachable!()
+        };
+        assert!(table.indexes.is_empty());
+    }
+
+    /// Task-2-review I3: the drop and add of a changed index that keys an
+    /// AUTO_INCREMENT column form one group, where the add would run.
+    #[test]
+    fn changed_index_keying_an_auto_increment_column_is_one_group() {
+        let (mut orig, _) = orders();
+        orig.primary_key = None;
+        orig.columns[0].auto_increment = true;
+        orig.indexes = vec![index("ix_id", "id"), index("ix_note", "note")];
+        let mut draft = orig.clone();
+        draft.indexes[0].unique = true;
+        draft.indexes[1].unique = true;
+        draft.columns.push(column("total", "int"));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            [
+                "DropIndex",
+                "AddColumn",
+                "AddIndex",
+                "DropIndex",
+                "AddIndex"
+            ]
+        );
+        assert_eq!(groups(&diff), [None, None, None, Some(1), Some(1)]);
+        let tc = table_changes(&diff);
+        assert_eq!(
+            tc[3],
+            &TableChange::DropIndex {
+                index: orig.indexes[0].clone()
+            }
+        );
+        assert_eq!(
+            tc[4],
+            &TableChange::AddIndex {
+                index: draft.indexes[0].clone()
+            }
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! `order_changes`: the order in which changes can run one by one.
 
-use nc_core::model::{Column, ElementId, SchemaChange, TableChange};
+use nc_core::model::{Column, ColumnPosition, ElementId, SchemaChange, TableChange};
 use nc_core::schema::TableRef;
 
 /// Sorts changes into the safe order (design §8: drop foreign keys, alter
@@ -17,18 +17,33 @@ use nc_core::schema::TableRef;
 /// 7. `ReplacePrimaryKey`, `AddPrimaryKey`, `AddIndex`, `AddCheck`
 /// 8. `AddForeignKey`
 ///
-/// One exception (MySQL error 1075: an `AUTO_INCREMENT` column must be the
-/// first part of a key): an `AlterColumn` that turns `auto_increment` on
-/// runs right after the `AddPrimaryKey` / `ReplacePrimaryKey` / `AddIndex`
-/// of the same table whose first part is that column, and one that turns it
-/// off right before the `DropPrimaryKey` / `ReplacePrimaryKey` /
-/// `DropIndex` whose first part was that column. Such an `AlterColumn` that
-/// also moves the column leaves the move in phase 5 (the other moves count
-/// on it) as an `AlterColumn` with `from == to`. One that runs before the
-/// column's `RenameColumn` uses the old name, and the rename then carries
-/// the altered definition.
+/// **Groups.** Changes of one table with the same `AlterTable.group` must
+/// take effect together: they are placed next to each other, where the
+/// group's last member would run, and MySQL renders them as one `ALTER
+/// TABLE` (Postgres may render them one by one). On output, groups are
+/// numbered from 1 in order of appearance. `diff_table` groups the drop and
+/// add of a changed index that keys an `AUTO_INCREMENT` column; this
+/// function groups a new `AUTO_INCREMENT` column with the key added for it.
+///
+/// **`AUTO_INCREMENT` (MySQL error 1075: such a column must be the first part
+/// of a key at the end of every statement):**
+/// - An `AlterColumn` that turns it on runs right after the `AddPrimaryKey`
+///   / `ReplacePrimaryKey` / `AddIndex` of the same table whose first part
+///   is that column (after its whole group); one that turns it off runs
+///   right before the `DropPrimaryKey` / `ReplacePrimaryKey` / `DropIndex`
+///   whose first part was that column (before its whole group), or, for a
+///   column the diff drops, any key drop that contains it. Such an
+///   `AlterColumn` that also moves the column leaves the move in phase 5
+///   (the other moves count on it) as an `AlterColumn` with `from == to`.
+///   One that runs before the column's renames uses the name the column has
+///   then, and those renames carry the altered definition.
+/// - An `AddColumn` of an `AUTO_INCREMENT` column runs right before the
+///   `AddPrimaryKey` / `ReplacePrimaryKey` / `AddIndex` whose first part is
+///   that column, in the key's group. An `AddColumn` that was to go `After`
+///   it takes its position instead, so the final column order holds.
 pub fn order_changes(mut changes: Vec<SchemaChange>) -> Vec<SchemaChange> {
     changes.sort_by_key(phase);
+    gather_groups(&mut changes);
     let toggles: Vec<(TableRef, ElementId)> = changes
         .iter()
         .filter_map(auto_increment_toggle)
@@ -37,6 +52,21 @@ pub fn order_changes(mut changes: Vec<SchemaChange>) -> Vec<SchemaChange> {
     for (table, column) in toggles {
         place_auto_increment_change(&mut changes, &table, &column);
     }
+    let new_auto_increment: Vec<(TableRef, ElementId)> = changes
+        .iter()
+        .filter_map(|c| match c {
+            SchemaChange::AlterTable {
+                table,
+                change: TableChange::AddColumn { column, .. },
+                ..
+            } if column.auto_increment => Some((table.clone(), column.id.clone())),
+            _ => None,
+        })
+        .collect();
+    for (table, column) in new_auto_increment {
+        group_new_auto_increment_column(&mut changes, &table, &column);
+    }
+    renumber_groups(&mut changes);
     changes
 }
 
@@ -63,6 +93,73 @@ fn phase(change: &SchemaChange) -> u8 {
     }
 }
 
+fn group_of(change: &SchemaChange) -> Option<u32> {
+    match change {
+        SchemaChange::AlterTable { group, .. } => *group,
+        _ => None,
+    }
+}
+
+fn set_group(change: &mut SchemaChange, value: Option<u32>) {
+    if let SchemaChange::AlterTable { group, .. } = change {
+        *group = value;
+    }
+}
+
+/// The first and last index of the group the change at `i` belongs to
+/// (`(i, i)` when it stands alone). Members are adjacent.
+fn group_bounds(changes: &[SchemaChange], i: usize) -> (usize, usize) {
+    let Some(g) = group_of(&changes[i]) else {
+        return (i, i);
+    };
+    let mut start = i;
+    while start > 0 && group_of(&changes[start - 1]) == Some(g) {
+        start -= 1;
+    }
+    let mut end = i;
+    while end + 1 < changes.len() && group_of(&changes[end + 1]) == Some(g) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Moves the members of each group next to its last member, in their order.
+fn gather_groups(changes: &mut Vec<SchemaChange>) {
+    let mut seen = Vec::new();
+    for g in changes.iter().filter_map(group_of) {
+        if !seen.contains(&g) {
+            seen.push(g);
+        }
+    }
+    for g in seen {
+        let members: Vec<usize> = (0..changes.len())
+            .filter(|&i| group_of(&changes[i]) == Some(g))
+            .collect();
+        let last = *members.last().expect("a seen group has members");
+        let moved: Vec<SchemaChange> = members.iter().rev().map(|&i| changes.remove(i)).collect();
+        let at = last + 1 - members.len();
+        for change in moved {
+            changes.insert(at, change);
+        }
+    }
+}
+
+fn renumber_groups(changes: &mut [SchemaChange]) {
+    let mut seen: Vec<u32> = Vec::new();
+    for change in changes.iter_mut() {
+        if let Some(g) = group_of(change) {
+            let n = match seen.iter().position(|&s| s == g) {
+                Some(p) => p + 1,
+                None => {
+                    seen.push(g);
+                    seen.len()
+                }
+            };
+            set_group(change, Some(n as u32));
+        }
+    }
+}
+
 /// The table and target column of an `AlterColumn` that turns
 /// `auto_increment` on or off.
 fn auto_increment_toggle(change: &SchemaChange) -> Option<(&TableRef, &Column)> {
@@ -76,28 +173,38 @@ fn auto_increment_toggle(change: &SchemaChange) -> Option<(&TableRef, &Column)> 
     }
 }
 
-/// Whether `change` adds (`adding`) or drops a key of `table` whose first
-/// part is `column`.
-fn key_starts_with(change: &SchemaChange, table: &TableRef, adding: bool, column: &str) -> bool {
+/// The parts of the key `change` adds (`adding`) or drops on `table`, as
+/// column names (`None` for an expression part).
+fn key_parts<'a>(
+    change: &'a SchemaChange,
+    table: &TableRef,
+    adding: bool,
+) -> Option<Vec<Option<&'a str>>> {
     let SchemaChange::AlterTable {
         table: t, change, ..
     } = change
     else {
-        return false;
+        return None;
     };
-    let first = match (adding, change) {
+    if t != table {
+        return None;
+    }
+    match (adding, change) {
         (true, TableChange::AddPrimaryKey { key })
         | (true, TableChange::ReplacePrimaryKey { to: key, .. })
         | (false, TableChange::DropPrimaryKey { key })
         | (false, TableChange::ReplacePrimaryKey { from: key, .. }) => {
-            key.columns.first().map(String::as_str)
+            Some(key.columns.iter().map(|c| Some(c.as_str())).collect())
         }
         (true, TableChange::AddIndex { index }) | (false, TableChange::DropIndex { index }) => {
-            index.parts.first().and_then(|p| p.column.as_deref())
+            Some(index.parts.iter().map(|p| p.column.as_deref()).collect())
         }
         _ => None,
-    };
-    t == table && first == Some(column)
+    }
+}
+
+fn starts_with(parts: &[Option<&str>], column: &str) -> bool {
+    parts.first() == Some(&Some(column))
 }
 
 /// Moves the `auto_increment` change of `column` next to the key change
@@ -120,49 +227,89 @@ fn place_auto_increment_change(
     else {
         unreachable!("auto_increment_toggle matched an AlterColumn")
     };
-    let rename = changes.iter().enumerate().find_map(|(i, c)| match c {
-        SchemaChange::AlterTable {
-            table: t,
-            change: TableChange::RenameColumn { from, column: c },
-            ..
-        } if t == table && &c.id == column => Some((i, from.clone())),
-        _ => None,
-    });
-    // The column's name when the change at `i` runs.
-    let name_at = |i: usize| match &rename {
-        Some((r, old)) if i < *r => old.as_str(),
-        _ => to.name.as_str(),
+    // (index, name after) of each rename of the column, and its first name.
+    let renames: Vec<(usize, String)> = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            SchemaChange::AlterTable {
+                table: t,
+                change: TableChange::RenameColumn { column: c, .. },
+                ..
+            } if t == table && &c.id == column => Some((i, c.name.clone())),
+            _ => None,
+        })
+        .collect();
+    let first_name = changes
+        .iter()
+        .find_map(|c| match c {
+            SchemaChange::AlterTable {
+                table: t,
+                change: TableChange::RenameColumn { from, column: c },
+                ..
+            } if t == table && &c.id == column => Some(from.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| to.name.clone());
+    // The column's name when a change placed at `i` runs.
+    let name_at = |i: usize| {
+        renames
+            .iter()
+            .rev()
+            .find(|(r, _)| *r < i)
+            .map_or(first_name.clone(), |(_, name)| name.clone())
     };
+    let dropped = changes.iter().any(|c| {
+        matches!(c, SchemaChange::AlterTable {
+            table: t,
+            change: TableChange::DropColumn { column: c },
+            ..
+        } if t == table && &c.id == column)
+    });
     let turning_on = to.auto_increment;
-    let Some(mut anchor) =
-        (0..changes.len()).find(|&i| key_starts_with(&changes[i], table, turning_on, name_at(i)))
-    else {
+    let Some(anchor) = (0..changes.len()).find(|&i| {
+        key_parts(&changes[i], table, turning_on).is_some_and(|parts| {
+            let name = name_at(i);
+            if dropped && !turning_on {
+                parts.contains(&Some(name.as_str()))
+            } else {
+                starts_with(&parts, &name)
+            }
+        })
+    }) else {
         return;
     };
+    let (start, end) = group_bounds(changes, anchor);
+    let mut insert_at = if turning_on { end + 1 } else { start };
     let alter = |from: Column, to: Column, position| SchemaChange::AlterTable {
         table: table.clone(),
         has_rows,
         change: TableChange::AlterColumn { from, to, position },
+        group: None,
     };
 
-    let moved = match &rename {
-        // Runs before the rename: old name, and the rename restates `to`.
-        Some((r, old)) if anchor < *r => {
-            if let SchemaChange::AlterTable {
-                change: TableChange::RenameColumn { column, .. },
-                ..
-            } = &mut changes[*r]
-            {
-                *column = to.clone();
-            }
-            let old = |c: &Column| Column {
-                name: old.clone(),
-                ..c.clone()
+    // Renames that run after the moved alter restate its result.
+    let name = name_at(insert_at);
+    for (r, renamed) in renames.iter().filter(|(r, _)| *r >= insert_at) {
+        if let SchemaChange::AlterTable {
+            change: TableChange::RenameColumn { column, .. },
+            ..
+        } = &mut changes[*r]
+        {
+            *column = Column {
+                name: renamed.clone(),
+                ..to.clone()
             };
-            alter(old(&from), old(&to), None)
         }
-        _ => alter(from.clone(), to.clone(), None),
-    };
+    }
+    let moved = alter(
+        Column {
+            name: name.clone(),
+            ..from.clone()
+        },
+        Column { name, ..to.clone() },
+        None,
+    );
     match position {
         // The move stays among the moves, as the column is when it runs.
         Some(position) => {
@@ -171,12 +318,66 @@ fn place_auto_increment_change(
         }
         None => {
             changes.remove(at);
-            if anchor > at {
-                anchor -= 1;
+            if insert_at > at {
+                insert_at -= 1;
             }
         }
     }
-    changes.insert(if turning_on { anchor + 1 } else { anchor }, moved);
+    changes.insert(insert_at, moved);
+}
+
+/// Moves the `AddColumn` of the new `AUTO_INCREMENT` column `column` right
+/// before the key added for it, in one group (see [`order_changes`]).
+fn group_new_auto_increment_column(
+    changes: &mut Vec<SchemaChange>,
+    table: &TableRef,
+    column: &ElementId,
+) {
+    let is_add = |c: &SchemaChange| {
+        matches!(c, SchemaChange::AlterTable {
+            table: t,
+            change: TableChange::AddColumn { column: c, .. },
+            ..
+        } if t == table && &c.id == column)
+    };
+    let Some(at) = changes.iter().position(is_add) else {
+        return;
+    };
+    let SchemaChange::AlterTable {
+        change: TableChange::AddColumn {
+            column: added,
+            position,
+        },
+        ..
+    } = changes[at].clone()
+    else {
+        unreachable!("is_add matched an AddColumn")
+    };
+    let Some(anchor) = (0..changes.len()).find(|&i| {
+        key_parts(&changes[i], table, true).is_some_and(|parts| starts_with(&parts, &added.name))
+    }) else {
+        return;
+    };
+    let group = group_of(&changes[anchor])
+        .unwrap_or_else(|| changes.iter().filter_map(group_of).max().unwrap_or(0) + 1);
+    // A column that was to follow it takes its place.
+    for change in changes.iter_mut() {
+        if let SchemaChange::AlterTable {
+            table: t,
+            change: TableChange::AddColumn { position: p, .. },
+            ..
+        } = change
+            && t == table
+            && matches!(p, ColumnPosition::After { column } if *column == added.name)
+        {
+            *p = position.clone();
+        }
+    }
+    let mut moved = changes.remove(at);
+    let anchor = if at < anchor { anchor - 1 } else { anchor };
+    set_group(&mut moved, Some(group));
+    set_group(&mut changes[anchor], Some(group));
+    changes.insert(anchor, moved);
 }
 
 #[cfg(test)]
@@ -191,6 +392,7 @@ mod tests {
             table: tref("orders"),
             has_rows: Some(true),
             change,
+            group: None,
         }
     }
 
@@ -499,6 +701,7 @@ mod tests {
             change: TableChange::AddPrimaryKey {
                 key: primary_key(&["id"]),
             },
+            group: None,
         };
         let changes = vec![
             other,
@@ -512,5 +715,52 @@ mod tests {
             kinds(&order_changes(changes)),
             ["AlterColumn", "AddPrimaryKey"]
         );
+    }
+
+    /// Task-2-review I3: members of a group end up next to each other where
+    /// the last one runs, numbered from 1, and an `auto_increment` change
+    /// keyed by a grouped index runs after the whole group.
+    #[test]
+    fn groups_are_gathered_renumbered_and_kept_whole() {
+        let (t, _) = orders();
+        let mut on = t.columns[1].clone();
+        let off = on.clone();
+        on.auto_increment = true;
+        let old = index("ix_customer", "customer_id");
+        let mut new = old.clone();
+        new.unique = true;
+        let grouped = |change, group| SchemaChange::AlterTable {
+            table: tref("orders"),
+            has_rows: Some(true),
+            change,
+            group: Some(group),
+        };
+        let changes = vec![
+            grouped(TableChange::DropIndex { index: old.clone() }, 7),
+            alter(TableChange::DropColumn {
+                column: t.columns[2].clone(),
+            }),
+            alter(TableChange::AlterColumn {
+                from: off,
+                to: on.clone(),
+                position: None,
+            }),
+            grouped(TableChange::AddIndex { index: new.clone() }, 7),
+            alter(TableChange::AddCheck {
+                check: check("ck", "id > 0"),
+            }),
+        ];
+        let ordered = order_changes(changes);
+        assert_eq!(
+            kinds(&ordered),
+            [
+                "DropColumn",
+                "DropIndex",
+                "AddIndex",
+                "AlterColumn",
+                "AddCheck"
+            ]
+        );
+        assert_eq!(groups(&ordered), [None, Some(1), Some(1), None, None]);
     }
 }

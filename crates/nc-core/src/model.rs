@@ -421,6 +421,14 @@ pub enum SchemaChange {
         /// The altered table's `has_rows`, which some labels depend on.
         has_rows: Option<bool>,
         change: TableChange,
+        /// Changes of one table that share a group sit next to each other in
+        /// an ordered diff and must take effect together: MySQL renders them
+        /// as one `ALTER TABLE` (an `AUTO_INCREMENT` column must be keyed by
+        /// the end of every statement, error 1075); Postgres may render them
+        /// one by one. Groups are numbered from 1 in order of appearance;
+        /// `None` for a change that stands alone. Set by `nc-diff`.
+        #[serde(default)]
+        group: Option<u32>,
     },
 }
 
@@ -749,6 +757,7 @@ mod tests {
                 change: TableChange::SetOption {
                     option: TableOption::AutoIncrement { value: 10 },
                 },
+                group: None,
             }],
         };
         assert!(!diff.is_empty());
@@ -759,8 +768,13 @@ mod tests {
             json["changes"][0]["change"]["option"],
             serde_json::json!({"kind": "auto_increment", "value": 10})
         );
-        let back: SchemaDiff = serde_json::from_value(json).unwrap();
+        assert_eq!(json["changes"][0]["group"], serde_json::Value::Null);
+        let back: SchemaDiff = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(back, diff);
+        // A change saved before `group` existed loads as standing alone.
+        let mut old = json;
+        old["changes"][0].as_object_mut().unwrap().remove("group");
+        assert_eq!(serde_json::from_value::<SchemaDiff>(old).unwrap(), diff);
         assert_eq!(
             serde_json::to_value(ColumnPosition::After {
                 column: "id".into()

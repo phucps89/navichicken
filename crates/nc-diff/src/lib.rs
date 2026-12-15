@@ -4,6 +4,17 @@
 //! Elements are matched by their [`ElementId`](nc_core::model::ElementId)
 //! only, so a rename stays a rename. Depends on `nc-core` only, never on a
 //! driver; Phase 4 (schema compare) reuses [`order_changes`].
+//!
+//! **Change groups.** Most changes render to their own statement. A few must
+//! take effect together, because MySQL requires an `AUTO_INCREMENT` column
+//! to be the first part of a key at the end of every statement (error 1075):
+//! a new `AUTO_INCREMENT` column and the key added for it, and the drop and
+//! add of a changed index that keys such a column. These carry the same
+//! `SchemaChange::AlterTable::group` (numbered from 1 in order of
+//! appearance), sit next to each other in the ordered diff, and a MySQL
+//! renderer emits each group as one `ALTER TABLE`; a Postgres renderer may
+//! emit the members one by one. A new table keeps the index that keys such
+//! a column inside its `CreateTable` instead.
 
 mod diff;
 mod order;
@@ -156,6 +167,17 @@ pub(crate) mod fixtures {
                     TableChange::SetOption { .. } => "SetOption",
                     TableChange::ConvertCharset { .. } => "ConvertCharset",
                 },
+            })
+            .collect()
+    }
+
+    /// The group of each change (`None` for table-level changes).
+    pub fn groups(changes: &[SchemaChange]) -> Vec<Option<u32>> {
+        changes
+            .iter()
+            .map(|c| match c {
+                SchemaChange::AlterTable { group, .. } => *group,
+                _ => None,
             })
             .collect()
     }
