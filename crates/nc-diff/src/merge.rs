@@ -35,11 +35,14 @@ pub struct MergeOutcome {
 /// below runs against that table, so a change that ran is never offered
 /// again: a rename that ran (even half of a temp-name cycle), the drop of
 /// a changed index, foreign key or check whose add failed, and so on.
-/// Without a record, a pending cycle of renames (a swap) among indexes,
-/// foreign keys or checks whose definitions are identical stays pending
-/// with a `SwapMayHaveRun` conflict on each member, for the user to keep or
-/// drop: the server looks the same whether it ran or not. (Columns need no
-/// such conflict: their positions tell, see below.)
+/// Without a record, a pending cycle of renames (a swap) among elements of
+/// any kind whose server definitions are identical and which the draft only
+/// renames stays pending with a `SwapMayHaveRun` conflict on each member,
+/// for the user to keep or drop: the server can look the same whether it
+/// ran or not. Column positions do not prove it either way (a draft that
+/// also reorders the columns, or a colleague who moves them back, leaves
+/// the original's layout; Task-3-rereview-2 I1). A swap the positions show
+/// as run is adopted and is no longer pending.
 ///
 /// Per element kind (columns, primary key, indexes, foreign keys, checks):
 ///
@@ -276,7 +279,7 @@ fn merge_elements<T: Element>(
 
     let order = merged_order(original, draft, &merged_original, &merged);
     let merged_draft: Vec<T> = order.iter().map(|id| merged[*id].clone()).collect();
-    if confirm_swaps && !T::ORDERED {
+    if confirm_swaps {
         for d in swaps(&merged_original, &merged_draft) {
             conflicts.push(conflict(d, ConflictReason::SwapMayHaveRun));
         }
@@ -289,7 +292,8 @@ fn merge_elements<T: Element>(
 
 /// The draft elements of each pending cycle of renames (a swap, or longer)
 /// among elements whose server definitions are identical and which the draft
-/// only renames: the server looks the same whether the cycle ran or not.
+/// only renames: the server can look the same whether the cycle ran or not
+/// (for columns too: a reorder in the draft or on the server hides it).
 fn swaps<'a, T: Element>(merged_original: &[T], merged_draft: &'a [T]) -> Vec<&'a T> {
     let originals = by_id(merged_original);
     let renames: Vec<(&T, &T)> = merged_draft
@@ -1052,20 +1056,91 @@ mod tests {
     #[test]
     fn merge_keeps_a_same_type_swap_on_reopen() {
         // (Task-3-review C1)
+        // Without a record it needs confirmation (Task-3-rereview-2 I1).
         let (orig, draft) = name_swap();
         let m = merge(&orig, &draft, &reload(&orig));
-        assert!(m.conflicts.is_empty());
+        assert_eq!(m.conflicts, column_swap_conflicts(&orig));
         assert_eq!(m.original, orig);
         assert_eq!(m.draft, draft);
         assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+        let m = merge_draft(&orig, &draft, &reload(&orig), Some(&[]));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.draft, draft);
 
         // Also when the server changed something else meanwhile.
         let mut server = orig.clone();
         server.indexes = vec![index("ix_note", "note")];
-        let m = merge(&orig, &draft, &reload(&server));
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&[]));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original.columns[3].id, orig.columns[3].id);
         assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+    }
+
+    /// `SwapMayHaveRun` on both columns of [`name_swap`].
+    fn column_swap_conflicts(orig: &Table) -> Vec<MergeConflict> {
+        vec![
+            conflict(
+                ElementKind::Column,
+                &orig.columns[3].id,
+                "last_name",
+                ConflictReason::SwapMayHaveRun,
+            ),
+            conflict(
+                ElementKind::Column,
+                &orig.columns[4].id,
+                "first_name",
+                ConflictReason::SwapMayHaveRun,
+            ),
+        ]
+    }
+
+    #[test]
+    fn merge_column_swap_with_a_reorder_that_ran_needs_confirmation() {
+        // (Task-3-rereview-2 I1) The draft swaps the names and moves the
+        // columns so the display order stays; renames and move ran, the
+        // index failed. The server looks like the original.
+        let (orig, mut draft) = name_swap();
+        let moved = draft.columns.remove(4);
+        draft.columns.insert(3, moved);
+        draft.indexes = vec![index("ix_note", "note")];
+        let mut server = swapped(&orig);
+        let moved = server.columns.remove(4);
+        server.columns.insert(3, moved);
+        assert_eq!(table_fingerprint(&server), table_fingerprint(&orig));
+
+        let m = merge(&orig, &draft, &reload(&server));
+        let reasons: Vec<_> = m.conflicts.iter().map(|c| (&c.id, &c.reason)).collect();
+        let swap = ConflictReason::SwapMayHaveRun;
+        assert_eq!(
+            reasons,
+            [(&orig.columns[4].id, &swap), (&orig.columns[3].id, &swap)]
+        );
+        // Still pending, for the user to keep or drop.
+        assert_eq!(m.draft.columns, draft.columns);
+
+        // With the record of what ran: only the index.
+        let changes = diff_table(Some(&orig), &draft, None).changes;
+        let log = &changes[..changes.len() - 1];
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddIndex"]);
+    }
+
+    #[test]
+    fn merge_column_swap_moved_back_by_a_colleague_needs_confirmation() {
+        // (Task-3-rereview-2 I1) The swap ran, then a colleague moved the
+        // columns back: the server looks like the original again.
+        let (orig, mut draft) = name_swap();
+        draft.indexes = vec![index("ix_note", "note")];
+        let mut server = swapped(&orig);
+        let moved = server.columns.remove(4);
+        server.columns.insert(3, moved);
+        let m = merge(&orig, &draft, &reload(&server));
+        assert_eq!(m.conflicts, column_swap_conflicts(&orig));
+        assert_eq!(
+            diff_kinds(&m),
+            ["RenameColumn", "RenameColumn", "RenameColumn", "AddIndex"]
+        );
     }
 
     #[test]
@@ -1164,17 +1239,18 @@ mod tests {
 
         // A swap that has not run is still offered, also with a colleague
         // column, or after an earlier drop of the same draft ran.
+        // Without a record it needs confirmation (Task-3-rereview-2 I1).
         let mut server = orig.clone();
         server.columns.insert(1, column("x", "int"));
         let m = merge(&orig, &draft, &reload(&server));
-        assert!(m.conflicts.is_empty());
+        assert_eq!(m.conflicts, column_swap_conflicts(&orig));
         assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
         let mut dropping = draft.clone();
         dropping.columns.remove(1);
         let mut server = orig.clone();
         server.columns.remove(1);
         let m = merge(&orig, &dropping, &reload(&server));
-        assert!(m.conflicts.is_empty());
+        assert_eq!(m.conflicts, column_swap_conflicts(&orig));
         assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
     }
 
