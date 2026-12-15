@@ -111,11 +111,15 @@ export const config: WebdriverIO.Config = {
     fs.mkdirSync(e2eRoot, { recursive: true });
     if (process.env.NC_E2E_SKIP_BUILD === "1") return;
     // `tauri build` runs `pnpm build` (beforeBuildCommand), which sees VITE_E2E.
+    // The wdio launcher sets NODE_ENV=test, which would make Vite bundle
+    // React's development build (StrictMode then mounts every effect twice,
+    // and Glide Data Grid never renders its accessible table): the UI is built
+    // for production, as shipped.
     const build = spawnSync("pnpm", ["tauri", "build", "--debug", "--no-bundle"], {
       cwd: uiDir,
       stdio: "inherit",
       shell: process.platform === "win32",
-      env: { ...process.env, VITE_E2E: "1" },
+      env: { ...process.env, VITE_E2E: "1", NODE_ENV: "production" },
     });
     if (build.status !== 0) throw new Error(`E2E build failed (exit ${build.status})`);
   },
@@ -162,37 +166,6 @@ export const config: WebdriverIO.Config = {
       return copy.outerHTML;
     });
     fs.writeFileSync(path.join(failuresDir, `${name}.html`), html);
-    // TEMPORARY: why the grid's accessible table is missing. Glide builds it in
-    // a 200 ms lodash debounce (useDebouncedMemo) that only sets state while
-    // its `mountedRef` is true. Read that ref from the DataGrid's hooks, then
-    // flush the debounce and look for the table again.
-    const probe = await browser.execute(async () => {
-      const canvas = document.querySelector('canvas[data-testid="data-grid-canvas"]');
-      type Hook = { memoizedState?: unknown; next?: Hook | null };
-      type Fiber = { memoizedProps?: Record<string, unknown>; memoizedState?: Hook; return?: Fiber; _debugOwner?: unknown };
-      const key = canvas ? Object.keys(canvas).find((k) => k.startsWith("__reactFiber")) : undefined;
-      let grid: Fiber | undefined = key ? (canvas as unknown as Record<string, Fiber>)[key] : undefined;
-      const reactDev = grid ? "_debugOwner" in grid : null;
-      while (grid && !(grid.memoizedProps && "accessibilityHeight" in grid.memoizedProps)) grid = grid.return;
-      const hooks: unknown[] = [];
-      for (let h = grid?.memoizedState; h; h = h.next ?? undefined) hooks.push(h.memoizedState);
-      type Debounced = { flush: () => void };
-      const at = hooks.findIndex((s) => typeof (s as { current?: Debounced } | null)?.current?.flush === "function");
-      const mounted = at > 0 ? (hooks[at - 1] as { current?: unknown }).current : "not found";
-      const errors: string[] = [];
-      const onError = (e: ErrorEvent) => errors.push(String(e.message));
-      window.addEventListener("error", onError);
-      let flushError: string | null = null;
-      try {
-        if (at >= 0) (hooks[at] as { current: Debounced }).current.flush();
-      } catch (e) {
-        flushError = String(e);
-      }
-      await new Promise((r) => setTimeout(r, 500));
-      window.removeEventListener("error", onError);
-      return { reactDev, hookCount: hooks.length, debounceAt: at, mounted, flushError, errors, tablesAfterFlush: document.querySelectorAll('table[role="grid"]').length };
-    });
-    console.log("grid probe:", JSON.stringify(probe));
   },
 
   afterSession() {
