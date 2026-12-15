@@ -1,0 +1,979 @@
+//! `diff_table`: original table vs the designer's draft, matched by id.
+
+use crate::order::order_changes;
+use nc_core::ddl::CharsetChoice;
+use nc_core::model::{
+    Column, ColumnPosition, ElementId, ForeignKey, Index, PrimaryKey, SchemaChange, SchemaDiff,
+    Table, TableChange, TableOption,
+};
+use std::collections::HashMap;
+
+/// The changes that turn `original` into `draft`, ordered by
+/// [`order_changes`].
+///
+/// - `original = None` (a new table): `CreateTable` with the columns,
+///   primary key and checks (`has_rows = Some(false)`), then one `AddIndex`
+///   per index and one `AddForeignKey` per foreign key.
+/// - Otherwise elements are matched by [`ElementId`] only: same id and
+///   another name is a rename, an id only in `original` a drop, an id only
+///   in `draft` an add. Original column names are mapped through the
+///   renames before keys are compared, so a column rename leaves its
+///   primary key, indexes and foreign keys unchanged. A changed index,
+///   foreign key or check is dropped and added again; a changed primary key
+///   is replaced.
+/// - Every change names columns as they are when it runs: drops (which run
+///   first) use the original names, `AlterColumn`, `ReplacePrimaryKey` and
+///   the adds (which run after the renames) the new ones.
+/// - `convert` adds a `ConvertCharset` listing the existing columns that set
+///   their own collation.
+pub fn diff_table(
+    original: Option<&Table>,
+    draft: &Table,
+    convert: Option<&CharsetChoice>,
+) -> SchemaDiff {
+    let changes = match original {
+        None => create_table(draft),
+        Some(original) => {
+            let alter = |change| SchemaChange::AlterTable {
+                table: original.table.clone(),
+                has_rows: original.has_rows,
+                change,
+            };
+            alter_table(original, draft, convert)
+                .into_iter()
+                .map(alter)
+                .collect()
+        }
+    };
+    SchemaDiff {
+        changes: order_changes(changes),
+    }
+}
+
+fn create_table(draft: &Table) -> Vec<SchemaChange> {
+    let alter = |change| SchemaChange::AlterTable {
+        table: draft.table.clone(),
+        has_rows: Some(false),
+        change,
+    };
+    let mut table = draft.clone();
+    table.indexes.clear();
+    table.foreign_keys.clear();
+    table.has_rows = Some(false);
+    let mut changes = vec![SchemaChange::CreateTable { table }];
+    changes.extend(draft.indexes.iter().map(|index| {
+        alter(TableChange::AddIndex {
+            index: index.clone(),
+        })
+    }));
+    changes.extend(
+        draft
+            .foreign_keys
+            .iter()
+            .map(|fk| alter(TableChange::AddForeignKey { fk: fk.clone() })),
+    );
+    changes
+}
+
+/// Original column name -> draft name, for the columns renamed in the draft.
+struct Renames<'a>(HashMap<&'a str, &'a str>);
+
+impl Renames<'_> {
+    fn name(&self, name: &str) -> String {
+        self.0.get(name).copied().unwrap_or(name).to_owned()
+    }
+
+    fn names(&self, names: &[String]) -> Vec<String> {
+        names.iter().map(|n| self.name(n)).collect()
+    }
+
+    fn primary_key(&self, pk: &PrimaryKey) -> PrimaryKey {
+        PrimaryKey {
+            columns: self.names(&pk.columns),
+            ..pk.clone()
+        }
+    }
+
+    fn index(&self, index: &Index) -> Index {
+        let mut index = index.clone();
+        for part in &mut index.parts {
+            if let Some(column) = &mut part.column {
+                *column = self.name(column);
+            }
+        }
+        index
+    }
+
+    /// `own_table`: the foreign key references its own table, so its
+    /// referenced columns are renamed too.
+    fn foreign_key(&self, fk: &ForeignKey, own_table: bool) -> ForeignKey {
+        let mut fk = fk.clone();
+        fk.columns = self.names(&fk.columns);
+        if own_table {
+            fk.ref_columns = self.names(&fk.ref_columns);
+        }
+        fk
+    }
+}
+
+fn by_id<T>(items: &[T], id: impl Fn(&T) -> &ElementId) -> HashMap<&ElementId, &T> {
+    items.iter().map(|item| (id(item), item)).collect()
+}
+
+/// Table changes in an order that is already right within each phase of
+/// [`order_changes`] (it sorts stably): drops of checks, then indexes, then
+/// the primary key; adds of the primary key, then indexes, then checks;
+/// column changes in draft order.
+fn alter_table(
+    original: &Table,
+    draft: &Table,
+    convert: Option<&CharsetChoice>,
+) -> Vec<TableChange> {
+    let draft_columns = by_id(&draft.columns, |c| &c.id);
+    let original_columns = by_id(&original.columns, |c| &c.id);
+    let renames = Renames(
+        original
+            .columns
+            .iter()
+            .filter_map(|o| {
+                let d = draft_columns.get(&o.id)?;
+                (d.name != o.name).then_some((o.name.as_str(), d.name.as_str()))
+            })
+            .collect(),
+    );
+
+    let mut drops = Vec::new();
+    let mut fk_adds = Vec::new();
+
+    // Foreign keys: never renamed in place.
+    let draft_fks = by_id(&draft.foreign_keys, |fk| &fk.id);
+    let own_table = |fk: &ForeignKey| fk.ref_table == original.table;
+    for fk in &original.foreign_keys {
+        match draft_fks.get(&fk.id) {
+            Some(d) if renames.foreign_key(fk, own_table(fk)) == **d => {}
+            d => {
+                drops.push(TableChange::DropForeignKey { fk: fk.clone() });
+                if let Some(d) = d {
+                    fk_adds.push(TableChange::AddForeignKey { fk: (*d).clone() });
+                }
+            }
+        }
+    }
+    let original_fks = by_id(&original.foreign_keys, |fk| &fk.id);
+    for fk in draft
+        .foreign_keys
+        .iter()
+        .filter(|fk| !original_fks.contains_key(&fk.id))
+    {
+        fk_adds.push(TableChange::AddForeignKey { fk: fk.clone() });
+    }
+
+    // Checks: opaque SQL, compared as written; never renamed in place.
+    let draft_checks = by_id(&draft.checks, |c| &c.id);
+    let original_checks = by_id(&original.checks, |c| &c.id);
+    let mut check_adds = Vec::new();
+    for check in &original.checks {
+        match draft_checks.get(&check.id) {
+            Some(d) if *d == check => {}
+            d => {
+                drops.push(TableChange::DropCheck {
+                    check: check.clone(),
+                });
+                if let Some(d) = d {
+                    check_adds.push(TableChange::AddCheck {
+                        check: (*d).clone(),
+                    });
+                }
+            }
+        }
+    }
+    for check in draft
+        .checks
+        .iter()
+        .filter(|c| !original_checks.contains_key(&c.id))
+    {
+        check_adds.push(TableChange::AddCheck {
+            check: check.clone(),
+        });
+    }
+
+    // Indexes: renamed in place when nothing else changed.
+    let draft_indexes = by_id(&draft.indexes, |i| &i.id);
+    let original_indexes = by_id(&original.indexes, |i| &i.id);
+    let mut renamed_indexes = Vec::new();
+    let mut index_adds = Vec::new();
+    for index in &original.indexes {
+        match draft_indexes.get(&index.id) {
+            Some(d) => {
+                let mapped = Index {
+                    name: d.name.clone(),
+                    ..renames.index(index)
+                };
+                if mapped != **d {
+                    drops.push(TableChange::DropIndex {
+                        index: index.clone(),
+                    });
+                    index_adds.push(TableChange::AddIndex {
+                        index: (*d).clone(),
+                    });
+                } else if d.name != index.name {
+                    renamed_indexes.push(TableChange::RenameIndex {
+                        from: index.name.clone(),
+                        index: (*d).clone(),
+                    });
+                }
+            }
+            None => drops.push(TableChange::DropIndex {
+                index: index.clone(),
+            }),
+        }
+    }
+    for index in draft
+        .indexes
+        .iter()
+        .filter(|i| !original_indexes.contains_key(&i.id))
+    {
+        index_adds.push(TableChange::AddIndex {
+            index: index.clone(),
+        });
+    }
+
+    // Primary key: at most one, compared without its id.
+    let mut pk_adds = Vec::new();
+    match (&original.primary_key, &draft.primary_key) {
+        (Some(o), Some(d)) => {
+            let from = renames.primary_key(o);
+            let same = PrimaryKey {
+                id: d.id.clone(),
+                ..from.clone()
+            } == *d;
+            if !same {
+                pk_adds.push(TableChange::ReplacePrimaryKey {
+                    from,
+                    to: d.clone(),
+                });
+            }
+        }
+        (Some(o), None) => drops.push(TableChange::DropPrimaryKey { key: o.clone() }),
+        (None, Some(d)) => pk_adds.push(TableChange::AddPrimaryKey { key: d.clone() }),
+        (None, None) => {}
+    }
+
+    // Columns.
+    for column in &original.columns {
+        if !draft_columns.contains_key(&column.id) {
+            drops.push(TableChange::DropColumn {
+                column: column.clone(),
+            });
+        }
+    }
+    let mut renamed_columns = Vec::new();
+    for column in &original.columns {
+        if let Some(d) = draft_columns
+            .get(&column.id)
+            .filter(|d| d.name != column.name)
+        {
+            // The old definition under the new name (MySQL 5.7 `CHANGE
+            // COLUMN` restates it); any other change is an `AlterColumn`.
+            renamed_columns.push(TableChange::RenameColumn {
+                from: column.name.clone(),
+                column: Column {
+                    name: d.name.clone(),
+                    ..column.clone()
+                },
+            });
+        }
+    }
+    let altered_columns = alter_columns(original, draft, &draft_columns);
+    let mut column_adds = Vec::new();
+    for (i, column) in draft.columns.iter().enumerate() {
+        if original_columns.contains_key(&column.id) {
+            continue;
+        }
+        let position = if i + 1 == draft.columns.len() {
+            ColumnPosition::Last
+        } else if i == 0 {
+            ColumnPosition::First
+        } else {
+            ColumnPosition::After {
+                column: draft.columns[i - 1].name.clone(),
+            }
+        };
+        column_adds.push(TableChange::AddColumn {
+            column: column.clone(),
+            position,
+        });
+    }
+
+    let options = set_options(original, draft);
+    let convert = convert.map(|c| TableChange::ConvertCharset {
+        charset: c.charset.clone(),
+        collation: c.collation.clone(),
+        // Columns added by this diff are created after the conversion.
+        affected_columns: draft
+            .columns
+            .iter()
+            .filter(|c| original_columns.contains_key(&c.id) && c.collation.is_some())
+            .map(|c| c.name.clone())
+            .collect(),
+    });
+
+    let mut changes = drops;
+    changes.extend(renamed_indexes);
+    changes.extend(renamed_columns);
+    changes.extend(altered_columns);
+    changes.extend(options);
+    changes.extend(convert);
+    changes.extend(column_adds);
+    changes.extend(pk_adds);
+    changes.extend(index_adds);
+    changes.extend(check_adds);
+    changes.extend(fk_adds);
+    changes
+}
+
+/// One `AlterColumn` per kept column that changed or must move, in draft
+/// order (they run in this order).
+///
+/// Moves are computed on the kept columns only (drops run before, adds
+/// after), each against the order the earlier moves leave: walking the
+/// draft, a column whose predecessor at that point is not its draft
+/// predecessor is moved right after it (`First` when it has none). Replaying
+/// the moves therefore gives the draft order.
+fn alter_columns(
+    original: &Table,
+    draft: &Table,
+    draft_columns: &HashMap<&ElementId, &Column>,
+) -> Vec<TableChange> {
+    let original_columns = by_id(&original.columns, |c| &c.id);
+    let mut current: Vec<&ElementId> = original
+        .columns
+        .iter()
+        .filter(|c| draft_columns.contains_key(&c.id))
+        .map(|c| &c.id)
+        .collect();
+    let target: Vec<&Column> = draft
+        .columns
+        .iter()
+        .filter(|c| original_columns.contains_key(&c.id))
+        .collect();
+    let mut changes = Vec::new();
+    for (i, to) in target.iter().enumerate() {
+        let want = i.checked_sub(1).map(|p| &target[p].id);
+        let at = current
+            .iter()
+            .position(|id| *id == &to.id)
+            .expect("every kept column is in the current order");
+        let now = at.checked_sub(1).map(|p| current[p]);
+        let position = (now != want).then(|| {
+            // The first `i` places already hold the first `i` draft columns.
+            let id = current.remove(at);
+            current.insert(i, id);
+            match i.checked_sub(1) {
+                None => ColumnPosition::First,
+                Some(p) => ColumnPosition::After {
+                    column: target[p].name.clone(),
+                },
+            }
+        });
+        // Renames run first, so the column already has its new name.
+        let from = Column {
+            name: to.name.clone(),
+            ..original_columns[&to.id].clone()
+        };
+        if from != **to || position.is_some() {
+            changes.push(TableChange::AlterColumn {
+                from,
+                to: (*to).clone(),
+                position,
+            });
+        }
+    }
+    changes
+}
+
+/// One `SetOption` per changed option the draft sets. `auto_increment` only
+/// when the draft value differs; the partition clause is read-only.
+fn set_options(original: &Table, draft: &Table) -> Vec<TableChange> {
+    let (o, d) = (&original.options, &draft.options);
+    let mut options = Vec::new();
+    if let Some(engine) = d.engine.as_ref().filter(|_| d.engine != o.engine) {
+        options.push(TableOption::Engine {
+            engine: engine.clone(),
+        });
+    }
+    let charset_changed = (&d.charset, &d.collation) != (&o.charset, &o.collation);
+    if let Some(charset) = d.charset.as_ref().filter(|_| charset_changed) {
+        options.push(TableOption::DefaultCharset {
+            charset: charset.clone(),
+            collation: d.collation.clone(),
+        });
+    }
+    if d.comment != o.comment {
+        options.push(TableOption::Comment {
+            comment: d.comment.clone(),
+        });
+    }
+    if let Some(value) = d
+        .auto_increment
+        .filter(|_| d.auto_increment != o.auto_increment)
+    {
+        options.push(TableOption::AutoIncrement { value });
+    }
+    if let Some(tablespace) = d
+        .tablespace
+        .as_ref()
+        .filter(|_| d.tablespace != o.tablespace)
+    {
+        options.push(TableOption::Tablespace {
+            tablespace: tablespace.clone(),
+        });
+    }
+    options
+        .into_iter()
+        .map(|option| TableChange::SetOption { option })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::*;
+    use nc_core::ddl::CharsetChoice;
+    use nc_core::model::*;
+
+    fn changes(original: Option<&Table>, draft: &Table) -> Vec<SchemaChange> {
+        diff_table(original, draft, None).changes
+    }
+
+    #[test]
+    fn rename_is_rename_not_drop_add() {
+        let (orig, mut draft) = orders();
+        draft.columns[1].name = "customer".into();
+        let diff = diff_table(Some(&orig), &draft, None);
+        assert_eq!(kinds(&diff.changes), ["RenameColumn"]);
+        let TableChange::RenameColumn { from, column } = table_changes(&diff.changes)[0] else {
+            unreachable!()
+        };
+        assert_eq!(from, "customer_id");
+        assert_eq!(column, &draft.columns[1]);
+        match &diff.changes[0] {
+            SchemaChange::AlterTable {
+                table, has_rows, ..
+            } => {
+                assert_eq!(table, &orig.table);
+                assert_eq!(*has_rows, Some(true));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rename_keeps_index_fk_and_pk_unchanged() {
+        let (orig, mut draft) = orders_with_keys();
+        // The designer renames the column everywhere it is used.
+        draft.columns[1].name = "customer".into();
+        draft.indexes[0].parts[0].column = Some("customer".into());
+        draft.foreign_keys[0].columns = vec!["customer".into()];
+        assert_eq!(kinds(&changes(Some(&orig), &draft)), ["RenameColumn"]);
+
+        draft.columns[0].name = "order_id".into();
+        draft.primary_key.as_mut().unwrap().columns = vec!["order_id".into()];
+        assert_eq!(
+            kinds(&changes(Some(&orig), &draft)),
+            ["RenameColumn", "RenameColumn"]
+        );
+    }
+
+    #[test]
+    fn rename_of_a_referenced_column_maps_a_self_referencing_fk() {
+        let (mut orig, _) = orders();
+        let mut parent = foreign_key("fk_parent", "note", "orders");
+        parent.ref_columns = vec!["id".into()];
+        orig.foreign_keys.push(parent);
+        let mut draft = orig.clone();
+        draft.columns[0].name = "order_id".into();
+        draft.primary_key.as_mut().unwrap().columns = vec!["order_id".into()];
+        draft.foreign_keys[0].ref_columns = vec!["order_id".into()];
+        assert_eq!(kinds(&changes(Some(&orig), &draft)), ["RenameColumn"]);
+    }
+
+    #[test]
+    fn rename_and_retype_is_rename_then_alter() {
+        let (orig, mut draft) = orders();
+        draft.columns[2].name = "remark".into();
+        draft.columns[2].data_type = "varchar(40)".into();
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["RenameColumn", "AlterColumn"]);
+        let tc = table_changes(&diff);
+        // The rename keeps the old definition (MySQL 5.7 `CHANGE COLUMN`).
+        let TableChange::RenameColumn { from, column } = tc[0] else {
+            unreachable!()
+        };
+        assert_eq!(from, "note");
+        assert_eq!(column.name, "remark");
+        assert_eq!(column.data_type, "varchar(20)");
+        // The alter runs after it, so both sides carry the new name.
+        let TableChange::AlterColumn { from, to, position } = tc[1] else {
+            unreachable!()
+        };
+        assert_eq!(from.name, "remark");
+        assert_eq!(from.data_type, "varchar(20)");
+        assert_eq!(to, &draft.columns[2]);
+        assert_eq!(*position, None);
+    }
+
+    #[test]
+    fn drop_and_add_with_same_name_are_two_changes() {
+        let (orig, mut draft) = orders();
+        draft.columns.remove(2);
+        draft.columns.push(column("note", "varchar(20)"));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropColumn", "AddColumn"]);
+        let tc = table_changes(&diff);
+        assert_eq!(
+            tc[0],
+            &TableChange::DropColumn {
+                column: orig.columns[2].clone()
+            }
+        );
+        assert_eq!(
+            tc[1],
+            &TableChange::AddColumn {
+                column: draft.columns[2].clone(),
+                position: ColumnPosition::Last,
+            }
+        );
+    }
+
+    #[test]
+    fn added_columns_are_placed_in_draft_order() {
+        let (orig, mut draft) = orders();
+        draft.columns.insert(0, column("a", "int"));
+        draft.columns.insert(2, column("b", "int"));
+        draft.columns.insert(3, column("c", "int"));
+        draft.columns.push(column("z", "int"));
+        let diff = changes(Some(&orig), &draft);
+        let positions: Vec<_> = table_changes(&diff)
+            .into_iter()
+            .map(|c| match c {
+                TableChange::AddColumn { column, position } => (column.name.as_str(), position),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let after = |c: &str| ColumnPosition::After { column: c.into() };
+        assert_eq!(
+            positions,
+            [
+                ("a", &ColumnPosition::First),
+                ("b", &after("id")),
+                ("c", &after("b")),
+                ("z", &ColumnPosition::Last),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_column_is_one_alter() {
+        let (orig, mut draft) = orders();
+        draft.columns[2].nullable = false;
+        draft.columns[2].comment = Some("why".into());
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::AlterColumn {
+                from: orig.columns[2].clone(),
+                to: draft.columns[2].clone(),
+                position: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn changed_index_is_drop_then_add() {
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes[0].unique = true;
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropIndex", "AddIndex"]);
+        let tc = table_changes(&diff);
+        assert_eq!(
+            tc[0],
+            &TableChange::DropIndex {
+                index: orig.indexes[0].clone()
+            }
+        );
+        assert_eq!(
+            tc[1],
+            &TableChange::AddIndex {
+                index: draft.indexes[0].clone()
+            }
+        );
+
+        // Renamed and changed: drop the old, add the new.
+        draft.indexes[0].name = "ux_customer".into();
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropIndex", "AddIndex"]);
+        let TableChange::AddIndex { index } = table_changes(&diff)[1] else {
+            unreachable!()
+        };
+        assert_eq!(index.name, "ux_customer");
+
+        // Renamed only: a rename.
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes[0].name = "ix_buyer".into();
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::RenameIndex {
+                from: "ix_customer".into(),
+                index: draft.indexes[0].clone(),
+            }]
+        );
+    }
+
+    #[test]
+    fn dropped_and_added_index_fk_and_check() {
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes.clear();
+        draft.foreign_keys.clear();
+        draft.indexes.push(index("ix_note", "note"));
+        draft
+            .foreign_keys
+            .push(foreign_key("fk_note", "note", "notes"));
+        draft.checks.push(check("ck_id", "id > 0"));
+        assert_eq!(
+            kinds(&changes(Some(&orig), &draft)),
+            [
+                "DropForeignKey",
+                "DropIndex",
+                "AddIndex",
+                "AddCheck",
+                "AddForeignKey"
+            ]
+        );
+        let mut later = draft.clone();
+        later.checks.clear();
+        assert_eq!(kinds(&changes(Some(&draft), &later)), ["DropCheck"]);
+    }
+
+    #[test]
+    fn changed_fk_and_check_are_drop_then_add() {
+        let (mut orig, _) = orders_with_keys();
+        orig.checks.push(check("ck_id", "id > 0"));
+        let mut draft = orig.clone();
+        draft.foreign_keys[0].on_delete = FkAction::SetNull;
+        draft.checks[0].expression = "id >= 0".into();
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            ["DropForeignKey", "DropCheck", "AddCheck", "AddForeignKey"]
+        );
+        let tc = table_changes(&diff);
+        assert_eq!(
+            tc[0],
+            &TableChange::DropForeignKey {
+                fk: orig.foreign_keys[0].clone()
+            }
+        );
+        assert_eq!(
+            tc[3],
+            &TableChange::AddForeignKey {
+                fk: draft.foreign_keys[0].clone()
+            }
+        );
+
+        // A foreign key or check cannot be renamed in place: drop + add.
+        let mut renamed = orig.clone();
+        renamed.foreign_keys[0].name = "fk_buyer".into();
+        renamed.checks[0].name = "ck_positive".into();
+        assert_eq!(
+            kinds(&changes(Some(&orig), &renamed)),
+            ["DropForeignKey", "DropCheck", "AddCheck", "AddForeignKey"]
+        );
+    }
+
+    #[test]
+    fn check_expression_is_compared_as_written() {
+        // A check is opaque SQL: renaming a column it names changes nothing in
+        // the check (the server rewrites or refuses it; validation decides).
+        let (mut orig, _) = orders();
+        orig.checks.push(check("ck_note", "note <> ''"));
+        let mut draft = orig.clone();
+        draft.columns[2].name = "remark".into();
+        assert_eq!(kinds(&changes(Some(&orig), &draft)), ["RenameColumn"]);
+    }
+
+    #[test]
+    fn pk_change_is_replace() {
+        let (orig, mut draft) = orders();
+        draft.primary_key.as_mut().unwrap().columns = vec!["id".into(), "customer_id".into()];
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::ReplacePrimaryKey {
+                from: orig.primary_key.clone().unwrap(),
+                to: draft.primary_key.clone().unwrap(),
+            }]
+        );
+
+        // A new id with the same key is no change.
+        let mut same = orig.clone();
+        same.primary_key = Some(primary_key(&["id"]));
+        assert!(diff_table(Some(&orig), &same, None).is_empty());
+
+        let mut none = orig.clone();
+        none.primary_key = None;
+        assert_eq!(kinds(&changes(Some(&orig), &none)), ["DropPrimaryKey"]);
+        assert_eq!(kinds(&changes(Some(&none), &orig)), ["AddPrimaryKey"]);
+    }
+
+    #[test]
+    fn replaced_pk_names_its_columns_as_they_are_when_it_runs() {
+        // ReplacePrimaryKey runs after the renames: its `from` uses new names.
+        let (orig, mut draft) = orders();
+        draft.columns[0].name = "order_id".into();
+        draft.primary_key.as_mut().unwrap().columns = vec!["order_id".into(), "customer_id".into()];
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["RenameColumn", "ReplacePrimaryKey"]);
+        let TableChange::ReplacePrimaryKey { from, .. } = table_changes(&diff)[1] else {
+            unreachable!()
+        };
+        assert_eq!(from.columns, ["order_id"]);
+        assert_eq!(from.id, orig.primary_key.as_ref().unwrap().id);
+    }
+
+    #[test]
+    fn reorder_sets_position_after_and_first() {
+        let (orig, mut draft) = orders();
+        // Move note before customer_id.
+        draft.columns.swap(1, 2);
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::AlterColumn {
+                from: orig.columns[2].clone(),
+                to: orig.columns[2].clone(),
+                position: Some(ColumnPosition::After {
+                    column: "id".into()
+                }),
+            }]
+        );
+
+        // Move note first.
+        let (orig, mut draft) = orders();
+        let note = draft.columns.remove(2);
+        draft.columns.insert(0, note);
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            table_changes(&diff),
+            [&TableChange::AlterColumn {
+                from: orig.columns[2].clone(),
+                to: orig.columns[2].clone(),
+                position: Some(ColumnPosition::First),
+            }]
+        );
+    }
+
+    #[test]
+    fn reorder_positions_reproduce_the_draft_order() {
+        // [x, a, b, c] -> [b, c, x, a]: each move is computed against the
+        // order the earlier moves leave, so replaying them gives the draft.
+        let mut orig = orders().0;
+        orig.columns = ["x", "a", "b", "c"]
+            .iter()
+            .map(|n| column(n, "int"))
+            .collect();
+        orig.primary_key = None;
+        orig.indexes.clear();
+        orig.foreign_keys.clear();
+        let mut draft = orig.clone();
+        draft.columns = [2, 3, 0, 1]
+            .iter()
+            .map(|&i| orig.columns[i].clone())
+            .collect();
+        let diff = changes(Some(&orig), &draft);
+        let mut order: Vec<String> = orig.columns.iter().map(|c| c.name.clone()).collect();
+        for change in table_changes(&diff) {
+            let TableChange::AlterColumn {
+                to,
+                position: Some(position),
+                ..
+            } = change
+            else {
+                panic!("{change:?}")
+            };
+            order.retain(|n| n != &to.name);
+            let at = match position {
+                ColumnPosition::First => 0,
+                ColumnPosition::After { column } => {
+                    order.iter().position(|n| n == column).unwrap() + 1
+                }
+                ColumnPosition::Last => order.len(),
+            };
+            order.insert(at, to.name.clone());
+        }
+        assert_eq!(order, ["b", "c", "x", "a"]);
+        assert_eq!(kinds(&diff), ["AlterColumn", "AlterColumn"]);
+    }
+
+    #[test]
+    fn reorder_ignores_dropped_and_added_columns() {
+        // Dropping customer_id and adding a column after id moves nothing.
+        let (orig, mut draft) = orders();
+        draft.columns.remove(1);
+        draft.columns.insert(1, column("total", "int"));
+        assert_eq!(
+            kinds(&changes(Some(&orig), &draft)),
+            ["DropColumn", "AddColumn"]
+        );
+    }
+
+    #[test]
+    fn new_table_creates_then_indexes_then_fks() {
+        let (_, draft) = orders_with_keys();
+        let diff = changes(None, &draft);
+        assert_eq!(kinds(&diff), ["CreateTable", "AddIndex", "AddForeignKey"]);
+        let SchemaChange::CreateTable { table } = &diff[0] else {
+            unreachable!()
+        };
+        assert!(table.foreign_keys.is_empty());
+        assert!(table.indexes.is_empty());
+        assert_eq!(table.columns, draft.columns);
+        assert_eq!(table.primary_key, draft.primary_key);
+        assert_eq!(table.has_rows, Some(false));
+        for change in &diff[1..] {
+            let SchemaChange::AlterTable {
+                table, has_rows, ..
+            } = change
+            else {
+                unreachable!()
+            };
+            assert_eq!(table, &draft.table);
+            assert_eq!(*has_rows, Some(false));
+        }
+        assert_eq!(
+            table_changes(&diff),
+            [
+                &TableChange::AddIndex {
+                    index: draft.indexes[0].clone()
+                },
+                &TableChange::AddForeignKey {
+                    fk: draft.foreign_keys[0].clone()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn new_table_keeps_its_checks() {
+        let (_, mut draft) = orders();
+        draft.checks.push(check("ck_id", "id > 0"));
+        let diff = changes(None, &draft);
+        let SchemaChange::CreateTable { table } = &diff[0] else {
+            unreachable!()
+        };
+        assert_eq!(table.checks, draft.checks);
+    }
+
+    #[test]
+    fn auto_increment_only_when_draft_changed() {
+        let (orig, mut draft) = orders();
+        assert!(diff_table(Some(&orig), &draft, None).is_empty());
+        draft.options.auto_increment = None;
+        assert!(diff_table(Some(&orig), &draft, None).is_empty());
+        draft.options.auto_increment = Some(500);
+        assert_eq!(
+            table_changes(&changes(Some(&orig), &draft)),
+            [&TableChange::SetOption {
+                option: TableOption::AutoIncrement { value: 500 }
+            }]
+        );
+    }
+
+    #[test]
+    fn each_changed_option_is_one_set_option() {
+        let (orig, mut draft) = orders();
+        draft.options.engine = Some("MyISAM".into());
+        draft.options.charset = Some("utf8mb4".into());
+        draft.options.collation = Some("utf8mb4_bin".into());
+        draft.options.comment = Some("orders".into());
+        draft.options.tablespace = Some("fast".into());
+        draft.options.partition = Some("PARTITION BY HASH(id)".into());
+        assert_eq!(
+            table_changes(&changes(Some(&orig), &draft)),
+            [
+                &TableChange::SetOption {
+                    option: TableOption::Engine {
+                        engine: "MyISAM".into()
+                    }
+                },
+                &TableChange::SetOption {
+                    option: TableOption::DefaultCharset {
+                        charset: "utf8mb4".into(),
+                        collation: Some("utf8mb4_bin".into()),
+                    }
+                },
+                &TableChange::SetOption {
+                    option: TableOption::Comment {
+                        comment: Some("orders".into())
+                    }
+                },
+                &TableChange::SetOption {
+                    option: TableOption::Tablespace {
+                        tablespace: "fast".into()
+                    }
+                },
+            ]
+        );
+
+        // Clearing a comment is a change; clearing the engine is not
+        // expressible and gives none.
+        let mut cleared = draft.clone();
+        cleared.options.comment = None;
+        cleared.options.engine = None;
+        cleared.options.tablespace = None;
+        cleared.options.charset = None;
+        assert_eq!(
+            table_changes(&changes(Some(&draft), &cleared)),
+            [&TableChange::SetOption {
+                option: TableOption::Comment { comment: None }
+            }]
+        );
+    }
+
+    #[test]
+    fn convert_lists_columns_with_own_collation() {
+        let (mut orig, _) = orders();
+        let mut name = column("name", "varchar(50)");
+        name.collation = Some("utf8mb4_bin".into());
+        orig.columns.push(name);
+        let mut draft = orig.clone();
+        // A column added in the same diff is created after the conversion.
+        let mut added = column("code", "varchar(5)");
+        added.collation = Some("ascii_bin".into());
+        draft.columns.push(added);
+        let convert = CharsetChoice {
+            charset: "utf8mb4".into(),
+            collation: Some("utf8mb4_0900_ai_ci".into()),
+        };
+        let diff = diff_table(Some(&orig), &draft, Some(&convert));
+        assert_eq!(kinds(&diff.changes), ["ConvertCharset", "AddColumn"]);
+        assert_eq!(
+            table_changes(&diff.changes)[0],
+            &TableChange::ConvertCharset {
+                charset: "utf8mb4".into(),
+                collation: Some("utf8mb4_0900_ai_ci".into()),
+                affected_columns: vec!["name".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn identical_tables_have_empty_diff() {
+        let (mut orig, _) = orders_with_keys();
+        orig.checks.push(check("ck_id", "id > 0"));
+        let draft = orig.clone();
+        assert!(diff_table(Some(&orig), &draft, None).is_empty());
+        assert!(diff_table(Some(&orig), &orig, None).is_empty());
+    }
+}

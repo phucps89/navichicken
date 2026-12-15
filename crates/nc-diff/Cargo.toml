@@ -1,0 +1,16 @@
+[package]
+name = "nc-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+specta = ["nc-core/specta"]
+
+# Depends on nc-core only, never on a driver (spec §5).
+[dependencies]
+nc-core = { path = "../nc-core" }

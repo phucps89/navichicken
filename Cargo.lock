@@ -4262,6 +4262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-diff"
+version = "0.1.0"
+dependencies = [
+ "nc-core",
+]
+
+[[package]]
 name = "nc-driver-mongo"
 version = "0.1.0"
 dependencies = [

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nc-core",
+    "crates/nc-diff",
     "crates/nc-secrets",
     "crates/nc-profile",
     "crates/nc-tunnel",
