@@ -332,14 +332,16 @@ export async function waitForCell(column: string, row: number, expected: string)
 /**
  * Edits a cell in place: focusing it selects it, clicking it is Enter (the
  * grid's own accessible-table behaviour), which opens the overlay editor in
- * `#portal`; the new text is typed and committed with Enter.
+ * `#portal`; the new text is typed and committed with Enter. Enter acts on
+ * the grid's selection as last rendered, so the click waits until the cell
+ * shows as selected.
  */
 export async function editCell(column: string, row: number, value: string): Promise<void> {
-  const cell = await gridCell(column, row);
-  await browser.execute((el: HTMLElement) => {
-    el.focus();
-    el.click();
-  }, cell);
+  await browser.execute((el: HTMLElement) => el.focus(), await gridCell(column, row));
+  await browser.waitUntil(async () => (await (await gridCell(column, row)).getAttribute("aria-selected")) === "true", {
+    timeoutMsg: `cell ${column}[${row}] is not selected`,
+  });
+  await browser.execute((el: HTMLElement) => el.click(), await gridCell(column, row));
   const editor = $("#portal textarea");
   await editor.waitForDisplayed({ timeoutMsg: "the cell editor did not open" });
   await browser.keys([MOD, "a"]);
