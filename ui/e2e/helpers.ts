@@ -335,8 +335,15 @@ export async function waitForCell(column: string, row: number, expected: string)
  * `#portal`; the new text is typed and committed with Enter. Enter acts on
  * the grid's selection as last rendered, so the click waits until the cell
  * shows as selected.
+ *
+ * The grid is focused first: focusing a grid that has no selection selects
+ * its first cell, and that focus handler also runs (with no selection yet)
+ * when a cell's focus bubbles up, overriding the cell's own selection.
  */
 export async function editCell(column: string, row: number, value: string): Promise<void> {
+  const grid = activePanel().$('[role="region"] canvas[data-testid="data-grid-canvas"]');
+  await browser.execute((el: HTMLElement) => el.focus(), await grid);
+  await grid.$('td[aria-selected="true"]').waitForExist({ timeoutMsg: "focusing the grid selected no cell" });
   await browser.execute((el: HTMLElement) => el.focus(), await gridCell(column, row));
   await browser.waitUntil(async () => (await (await gridCell(column, row)).getAttribute("aria-selected")) === "true", {
     timeoutMsg: `cell ${column}[${row}] is not selected`,
