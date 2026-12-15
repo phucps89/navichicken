@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fmt;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Which secrets are stored for a connection. Never the values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Type)]
@@ -201,6 +201,22 @@ pub fn save(state: &AppState, input: ConnectionInput) -> NcResult<ConnectionView
     view_of(&p.db, config)
 }
 
+/// After [`save`]: an open connection whose environment or read-only flag
+/// differs from `saved` runs under its old safety settings, so it is closed
+/// as a manual close would (its editor sessions, consoles and results go
+/// with it; the UI hears `connection-status` closed) and is used again only
+/// once opened with the new ones. Any other change (a new name, endpoint, …)
+/// applies at the next open and leaves it open.
+pub async fn apply_saved(state: &AppState, saved: &ConnectionConfig) {
+    let Some(open) = state.engine.connection(saved.id) else {
+        return;
+    };
+    if open.config.environment != saved.environment || open.config.read_only != saved.read_only {
+        drop(open);
+        state.engine.close(saved.id).await;
+    }
+}
+
 pub fn duplicate(state: &AppState, id: ConnectionId) -> NcResult<ConnectionView> {
     let p = current(state)?;
     let copy = ConnectionRepo::duplicate(&p.db, id)?;
@@ -268,12 +284,15 @@ pub async fn list_connections(app: AppHandle) -> Result<Vec<ConnectionView>, Ipc
     blocking(app, list).await
 }
 
+/// See [`save`] and [`apply_saved`].
 #[tauri::command]
 pub async fn save_connection(
     app: AppHandle,
     input: ConnectionInput,
 ) -> Result<ConnectionView, IpcError> {
-    blocking(app, move |s| save(s, input)).await
+    let view = blocking(app.clone(), move |s| save(s, input)).await?;
+    apply_saved(&app.state::<AppState>(), &view.config).await;
+    Ok(view)
 }
 
 #[tauri::command]
@@ -836,6 +855,91 @@ mod tests {
             st.engine.fetch_page(result, 0, 10).unwrap_err().code,
             codes::RUN_RESULT_NOT_FOUND
         );
+    }
+
+    /// `save_connection` of an open connection: a changed environment or
+    /// read-only flag closes it (its console goes with it), so it is used
+    /// again only after opening it with the new safety settings; any other
+    /// change (a new name) leaves it open.
+    #[tokio::test]
+    async fn saving_safety_settings_of_an_open_connection_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = open_state(dir.path());
+        let mut registry = nc_core::DriverRegistry::new();
+        registry.register(std::sync::Arc::new(nc_testkit::FakeKv::new()));
+        st.registry = registry;
+        let cfg = ConnectionConfig {
+            kind: DataSourceKind::Redis,
+            environment: Environment::Dev,
+            endpoint: Endpoint::Tcp {
+                host: "cache.internal".into(),
+                port: 6379,
+            },
+            auth: nc_core::AuthConfig {
+                username: None,
+                method: AuthMethod::Password,
+            },
+            default_database: None,
+            ssh: None,
+            ..config("cache")
+        };
+        let save_as = |config: ConnectionConfig| {
+            let view = save(
+                &st,
+                ConnectionInput {
+                    config,
+                    secrets: SecretsUpdate::default(),
+                },
+            )
+            .unwrap();
+            let st = &st;
+            async move { apply_saved(st, &view.config).await }
+        };
+        save_as(cfg.clone()).await;
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        let console = st.engine.redis_open_console(cfg.id, 0).await.unwrap();
+
+        // A new name only: still open, under its old settings.
+        let renamed = ConnectionConfig {
+            name: "cache-2".into(),
+            ..cfg.clone()
+        };
+        save_as(renamed.clone()).await;
+        assert!(st.engine.connection(cfg.id).is_some());
+
+        // Dev → Prod: closed, console included.
+        save_as(ConnectionConfig {
+            environment: Environment::Prod,
+            ..renamed.clone()
+        })
+        .await;
+        assert!(st.engine.connection(cfg.id).is_none());
+        assert_eq!(
+            st.engine
+                .redis_console_stop(console)
+                .await
+                .unwrap_err()
+                .code,
+            codes::SESSION_NOT_FOUND
+        );
+
+        // Opened again (as Prod): read-only on closes it too.
+        crate::commands::session::open(&st, cfg.id).await.unwrap();
+        assert_eq!(
+            st.engine.connection(cfg.id).unwrap().config.environment,
+            Environment::Prod
+        );
+        save_as(ConnectionConfig {
+            environment: Environment::Prod,
+            read_only: true,
+            ..renamed
+        })
+        .await;
+        assert!(st.engine.connection(cfg.id).is_none());
+        // Saving a connection that is not open does nothing more.
+        let id = cfg.id;
+        save_as(cfg).await;
+        assert!(st.engine.connection(id).is_none());
     }
 
     #[test]
