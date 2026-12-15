@@ -433,6 +433,32 @@ fn history_redis_line_is_redacted() {
 }
 
 #[test]
+fn history_redis_line_is_redacted_as_one_command() {
+    // The console reads `\n` and a lone `\r` as spaces, so a Redis line that
+    // holds them is still one command; a SQL entry stays line by line.
+    let (_d, db) = db();
+    for line in [
+        "CONFIG SET maxmemory 1gb\nrequirepass s3cr3t",
+        "ACL SETUSER bob on\n>s3cr3t",
+        "CONFIG SET requirepass s3\u{a0}cr3t",
+    ] {
+        HistoryRepo::record(&db, hist_in(HistoryLanguage::Redis, line)).unwrap();
+    }
+    HistoryRepo::record(
+        &db,
+        hist_in(HistoryLanguage::Sql, "SELECT 1\nrequirepass x"),
+    )
+    .unwrap();
+    let all = HistoryRepo::search(&db, "", 10, None).unwrap();
+    assert_eq!(all.len(), 4);
+    for e in &all {
+        assert!(!e.sql.contains("cr3t"), "{:?}", e.sql);
+    }
+    assert!(all.iter().any(|e| e.sql == "SELECT 1\nrequirepass x"));
+    assert!(all.iter().any(|e| e.sql == "ACL SETUSER bob on\n>***"));
+}
+
+#[test]
 fn history_disabled_records_nothing() {
     let (_d, db) = db();
     assert!(ProfileSettingsRepo::history_enabled(&db).unwrap());

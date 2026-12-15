@@ -32,7 +32,7 @@ pub use paging::{
     ColumnFilter, FilterOp, MAX_FILTER_VALUES, PageRequest, SortSpec, build_count_select,
     build_paged_select,
 };
-pub use redact::{RedactingWriter, redact_sql, redact_uri};
+pub use redact::{RedactingWriter, redact_redis_line, redact_sql, redact_uri};
 pub use registry::DriverRegistry;
 pub use result_buffer::{BufferedResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, ResultBuffer};
 pub use safety::{ConfirmReason, SafetyDecision, evaluate};

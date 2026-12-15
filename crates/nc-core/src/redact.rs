@@ -20,6 +20,21 @@ const ACCOUNT_PART: &str =
 const CONFIG_SECRET_PARAMS: &str =
     "(?:requirepass|masterauth|primaryauth|tls-key-file-pass|tls-client-key-file-pass)";
 
+/// A character that is not whitespace to redis-cli ([`parse_command_line`]
+/// splits on C `isspace` only): a non-breaking or other Unicode space is part
+/// of an argument.
+const CLI_NON_SPACE: &str = r"[^ \t\n\x0B\x0C\r]";
+
+/// Whitespace to redis-cli: [`CLI_NON_SPACE`]'s complement.
+fn is_cli_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
+}
+
+/// The length of the redis-cli whitespace `text` starts with.
+fn cli_space_len(text: &str) -> usize {
+    text.len() - text.trim_start_matches(is_cli_space).len()
+}
+
 /// Rules for SQL text and log lines, all case-insensitive and compiled once. They run
 /// in order, so a later rule may rely on an earlier one having masked a literal.
 static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
@@ -52,9 +67,12 @@ static SQL_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         // is left alone. Everything after AUTH on that line is credentials.
         (r"(?im)^(\s*AUTH\s+)[^\r\n]+".to_owned(), "${1}'***'"),
         // Phase 1 single-pair form, kept for its `\s+` (which may span a line
-        // break); multi-pair lines are handled by `redact_redis_commands`.
+        // break); multi-pair lines are handled by `redact_redis_commands`. The
+        // value runs to the next ASCII space, as the console reads it.
         (
-            format!(r"(?i)(\bCONFIG\s+SET\s+{CONFIG_SECRET_PARAMS}\s+)(?:{QUOTED}|\S+)"),
+            format!(
+                r"(?i)(\bCONFIG\s+SET\s+{CONFIG_SECRET_PARAMS}\s+)(?:{QUOTED}|{CLI_NON_SPACE}+)"
+            ),
             "${1}'***'",
         ),
     ];
@@ -87,9 +105,10 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// One console argument: bare, or `"…"` / `'…'` quoted (an unterminated quote
-/// runs to the end of the line), or any run of these.
+/// runs to the end of the text walked), or any run of these. Arguments are
+/// separated by ASCII whitespace only, as [`parse_command_line`] splits them.
 static REDIS_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:"(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^\s"']+)+"#)
+    Regex::new(r#"(?:"(?:[^"\\]|\\.?)*"?|'(?:[^'\\]|\\.?)*'?|[^ \t\n\x0B\x0C\r"']+)+"#)
         .expect("static redaction pattern")
 });
 
@@ -139,7 +158,7 @@ fn decode_token(token: &str) -> Option<String> {
 /// Fails closed: when a token cannot be parsed (an open quote), everything
 /// after the command becomes `'***'`.
 fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
-    let gap = args.len() - args.trim_start().len();
+    let gap = cli_space_len(args);
     if let RedisCredentialCommand::Auth = command {
         return if gap < args.len() {
             format!("{}'***'", &args[..gap])
@@ -184,7 +203,7 @@ fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
             RedisCredentialCommand::Migrate if is("AUTH2") => mask_next = 2,
             RedisCredentialCommand::Hello if is("AUTH") => {
                 let rest = &args[token.end()..];
-                let gap = rest.len() - rest.trim_start().len();
+                let gap = cli_space_len(rest);
                 out.push_str(token.as_str());
                 if gap < rest.len() {
                     out.push_str(&rest[..gap]);
@@ -235,23 +254,48 @@ fn redis_credential_head(line: &str) -> Option<(RedisCredentialCommand, usize)> 
     }
 }
 
+/// What one Redis command spans in a text.
+#[derive(Clone, Copy)]
+enum CommandScope {
+    /// Each line is a command (SQL scripts, log lines, pasted transcripts).
+    Lines,
+    /// The text is one console line: one command, whatever whitespace it holds.
+    Whole,
+}
+
 /// Masks the credentials of `AUTH`, `ACL SETUSER`, `MIGRATE … AUTH/AUTH2`,
 /// `HELLO … AUTH` and multi-pair `CONFIG SET` lines, with the command name
 /// quoted or not. The `regex` crate cannot mask a variable number of tokens
 /// per line, so each line that starts with such a command is walked token by
-/// token. A line ends at `\n`; its arguments stop at the first `\r`.
+/// token, split into arguments as [`parse_command_line`] splits them (ASCII
+/// whitespace only, so a non-breaking space stays inside its argument).
+///
+/// With [`CommandScope::Lines`] a line ends at `\n` (a `\r` right before it is
+/// the line end too); a `\r` inside the line separates arguments, as it does
+/// for the console. With [`CommandScope::Whole`] the whole text is one
+/// command, `\n` included.
 ///
 /// Every line is checked: there is no keyword pre-filter, because redis-cli
 /// joins bare and quoted parts into one argument (`CON"FIG"` is `CONFIG`), so
 /// a credential command need not spell any keyword whole. Only the first one
 /// or two tokens of a line are decoded unless it is such a command.
-fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
+fn redact_redis_commands(text: Cow<'_, str>, scope: CommandScope) -> Cow<'_, str> {
     let mut out = String::new();
     // How much of `text` is already in `out`; `None` while nothing changed.
     let mut copied: Option<usize> = None;
     let mut line_start = 0;
-    for line in text.split_inclusive('\n') {
-        let content = &line[..line.find(['\r', '\n']).unwrap_or(line.len())];
+    let lines: Vec<&str> = match scope {
+        CommandScope::Lines => text.split_inclusive('\n').collect(),
+        CommandScope::Whole => vec![&text],
+    };
+    for line in lines {
+        let content = match scope {
+            CommandScope::Lines => {
+                let line = line.strip_suffix('\n').unwrap_or(line);
+                line.strip_suffix('\r').unwrap_or(line)
+            }
+            CommandScope::Whole => line,
+        };
         if let Some((command, args)) = redis_credential_head(content) {
             let masked = mask_redis_args(command, &content[args..]);
             if masked != content[args..] {
@@ -316,8 +360,20 @@ fn redact_dollar_quoted(text: Cow<'_, str>) -> Cow<'_, str> {
 /// Replaces secrets in `sql` with `'***'`. Returns the input untouched
 /// (`Cow::Borrowed`) when nothing matched.
 pub fn redact_sql(sql: &str) -> Cow<'_, str> {
-    let text = redact_dollar_quoted(Cow::Borrowed(sql));
-    let text = redact_redis_commands(text);
+    redact(sql, CommandScope::Lines)
+}
+
+/// Like [`redact_sql`], for one Redis console line (a history entry): the
+/// line is one command even when it holds `\r` or `\n`, which the console
+/// reads as spaces ([`parse_command_line`]), so a credential command's
+/// arguments run to the end of the text.
+pub fn redact_redis_line(line: &str) -> Cow<'_, str> {
+    redact(line, CommandScope::Whole)
+}
+
+fn redact(text: &str, scope: CommandScope) -> Cow<'_, str> {
+    let text = redact_dollar_quoted(Cow::Borrowed(text));
+    let text = redact_redis_commands(text, scope);
     let text = apply(&SQL_RULES, text);
     apply(&URI_RULES, text)
 }
@@ -917,6 +973,230 @@ mod tests {
                 r#"MIGRATE h 6379 k 0 5000 "AUTH" '***'"#,
             ),
         ]);
+    }
+
+    /// Non-ASCII whitespace: one character of an argument to redis-cli and
+    /// [`parse_command_line`], which split only on C `isspace`.
+    const UNICODE_SPACES: [char; 19] = [
+        '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}',
+        '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    ];
+
+    #[test]
+    fn redact_redis_token_splits_like_the_console() {
+        // The token walk and `parse_command_line` agree on what separates two
+        // arguments: ASCII whitespace only.
+        let separators: Vec<char> = (0u8..=0x7f).map(char::from).chain(UNICODE_SPACES).collect();
+        for c in separators {
+            let line = format!("a{c}b");
+            let console = parse_command_line(&line).map(|args| args.len()).ok();
+            let walk = REDIS_TOKEN.find_iter(&line).count();
+            if console.is_some() {
+                assert_eq!(console, Some(walk), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_redis_unicode_space_inside_a_secret() {
+        // A non-breaking space (Option+Space on macOS) or another Unicode
+        // space is part of the argument the server gets, so the whole
+        // argument is the secret.
+        for sp in UNICODE_SPACES {
+            for (line, want) in [
+                (
+                    format!("CONFIG SET requirepass s3{sp}cr3t"),
+                    "CONFIG SET requirepass '***'".to_owned(),
+                ),
+                (
+                    format!("config set requirepass s3{sp}cr3t maxmemory 1gb"),
+                    "config set requirepass '***' maxmemory 1gb".to_owned(),
+                ),
+                (
+                    format!("CONFIG SET masterauth \"s3 x\"{sp}cr3t"),
+                    "CONFIG SET '***'".to_owned(),
+                ),
+                (format!("AUTH s3{sp}cr3t"), "AUTH '***'".to_owned()),
+                (format!("AUTH alice s3{sp}cr3t"), "AUTH '***'".to_owned()),
+                (
+                    format!("ACL SETUSER u on >s3{sp}cr3t ~* +@all"),
+                    "ACL SETUSER u on >*** ~* +@all".to_owned(),
+                ),
+                (
+                    format!("ACL SETUSER u on <s3{sp}cr3t #s3{sp}a1"),
+                    "ACL SETUSER u on <*** #***".to_owned(),
+                ),
+                (
+                    format!("MIGRATE h 6379 k 0 5000 AUTH s3{sp}cr3t"),
+                    "MIGRATE h 6379 k 0 5000 AUTH '***'".to_owned(),
+                ),
+                (
+                    format!("MIGRATE h 6379 k 0 5000 AUTH2 bob s3{sp}cr3t KEYS a"),
+                    "MIGRATE h 6379 k 0 5000 AUTH2 '***' '***' KEYS a".to_owned(),
+                ),
+                (
+                    format!("HELLO 3 AUTH alice s3{sp}cr3t"),
+                    "HELLO 3 AUTH '***'".to_owned(),
+                ),
+                // Mid-line: the Phase 1 single-pair rule.
+                (
+                    format!("redis> CONFIG SET requirepass s3{sp}cr3t"),
+                    "redis> CONFIG SET requirepass '***'".to_owned(),
+                ),
+            ] {
+                for (input, expected) in [
+                    (line.clone(), want.clone()),
+                    (format!("PING\n{line}\nPING"), format!("PING\n{want}\nPING")),
+                ] {
+                    let out = redact_sql(&input);
+                    assert_eq!(out, expected, "{input:?}");
+                    assert!(!out.contains("cr3t"), "{input:?}");
+                }
+                assert!(!redact_redis_line(&line).contains("cr3t"), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_redis_carriage_return_inside_a_line() {
+        // The console reads `\r` as a space: it does not end the arguments.
+        assert_redacted(&[
+            (
+                "CONFIG SET maxmemory 1gb\rrequirepass s3cr3t",
+                "CONFIG SET maxmemory 1gb\rrequirepass '***'",
+            ),
+            (
+                "CONFIG SET requirepass\rs3cr3t maxmemory 1gb",
+                "CONFIG SET requirepass\r'***' maxmemory 1gb",
+            ),
+            ("ACL SETUSER bob on\r>s3cr3t", "ACL SETUSER bob on\r>***"),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH\rs3cr3t",
+                "MIGRATE h 6379 k 0 5000 AUTH\r'***'",
+            ),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH2 bob\rs3cr3t",
+                "MIGRATE h 6379 k 0 5000 AUTH2 '***'\r'***'",
+            ),
+            ("HELLO 3 AUTH\ralice s3cr3t", "HELLO 3 AUTH\r'***'"),
+            ("HELLO 3\rAUTH alice s3cr3t", "HELLO 3\rAUTH '***'"),
+            ("AUTH alice\rs3cr3t", "AUTH '***'"),
+            (
+                "CONFIG\rSET requirepass s3cr3t",
+                "CONFIG\rSET requirepass '***'",
+            ),
+            // CRLF line ends are kept.
+            ("AUTH s3cr3t\r\nPING", "AUTH '***'\r\nPING"),
+            (
+                "HELLO 3 AUTH u s3cr3t\r\nPING\r\n",
+                "HELLO 3 AUTH '***'\r\nPING\r\n",
+            ),
+            (
+                "ACL SETUSER bob on >s3cr3t\r\nPING",
+                "ACL SETUSER bob on >***\r\nPING",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn redact_redis_line_is_one_command() {
+        // A console line is one command even when it holds `\n`: the console
+        // reads `\n` as a space, so the arguments run on past it.
+        for (line, want) in [
+            (
+                "CONFIG SET maxmemory 1gb\nrequirepass s3cr3t",
+                "CONFIG SET maxmemory 1gb\nrequirepass '***'",
+            ),
+            (
+                "CONFIG SET requirepass\ns3cr3t\nmaxmemory 1gb",
+                "CONFIG SET requirepass\n'***'\nmaxmemory 1gb",
+            ),
+            (
+                "ACL SETUSER bob on\n>s3cr3t\n+@all",
+                "ACL SETUSER bob on\n>***\n+@all",
+            ),
+            ("ACL\nSETUSER bob on >s3cr3t", "ACL\nSETUSER bob on >***"),
+            (
+                "MIGRATE h 6379 k 0 5000 AUTH2\nbob\ns3cr3t",
+                "MIGRATE h 6379 k 0 5000 AUTH2\n'***'\n'***'",
+            ),
+            ("HELLO 3 AUTH\nalice s3cr3t", "HELLO 3 AUTH\n'***'"),
+            ("HELLO\n3 AUTH alice s3cr3t", "HELLO\n3 AUTH '***'"),
+            ("AUTH alice\ns3cr3t", "AUTH '***'"),
+            ("AUTH\ns3cr3t", "AUTH\n'***'"),
+            ("\n  auth s3cr3t\n", "\n  auth '***'"),
+            (
+                "CONFIG SET maxmemory 1gb\r\nrequirepass s3cr3t",
+                "CONFIG SET maxmemory 1gb\r\nrequirepass '***'",
+            ),
+            // An open quote may span `\n`: fail closed.
+            (
+                "CONFIG SET maxmemory \"1\ngb requirepass s3cr3t",
+                "CONFIG SET '***'",
+            ),
+            (
+                "ACL SETUSER bob on \">s3\ncr3t\"",
+                "ACL SETUSER bob on >***",
+            ),
+        ] {
+            let out = redact_redis_line(line);
+            assert_eq!(out, want, "{line:?}");
+            assert!(!out.contains("s3"), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn redact_redis_line_agrees_with_redact_sql_on_one_line() {
+        for line in [
+            "AUTH hunter2",
+            "HELLO 3 AUTH alice s3cr3t setname app",
+            "acl setuser bob on >s3cr3t ~* +@all",
+            "MIGRATE h 6379 k 0 5000 AUTH2 bob s3cr3t",
+            "config set requirepass s3cr3t masterauth \"s3cr3t2\" maxmemory 1gb",
+            "CON\"FIG\" SET requirepass s3cr3t",
+            "CONFIG SET requirepass \"s3cr3t",
+            "HGET user:1 auth",
+            "SET k \"ACL SETUSER bob >x\"",
+            "GET hello",
+            "SET url redis://u:s3cr3t@h:6379/0",
+        ] {
+            assert_eq!(redact_redis_line(line), redact_sql(line), "{line}");
+        }
+        for line in [
+            "HGET user:1 auth",
+            "SCAN 0 MATCH config:* COUNT 100",
+            "GET k",
+        ] {
+            assert!(
+                matches!(redact_redis_line(line), Cow::Borrowed(s) if s == line),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_sql_history_lines_unchanged_by_unicode_spaces() {
+        // Ordinary SQL, also with non-ASCII spaces and line breaks, is left as it is.
+        for sql in [
+            "SELECT * FROM users WHERE name = 'a\u{a0}b'",
+            "SELECT\u{a0}auth,\u{2003}config FROM t",
+            "UPDATE config SET value = 'x\u{a0}y' WHERE key = 'requirepass'",
+            "UPDATE config\u{a0}SET value = 1",
+            "SELECT 1;\r\nSELECT 2;\r\n",
+            "INSERT INTO t(a) VALUES ('x')\r\n  ON CONFLICT DO NOTHING",
+            "-- note: CONFIG SET requires admin\nSELECT 1",
+            "SELECT 'acl'\nFROM t\rWHERE 1 = 1",
+        ] {
+            assert!(
+                matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql),
+                "{sql:?}"
+            );
+        }
+        assert_eq!(
+            redact_sql("SELECT 1;\nCREATE USER a IDENTIFIED BY 's3\u{a0}cr3t';\nSELECT 2"),
+            "SELECT 1;\nCREATE USER a IDENTIFIED BY '***';\nSELECT 2"
+        );
     }
 
     #[test]
