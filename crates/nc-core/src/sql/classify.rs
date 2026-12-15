@@ -156,6 +156,11 @@ pub enum DangerReason {
         collection: String,
         count: u64,
     },
+    /// A DDL statement that may lose data in `object` (dropping a column,
+    /// narrowing its type, ..). Confirmed in every environment, never typed.
+    DataLoss {
+        object: String,
+    },
 }
 
 impl DangerReason {

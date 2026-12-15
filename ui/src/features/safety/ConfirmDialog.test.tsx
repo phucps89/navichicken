@@ -145,6 +145,28 @@ describe("ConfirmDialog", () => {
     }
   });
 
+  it("confirmReasonText_covers_data_loss", () => {
+    const reason: DangerReason = { t: "data_loss", v: { object: "shop.orders" } };
+    for (const lang of ["en", "vi"]) {
+      const text = confirmReasonText(i18n.getFixedT(lang), { kind: "dangerous", reason });
+      expect(text).toContain("shop.orders");
+      expect(text).not.toContain("safety.");
+    }
+    // Shown in red, and never asks for a typed name.
+    const { dialog } = show([
+      {
+        statement_index: 0,
+        sql_preview: "ALTER TABLE orders DROP COLUMN note",
+        reason: { kind: "dangerous", reason },
+        type_name: null,
+      },
+    ]);
+    const item = within(dialog).getByText(confirmReasonText(t, { kind: "dangerous", reason }), { exact: false });
+    expect(item).toHaveClass("text-red-600");
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: t("safety.confirm.confirm") })).toBeEnabled();
+  });
+
   it("confirmReasonText_covers_flush_and_delete_reasons", () => {
     const dangers: DangerReason[] = [
       { t: "flush_db", v: { db: 3 } },

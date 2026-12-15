@@ -228,7 +228,8 @@
       "local_infile_unsupported": "LOAD DATA LOCAL INFILE (sending a file from this computer to the server) is not supported. The tab's session was closed; the next run opens a new one."
     },
     "settings": {
-      "invalid_language": "Unsupported language: {{language}}."
+      "invalid_language": "Unsupported language: {{language}}.",
+      "invalid_lock_timeout": "The lock timeout must be between {{min}} and {{max}} seconds."
     },
     "app": {
       "internal": "An internal error occurred."
@@ -284,6 +285,36 @@
       "unauthorized": "The MongoDB user is not authorized to do this, or the connection has no credentials. Check the user name, password and authentication database.",
       "op_id_in_use": "Another operation with the same id is still running. Wait for it to finish or cancel it, then try again.",
       "result_reshaped": "This result shows a projection or the output of a pipeline, not the stored documents, so it cannot be edited. To change documents, open the collection's documents with a plain find, without a projection or a pipeline."
+    },
+    "ddl": {
+      "no_changes": "There are no changes to apply.",
+      "validation_failed": "The design has problems to fix first ({{count}}).",
+      "name_required": "A name is required.",
+      "duplicate_name": "The name {{name}} is used more than once.",
+      "no_columns": "A table needs at least one column.",
+      "unknown_column": "{{name}} uses the column {{column}}, which the table does not have.",
+      "invalid_type": "The column {{column}} has an unknown or invalid type: {{data_type}}.",
+      "auto_increment_needs_key": "The auto-increment column {{column}} must be part of a key.",
+      "fk_column_count": "The foreign key {{foreign_key}} must list as many columns as it references.",
+      "fk_type_mismatch": "In the foreign key {{foreign_key}}, the column {{column}} does not have the same type as {{ref_column}}.",
+      "referenced_by_other_table": "The column {{column}} is referenced by foreign keys of other tables ({{tables}}), so it cannot be dropped, retyped or taken out of the primary key here.",
+      "read_only_element": "{{name}} cannot be edited in the designer.",
+      "unsupported_attribute": "The column {{column}} has an attribute the app cannot reproduce ({{attribute}}); changing the column would lose it.",
+      "reorder_unsupported": "This database cannot change the order of columns.",
+      "check_unsupported": "This server version ({{version}}) does not enforce CHECK constraints.",
+      "table_exists": "A table named {{table}} already exists.",
+      "fingerprint_mismatch": "The table {{table}} was changed on the server since it was opened. Nothing was run; reload it to see the changes.",
+      "preview_stale": "The statements to run no longer match the preview. Nothing was run; preview the changes again.",
+      "lock_required": "Some statements lock or rewrite the table. They run only if you choose Run with lock.",
+      "algorithm_unsupported": "The server cannot run statement {{statement}} online. You can run it again with a table lock.",
+      "table_busy": "Statement {{statement}} waited more than {{secs}} s for the table, which is in use. Try again later.",
+      "concurrent_index_failed": "Building the index {{index}} failed; the incomplete index was removed.",
+      "object_header_unrecognized": "The text must start with a CREATE statement the app can read.",
+      "object_kind_mismatch": "The text creates another kind of object ({{found}}) than the one opened ({{expected}}).",
+      "object_renamed": "The text names {{found}}, but {{expected}} was opened. Objects are not renamed here.",
+      "definer_not_allowed": "The DEFINER {{definer}} is not the connected user. Remove the DEFINER clause.",
+      "probe_failed": "The new definition of {{object}} failed its check; the original was not changed.",
+      "recreate_failed": "{{object}} was dropped but could not be created again. Its original text is kept so you can restore it."
     }
   },
   "env": {
@@ -312,7 +343,8 @@
         "delete_keys_one": "deletes {{count}} key",
         "delete_keys_other": "deletes {{count}} keys",
         "delete_documents_one": "deletes {{count}} document from {{collection}}",
-        "delete_documents_other": "deletes {{count}} documents from {{collection}}"
+        "delete_documents_other": "deletes {{count}} documents from {{collection}}",
+        "data_loss": "may lose data in {{object}}"
       },
       "type_name": "Type {{name}} to confirm",
       "confirm": "Confirm and run",
@@ -571,7 +603,14 @@
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Refresh"
+    "refresh": "Refresh",
+    "impact": {
+      "instant": "Instant",
+      "in_place": "In place (online)",
+      "rewrite": "Rewrites the table",
+      "locking": "Locks the table"
+    },
+    "data_loss": "May lose data"
   },
   "quick_open": {
     "title": "Find an object",

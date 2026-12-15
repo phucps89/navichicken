@@ -228,7 +228,8 @@
       "local_infile_unsupported": "Ứng dụng không hỗ trợ LOAD DATA LOCAL INFILE (gửi file từ máy này lên máy chủ). Session của tab đã đóng; lần chạy sau sẽ mở session mới."
     },
     "settings": {
-      "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}."
+      "invalid_language": "Ngôn ngữ không được hỗ trợ: {{language}}.",
+      "invalid_lock_timeout": "Thời gian chờ khoá phải từ {{min}} đến {{max}} giây."
     },
     "app": {
       "internal": "Đã xảy ra lỗi nội bộ."
@@ -284,6 +285,36 @@
       "unauthorized": "User MongoDB không có quyền thực hiện thao tác này, hoặc kết nối chưa có thông tin đăng nhập. Hãy kiểm tra tên đăng nhập, mật khẩu và database xác thực.",
       "op_id_in_use": "Một thao tác khác cùng id vẫn đang chạy. Hãy chờ nó xong hoặc huỷ nó rồi thử lại.",
       "result_reshaped": "Kết quả này hiển thị projection hoặc đầu ra của pipeline, không phải document đang lưu, nên không sửa được. Để sửa document, hãy mở document của collection bằng find thông thường, không dùng projection hay pipeline."
+    },
+    "ddl": {
+      "no_changes": "Không có thay đổi nào để áp dụng.",
+      "validation_failed": "Thiết kế còn lỗi cần sửa trước ({{count}}).",
+      "name_required": "Cần nhập tên.",
+      "duplicate_name": "Tên {{name}} bị dùng nhiều lần.",
+      "no_columns": "Bảng cần ít nhất một cột.",
+      "unknown_column": "{{name}} dùng cột {{column}} nhưng bảng không có cột này.",
+      "invalid_type": "Cột {{column}} có kiểu không hợp lệ hoặc không được hỗ trợ: {{data_type}}.",
+      "auto_increment_needs_key": "Cột tự tăng {{column}} phải nằm trong một khoá.",
+      "fk_column_count": "Khoá ngoại {{foreign_key}} phải có số cột bằng số cột được tham chiếu.",
+      "fk_type_mismatch": "Trong khoá ngoại {{foreign_key}}, cột {{column}} không cùng kiểu với cột {{ref_column}}.",
+      "referenced_by_other_table": "Cột {{column}} đang được khoá ngoại của bảng khác tham chiếu ({{tables}}), nên không thể xoá, đổi kiểu hoặc bỏ khỏi khoá chính ở đây.",
+      "read_only_element": "Không thể sửa {{name}} trong trình thiết kế.",
+      "unsupported_attribute": "Cột {{column}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa cột này sẽ làm mất thuộc tính đó.",
+      "reorder_unsupported": "Cơ sở dữ liệu này không hỗ trợ đổi thứ tự cột.",
+      "check_unsupported": "Phiên bản máy chủ này ({{version}}) không áp dụng ràng buộc CHECK.",
+      "table_exists": "Đã có bảng tên {{table}}.",
+      "fingerprint_mismatch": "Bảng {{table}} đã bị thay đổi trên máy chủ kể từ khi mở. Chưa có câu lệnh nào chạy; hãy tải lại để xem thay đổi.",
+      "preview_stale": "Các câu lệnh sẽ chạy không còn khớp với bản xem trước. Chưa có câu lệnh nào chạy; hãy xem trước lại.",
+      "lock_required": "Một số câu lệnh sẽ khoá hoặc ghi lại toàn bộ bảng. Chúng chỉ chạy khi bạn chọn Chạy có khoá.",
+      "algorithm_unsupported": "Máy chủ không chạy được câu lệnh {{statement}} ở chế độ trực tuyến. Bạn có thể chạy lại có khoá bảng.",
+      "table_busy": "Câu lệnh {{statement}} đã chờ bảng quá {{secs}} giây vì bảng đang bận. Hãy thử lại sau.",
+      "concurrent_index_failed": "Tạo index {{index}} thất bại; index dở dang đã được gỡ bỏ.",
+      "object_header_unrecognized": "Nội dung phải bắt đầu bằng một câu lệnh CREATE mà ứng dụng đọc được.",
+      "object_kind_mismatch": "Nội dung tạo một loại đối tượng khác ({{found}}) với đối tượng đang mở ({{expected}}).",
+      "object_renamed": "Nội dung đặt tên {{found}}, nhưng đối tượng đang mở là {{expected}}. Không đổi tên đối tượng ở đây.",
+      "definer_not_allowed": "DEFINER {{definer}} không phải người dùng đang kết nối. Hãy bỏ mệnh đề DEFINER.",
+      "probe_failed": "Định nghĩa mới của {{object}} không qua được bước kiểm tra; bản gốc chưa bị thay đổi.",
+      "recreate_failed": "{{object}} đã bị xoá nhưng không tạo lại được. Nội dung gốc vẫn được giữ để bạn khôi phục."
     }
   },
   "env": {
@@ -312,7 +343,8 @@
         "delete_keys_one": "xoá {{count}} key",
         "delete_keys_other": "xoá {{count}} key",
         "delete_documents_one": "xoá {{count}} document khỏi {{collection}}",
-        "delete_documents_other": "xoá {{count}} document khỏi {{collection}}"
+        "delete_documents_other": "xoá {{count}} document khỏi {{collection}}",
+        "data_loss": "có thể làm mất dữ liệu trong {{object}}"
       },
       "type_name": "Gõ {{name}} để xác nhận",
       "confirm": "Xác nhận và chạy",
@@ -571,7 +603,14 @@
     "toolbar": "DDL",
     "title": "{{kind}} {{name}}",
     "copy": "Copy",
-    "refresh": "Làm mới"
+    "refresh": "Làm mới",
+    "impact": {
+      "instant": "Tức thì",
+      "in_place": "Tại chỗ (trực tuyến)",
+      "rewrite": "Ghi lại toàn bộ bảng",
+      "locking": "Khoá bảng"
+    },
+    "data_loss": "Có thể mất dữ liệu"
   },
   "quick_open": {
     "title": "Tìm đối tượng",

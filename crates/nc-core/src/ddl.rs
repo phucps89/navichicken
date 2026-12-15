@@ -1,0 +1,453 @@
+//! DDL statements rendered from a [`crate::model::SchemaDiff`], with the
+//! protection labels of design §4 (level B): every statement carries an
+//! [`Impact`], a separate `data_loss` flag and an explanation key.
+
+use crate::driver::ServerInfo;
+use crate::error::{NcError, NcResult, codes};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum SqlProduct {
+    MySql,
+    MariaDb,
+    Postgres,
+}
+
+/// The server a statement is rendered for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct ServerVersion {
+    pub product: SqlProduct,
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+}
+
+/// MySQL-protocol servers older than 5.5.5 could not report a major version
+/// of 10, so MariaDB prefixes its real version with this.
+const MARIADB_VERSION_PREFIX: &str = "5.5.5-";
+
+impl ServerVersion {
+    /// Reads a driver's [`ServerInfo`] (MySQL `8.0.36-log`, MariaDB
+    /// `5.5.5-10.11.6-MariaDB-..`, Postgres `16.4 (Debian ..)`): the leading
+    /// `major[.minor[.patch]]`, missing parts being 0. A product other than
+    /// MySQL, MariaDB or PostgreSQL, or a version that does not start with a
+    /// number, gives `db.server_error` with `params.reason = "version"`.
+    pub fn parse(info: &ServerInfo) -> NcResult<ServerVersion> {
+        let unreadable = || {
+            NcError::new(codes::DB_SERVER_ERROR)
+                .with_param("reason", "version")
+                .with_detail(format!(
+                    "unrecognized server version: {} {}",
+                    info.product, info.version
+                ))
+        };
+        let maria = info.version.to_ascii_lowercase().contains("mariadb");
+        let product = match info.product.as_str() {
+            "MariaDB" => SqlProduct::MariaDb,
+            "MySQL" if maria => SqlProduct::MariaDb,
+            "MySQL" => SqlProduct::MySql,
+            "PostgreSQL" => SqlProduct::Postgres,
+            _ => return Err(unreadable()),
+        };
+        let text = match product {
+            SqlProduct::MariaDb => info
+                .version
+                .strip_prefix(MARIADB_VERSION_PREFIX)
+                .unwrap_or(&info.version),
+            _ => &info.version,
+        };
+        let mut parts = [0u16; 3];
+        let mut rest = text;
+        for (i, part) in parts.iter_mut().enumerate() {
+            if i > 0 {
+                match rest.strip_prefix('.') {
+                    Some(r) if r.starts_with(|c: char| c.is_ascii_digit()) => rest = r,
+                    _ => break,
+                }
+            }
+            let digits = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if digits == 0 {
+                return Err(unreadable());
+            }
+            *part = rest[..digits].parse().map_err(|_| unreadable())?;
+            rest = &rest[digits..];
+        }
+        let [major, minor, patch] = parts;
+        Ok(ServerVersion {
+            product,
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    /// Whether this version is `major.minor.patch` or later.
+    pub fn at_least(&self, major: u16, minor: u16, patch: u16) -> bool {
+        (self.major, self.minor, self.patch) >= (major, minor, patch)
+    }
+}
+
+/// What running a statement does to the table while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum Impact {
+    /// Metadata only.
+    Instant,
+    /// Rebuilt online; reads and writes go on.
+    InPlace,
+    /// The table is copied or rewritten.
+    Rewrite,
+    /// Writes (or all access) wait while it runs.
+    Locking,
+}
+
+/// One statement of a preview, with its labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct DdlStatement {
+    pub sql: String,
+    pub impact: Impact,
+    /// Data may be lost (drop, narrowing type change): confirmed in every
+    /// environment.
+    pub data_loss: bool,
+    /// A constant of [`explain`], translated as `ddl.explain.<key>`.
+    pub explain_key: String,
+    /// Parameters of the explanation text.
+    pub params: BTreeMap<String, String>,
+    /// Runs inside the apply transaction (Postgres); `false` for statements
+    /// that cannot (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`).
+    pub transactional: bool,
+    /// Refused unless the user picked [`LockMode::AllowLocking`].
+    pub requires_lock: bool,
+    /// Best-effort SQL the executor runs when this statement fails (e.g. drop
+    /// the invalid index a failed Postgres concurrent build leaves).
+    pub cleanup_on_failure: Option<String>,
+}
+
+impl DdlStatement {
+    /// A transactional statement without data loss, lock opt-in or cleanup.
+    pub fn new(sql: impl Into<String>, impact: Impact, explain_key: &str) -> Self {
+        Self {
+            sql: sql.into(),
+            impact,
+            data_loss: false,
+            explain_key: explain_key.to_owned(),
+            params: BTreeMap::new(),
+            transactional: true,
+            requires_lock: false,
+            cleanup_on_failure: None,
+        }
+    }
+
+    #[must_use]
+    pub fn data_loss(mut self) -> Self {
+        self.data_loss = true;
+        self
+    }
+
+    #[must_use]
+    pub fn non_transactional(mut self) -> Self {
+        self.transactional = false;
+        self
+    }
+
+    #[must_use]
+    pub fn requires_lock(mut self) -> Self {
+        self.requires_lock = true;
+        self
+    }
+
+    #[must_use]
+    pub fn param(mut self, k: &str, v: impl ToString) -> Self {
+        self.params.insert(k.to_owned(), v.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn cleanup(mut self, sql: impl Into<String>) -> Self {
+        self.cleanup_on_failure = Some(sql.into());
+        self
+    }
+}
+
+/// Whether statements that lock the table may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum LockMode {
+    /// Online forms only; statements with `requires_lock` are refused.
+    #[default]
+    Safe,
+    /// The user picked "Run with lock".
+    AllowLocking,
+}
+
+/// How to render and run one apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct DdlOptions {
+    pub server: ServerVersion,
+    pub lock_mode: LockMode,
+    /// How long a statement waits for a table lock; in [`LOCK_TIMEOUT_RANGE`].
+    pub lock_timeout_secs: u32,
+    /// The connection's query timeout (Postgres `statement_timeout`); `None`
+    /// when it has none.
+    pub statement_timeout_secs: Option<u32>,
+}
+
+/// The default of the `ddl.lock_timeout_secs` setting.
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u32 = 5;
+/// The values `ddl.lock_timeout_secs` accepts.
+pub const LOCK_TIMEOUT_RANGE: RangeInclusive<u32> = 1..=600;
+
+/// Why a DDL statement failed, as far as the apply flow cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum DdlFailure {
+    /// MySQL refused the `ALGORITHM` / `LOCK` clause.
+    AlgorithmUnsupported,
+    /// The lock wait timed out (the table is busy).
+    LockTimeout,
+    Other,
+}
+
+/// A character set with an optional collation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct CharsetChoice {
+    pub charset: String,
+    pub collation: Option<String>,
+}
+
+/// What the designer offers on a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct DesignCapabilities {
+    /// Column order can change (MySQL `FIRST` / `AFTER`).
+    pub reorder_columns: bool,
+    /// `CHECK` constraints are enforced (MySQL 8.0.16+, MariaDB, Postgres).
+    pub checks: bool,
+    /// Engine, charset and `AUTO_INCREMENT` options (MySQL, MariaDB).
+    pub mysql_table_options: bool,
+    /// Tablespace option (Postgres).
+    pub tablespace: bool,
+}
+
+impl DesignCapabilities {
+    pub fn for_server(v: &ServerVersion) -> Self {
+        let mysql_like = matches!(v.product, SqlProduct::MySql | SqlProduct::MariaDb);
+        Self {
+            reorder_columns: mysql_like,
+            checks: match v.product {
+                SqlProduct::MySql => v.at_least(8, 0, 16),
+                SqlProduct::MariaDb | SqlProduct::Postgres => true,
+            },
+            mysql_table_options: mysql_like,
+            tablespace: v.product == SqlProduct::Postgres,
+        }
+    }
+}
+
+/// Counts shown above a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct ChangeSummary {
+    pub statements: u32,
+    pub rewrite: u32,
+    pub locking: u32,
+    pub data_loss: u32,
+    pub requires_lock: u32,
+}
+
+impl ChangeSummary {
+    pub fn of(s: &[DdlStatement]) -> Self {
+        let count = |f: fn(&DdlStatement) -> bool| s.iter().filter(|x| f(x)).count() as u32;
+        Self {
+            statements: s.len() as u32,
+            rewrite: count(|x| x.impact == Impact::Rewrite),
+            locking: count(|x| x.impact == Impact::Locking),
+            data_loss: count(|x| x.data_loss),
+            requires_lock: count(|x| x.requires_lock),
+        }
+    }
+}
+
+/// Explanation keys: one constant per kind of statement, translated as
+/// `ddl.explain.<value>` in both UI languages
+/// (`src-tauri/tests/explain_keys_translated.rs`). Added by the tasks that
+/// render each kind.
+pub mod explain {
+    // One string constant per statement kind, e.g. `MYSQL_ADD_COLUMN = "mysql_add_column"`.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::ServerInfo;
+    use crate::model::ColumnDefault;
+
+    fn info(product: &str, version: &str) -> ServerInfo {
+        ServerInfo {
+            product: product.into(),
+            version: version.into(),
+        }
+    }
+
+    fn version(product: &str, version: &str) -> ServerVersion {
+        ServerVersion::parse(&info(product, version)).unwrap()
+    }
+
+    #[test]
+    fn server_version_parses_products() {
+        let v = version;
+        assert_eq!(
+            v("MySQL", "8.0.36"),
+            ServerVersion {
+                product: SqlProduct::MySql,
+                major: 8,
+                minor: 0,
+                patch: 36
+            }
+        );
+        assert_eq!(v("MySQL", "5.7.44-log").minor, 7);
+        let maria = v("MariaDB", "5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204");
+        assert_eq!(maria.product, SqlProduct::MariaDb);
+        assert_eq!((maria.major, maria.minor, maria.patch), (10, 11, 6));
+        assert_eq!(v("MariaDB", "10.6.18-MariaDB").major, 10);
+        assert_eq!(
+            v("PostgreSQL", "16.4 (Debian 16.4-1.pgdg120+1)"),
+            ServerVersion {
+                product: SqlProduct::Postgres,
+                major: 16,
+                minor: 4,
+                patch: 0
+            }
+        );
+        assert_eq!(v("PostgreSQL", "17beta1").major, 17);
+        assert!(
+            v("MySQL", "8.0.12").at_least(8, 0, 12) && !v("MySQL", "8.0.11").at_least(8, 0, 12)
+        );
+        assert!(v("MySQL", "8.4.0").at_least(8, 0, 16) && !v("MySQL", "5.7.44").at_least(8, 0, 0));
+    }
+
+    #[test]
+    fn server_version_rejects_unreadable_versions() {
+        for (product, ver) in [("MySQL", "unknown"), ("PostgreSQL", ""), ("Redis", "7.2.5")] {
+            let e = ServerVersion::parse(&info(product, ver)).unwrap_err();
+            assert_eq!(e.code, crate::codes::DB_SERVER_ERROR, "{product} {ver}");
+            assert_eq!(e.params["reason"], "version");
+        }
+    }
+
+    #[test]
+    fn ddl_statement_builder() {
+        let s = DdlStatement::new("ALTER TABLE t ADD c int", Impact::Instant, "k");
+        assert!(s.transactional);
+        assert!(!s.data_loss && !s.requires_lock);
+        assert_eq!(s.cleanup_on_failure, None);
+        assert!(s.params.is_empty());
+        let s = s
+            .data_loss()
+            .non_transactional()
+            .requires_lock()
+            .param("column", "c")
+            .cleanup("DROP INDEX IF EXISTS i");
+        assert!(s.data_loss && s.requires_lock && !s.transactional);
+        assert_eq!(s.params["column"], "c");
+        assert_eq!(
+            s.cleanup_on_failure.as_deref(),
+            Some("DROP INDEX IF EXISTS i")
+        );
+        assert_eq!(s.explain_key, "k");
+        assert_eq!(LockMode::default(), LockMode::Safe);
+        assert!(LOCK_TIMEOUT_RANGE.contains(&DEFAULT_LOCK_TIMEOUT_SECS));
+        assert_eq!(
+            (*LOCK_TIMEOUT_RANGE.start(), *LOCK_TIMEOUT_RANGE.end()),
+            (1, 600)
+        );
+    }
+
+    #[test]
+    fn change_summary_counts() {
+        let statements = [
+            DdlStatement::new("a", Impact::Instant, "k"),
+            DdlStatement::new("b", Impact::Rewrite, "k").data_loss(),
+            DdlStatement::new("c", Impact::Locking, "k").requires_lock(),
+        ];
+        assert_eq!(
+            ChangeSummary::of(&statements),
+            ChangeSummary {
+                statements: 3,
+                rewrite: 1,
+                locking: 1,
+                data_loss: 1,
+                requires_lock: 1
+            }
+        );
+        assert_eq!(ChangeSummary::of(&[]), ChangeSummary::default());
+    }
+
+    #[test]
+    fn design_capabilities_by_version() {
+        let caps = |p: &str, s: &str| DesignCapabilities::for_server(&version(p, s));
+        assert_eq!(
+            caps("MySQL", "5.7.44"),
+            DesignCapabilities {
+                reorder_columns: true,
+                checks: false,
+                mysql_table_options: true,
+                tablespace: false
+            }
+        );
+        assert!(!caps("MySQL", "8.0.15").checks);
+        assert!(caps("MySQL", "8.0.16").checks);
+        assert!(caps("MariaDB", "10.6.18-MariaDB").checks);
+        assert_eq!(
+            caps("PostgreSQL", "12.20"),
+            DesignCapabilities {
+                reorder_columns: false,
+                checks: true,
+                mysql_table_options: false,
+                tablespace: true
+            }
+        );
+    }
+
+    #[test]
+    fn impact_and_column_default_serde() {
+        assert_eq!(serde_json::to_value(Impact::InPlace).unwrap(), "in_place");
+        assert_eq!(serde_json::to_value(Impact::Instant).unwrap(), "instant");
+        assert_eq!(serde_json::to_value(Impact::Rewrite).unwrap(), "rewrite");
+        assert_eq!(serde_json::to_value(Impact::Locking).unwrap(), "locking");
+        assert_eq!(
+            serde_json::to_value(ColumnDefault::Literal { value: "a".into() }).unwrap(),
+            serde_json::json!({"kind": "literal", "value": "a"})
+        );
+        assert_eq!(
+            serde_json::to_value(ColumnDefault::Expression {
+                sql: "now()".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "expression", "sql": "now()"})
+        );
+        assert_eq!(
+            serde_json::to_value(LockMode::AllowLocking).unwrap(),
+            "allow_locking"
+        );
+    }
+}

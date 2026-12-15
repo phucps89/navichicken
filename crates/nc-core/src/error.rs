@@ -303,6 +303,91 @@ pub mod codes {
     /// drop the fields left out or write computed ones. Edit the collection
     /// without a projection instead. No params.
     pub const MONGO_RESULT_RESHAPED: &str = "mongo.result_reshaped";
+
+    // Phase 3a: structure management. Every `kind` param is one of `column`,
+    // `index`, `foreign_key`, `check`, `primary_key`, `table`.
+
+    /// The draft has no change from the table on the server. No params.
+    pub const DDL_NO_CHANGES: &str = "ddl.no_changes";
+    /// The draft has problems (listed as validation issues); `params.count`.
+    pub const DDL_VALIDATION_FAILED: &str = "ddl.validation_failed";
+    /// An element has no name; `params.kind`.
+    pub const DDL_NAME_REQUIRED: &str = "ddl.name_required";
+    /// Two elements of a kind share a name; `params.kind`, `params.name`.
+    pub const DDL_DUPLICATE_NAME: &str = "ddl.duplicate_name";
+    /// A table needs at least one column. No params.
+    pub const DDL_NO_COLUMNS: &str = "ddl.no_columns";
+    /// A key or index names a column the table does not have;
+    /// `params.kind`, `params.name` (the element), `params.column`.
+    pub const DDL_UNKNOWN_COLUMN: &str = "ddl.unknown_column";
+    /// A column type the server does not know or that is malformed;
+    /// `params.column`, `params.data_type`.
+    pub const DDL_INVALID_TYPE: &str = "ddl.invalid_type";
+    /// An auto-increment column must be (the first column of) a key;
+    /// `params.column`.
+    pub const DDL_AUTO_INCREMENT_NEEDS_KEY: &str = "ddl.auto_increment_needs_key";
+    /// A foreign key lists another number of columns than it references;
+    /// `params.foreign_key`.
+    pub const DDL_FK_COLUMN_COUNT: &str = "ddl.fk_column_count";
+    /// A foreign key column's type differs from the column it references;
+    /// `params.foreign_key`, `params.column`, `params.ref_column`.
+    pub const DDL_FK_TYPE_MISMATCH: &str = "ddl.fk_type_mismatch";
+    /// The column (or key) is referenced by other tables' foreign keys, so
+    /// it cannot be dropped, retyped or taken out of the primary key;
+    /// `params.column`, `params.tables` (comma-separated).
+    pub const DDL_REFERENCED_BY_OTHER_TABLE: &str = "ddl.referenced_by_other_table";
+    /// The element is shown but cannot be edited here; `params.kind`,
+    /// `params.name`.
+    pub const DDL_READ_ONLY_ELEMENT: &str = "ddl.read_only_element";
+    /// The column has an attribute the app cannot reproduce, so changing it
+    /// would lose that attribute; `params.column`, `params.attribute`.
+    pub const DDL_UNSUPPORTED_ATTRIBUTE: &str = "ddl.unsupported_attribute";
+    /// Columns cannot be reordered on this server (Postgres). No params.
+    pub const DDL_REORDER_UNSUPPORTED: &str = "ddl.reorder_unsupported";
+    /// `CHECK` constraints are not enforced by this server version;
+    /// `params.version`.
+    pub const DDL_CHECK_UNSUPPORTED: &str = "ddl.check_unsupported";
+    /// A table with this name already exists; `params.table`.
+    pub const DDL_TABLE_EXISTS: &str = "ddl.table_exists";
+    /// The table changed on the server since the designer read it; nothing
+    /// was run. `params.table`.
+    pub const DDL_FINGERPRINT_MISMATCH: &str = "ddl.fingerprint_mismatch";
+    /// The statements to run differ from the previewed ones; nothing was
+    /// run. No params.
+    pub const DDL_PREVIEW_STALE: &str = "ddl.preview_stale";
+    /// Some statements lock or rewrite the table and run only after the
+    /// user picks "Run with lock" (the preview lists them). No params.
+    pub const DDL_LOCK_REQUIRED: &str = "ddl.lock_required";
+    /// MySQL refused the online `ALGORITHM` / `LOCK` clause of a statement;
+    /// `params.statement` (1-based).
+    pub const DDL_ALGORITHM_UNSUPPORTED: &str = "ddl.algorithm_unsupported";
+    /// A statement waited longer than the lock timeout for the table;
+    /// `params.statement` (1-based), `params.secs`.
+    pub const DDL_TABLE_BUSY: &str = "ddl.table_busy";
+    /// A Postgres `CREATE INDEX CONCURRENTLY` failed (the invalid index it
+    /// left was dropped); `params.index`.
+    pub const DDL_CONCURRENT_INDEX_FAILED: &str = "ddl.concurrent_index_failed";
+    /// The object text does not start with a `CREATE ..` header the app can
+    /// read. No params.
+    pub const DDL_OBJECT_HEADER_UNRECOGNIZED: &str = "ddl.object_header_unrecognized";
+    /// The edited text creates another kind of object than the one opened;
+    /// `params.expected`, `params.found`.
+    pub const DDL_OBJECT_KIND_MISMATCH: &str = "ddl.object_kind_mismatch";
+    /// The edited text names another object than the one opened;
+    /// `params.expected`, `params.found`.
+    pub const DDL_OBJECT_RENAMED: &str = "ddl.object_renamed";
+    /// The `DEFINER` clause names another user than the connection's, which
+    /// the app does not set; `params.definer`.
+    pub const DDL_DEFINER_NOT_ALLOWED: &str = "ddl.definer_not_allowed";
+    /// The new object definition failed its trial run; the original is
+    /// untouched. `params.object`.
+    pub const DDL_PROBE_FAILED: &str = "ddl.probe_failed";
+    /// Recreating the object failed after it was dropped; `params.object`
+    /// (its original text is kept for restore).
+    pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// The DDL lock timeout is out of range; `params.min`, `params.max`
+    /// (seconds).
+    pub const SETTINGS_INVALID_LOCK_TIMEOUT: &str = "settings.invalid_lock_timeout";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

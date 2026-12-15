@@ -46,7 +46,14 @@ export function confirmReasonText(t: TFunction, reason: ConfirmReasonView): stri
         count: danger.v.count,
         collection: danger.v.collection,
       });
+    case "data_loss":
+      return t("safety.confirm.reason.data_loss", { object: danger.v.object });
   }
+}
+
+/** A statement that may lose data is called out in red, in every environment. */
+function isDataLoss(reason: ConfirmReasonView): boolean {
+  return reason.kind === "dangerous" && reason.reason.t === "data_loss";
 }
 
 /**
@@ -116,7 +123,7 @@ export function ConfirmDialog({
           >
             {items.map((item) => (
               <li key={item.statement_index} className={cn("rounded border border-l-4 px-2 py-1", env.border)}>
-                <p className="text-xs font-medium">
+                <p className={cn("text-xs font-medium", isDataLoss(item.reason) && "text-red-600")}>
                   {t(subject === "operation" ? "safety.confirm.item_operation" : "safety.confirm.item", {
                     n: item.statement_index + 1,
                     reason: confirmReasonText(t, item.reason),

@@ -2,12 +2,14 @@
 
 pub mod config;
 pub mod data_edit;
+pub mod ddl;
 pub mod document;
 pub mod driver;
 pub mod error;
 pub mod exec;
 pub mod ids;
 pub mod kv;
+pub mod model;
 pub mod paging;
 pub mod redact;
 pub mod registry;

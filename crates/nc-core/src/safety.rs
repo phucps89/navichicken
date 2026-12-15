@@ -315,6 +315,32 @@ mod tests {
     }
 
     #[test]
+    fn data_loss_confirms_everywhere_and_blocks_read_only() {
+        let reason = DangerReason::DataLoss {
+            object: "shop.orders".into(),
+        };
+        assert_eq!(reason.confirm_name(), None);
+        let k = StatementKind::Dangerous(reason);
+        for env in [Dev, Staging, Prod, Other] {
+            assert!(
+                matches!(evaluate(&k, env, false), SafetyDecision::Confirm { .. }),
+                "{env:?}"
+            );
+        }
+        assert!(matches!(
+            evaluate(&k, Prod, true),
+            SafetyDecision::Block { .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(DangerReason::DataLoss {
+                object: "shop.orders".into()
+            })
+            .unwrap(),
+            serde_json::json!({"t": "data_loss", "v": {"object": "shop.orders"}})
+        );
+    }
+
+    #[test]
     fn serializes_tagged() {
         assert_eq!(
             serde_json::to_value(BLOCK).unwrap(),

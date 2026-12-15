@@ -2,10 +2,12 @@
 //! only talks to these traits, so they must stay object-safe.
 
 use crate::config::{ConnectionConfig, DataSourceKind};
+use crate::ddl::{DdlFailure, DdlOptions, DdlStatement, ServerVersion};
 use crate::document::DocumentConnection;
-use crate::error::{NcError, NcResult};
+use crate::error::{NcError, NcResult, codes};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
 use crate::kv::KeyValueConnection;
+use crate::model::{ModelScope, SchemaDiff, SchemaModel, Table, ValidationIssue};
 use crate::schema::{ColumnInfo, CompletionTable, ObjectRef, ObjectScope, TableKeys, TableRef};
 use crate::secret::ResolvedSecrets;
 use crate::sql::{LexerMode, SqlFlavor};
@@ -202,6 +204,46 @@ pub trait SqlDialect: Send + Sync {
     fn quote_ident(&self, s: &str) -> String;
     fn render_literal(&self, v: &Value) -> String;
     fn qualified(&self, t: &TableRef) -> String;
+
+    /// The canonical spelling of a column type on `server` (MySQL 8 `int(11)`
+    /// is `int`, Postgres `int4` is `integer`, ..), so equal types compare
+    /// equal. Defaults to the trimmed input.
+    fn normalize_type(&self, data_type: &str, _server: &ServerVersion) -> String {
+        data_type.trim().to_owned()
+    }
+
+    /// Server-specific problems of a draft table (unknown types, unsupported
+    /// changes), on top of the driver-neutral checks. Defaults to none.
+    fn validate_design(
+        &self,
+        _draft: &Table,
+        _diff: &SchemaDiff,
+        _server: &ServerVersion,
+    ) -> Vec<ValidationIssue> {
+        Vec::new()
+    }
+
+    /// The labelled statements that apply `diff`, in order. Defaults to
+    /// `db.not_implemented` (`params.what = "render_changes"`).
+    fn render_changes(
+        &self,
+        _diff: &SchemaDiff,
+        _opts: &DdlOptions,
+    ) -> NcResult<Vec<DdlStatement>> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_changes"))
+    }
+
+    /// Statements the apply session runs before the DDL (lock and statement
+    /// timeouts). Defaults to none.
+    fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Classifies the error a DDL statement failed with. Defaults to
+    /// [`DdlFailure::Other`].
+    fn ddl_failure(&self, _e: &NcError) -> DdlFailure {
+        DdlFailure::Other
+    }
 }
 
 #[async_trait]
@@ -224,11 +266,17 @@ pub trait SchemaIntrospector: Send + Sync {
         db: &str,
         schema: Option<&str>,
     ) -> NcResult<Vec<CompletionTable>>;
+    /// The normalized model of the tables in `scope`, with fresh element
+    /// ids. Defaults to `db.not_implemented` (`params.what = "load_model"`).
+    async fn load_model(&self, _scope: &ModelScope) -> NcResult<SchemaModel> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "load_model"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ddl::{DEFAULT_LOCK_TIMEOUT_SECS, LockMode, SqlProduct};
 
     /// Compile-time check that every driver trait is usable as a trait object.
     #[allow(dead_code)]
@@ -285,6 +333,92 @@ mod tests {
         let c: Box<dyn Connection> = Box::new(NoWarnings);
         assert!(c.as_key_value().is_none());
         assert!(c.as_document().is_none());
+    }
+
+    /// Implements only the required methods, so every Phase 3a hook keeps
+    /// its default.
+    struct NoDdl;
+
+    #[async_trait]
+    impl SchemaIntrospector for NoDdl {
+        async fn list_databases(&self) -> NcResult<Vec<String>> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn list_schemas(&self, _db: &str) -> NcResult<Vec<String>> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn list_objects(&self, _scope: &ObjectScope) -> NcResult<Vec<ObjectRef>> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn list_columns(&self, _table: &TableRef) -> NcResult<Vec<ColumnInfo>> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn table_keys(&self, _table: &TableRef) -> NcResult<TableKeys> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn object_ddl(&self, _obj: &ObjectRef) -> NcResult<String> {
+            Err(NcError::new("test.unused"))
+        }
+        async fn completion_schema(
+            &self,
+            _db: &str,
+            _schema: Option<&str>,
+        ) -> NcResult<Vec<CompletionTable>> {
+            Err(NcError::new("test.unused"))
+        }
+    }
+
+    impl SqlDialect for NoDdl {
+        fn flavor(&self) -> SqlFlavor {
+            SqlFlavor::MySql
+        }
+        fn quote_ident(&self, s: &str) -> String {
+            s.to_owned()
+        }
+        fn render_literal(&self, _v: &Value) -> String {
+            String::new()
+        }
+        fn qualified(&self, t: &TableRef) -> String {
+            t.name.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn hooks_default_to_not_implemented() {
+        let introspector: Arc<dyn SchemaIntrospector> = Arc::new(NoDdl);
+        let scope = ModelScope {
+            database: "shop".into(),
+            schema: None,
+            tables: None,
+        };
+        let e = introspector.load_model(&scope).await.unwrap_err();
+        assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);
+        assert_eq!(e.params["what"], "load_model");
+
+        let dialect: Arc<dyn SqlDialect> = Arc::new(NoDdl);
+        let server = ServerVersion {
+            product: SqlProduct::MySql,
+            major: 8,
+            minor: 0,
+            patch: 36,
+        };
+        let opts = DdlOptions {
+            server: server.clone(),
+            lock_mode: LockMode::Safe,
+            lock_timeout_secs: DEFAULT_LOCK_TIMEOUT_SECS,
+            statement_timeout_secs: None,
+        };
+        let e = dialect
+            .render_changes(&SchemaDiff::default(), &opts)
+            .unwrap_err();
+        assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);
+        assert_eq!(e.params["what"], "render_changes");
+        assert_eq!(
+            dialect.ddl_failure(&NcError::new(crate::codes::DB_SERVER_ERROR)),
+            DdlFailure::Other
+        );
+        assert!(dialect.ddl_session_setup(&opts).is_empty());
+        assert_eq!(dialect.normalize_type("  INT(11) ", &server), "INT(11)");
     }
 
     #[test]

@@ -769,6 +769,13 @@ export type DangerReason = { t: "drop_database"; v: {
 { t: "delete_documents"; v: {
 	collection: string,
 	count: number,
+} } | 
+/**
+ *  A DDL statement that may lose data in `object` (dropping a column,
+ *  narrowing its type, ..). Confirmed in every environment, never typed.
+ */
+{ t: "data_loss"; v: {
+	object: string,
 } };
 
 export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
