@@ -240,18 +240,38 @@ export async function runSql(sql: string, mode: "statement" | "all" = "statement
   await run.click();
 }
 
+/** The text of a CodeMirror editor (its `.cm-content`), lines joined with `\n`. */
+async function codeText(editor: Element): Promise<string> {
+  const content = await editor;
+  return browser.execute(
+    (el: HTMLElement) => Array.from(el.querySelectorAll(".cm-line"), (line) => line.textContent ?? "").join("\n"),
+    content,
+  );
+}
+
 /**
  * Replaces the text of a CodeMirror editor (its `.cm-content`) by typing it
  * key by key: the editor closes brackets and quotes as they open and types
  * over the closing ones, so the text ends up as written. Never presses
  * Enter (it would accept an autocompletion), so `text` is one line.
+ *
+ * One key per WebDriver command: sent as one long key sequence, the keys
+ * reach the page faster than CodeMirror reads its DOM changes and some
+ * (spaces, a repeated letter, a closing bracket) are lost. The editor must
+ * then hold exactly `text`.
  */
 export async function typeCode(editor: Element, text: string): Promise<void> {
   await editor.waitForDisplayed();
   await editor.click();
   await browser.keys([MOD, "a"]);
   await browser.keys(Key.Backspace);
-  await browser.keys(text.split(""));
+  for (const key of text) await browser.keys(key);
+  let typed = "";
+  await browser
+    .waitUntil(async () => (typed = await codeText(editor)) === text, { timeout: 5_000 })
+    .catch(() => {
+      throw new Error(`the editor holds ${JSON.stringify(typed)} instead of ${JSON.stringify(text)}`);
+    });
 }
 
 /**
@@ -323,7 +343,8 @@ export async function editCell(column: string, row: number, value: string): Prom
   const editor = $("#portal textarea");
   await editor.waitForDisplayed({ timeoutMsg: "the cell editor did not open" });
   await browser.keys([MOD, "a"]);
-  await browser.keys(value.split(""));
+  // One key per command, as in typeCode.
+  for (const key of value) await browser.keys(key);
   await browser.keys(Key.Enter);
   await editor.waitForExist({ reverse: true });
 }
