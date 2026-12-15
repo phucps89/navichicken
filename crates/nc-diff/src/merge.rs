@@ -2,9 +2,9 @@
 //! again (design §5).
 
 use nc_core::model::{
-    Check, Column, ColumnDefault, ConflictReason, ElementId, ElementKind, FkAction, ForeignKey,
-    GeneratedColumn, IdentityKind, Index, IndexPart, MergeConflict, PrimaryKey, Table,
-    TableOptions, table_fingerprint,
+    Check, Column, ColumnDefault, ColumnPosition, ConflictReason, ElementId, ElementKind, FkAction,
+    ForeignKey, GeneratedColumn, IdentityKind, Index, IndexPart, MergeConflict, PrimaryKey,
+    SchemaChange, Table, TableChange, TableOption, TableOptions, table_fingerprint,
 };
 use nc_core::schema::TableRef;
 use std::collections::{HashMap, HashSet};
@@ -24,8 +24,24 @@ pub struct MergeOutcome {
 
 /// Merges the draft (edited from `original`) into `fresh`, the same table
 /// read again after a concurrent change, a partly applied MySQL change or a
-/// restart (design §5). Per element kind (columns, primary key, indexes,
-/// foreign keys, checks):
+/// restart (design §5).
+///
+/// `applied` records what ran (Task-3-rereview N1): the changes of a diff of
+/// this draft whose statements succeeded, in the order they ran (a change
+/// group once its one statement ran; on Postgres all or none of the
+/// transactional ones). `Some(&[])` means nothing ran; `None` means it is
+/// not known. With a record, `original` is first replayed with those
+/// changes (column renames also rename the keys' columns), and the merge
+/// below runs against that table, so a change that ran is never offered
+/// again: a rename that ran (even half of a temp-name cycle), the drop of
+/// a changed index, foreign key or check whose add failed, and so on.
+/// Without a record, a pending cycle of renames (a swap) among indexes,
+/// foreign keys or checks whose definitions are identical stays pending
+/// with a `SwapMayHaveRun` conflict on each member, for the user to keep or
+/// drop: the server looks the same whether it ran or not. (Columns need no
+/// such conflict: their positions tell, see below.)
+///
+/// Per element kind (columns, primary key, indexes, foreign keys, checks):
 ///
 /// 1. Each `fresh` element gets a session id (Task-3-review C1/I1):
 ///    - when the whole table is the draft again (ids, `auto_increment` and
@@ -33,11 +49,14 @@ pub struct MergeOutcome {
 ///      draft's ids, and the outcome's draft is the server table with
 ///      nothing pending, without conflicts;
 ///    - per kind, when the server holds the same elements as `original`
-///      (nothing of this kind ran), the original's ids, else when it holds
-///      the draft's (all of it ran), the draft's;
+///      (nothing of this kind ran; columns also in the same order), the
+///      original's ids, else when it holds the draft's (all of it ran), the
+///      draft's;
 ///    - else per element: the original's id when the server element equals
-///      the original element of its name (its pending change has not run,
-///      so a pending swap or rename survives a reopen); else the draft
+///      the original element of its name, for a column also in that
+///      column's place among the columns both sides know by name (its
+///      pending change has not run, so a pending swap or rename survives a
+///      reopen, while a swap that ran is not offered again); else the draft
 ///      element's of the same name and definition (the change ran); else
 ///      the draft element's of the same name that renames an original
 ///      element, when every field of the server element is the original's
@@ -76,7 +95,16 @@ pub struct MergeOutcome {
 ///
 /// Names compare exactly; a clash in case only (MySQL) is left to
 /// validation (`ddl.duplicate_name`).
-pub fn merge_draft(original: &Table, draft: &Table, fresh: &Table) -> MergeOutcome {
+pub fn merge_draft(
+    original: &Table,
+    draft: &Table,
+    fresh: &Table,
+    applied: Option<&[SchemaChange]>,
+) -> MergeOutcome {
+    // With a record of what ran, merge against what the server should hold.
+    let rebased = applied.map(|changes| rebase(original, changes));
+    let original = rebased.as_ref().unwrap_or(original);
+    let confirm_swaps = applied.is_none();
     if let Some(applied) = fully_applied(original, draft, fresh) {
         return applied;
     }
@@ -85,30 +113,35 @@ pub fn merge_draft(original: &Table, draft: &Table, fresh: &Table) -> MergeOutco
         &original.columns,
         &draft.columns,
         &fresh.columns,
+        confirm_swaps,
         &mut conflicts,
     );
     let primary_key = merge_elements(
         original.primary_key.as_slice(),
         draft.primary_key.as_slice(),
         fresh.primary_key.as_slice(),
+        confirm_swaps,
         &mut conflicts,
     );
     let indexes = merge_elements(
         &original.indexes,
         &draft.indexes,
         &fresh.indexes,
+        confirm_swaps,
         &mut conflicts,
     );
     let foreign_keys = merge_elements(
         &original.foreign_keys,
         &draft.foreign_keys,
         &fresh.foreign_keys,
+        confirm_swaps,
         &mut conflicts,
     );
     let checks = merge_elements(
         &original.checks,
         &draft.checks,
         &fresh.checks,
+        confirm_swaps,
         &mut conflicts,
     );
 
@@ -168,6 +201,7 @@ fn merge_elements<T: Element>(
     original: &[T],
     draft: &[T],
     fresh: &[T],
+    confirm_swaps: bool,
     conflicts: &mut Vec<MergeConflict>,
 ) -> Merged<T> {
     let merged_original = assign_ids(original, draft, fresh);
@@ -241,20 +275,177 @@ fn merge_elements<T: Element>(
     }
 
     let order = merged_order(original, draft, &merged_original, &merged);
+    let merged_draft: Vec<T> = order.iter().map(|id| merged[*id].clone()).collect();
+    if confirm_swaps && !T::ORDERED {
+        for d in swaps(&merged_original, &merged_draft) {
+            conflicts.push(conflict(d, ConflictReason::SwapMayHaveRun));
+        }
+    }
     Merged {
-        draft: order.iter().map(|id| merged[*id].clone()).collect(),
+        draft: merged_draft,
         original: merged_original,
+    }
+}
+
+/// The draft elements of each pending cycle of renames (a swap, or longer)
+/// among elements whose server definitions are identical and which the draft
+/// only renames: the server looks the same whether the cycle ran or not.
+fn swaps<'a, T: Element>(merged_original: &[T], merged_draft: &'a [T]) -> Vec<&'a T> {
+    let originals = by_id(merged_original);
+    let renames: Vec<(&T, &T)> = merged_draft
+        .iter()
+        .filter_map(|d| {
+            let o = *originals.get(d.id())?;
+            (o.key() != d.key()).then_some((o, d))
+        })
+        .collect();
+    let only_renamed = |o: &T, d: &T| T::differing(o, d).iter().all(|f| *f == "name");
+    let mut members: Vec<&T> = Vec::new();
+    for &(first, first_draft) in &renames {
+        if members.iter().any(|m| m.id() == first.id()) {
+            continue;
+        }
+        let mut cycle = vec![(first, first_draft)];
+        let closed = loop {
+            let last = cycle[cycle.len() - 1].1;
+            match renames.iter().find(|(o, _)| o.key() == last.key()) {
+                Some((o, _)) if o.id() == first.id() => break true,
+                Some(&next) if !cycle.iter().any(|(c, _)| c.id() == next.0.id()) => {
+                    cycle.push(next)
+                }
+                _ => break false,
+            }
+        };
+        let identical = cycle
+            .iter()
+            .all(|(o, d)| only_renamed(o, d) && only_renamed(o, first));
+        if closed && identical {
+            members.extend(cycle.into_iter().map(|(_, d)| d));
+        }
+    }
+    members
+}
+
+/// `original` with the changes that ran (`applied`, in the order they ran)
+/// replayed on it: what the server should hold, under the session's ids.
+/// A column rename also renames the column in the keys, as both servers do.
+fn rebase(original: &Table, applied: &[SchemaChange]) -> Table {
+    let mut t = original.clone();
+    for change in applied {
+        if let SchemaChange::AlterTable { change, .. } = change {
+            replay(&mut t, change);
+        }
+    }
+    t
+}
+
+fn replay(t: &mut Table, change: &TableChange) {
+    match change {
+        TableChange::AddColumn { column, position } => {
+            t.columns.retain(|c| c.id != column.id);
+            let at = place(&t.columns, position);
+            t.columns.insert(at, column.clone());
+        }
+        TableChange::DropColumn { column } => t.columns.retain(|c| c.id != column.id),
+        TableChange::RenameColumn { from, column } => {
+            upsert(&mut t.columns, column);
+            rename_references(t, from, &column.name);
+        }
+        TableChange::AlterColumn { to, position, .. } => {
+            upsert(&mut t.columns, to);
+            let at = t.columns.iter().position(|c| c.id == to.id);
+            if let (Some(position), Some(at)) = (position, at) {
+                let moved = t.columns.remove(at);
+                let at = place(&t.columns, position);
+                t.columns.insert(at, moved);
+            }
+        }
+        TableChange::AddPrimaryKey { key } | TableChange::ReplacePrimaryKey { to: key, .. } => {
+            t.primary_key = Some(key.clone());
+        }
+        TableChange::DropPrimaryKey { .. } => t.primary_key = None,
+        TableChange::AddIndex { index } | TableChange::RenameIndex { index, .. } => {
+            upsert(&mut t.indexes, index);
+        }
+        TableChange::DropIndex { index } => t.indexes.retain(|i| i.id != index.id),
+        TableChange::AddForeignKey { fk } => upsert(&mut t.foreign_keys, fk),
+        TableChange::DropForeignKey { fk } => t.foreign_keys.retain(|f| f.id != fk.id),
+        TableChange::AddCheck { check } => upsert(&mut t.checks, check),
+        TableChange::DropCheck { check } => t.checks.retain(|c| c.id != check.id),
+        TableChange::SetOption { option } => match option {
+            TableOption::Engine { engine } => t.options.engine = Some(engine.clone()),
+            TableOption::DefaultCharset { charset, collation } => {
+                t.options.charset = Some(charset.clone());
+                t.options.collation = collation.clone();
+            }
+            TableOption::Comment { comment } => t.options.comment = comment.clone(),
+            TableOption::AutoIncrement { value } => t.options.auto_increment = Some(*value),
+            TableOption::Tablespace { tablespace } => {
+                t.options.tablespace = Some(tablespace.clone());
+            }
+        },
+        TableChange::ConvertCharset {
+            charset, collation, ..
+        } => {
+            t.options.charset = Some(charset.clone());
+            t.options.collation = collation.clone();
+        }
+    }
+}
+
+/// Where a column at `position` goes in `columns`.
+fn place(columns: &[Column], position: &ColumnPosition) -> usize {
+    match position {
+        ColumnPosition::First => 0,
+        ColumnPosition::Last => columns.len(),
+        ColumnPosition::After { column } => columns
+            .iter()
+            .position(|c| c.name == *column)
+            .map_or(columns.len(), |i| i + 1),
+    }
+}
+
+/// Replaces the element with `item`'s id, or appends `item`.
+fn upsert<T: Element>(items: &mut Vec<T>, item: &T) {
+    match items.iter_mut().find(|i| i.id() == item.id()) {
+        Some(slot) => *slot = item.clone(),
+        None => items.push(item.clone()),
+    }
+}
+
+/// Column `from` is now `to` in the primary key, indexes and foreign keys.
+fn rename_references(t: &mut Table, from: &str, to: &str) {
+    let rename = |names: &mut Vec<String>| {
+        for name in names.iter_mut().filter(|n| *n == from) {
+            *name = to.to_owned();
+        }
+    };
+    if let Some(pk) = &mut t.primary_key {
+        rename(&mut pk.columns);
+    }
+    for part in t.indexes.iter_mut().flat_map(|i| &mut i.parts) {
+        if part.column.as_deref() == Some(from) {
+            part.column = Some(to.to_owned());
+        }
+    }
+    for fk in &mut t.foreign_keys {
+        rename(&mut fk.columns);
+        if fk.ref_table == t.table {
+            rename(&mut fk.ref_columns);
+        }
     }
 }
 
 /// `fresh` under the session's ids (design §5, Task-3-review C1/I1).
 ///
 /// When the server holds the same elements as `original` (by name, compared
-/// without ids), nothing of this kind ran: the original's ids. Else, when it
+/// without ids; columns in the same order), nothing of this kind ran: the
+/// original's ids. Else, when it
 /// holds the draft's, everything ran: the draft's ids. Else per element, in
 /// this order, each id going to one element only:
 /// 1. the original element of the same name when the server element equals
-///    it (its pending change, if any, has not run);
+///    it, a column also in its place ([`Ranks`]) (its pending change, if
+///    any, has not run);
 /// 2. the draft element of the same name and definition (the change ran);
 /// 3. the draft element of the same name that renames an original element,
 ///    when every field of the server element is the original's or the
@@ -267,20 +458,27 @@ fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T]) -> Vec<T> {
         return same;
     }
     let originals = by_id(original);
+    let ranks = T::ORDERED.then(|| Ranks::new(original, draft, fresh));
+    let in_place = |i: usize, o: &T| {
+        ranks
+            .as_ref()
+            .is_none_or(|r| r.fresh[i].is_some() && r.fresh[i] == r.original.get(o.id()).copied())
+    };
     let mut claimed: HashSet<&ElementId> = HashSet::new();
     let mut ids: Vec<Option<ElementId>> = vec![None; fresh.len()];
-    let unchanged = |f: &T, o: &T| o.key() == f.key() && f.with_id(o.id()) == *o;
-    claim(fresh, &mut ids, &mut claimed, original, unchanged);
-    claim(fresh, &mut ids, &mut claimed, draft, |f, d| {
+    claim(fresh, &mut ids, &mut claimed, original, |i, f, o| {
+        o.key() == f.key() && f.with_id(o.id()) == *o && in_place(i, o)
+    });
+    claim(fresh, &mut ids, &mut claimed, draft, |_, f, d| {
         f.with_id(d.id()) == *d
     });
-    claim(fresh, &mut ids, &mut claimed, draft, |f, d| {
+    claim(fresh, &mut ids, &mut claimed, draft, |_, f, d| {
         d.key() == f.key()
             && originals
                 .get(d.id())
                 .is_some_and(|o| o.key() != d.key() && T::explained(f, o, d))
     });
-    claim(fresh, &mut ids, &mut claimed, original, |f, o| {
+    claim(fresh, &mut ids, &mut claimed, original, |_, f, o| {
         o.key() == f.key()
     });
     fresh
@@ -297,12 +495,15 @@ fn claim<'a, T: Element>(
     ids: &mut [Option<ElementId>],
     claimed: &mut HashSet<&'a ElementId>,
     candidates: &'a [T],
-    fits: impl Fn(&T, &T) -> bool,
+    fits: impl Fn(usize, &T, &T) -> bool,
 ) {
-    for (slot, f) in ids.iter_mut().zip(fresh).filter(|(slot, _)| slot.is_none()) {
+    for (i, (slot, f)) in ids.iter_mut().zip(fresh).enumerate() {
+        if slot.is_some() {
+            continue;
+        }
         if let Some(c) = candidates
             .iter()
-            .find(|c| !claimed.contains(c.id()) && fits(f, c))
+            .find(|c| !claimed.contains(c.id()) && fits(i, f, c))
         {
             claimed.insert(c.id());
             *slot = Some(c.id().clone());
@@ -310,11 +511,68 @@ fn claim<'a, T: Element>(
     }
 }
 
+/// Positions of columns among the columns the session knows by name, so
+/// that a server column counts as the original column of its name only in
+/// that column's place (a rename never moves a column; Task-3-rereview N1).
+struct Ranks<'a> {
+    /// Per server element: its rank among the server elements whose name is
+    /// an original name or a draft name of an original element.
+    fresh: Vec<Option<usize>>,
+    /// Per original element: its rank among the original elements whose
+    /// name, or draft name, the server has.
+    original: HashMap<&'a ElementId, usize>,
+}
+
+impl<'a> Ranks<'a> {
+    fn new<T: Element>(original: &'a [T], draft: &[T], fresh: &[T]) -> Self {
+        let draft_keys: HashMap<&ElementId, &str> =
+            draft.iter().map(|d| (d.id(), d.key())).collect();
+        let known: HashSet<&str> = original
+            .iter()
+            .flat_map(|o| [Some(o.key()), draft_keys.get(o.id()).copied()])
+            .flatten()
+            .collect();
+        let fresh_keys: HashSet<&str> = fresh.iter().map(|f| f.key()).collect();
+        let mut next = 0;
+        let fresh = fresh
+            .iter()
+            .map(|f| {
+                known.contains(f.key()).then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let present = |o: &T| {
+            fresh_keys.contains(o.key())
+                || draft_keys
+                    .get(o.id())
+                    .is_some_and(|k| fresh_keys.contains(k))
+        };
+        let original = original
+            .iter()
+            .filter(|o| present(o))
+            .enumerate()
+            .map(|(rank, o)| (o.id(), rank))
+            .collect();
+        Self { fresh, original }
+    }
+}
+
 /// `fresh` under the ids of `reference` when both hold the same elements
-/// (matched by name, compared without ids), else `None`.
+/// (matched by name, compared without ids; columns position by position),
+/// else `None`.
 fn relabel<T: Element>(reference: &[T], fresh: &[T]) -> Option<Vec<T>> {
     if reference.len() != fresh.len() {
         return None;
+    }
+    if T::ORDERED {
+        // In the same order too (a rename never moves a column).
+        return fresh
+            .iter()
+            .zip(reference)
+            .map(|(f, r)| (f.with_id(r.id()) == *r).then(|| f.with_id(r.id())))
+            .collect();
     }
     let mut used: HashSet<&ElementId> = HashSet::new();
     let mut relabelled = Vec::with_capacity(fresh.len());
@@ -417,6 +675,8 @@ trait Element: Fields + Clone + PartialEq {
     const KIND: ElementKind;
     /// At most one per table: a second one is not kept.
     const ONE_PER_TABLE: bool = false;
+    /// The order is part of the table (columns).
+    const ORDERED: bool = false;
     fn id(&self) -> &ElementId;
     fn with_id(&self, id: &ElementId) -> Self;
     /// What it is matched by: its name (the primary key: always the same).
@@ -426,9 +686,10 @@ trait Element: Fields + Clone + PartialEq {
 }
 
 macro_rules! element {
-    ($t:ty, $kind:ident) => {
+    ($t:ty, $kind:ident, $ordered:expr) => {
         impl Element for $t {
             const KIND: ElementKind = ElementKind::$kind;
+            const ORDERED: bool = $ordered;
             fn id(&self) -> &ElementId {
                 &self.id
             }
@@ -447,10 +708,10 @@ macro_rules! element {
         }
     };
 }
-element!(Column, Column);
-element!(Index, Index);
-element!(ForeignKey, ForeignKey);
-element!(Check, Check);
+element!(Column, Column, true);
+element!(Index, Index, false);
+element!(ForeignKey, ForeignKey, false);
+element!(Check, Check, false);
 
 impl Element for PrimaryKey {
     const KIND: ElementKind = ElementKind::PrimaryKey;
@@ -632,6 +893,11 @@ mod tests {
     use crate::diff_table;
     use crate::fixtures::*;
 
+    /// [`merge_draft`] without a record of what ran.
+    fn merge(original: &Table, draft: &Table, fresh: &Table) -> MergeOutcome {
+        merge_draft(original, draft, fresh, None)
+    }
+
     /// `t` as `load_model` returns it: the same table under new ids.
     fn reload(t: &Table) -> Table {
         let mut t = t.clone();
@@ -687,7 +953,7 @@ mod tests {
     fn unchanged_reload_keeps_the_draft_and_its_ids() {
         let (orig, mut draft) = orders_with_keys();
         draft.columns[2].comment = Some("free text".into());
-        let m = merge_draft(&orig, &draft, &reload(&orig));
+        let m = merge(&orig, &draft, &reload(&orig));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original, orig);
         assert_eq!(m.draft, draft);
@@ -703,7 +969,7 @@ mod tests {
         server.columns.push(column("remark", "text"));
         let fresh = reload(&server);
 
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert!(m.conflicts.is_empty());
         assert_eq!(diff_kinds(&m), ["RenameColumn"]);
         assert!(m.draft.columns.iter().any(|c| c.name == "remark"));
@@ -730,7 +996,7 @@ mod tests {
         server.columns[1].name = "customer".into();
         let fresh = reload(&server);
 
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert!(m.conflicts.is_empty());
         assert_eq!(diff_kinds(&m), ["AddIndex"]);
         assert_eq!(m.original.columns[1].id, draft.columns[1].id);
@@ -745,7 +1011,7 @@ mod tests {
         draft.columns[1].data_type = "bigint".into();
         let mut server = orig.clone();
         server.columns[1].name = "customer".into();
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original.columns[1].id, draft.columns[1].id);
         assert_eq!(m.draft.columns[1], draft.columns[1]);
@@ -756,7 +1022,7 @@ mod tests {
         // pending rename now collides with it.
         let mut server = orig.clone();
         server.columns.push(column("customer", "int"));
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -787,7 +1053,7 @@ mod tests {
     fn merge_keeps_a_same_type_swap_on_reopen() {
         // (Task-3-review C1)
         let (orig, draft) = name_swap();
-        let m = merge_draft(&orig, &draft, &reload(&orig));
+        let m = merge(&orig, &draft, &reload(&orig));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original, orig);
         assert_eq!(m.draft, draft);
@@ -796,7 +1062,7 @@ mod tests {
         // Also when the server changed something else meanwhile.
         let mut server = orig.clone();
         server.indexes = vec![index("ix_note", "note")];
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original.columns[3].id, orig.columns[3].id);
         assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
@@ -804,21 +1070,291 @@ mod tests {
 
     #[test]
     fn merge_keeps_an_index_swap_on_reopen() {
-        // (Task-3-review C1)
+        // (Task-3-review C1) Without a record of what ran, the swap stays
+        // pending but needs confirmation (Task-3-rereview N1): the server
+        // looks the same either way.
+        let (orig, draft) = index_swap();
+        let swap_conflicts = vec![
+            conflict(
+                ElementKind::Index,
+                &orig.indexes[0].id,
+                "ix_b",
+                ConflictReason::SwapMayHaveRun,
+            ),
+            conflict(
+                ElementKind::Index,
+                &orig.indexes[1].id,
+                "ix_a",
+                ConflictReason::SwapMayHaveRun,
+            ),
+        ];
+        let m = merge(&orig, &draft, &reload(&orig));
+        assert_eq!(m.conflicts, swap_conflicts);
+        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+
+        let mut server = orig.clone();
+        server.columns.push(column("remark", "text"));
+        let m = merge(&orig, &draft, &reload(&server));
+        assert_eq!(m.conflicts, swap_conflicts);
+        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+
+        // With a record that nothing ran: a plain pending swap.
+        let m = merge_draft(&orig, &draft, &reload(&orig), Some(&[]));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+    }
+
+    /// `orders` with indexes `ix_a`, `ix_b` (both on `note`) and a draft
+    /// that swaps their names.
+    fn index_swap() -> (Table, Table) {
         let (mut orig, _) = orders();
         orig.indexes = vec![index("ix_a", "note"), index("ix_b", "note")];
         let mut draft = orig.clone();
         draft.indexes[0].name = "ix_b".into();
         draft.indexes[1].name = "ix_a".into();
-        let m = merge_draft(&orig, &draft, &reload(&orig));
-        assert!(m.conflicts.is_empty());
-        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+        (orig, draft)
+    }
 
+    /// The changes of the diff from `orig` to `draft` that ran: the first
+    /// `count`.
+    fn ran(orig: &Table, draft: &Table, count: usize) -> Vec<SchemaChange> {
+        let mut changes = diff_table(Some(orig), draft, None).changes;
+        changes.truncate(count);
+        changes
+    }
+
+    /// `orig` with the column names swapped as [`name_swap`] does.
+    fn swapped(orig: &Table) -> Table {
         let mut server = orig.clone();
-        server.columns.push(column("remark", "text"));
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        server.columns[3].name = "last_name".into();
+        server.columns[4].name = "first_name".into();
+        server
+    }
+
+    #[test]
+    fn merge_column_swap_that_ran_before_a_failure_is_not_offered_again() {
+        // (Task-3-rereview N1) No record of what ran: the column positions
+        // tell (a rename never moves a column).
+        let (orig, draft) = name_swap();
+        let mut with_index = draft.clone();
+        with_index.indexes = vec![index("ux_note", "note")];
+        let m = merge(&orig, &with_index, &reload(&swapped(&orig)));
         assert!(m.conflicts.is_empty());
-        assert_eq!(diff_kinds(&m), ["RenameIndex"; 3]);
+        assert_eq!(diff_kinds(&m), ["AddIndex"]);
+        assert_eq!(m.original.columns[3].id, draft.columns[3].id);
+
+        let mut retyped = draft.clone();
+        retyped.columns[2].data_type = "varchar(5)".into();
+        let m = merge(&orig, &retyped, &reload(&swapped(&orig)));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AlterColumn"]);
+
+        let mut added = draft.clone();
+        added.columns.push(column("total", "int"));
+        let m = merge(&orig, &added, &reload(&swapped(&orig)));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddColumn"]);
+
+        // The swap fully ran and a colleague added a column.
+        let mut server = swapped(&orig);
+        server.columns.push(column("x", "int"));
+        let m = merge(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert!(diff_kinds(&m).is_empty());
+
+        // A swap that has not run is still offered, also with a colleague
+        // column, or after an earlier drop of the same draft ran.
+        let mut server = orig.clone();
+        server.columns.insert(1, column("x", "int"));
+        let m = merge(&orig, &draft, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+        let mut dropping = draft.clone();
+        dropping.columns.remove(1);
+        let mut server = orig.clone();
+        server.columns.remove(1);
+        let m = merge(&orig, &dropping, &reload(&server));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["RenameColumn"; 3]);
+    }
+
+    #[test]
+    fn merge_with_a_log_never_offers_a_column_change_again() {
+        // (Task-3-rereview N1)
+        let (orig, draft) = name_swap();
+        let mut with_index = draft.clone();
+        with_index.indexes = vec![index("ux_note", "note")];
+        // The three renames (through a temp name) ran, the index failed.
+        let log = ran(&orig, &with_index, 3);
+        assert_eq!(kinds(&log), ["RenameColumn"; 3]);
+        let m = merge_draft(&orig, &with_index, &reload(&swapped(&orig)), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddIndex"]);
+
+        // Only the first step ran: the server holds `__nc_tmp_1`.
+        let log = ran(&orig, &draft, 1);
+        let mut server = orig.clone();
+        server.columns[3].name = "__nc_tmp_1".into();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.original.columns[3].id, orig.columns[3].id);
+        assert_eq!(diff_kinds(&m), ["RenameColumn"; 2]);
+
+        // Drop, rename, retype and add ran; the index did not.
+        let (orig, mut draft) = orders();
+        draft.columns.remove(1);
+        draft.columns[1].name = "remark".into();
+        draft.columns[1].data_type = "varchar(40)".into();
+        draft.columns.insert(1, column("total", "int"));
+        draft.indexes = vec![index("ix_total", "total")];
+        let log = ran(&orig, &draft, 4);
+        assert_eq!(
+            kinds(&log),
+            ["DropColumn", "RenameColumn", "AlterColumn", "AddColumn"]
+        );
+        let mut server = draft.clone();
+        server.indexes.clear();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddIndex"]);
+        assert_eq!(m.original.columns[2].id, draft.columns[2].id);
+        assert_eq!(m.original.columns[1].id, draft.columns[1].id);
+    }
+
+    #[test]
+    fn merge_with_a_log_never_offers_an_index_change_again() {
+        // (Task-3-rereview N1)
+        let (orig, mut draft) = index_swap();
+        draft.columns.push(column("total", "int"));
+        let log = ran(&orig, &draft, 3);
+        assert_eq!(kinds(&log), ["RenameIndex"; 3]);
+        let mut server = orig.clone();
+        server.indexes[0].name = "ix_b".into();
+        server.indexes[1].name = "ix_a".into();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddColumn"]);
+        // The server's `ix_b` is the original `ix_a`, renamed.
+        assert_eq!(m.original.indexes[0].id, orig.indexes[0].id);
+
+        // A changed index whose drop ran and whose add failed.
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes[0].unique = true;
+        let log = ran(&orig, &draft, 1);
+        assert_eq!(kinds(&log), ["DropIndex"]);
+        let mut server = orig.clone();
+        server.indexes.clear();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddIndex"]);
+        // Without the log it looks removed on the server.
+        let m = merge(&orig, &draft, &reload(&server));
+        assert_eq!(m.conflicts[0].reason, ConflictReason::RemovedOnServer);
+    }
+
+    #[test]
+    fn merge_with_a_log_never_offers_a_foreign_key_change_again() {
+        // (Task-3-rereview N1)
+        let (orig, mut draft) = orders_with_keys();
+        draft.foreign_keys[0].on_delete = FkAction::Restrict;
+        draft.columns.push(column("total", "int"));
+        let log = ran(&orig, &draft, 1);
+        assert_eq!(kinds(&log), ["DropForeignKey"]);
+        let mut server = orig.clone();
+        server.foreign_keys.clear();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddColumn", "AddForeignKey"]);
+
+        // A swap of identical keys that ran (drops and adds).
+        let (orig, draft) = fk_swap();
+        let log = ran(&orig, &draft, 4);
+        let m = merge_draft(&orig, &draft, &reload(&draft), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert!(diff_kinds(&m).is_empty());
+    }
+
+    #[test]
+    fn merge_with_a_log_never_offers_a_check_change_again() {
+        // (Task-3-rereview N1)
+        let (mut orig, _) = orders();
+        orig.checks = vec![check("ck_id", "id > 0")];
+        let mut draft = orig.clone();
+        draft.checks[0].expression = "id > 1".into();
+        draft.columns.push(column("total", "int"));
+        let log = ran(&orig, &draft, 1);
+        assert_eq!(kinds(&log), ["DropCheck"]);
+        let mut server = orig.clone();
+        server.checks.clear();
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert_eq!(diff_kinds(&m), ["AddColumn", "AddCheck"]);
+
+        let (orig, draft) = check_swap();
+        let log = ran(&orig, &draft, 4);
+        let m = merge_draft(&orig, &draft, &reload(&draft), Some(&log));
+        assert!(m.conflicts.is_empty());
+        assert!(diff_kinds(&m).is_empty());
+    }
+
+    /// Two identical foreign keys `fk_a`, `fk_b` and a draft that swaps
+    /// their names.
+    fn fk_swap() -> (Table, Table) {
+        let (mut orig, _) = orders();
+        orig.foreign_keys = vec![
+            foreign_key("fk_a", "customer_id", "customers"),
+            foreign_key("fk_b", "customer_id", "customers"),
+        ];
+        let mut draft = orig.clone();
+        draft.foreign_keys[0].name = "fk_b".into();
+        draft.foreign_keys[1].name = "fk_a".into();
+        (orig, draft)
+    }
+
+    /// Two identical checks `ck_a`, `ck_b` and a draft that swaps their
+    /// names.
+    fn check_swap() -> (Table, Table) {
+        let (mut orig, _) = orders();
+        orig.checks = vec![check("ck_a", "id > 0"), check("ck_b", "id > 0")];
+        let mut draft = orig.clone();
+        draft.checks[0].name = "ck_b".into();
+        draft.checks[1].name = "ck_a".into();
+        (orig, draft)
+    }
+
+    #[test]
+    fn merge_foreign_key_and_check_swaps_without_a_log_need_confirmation() {
+        // (Task-3-rereview N1)
+        let (orig, draft) = fk_swap();
+        let m = merge(&orig, &draft, &reload(&orig));
+        let reasons: Vec<_> = m.conflicts.iter().map(|c| (c.kind, &c.reason)).collect();
+        let swap = ConflictReason::SwapMayHaveRun;
+        assert_eq!(
+            reasons,
+            [
+                (ElementKind::ForeignKey, &swap),
+                (ElementKind::ForeignKey, &swap)
+            ]
+        );
+        // Still pending.
+        assert_eq!(m.draft.foreign_keys, draft.foreign_keys);
+
+        let (orig, draft) = check_swap();
+        let m = merge(&orig, &draft, &reload(&draft));
+        let reasons: Vec<_> = m.conflicts.iter().map(|c| (c.kind, &c.reason)).collect();
+        assert_eq!(
+            reasons,
+            [(ElementKind::Check, &swap), (ElementKind::Check, &swap)]
+        );
+
+        // Not a swap: two renames of keys with different definitions.
+        let (mut orig, _) = orders();
+        orig.checks = vec![check("ck_a", "id > 0"), check("ck_b", "id < 9")];
+        let mut draft = orig.clone();
+        draft.checks[0].name = "ck_b".into();
+        draft.checks[1].name = "ck_a".into();
+        let m = merge(&orig, &draft, &reload(&orig));
+        assert!(m.conflicts.is_empty());
     }
 
     #[test]
@@ -827,14 +1363,14 @@ mod tests {
         let (orig, mut draft) = orders();
         draft.columns[2].name = "note_old".into();
         draft.columns.push(column("note", "varchar(20)"));
-        let m = merge_draft(&orig, &draft, &reload(&orig));
+        let m = merge(&orig, &draft, &reload(&orig));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.draft, draft);
         assert_eq!(diff_kinds(&m), ["RenameColumn", "AddColumn"]);
 
         let mut server = orig.clone();
         server.checks = vec![check("ck_id", "id > 0")];
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original.columns[2].id, orig.columns[2].id);
         assert_eq!(diff_kinds(&m), ["RenameColumn", "AddColumn"]);
@@ -848,7 +1384,7 @@ mod tests {
         draft.columns[2].name = "remark".into();
         let mut server = orig.clone();
         server.columns.push(column("remark", "varchar(20)"));
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -875,7 +1411,7 @@ mod tests {
         let mut remark = column("remark", "text");
         remark.comment = Some("someone else's".into());
         server.columns.push(remark);
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -899,7 +1435,7 @@ mod tests {
         draft.indexes.clear();
         let mut server = draft.clone();
         server.options.auto_increment = Some(77);
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert!(diff_kinds(&m).is_empty());
         assert_eq!(
@@ -914,7 +1450,7 @@ mod tests {
 
         // A swap that ran.
         let (orig, draft) = name_swap();
-        let m = merge_draft(&orig, &draft, &reload(&draft));
+        let m = merge(&orig, &draft, &reload(&draft));
         assert!(diff_kinds(&m).is_empty());
         assert_eq!(m.original.columns[3].id, draft.columns[3].id);
     }
@@ -927,7 +1463,7 @@ mod tests {
         draft.columns[1].data_type = "bigint".into();
         draft.columns.push(column("total", "int"));
         draft.indexes.clear();
-        let m = merge_draft(&orig, &draft, &reload(&orig));
+        let m = merge(&orig, &draft, &reload(&orig));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.original, orig);
         assert_eq!(m.draft, draft);
@@ -952,7 +1488,7 @@ mod tests {
         server.checks.clear();
         let fresh = reload(&server);
 
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert!(m.conflicts.is_empty());
         assert_eq!(diff_kinds(&m), ["AddCheck"]);
         assert_eq!(m.original.columns[3].id, draft.columns[3].id);
@@ -966,7 +1502,7 @@ mod tests {
         draft.columns[1].comment = Some("buyer".into());
         let mut server = orig.clone();
         server.columns[1].data_type = "bigint".into();
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert_eq!(m.draft.columns[1].data_type, "bigint");
         assert_eq!(m.draft.columns[1].comment.as_deref(), Some("buyer"));
@@ -977,14 +1513,14 @@ mod tests {
         same.columns[1].data_type = "bigint".into();
         let mut draft = orig.clone();
         draft.columns[1].data_type = "bigint".into();
-        let m = merge_draft(&orig, &draft, &reload(&same));
+        let m = merge(&orig, &draft, &reload(&same));
         assert!(m.conflicts.is_empty());
         assert!(diff_kinds(&m).is_empty());
 
         // Both changed it differently: the server's value, and a conflict.
         let mut other = orig.clone();
         other.columns[1].data_type = "decimal(12,0)".into();
-        let m = merge_draft(&orig, &draft, &reload(&other));
+        let m = merge(&orig, &draft, &reload(&other));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -1004,7 +1540,7 @@ mod tests {
         draft.columns[2].data_type = "varchar(40)".into();
         let mut server = orig.clone();
         server.columns.remove(2);
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -1018,12 +1554,12 @@ mod tests {
         assert!(diff_kinds(&m).is_empty());
 
         // Left unchanged, or dropped by the draft too: silently gone.
-        let m = merge_draft(&orig, &orig, &reload(&server));
+        let m = merge(&orig, &orig, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert_eq!(names(&m.draft), ["id", "customer_id"]);
         let mut dropped = orig.clone();
         dropped.columns.remove(2);
-        let m = merge_draft(&orig, &dropped, &reload(&server));
+        let m = merge(&orig, &dropped, &reload(&server));
         assert!(m.conflicts.is_empty());
         assert!(diff_kinds(&m).is_empty());
     }
@@ -1034,7 +1570,7 @@ mod tests {
         draft.columns.push(column("remark", "varchar(10)"));
         let mut server = orig.clone();
         server.columns.push(column("remark", "text"));
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -1057,7 +1593,7 @@ mod tests {
         let (orig, mut draft) = orders_with_keys();
         draft.columns.remove(2);
         draft.indexes.clear();
-        let m = merge_draft(&orig, &draft, &reload(&orig));
+        let m = merge(&orig, &draft, &reload(&orig));
         assert!(m.conflicts.is_empty());
         assert_eq!(diff_kinds(&m), ["DropIndex", "DropColumn"]);
 
@@ -1066,7 +1602,7 @@ mod tests {
         server.columns[2].nullable = false;
         server.indexes[0].unique = true;
         let fresh = reload(&server);
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert_eq!(
             m.conflicts,
             [
@@ -1108,7 +1644,7 @@ mod tests {
         server.foreign_keys[0].on_update = FkAction::Cascade;
         let fresh = reload(&server);
 
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert!(m.conflicts.is_empty());
         assert_eq!(m.draft.foreign_keys[0].on_delete, FkAction::Restrict);
         assert_eq!(m.draft.foreign_keys[0].on_update, FkAction::Cascade);
@@ -1135,7 +1671,7 @@ mod tests {
         draft.primary_key.as_mut().unwrap().columns = vec!["id".into(), "customer_id".into()];
         let mut server = orig.clone();
         server.primary_key.as_mut().unwrap().name = Some("orders_pkey".into());
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert!(m.conflicts.is_empty());
         let pk = m.draft.primary_key.as_ref().unwrap();
         assert_eq!(
@@ -1153,7 +1689,7 @@ mod tests {
         let mut server = orig.clone();
         server.primary_key = Some(primary_key(&["customer_id"]));
         let fresh = reload(&server);
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         let draft_pk = draft.primary_key.as_ref().unwrap();
         assert_eq!(
             m.conflicts,
@@ -1176,7 +1712,7 @@ mod tests {
             .push("note".into());
         let mut server = orig.clone();
         server.primary_key = None;
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(m.conflicts.len(), 1);
         assert_eq!(m.conflicts[0].reason, ConflictReason::RemovedOnServer);
         assert_eq!(m.draft.primary_key, None);
@@ -1192,7 +1728,7 @@ mod tests {
         server.options.auto_increment = Some(42);
         server.has_rows = Some(false);
         let fresh = reload(&server);
-        let m = merge_draft(&orig, &draft, &fresh);
+        let m = merge(&orig, &draft, &fresh);
         assert!(m.conflicts.is_empty());
         assert_eq!(m.draft.options.engine.as_deref(), Some("MyISAM"));
         assert_eq!(m.draft.options.comment.as_deref(), Some("orders"));
@@ -1204,12 +1740,12 @@ mod tests {
             (Some(false), Some(false))
         );
         // An untouched counter follows the server.
-        let m = merge_draft(&orig, &orig, &fresh);
+        let m = merge(&orig, &orig, &fresh);
         assert_eq!(m.draft.options.auto_increment, Some(42));
 
         let mut both = orig.clone();
         both.options.comment = Some("server".into());
-        let m = merge_draft(&orig, &draft, &reload(&both));
+        let m = merge(&orig, &draft, &reload(&both));
         assert_eq!(
             m.conflicts,
             [conflict(
@@ -1230,7 +1766,7 @@ mod tests {
         draft.columns.insert(1, column("placed", "int"));
         let mut server = orig.clone();
         server.columns.insert(2, column("added", "int"));
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(
             names(&m.draft),
             ["id", "placed", "customer_id", "added", "note"]
@@ -1240,14 +1776,14 @@ mod tests {
         // its server neighbour.
         let (orig, mut draft) = orders();
         draft.columns.swap(1, 2);
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         assert_eq!(names(&m.draft), ["id", "note", "customer_id", "added"]);
 
         // Server columns at the front stay at the front.
         let mut front = orig.clone();
         front.columns.insert(0, column("first", "int"));
         front.columns.insert(1, column("second", "int"));
-        let m = merge_draft(&orig, &draft, &reload(&front));
+        let m = merge(&orig, &draft, &reload(&front));
         assert_eq!(
             names(&m.draft),
             ["first", "second", "id", "note", "customer_id"]
@@ -1280,7 +1816,7 @@ mod tests {
         server.foreign_keys[0].ref_table.schema = Some("crm".into());
         draft.foreign_keys[0].columns = vec!["customer_id".into(), "note".into()];
         server.foreign_keys[0].columns = vec![];
-        let m = merge_draft(&orig, &draft, &reload(&server));
+        let m = merge(&orig, &draft, &reload(&server));
         let values: Vec<(String, String)> = m
             .conflicts
             .iter()

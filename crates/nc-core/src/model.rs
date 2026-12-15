@@ -478,8 +478,16 @@ pub enum ElementKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConflictReason {
     RemovedOnServer,
-    ChangedOnServer { field: String, draft_value: String },
+    ChangedOnServer {
+        field: String,
+        draft_value: String,
+    },
     NameTakenOnServer,
+    /// A pending swap (or cycle) of names among elements of identical
+    /// definition, with no record of what ran: the server looks the same
+    /// whether it ran or not. The swap stays pending until the user keeps
+    /// it or drops it.
+    SwapMayHaveRun,
 }
 
 /// A draft edit that collides with a change made on the server meanwhile.
