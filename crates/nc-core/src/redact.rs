@@ -86,16 +86,12 @@ static PG_DOLLAR_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static redaction pattern")
 });
 
-/// A Redis command line whose credentials sit at token positions a regex cannot
-/// track (several per line, quoted keywords, or after a keyword that may also be
-/// a key name): `ACL SETUSER`, `MIGRATE`, `HELLO` and `CONFIG SET`, each only at
-/// the start of a line so SQL such as `UPDATE config SET …` is left alone (the
-/// Phase 1 single-pair `CONFIG SET requirepass x` rule still applies mid-line).
-static REDIS_CREDENTIAL_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?im)^[ \t]*(?:(?P<acl>ACL[ \t]+SETUSER)|(?P<migrate>MIGRATE)|(?P<hello>HELLO)|CONFIG[ \t]+SET)\b(?P<args>[^\r\n]*)",
-    )
-    .expect("static redaction pattern")
+/// Text that may hold a Redis command line whose credentials sit at token
+/// positions a regex cannot track: a command name of [`redis_credential_head`]
+/// in any case, or an escape that could spell one inside quotes. Only a cheap
+/// pre-check; the lines are then read token by token.
+static REDIS_CREDENTIAL_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)acl|migrate|hello|config|auth|\\").expect("static redaction pattern")
 });
 
 /// One console argument: bare, or `"…"` / `'…'` quoted (an unterminated quote
@@ -111,6 +107,9 @@ enum RedisCredentialCommand {
     Migrate,
     Hello,
     ConfigSet,
+    /// Everything after the command is credentials: `AUTH`, and an `ACL` /
+    /// `CONFIG` whose subcommand cannot be parsed (fail closed).
+    Auth,
 }
 
 /// [`CONFIG_SECRET_PARAMS`] as a list, for the token walk.
@@ -147,12 +146,19 @@ fn decode_token(token: &str) -> Option<String> {
 /// Fails closed: when a token cannot be parsed (an open quote), everything
 /// after the command becomes `'***'`.
 fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
+    let gap = args.len() - args.trim_start().len();
+    if let RedisCredentialCommand::Auth = command {
+        return if gap < args.len() {
+            format!("{}'***'", &args[..gap])
+        } else {
+            args.to_owned()
+        };
+    }
     let parsed: Option<Vec<_>> = REDIS_TOKEN
         .find_iter(args)
         .map(|m| decode_token(m.as_str()).map(|text| (m, text)))
         .collect();
     let Some(tokens) = parsed else {
-        let gap = args.len() - args.trim_start().len();
         return format!("{}'***'", &args[..gap]);
     };
     let mut out = String::with_capacity(args.len());
@@ -203,32 +209,68 @@ fn mask_redis_args(command: RedisCredentialCommand, args: &str) -> String {
     out
 }
 
-/// Masks the credentials of `ACL SETUSER`, `MIGRATE … AUTH/AUTH2`,
-/// `HELLO … AUTH` and multi-pair `CONFIG SET` lines. The `regex` crate cannot mask a variable number of tokens
-/// per line, so each matching line is walked token by token.
+/// The credential command a console line starts with, and where its
+/// arguments begin. Command and subcommand names are compared as redis-cli
+/// decodes them ([`decode_token`]: quotes and escapes resolved), in any case,
+/// so `"CONFIG" SET` or `ACL "SETUSER"` are found like the bare names. Only the
+/// first token of the line counts, so SQL such as `UPDATE config SET …` is left
+/// alone (the Phase 1 single-pair `CONFIG SET requirepass x` rule still applies
+/// mid-line).
+fn redis_credential_head(line: &str) -> Option<(RedisCredentialCommand, usize)> {
+    let mut tokens = REDIS_TOKEN.find_iter(line);
+    let first = tokens.next()?;
+    let name = decode_token(first.as_str())?;
+    let is = |text: &str, word: &str| text.eq_ignore_ascii_case(word);
+    let (command, sub) = if is(&name, "MIGRATE") {
+        return Some((RedisCredentialCommand::Migrate, first.end()));
+    } else if is(&name, "HELLO") {
+        return Some((RedisCredentialCommand::Hello, first.end()));
+    } else if is(&name, "AUTH") {
+        return Some((RedisCredentialCommand::Auth, first.end()));
+    } else if is(&name, "ACL") {
+        (RedisCredentialCommand::AclSetUser, "SETUSER")
+    } else if is(&name, "CONFIG") {
+        (RedisCredentialCommand::ConfigSet, "SET")
+    } else {
+        return None;
+    };
+    let second = tokens.next()?;
+    match decode_token(second.as_str()) {
+        Some(text) if is(&text, sub) => Some((command, second.end())),
+        Some(_) => None,
+        None => Some((RedisCredentialCommand::Auth, first.end())),
+    }
+}
+
+/// Masks the credentials of `AUTH`, `ACL SETUSER`, `MIGRATE … AUTH/AUTH2`,
+/// `HELLO … AUTH` and multi-pair `CONFIG SET` lines, with the command name
+/// quoted or not. The `regex` crate cannot mask a variable number of tokens
+/// per line, so each line that starts with such a command is walked token by
+/// token. A line ends at `\n`; its arguments stop at the first `\r`.
 fn redact_redis_commands(text: Cow<'_, str>) -> Cow<'_, str> {
-    if !REDIS_CREDENTIAL_COMMAND.is_match(&text) {
+    if !REDIS_CREDENTIAL_HINT.is_match(&text) {
         return text;
     }
-    let out = REDIS_CREDENTIAL_COMMAND.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let command = if caps.name("acl").is_some() {
-            RedisCredentialCommand::AclSetUser
-        } else if caps.name("migrate").is_some() {
-            RedisCredentialCommand::Migrate
-        } else if caps.name("hello").is_some() {
-            RedisCredentialCommand::Hello
-        } else {
-            RedisCredentialCommand::ConfigSet
-        };
-        let whole = caps.get(0).expect("group 0 always participates");
-        let args = caps.name("args").expect("group args always participates");
-        let head = &whole.as_str()[..args.start() - whole.start()];
-        format!("{head}{}", mask_redis_args(command, args.as_str()))
-    });
-    if out == text {
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let end = line.find(['\r', '\n']).unwrap_or(line.len());
+        let (content, tail) = line.split_at(end);
+        match redis_credential_head(content) {
+            Some((command, args)) => {
+                let masked = mask_redis_args(command, &content[args..]);
+                changed |= masked != content[args..];
+                out.push_str(&content[..args]);
+                out.push_str(&masked);
+                out.push_str(tail);
+            }
+            None => out.push_str(line),
+        }
+    }
+    if !changed {
         return text;
     }
-    Cow::Owned(out.into_owned())
+    Cow::Owned(out)
 }
 
 fn compile<const N: usize>(rules: [(String, &'static str); N]) -> Vec<(Regex, &'static str)> {
@@ -705,6 +747,70 @@ mod tests {
                 "MIGRATE h 6379 k 0 5000 'auth2' '***' '***'",
             ),
         ]);
+    }
+
+    #[test]
+    fn redact_redis_quoted_command_names() {
+        // redis-cli (and the console's parser) accept quoted and escaped
+        // command and subcommand names, so the command is recognised as decoded.
+        assert_redacted(&[
+            (
+                "\"CONFIG\" SET requirepass s3cr3t",
+                "\"CONFIG\" SET requirepass '***'",
+            ),
+            (
+                "CONFIG \"SET\" requirepass s3cr3t",
+                "CONFIG \"SET\" requirepass '***'",
+            ),
+            (
+                "'config' set masterauth s3cr3t",
+                "'config' set masterauth '***'",
+            ),
+            (
+                r#""\x43ONFIG" "S\x45T" maxmemory 1gb requirepass s3cr3t"#,
+                r#""\x43ONFIG" "S\x45T" maxmemory 1gb requirepass '***'"#,
+            ),
+            (
+                "\"ACL\" SETUSER bob on >s3cr3t",
+                "\"ACL\" SETUSER bob on >***",
+            ),
+            (
+                "ACL \"SETUSER\" bob on >s3cr3t",
+                "ACL \"SETUSER\" bob on >***",
+            ),
+            (
+                r#"'acl' "set\x75ser" bob on '>s3cr3t'"#,
+                r#"'acl' "set\x75ser" bob on >***"#,
+            ),
+            (
+                "\"MIGRATE\" h 6379 k 0 5000 AUTH s3cr3t",
+                "\"MIGRATE\" h 6379 k 0 5000 AUTH '***'",
+            ),
+            (
+                r#""MI\x47RATE" h 6379 k 0 5000 AUTH2 bob s3cr3t"#,
+                r#""MI\x47RATE" h 6379 k 0 5000 AUTH2 '***' '***'"#,
+            ),
+            ("'hello' 3 AUTH alice s3cr3t", "'hello' 3 AUTH '***'"),
+            ("\"AUTH\" s3cr3t", "\"AUTH\" '***'"),
+            (r#"'auth' alice "s3 cr3t""#, "'auth' '***'"),
+            (r#""\x41UTH" s3cr3t"#, r#""\x41UTH" '***'"#),
+            (
+                "PING\n  \"CONFIG\" SET requirepass s3cr3t\r\nPING",
+                "PING\n  \"CONFIG\" SET requirepass '***'\r\nPING",
+            ),
+            // A subcommand redis-cli could not parse: fail closed.
+            ("\"ACL\" \"SETUSER bob >s3cr3t", "\"ACL\" '***'"),
+        ]);
+        for sql in [
+            "\"CONFIG\" GET requirepass",
+            "'acl' getuser bob",
+            "\"CONFIG\"SET requirepass x",
+        ] {
+            assert!(
+                matches!(redact_sql(sql), Cow::Borrowed(s) if s == sql),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
