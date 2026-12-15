@@ -10,12 +10,14 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-15-navichicken-phase-3a-design.md` (cited "design §N"; it is the scope and every decision in it is binding), with the main spec `docs/superpowers/specs/2026-12-12-navichicken-design.md` (cited "spec §N"; read §5–§7, §10, §13, §16 and the version list in §6.3). The Phase 2 plan `docs/superpowers/plans/2026-12-13-navichicken-phase-2.md` shows the conventions this plan assumes (three-place command registration, bindings regeneration, `gated`, autosave).
 
+**Pre-flight amendments** (scan `.superpowers/sdd/2026-12-15-navichicken-phase-3a/preflight.md`, rulings in `progress.md`; each ruling is written into the task it binds and tagged `(Fnn)`): F01 → T13, T14, T21 · F02 → T22 · F03 → T9 (usage notes in T10, T11, T14) · F04 → T10 · F05 → T2, T10 · F06 → T7, T8, T9, T10 · F07 → Global Constraints, T5, T6 · F08 → T14 · F09 → T5, T10 · F10 → T1, T5, T6, T8, T9, T10, T11, T12, T13, T14 · F11 → T4 · F12 → T1 · F13 → T10 · F14 → T4, T6, T8, T9, T11, T12, T13, T14, T21 (Files) · F15 → T22 · F16 → T1, T9 · F17 → T14, T21 · F18 → T5, T6 · F19 → T19 · F20 → T19 · F21 → T1, T5, T9, T12 · F22 → T10 · F23 → T11, T14 · F24 → T8, T21 · F25 → T13, T14, T21 · F26 → T16 · F27 → T12 · F28 → T10 · F29 → T9, T11. Files a ruling adds to a task's Files list are in scope for that task; reviewers do not flag them as Extra (F14).
+
 ## Global Constraints
 
 - Platforms: macOS, Windows, Linux; CI build + unit test + lint on all three (spec §17).
 - Servers (spec §6.3): MySQL 5.7 / 8.0 / 8.4, MariaDB 10.6+ best-effort (same syntax when the server supports it, unit tests only), PostgreSQL 12–17. Integration tests (design §9): MySQL **5.7 + 8.0**, PostgreSQL **12 + 16**.
 - Protection level B (design §4): every DDL statement in a preview carries an `Impact` (`Instant` / `InPlace` / `Rewrite` / `Locking`), a separate `data_loss` flag and an en/vi explanation.
-- MySQL: every `ALTER TABLE` carries `ALGORITHM=INSTANT` or `ALGORITHM=INPLACE, LOCK=NONE` by its predicted label (MySQL 5.7 never `INSTANT`); the apply session runs `SET SESSION lock_wait_timeout = 5`. A refused clause gives `ddl.algorithm_unsupported` and the "Run again with lock" choice, which renders **without** `ALGORITHM`/`LOCK` and goes through the safety gate as a new DDL. Adding an FK to a MySQL table with rows always takes the lock path (`ALGORITHM=COPY`, needs the opt-in). The app never sets `foreign_key_checks`.
+- MySQL: every `ALTER TABLE` in `LockMode::Safe` carries `ALGORITHM=INSTANT` when the operation supports INSTANT on that server version, else `ALGORITHM=INPLACE, LOCK=NONE`: the clause is chosen by the driver's per-operation server-support prediction, **not** derived from the `Impact` label (MySQL 5.7 never `INSTANT`; F07); the apply session runs `SET SESSION lock_wait_timeout = 5`. A refused clause gives `ddl.algorithm_unsupported` and the "Run again with lock" choice, which renders **without** `ALGORITHM`/`LOCK` and goes through the safety gate as a new DDL. Adding an FK to a MySQL table with rows always takes the lock path (`ALGORITHM=COPY`, needs the opt-in). The app never sets `foreign_key_checks`.
 - PostgreSQL: the apply session runs `SET lock_timeout = '5s'` and `SET statement_timeout` from the connection's query timeout (`'<n>s'`, or `0` when none); a lock wait past it gives `ddl.table_busy`. New indexes on a table with rows use `CREATE [UNIQUE] INDEX CONCURRENTLY` outside the transaction. Statements labelled `Rewrite` or `Locking` are **blocked in every environment** (`ddl.lock_required`) until the user picks "Run with lock".
 - Lock timeout: default **5 s**, one profile setting `ddl.lock_timeout_secs` for both engines, range 1–600.
 - Transactions: PostgreSQL statements without `CONCURRENTLY`/`VALIDATE` run in one transaction (rollback on error); MySQL runs statements one by one, stops at the first error, reports which ran, and the UI reloads, merges the draft and previews again from scratch (executed statements are gone from the list).
@@ -98,7 +100,7 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-core/src/{model,ddl}.rs`, `src-tauri/tests/explain_keys_translated.rs`
-- Modify: `crates/nc-core/src/{lib,driver,error,safety}.rs`, `crates/nc-core/src/sql/classify.rs`, `crates/nc-core/Cargo.toml` (`sha2 = "0.10"`), `ui/src/i18n/{en,vi}.json`, `ui/src/ipc/bindings.ts` (regenerated), `ui/src/features/safety/{ConfirmDialog.tsx,ConfirmDialog.test.tsx}`
+- Modify: `crates/nc-core/src/{lib,driver,error,safety}.rs`, `crates/nc-core/src/sql/classify.rs`, `crates/nc-core/Cargo.toml` (`sha2 = "0.10"`; `[dev-dependencies]` `tokio = { workspace = true, features = ["macros", "rt"] }` for `hooks_default_to_not_implemented`, F12), `ui/src/i18n/{en,vi}.json`, `ui/src/ipc/bindings.ts` (regenerated), `ui/src/features/safety/{ConfirmDialog.tsx,ConfirmDialog.test.tsx}`
 - Test: `#[cfg(test)]` modules in `model.rs`, `ddl.rs`, `safety.rs`
 
 **Interfaces:**
@@ -128,7 +130,7 @@ navichicken/
     - `pub mod explain { pub const …: &str }`: one constant per statement kind, added by the tasks that render them.
   - `driver.rs` hooks (defaults keep FakeDriver, Redis and Mongo compiling): `SchemaIntrospector::load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel>` (default `db.not_implemented`, `params.what = "load_model"`); `SqlDialect::normalize_type(&self, data_type: &str, server: &ServerVersion) -> String` (default: trimmed input); `SqlDialect::validate_design(&self, draft: &Table, diff: &SchemaDiff, server: &ServerVersion) -> Vec<ValidationIssue>` (default empty); `SqlDialect::render_changes(&self, diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlStatement>>` (default `db.not_implemented`); `SqlDialect::ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String>` (default empty); `SqlDialect::ddl_failure(&self, e: &NcError) -> DdlFailure` (default `Other`).
   - `DangerReason::DataLoss { object: String }` (`confirm_name()` → `None`: confirm in every environment, never typed).
-  - New codes in `nc_core::codes` (the whole Phase 3a catalog, so later tasks never touch it), each with its params in a doc comment: `ddl.no_changes`; `ddl.validation_failed {count}`; `ddl.name_required {kind}`; `ddl.duplicate_name {kind, name}`; `ddl.no_columns`; `ddl.unknown_column {kind, name, column}`; `ddl.invalid_type {column, data_type}`; `ddl.auto_increment_needs_key {column}`; `ddl.fk_column_count {foreign_key}`; `ddl.fk_type_mismatch {foreign_key, column, ref_column}`; `ddl.referenced_by_other_table {column, tables}`; `ddl.read_only_element {kind, name}`; `ddl.unsupported_attribute {column, attribute}`; `ddl.reorder_unsupported`; `ddl.check_unsupported {version}`; `ddl.table_exists {table}`; `ddl.fingerprint_mismatch {table}`; `ddl.preview_stale`; `ddl.lock_required {count}`; `ddl.algorithm_unsupported {statement}`; `ddl.table_busy {statement, secs}`; `ddl.concurrent_index_failed {index}`; `ddl.object_header_unrecognized`; `ddl.object_kind_mismatch {expected, found}`; `ddl.object_renamed {expected, found}`; `ddl.definer_not_allowed {definer}`; `ddl.probe_failed {object}`; `ddl.recreate_failed {object}`; `settings.invalid_lock_timeout {min, max}`. `kind` params take `column | index | foreign_key | check | primary_key | table`.
+  - New codes in `nc_core::codes` (the whole Phase 3a catalog, so later tasks never touch it), each with its params in a doc comment: `ddl.no_changes`; `ddl.validation_failed {count}`; `ddl.name_required {kind}`; `ddl.duplicate_name {kind, name}`; `ddl.no_columns`; `ddl.unknown_column {kind, name, column}`; `ddl.invalid_type {column, data_type}`; `ddl.auto_increment_needs_key {column}`; `ddl.fk_column_count {foreign_key}`; `ddl.fk_type_mismatch {foreign_key, column, ref_column}`; `ddl.referenced_by_other_table {column, tables}`; `ddl.read_only_element {kind, name}`; `ddl.unsupported_attribute {column, attribute}`; `ddl.reorder_unsupported`; `ddl.check_unsupported {version}`; `ddl.table_exists {table}`; `ddl.fingerprint_mismatch {table}`; `ddl.preview_stale`; `ddl.lock_required` (no params: `GatedOutcome::Blocked` carries only a code; the UI lists the `requires_lock` statements from the preview, and the `errors.ddl.lock_required` text has no `{{count}}`, F16); `ddl.algorithm_unsupported {statement}`; `ddl.table_busy {statement, secs}`; `ddl.concurrent_index_failed {index}`; `ddl.object_header_unrecognized`; `ddl.object_kind_mismatch {expected, found}`; `ddl.object_renamed {expected, found}`; `ddl.definer_not_allowed {definer}`; `ddl.probe_failed {object}`; `ddl.recreate_failed {object}`; `settings.invalid_lock_timeout {min, max}`. `kind` params take `column | index | foreign_key | check | primary_key | table`.
   - `explain_keys_translated.rs`: every string constant in `pub mod explain { .. }` of `crates/nc-core/src/ddl.rs` has `ddl.explain.<key>` in both i18n files (same source-reading approach as `error_codes_translated.rs`).
   - UI: regenerate bindings; `confirmReasonText` handles `data_loss` (`safety.confirm.reason.data_loss`, en/vi, red text) ; `ddl.impact.{instant,in_place,rewrite,locking}` and `ddl.data_loss` keys added for later tasks.
 
@@ -156,8 +158,8 @@ navichicken/
   ```
   UI (vitest): `confirmReasonText_covers_data_loss` in `ConfirmDialog.test.tsx`.
 - [ ] **Step 2:** Run `cargo test -p nc-core`. Expected: FAIL (types missing).
-- [ ] **Step 3:** Implement the types, hooks, codes (with en/vi `errors.*` text) and `DataLoss`; write `explain_keys_translated.rs` (passes trivially with an empty `explain` module). Regenerate bindings; update `confirmReasonText`.
-- [ ] **Step 4:** Run `cargo test -p nc-core -p nc-app && pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run src/features/safety`. Expected: PASS (`error_codes_translated` included).
+- [ ] **Step 3:** Implement the types, hooks, codes (with en/vi `errors.*` text) and `DataLoss`; write `explain_keys_translated.rs` (at Task 1 it asserts that the `pub mod explain { .. }` block exists and that every key in it is translated; the key set is empty until Task 5, which adds the non-empty assertion: accepted, F21). Regenerate bindings; update `confirmReasonText`.
+- [ ] **Step 4:** Run `cargo test -p nc-core -p nc-app && pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (the full UI gate, because this task stages `ui/`, F10). Expected: PASS (`error_codes_translated` included).
 - [ ] **Step 5:** Commit: `git add crates/nc-core src-tauri/tests ui/src Cargo.lock && git commit -m "feat(core): schema model, ddl statement types and phase 3a error codes"`
 
 ### Task 2: `nc-diff`: table diff with stable ids and safe ordering
@@ -173,6 +175,7 @@ navichicken/
   - `pub fn diff_table(original: Option<&Table>, draft: &Table, convert: Option<&CharsetChoice>) -> SchemaDiff`, ordered by `order_changes`. `original = None`: `CreateTable` (columns, PK, checks; no secondary indexes, no FKs) followed by one `AddIndex` per index and one `AddForeignKey` per FK; the new table's `has_rows` is `Some(false)`.
   - Matching is by `ElementId` only: same id + other name → `RenameColumn` / `RenameIndex` (never drop + add); an id only in `original` → drop; only in `draft` → add. Columns, PK, index parts, FK columns and the CHECK list are compared after mapping original column names through the rename map, so renaming a column does not change its index, FK or PK. A changed index, FK or check (same id) → drop + add (index renamed and changed → `DropIndex` old + `AddIndex` new). PK: both present and different → `ReplacePrimaryKey`. Column order: a column whose predecessor changed gets `position` (`First` / `After`) in its `AlterColumn` (an otherwise unchanged column gets an `AlterColumn` with `from == to` except position). Options: one `SetOption` per changed option; `auto_increment` only when the draft value differs from the original. `convert` → `ConvertCharset` with `affected_columns` = columns whose `collation` is set.
   - `pub fn order_changes(changes: Vec<SchemaChange>) -> Vec<SchemaChange>` (stable within a phase): 1 `DropForeignKey` → 2 `DropCheck`, `DropIndex`, `DropPrimaryKey` → 3 `DropColumn` → 4 `RenameColumn`, `RenameIndex` → 5 `AlterColumn`, `SetOption`, `ConvertCharset` → 6 `AddColumn` (draft order) → 7 `ReplacePrimaryKey`, `AddPrimaryKey`, `AddIndex`, `AddCheck` → 8 `AddForeignKey`. `CreateTable` first, `RenameTable` / `DropTable` alone. Reused by Phase 4.
+    - `auto_increment` exceptions (MySQL error 1075: an `AUTO_INCREMENT` column must always be the first part of a key; F05): an `AlterColumn` whose `to.auto_increment` is true and `from.auto_increment` false is placed immediately **after** the `AddPrimaryKey` / `ReplacePrimaryKey` / `AddIndex` whose first part is that column (when the diff has one); an `AlterColumn` whose `from.auto_increment` is true and `to.auto_increment` false is placed immediately **before** the `DropPrimaryKey` / `ReplacePrimaryKey` / `DropIndex` whose first part was that column. All other changes keep the phase order.
   - `crates/nc-diff/Cargo.toml`: deps `nc-core` only (+ `uuid` dev for test ids); feature `specta = ["nc-core/specta"]`.
 
 - [ ] **Step 1: Write failing tests**
@@ -192,6 +195,8 @@ navichicken/
   #[test] fn convert_lists_columns_with_own_collation()    // affected_columns == ["name"]
   #[test] fn order_puts_fk_drops_first_and_fk_adds_last()  // shuffled input of every kind → phase order 1..8
   #[test] fn identical_tables_have_empty_diff()
+  #[test] fn order_auto_increment_on_after_its_new_key()   // no PK; draft makes id auto_increment + PK(id) → kinds == ["AddPrimaryKey","AlterColumn"] (F05)
+  #[test] fn order_auto_increment_off_before_its_key_drop() // PK(id) auto_increment; draft drops PK and auto_increment → kinds == ["AlterColumn","DropPrimaryKey"] (F05)
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-diff`. Expected: FAIL (crate empty).
 - [ ] **Step 3:** Implement.
@@ -245,12 +250,12 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/model.rs`
-- Modify: `crates/nc-driver-mysql/src/{lib,introspect,dialect}.rs`, `crates/nc-driver-mysql/tests/mysql.rs`
+- Modify: `crates/nc-driver-mysql/src/{lib,introspect,dialect,connect}.rs` (`connect.rs:290` constructs `MySqlIntrospector`, F11), `crates/nc-driver-mysql/tests/mysql.rs`
 
 **Interfaces:**
 - Consumes: Task 1 model types, `ServerVersion`, `ModelScope`, `SqlDialect::normalize_type`.
 - Produces:
-  - `MySqlIntrospector::load_model` reads `information_schema` (`SCHEMATA` defaults, `TABLES`: engine, collation, comment, `AUTO_INCREMENT`, `CREATE_OPTIONS` (`partitioned` → `options.partition` text from `SHOW CREATE TABLE`); `COLUMNS` incl. `EXTRA`, `GENERATION_EXPRESSION`, `SRS_ID` on 8.0; `STATISTICS` incl. `SUB_PART`, `COLLATION`, `INDEX_TYPE`, `EXPRESSION` (8.0.13+), `IS_VISIBLE` (8.0); `TABLE_CONSTRAINTS` + `KEY_COLUMN_USAGE` + `REFERENTIAL_CONSTRAINTS` (FKs, and inbound FKs into `referenced_by`); `CHECK_CONSTRAINTS` (MySQL ≥ 8.0.16, MariaDB)) with bound parameters only, plus `SELECT 1 FROM <table> LIMIT 1` for `has_rows`. `scope.tables = None` reads every base table. The server version comes from the connection (`MySqlIntrospector::new` gains `server: ServerVersion`).
+  - `MySqlIntrospector::load_model` reads `information_schema` (`SCHEMATA` defaults, `TABLES`: engine, collation, comment, `AUTO_INCREMENT`, `CREATE_OPTIONS` (`partitioned` → `options.partition` text from `SHOW CREATE TABLE`); `COLUMNS` incl. `EXTRA`, `GENERATION_EXPRESSION`, `SRS_ID` on 8.0; `STATISTICS` incl. `SUB_PART`, `COLLATION`, `INDEX_TYPE`, `EXPRESSION` (8.0.13+), `IS_VISIBLE` (8.0); `TABLE_CONSTRAINTS` + `KEY_COLUMN_USAGE` + `REFERENTIAL_CONSTRAINTS` (FKs, and inbound FKs into `referenced_by`); `CHECK_CONSTRAINTS` (MySQL ≥ 8.0.16, MariaDB)) with bound parameters only, plus `SELECT 1 FROM <table> LIMIT 1` for `has_rows`. `scope.tables = None` reads every base table. The server version comes from the connection: `MySqlIntrospector::new(pool, connect_timeout, server: Option<ServerVersion>)`, where `connect.rs` passes `ServerVersion::parse(&server_info).ok()` (and the `introspect.rs` test constructor passes a parsed version). An unreadable version never fails the connection: it fails only `load_model` (and the DDL paths that need the version) with `db.server_error {reason: "version"}` (F11).
   - Pure normalization functions in `model.rs` (unit-tested with captured rows, no server): `pub(crate) fn normalize_mysql_type(t: &str) -> String` (lowercase; integer display widths dropped except `tinyint(1)`; `integer` → `int`, `bool`/`boolean` → `tinyint(1)`, `utf8` → `utf8mb3` in charset/collation names); `pub(crate) fn normalize_default(raw: Option<&str>, extra: &str, data_type: &str, product: SqlProduct) -> Option<ColumnDefault>` (MySQL unquoted literal, MariaDB quoted literal and `NULL` text, `DEFAULT_GENERATED` / `CURRENT_TIMESTAMP[(n)]` / `current_timestamp()` → `Expression { sql: "CURRENT_TIMESTAMP[(n)]" }`, 8.0.13 expression defaults keep their parentheses); `EXTRA` `on update …` → `on_update`, `VIRTUAL GENERATED` / `STORED GENERATED` → `generated`, `INVISIBLE` → `unsupported: ["invisible"]`, `SRS_ID` not null → `"srid"`; index with an expression part or invisible → `unsupported`.
   - `MySqlDialect::normalize_type` = `normalize_mysql_type`.
   - Integration test helper in `tests/mysql.rs`: `fn assert_model_eq(a: &Table, b: &Table)` (compares `table_fingerprint`).
@@ -293,29 +298,31 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/ddl.rs`, `crates/nc-driver-mysql/src/snapshots/*.snap`
-- Modify: `crates/nc-driver-mysql/src/{lib,dialect}.rs`, `crates/nc-driver-mysql/Cargo.toml` (dev `insta`), `crates/nc-core/src/ddl.rs` (`explain` constants `mysql_*`), `ui/src/i18n/{en,vi}.json` (`ddl.explain.mysql_*`)
+- Modify: `crates/nc-driver-mysql/src/{lib,dialect}.rs`, `crates/nc-driver-mysql/Cargo.toml` (dev `insta`), `crates/nc-core/src/ddl.rs` (`explain` constants `mysql_*`), `ui/src/i18n/{en,vi}.json` (`ddl.explain.mysql_*`), `src-tauri/tests/explain_keys_translated.rs` (now also asserts the key set is non-empty, `assert!(!keys.is_empty())`, like `error_codes_translated`'s `>= 45`; F21)
 
 **Interfaces:**
 - Consumes: Task 1 `SchemaDiff`, `DdlStatement`, `DdlOptions`, `LockMode`, `ServerVersion`; Task 4 `normalize_mysql_type`; `MySqlDialect::quote_ident` / `qualified` / `render_literal`.
-- Produces `MySqlDialect::render_changes` for `CreateTable`, `DropTable`, `RenameTable` and the column/option `TableChange`s (keys in Task 6), one statement per change. Clause rule: `LockMode::Safe` appends `, ALGORITHM=INSTANT` when the operation supports INSTANT on this server, else `, ALGORITHM=INPLACE, LOCK=NONE` (also for predicted `Rewrite`/`Locking`: the server is the guard, design §4); `LockMode::AllowLocking` appends nothing. MySQL statements are `transactional = false`. Impact table (MySQL; MariaDB 10.6+ follows the 8.0.29 rows):
+- Produces `MySqlDialect::render_changes` for `CreateTable`, `DropTable`, `RenameTable` and the column/option `TableChange`s (keys in Task 6), one statement per change. Clause rule: `LockMode::Safe` appends `, ALGORITHM=INSTANT` when the operation supports INSTANT on this server, else `, ALGORITHM=INPLACE, LOCK=NONE` (also for predicted `Rewrite`/`Locking`: the server is the guard, design §4); `LockMode::AllowLocking` appends nothing (sole exception: Task 6's `AddForeignKey` keeps `ALGORITHM=COPY` in both modes, F18). The clause comes from per-operation server support (the "Clause (`Safe`)" column), and the `Impact` label is a separate prediction: an Instant label does not imply `ALGORITHM=INSTANT` (F07; the Global Constraints MySQL line reads the same). MySQL statements are `transactional = false`. Impact table (MySQL; MariaDB 10.6+ follows the 8.0.29 rows):
 
-  | Change | Server | SQL shape (`ALTER TABLE \`db\`.\`t\` …`) | Impact | data_loss |
-  |---|---|---|---|---|
-  | AddColumn last | ≥ 8.0.12 | `ADD COLUMN … , ALGORITHM=INSTANT` | Instant | – |
-  | AddColumn not last | ≥ 8.0.29 / < 8.0.29 | `… AFTER \`x\`, ALGORITHM=INSTANT` / `… ALGORITHM=INPLACE, LOCK=NONE` | Instant / Rewrite | – |
-  | AddColumn | 5.7 | `ADD COLUMN …, ALGORITHM=INPLACE, LOCK=NONE` | Rewrite | – |
-  | DropColumn | ≥ 8.0.29 / older | `DROP COLUMN \`c\`` INSTANT / INPLACE | Instant / Rewrite | ✓ |
-  | RenameColumn | ≥ 8.0.28 / 8.0.0–8.0.27 / 5.7 | `RENAME COLUMN \`a\` TO \`b\`` INSTANT / INPLACE / `CHANGE COLUMN \`a\` \`b\` <full definition>` INPLACE | Instant / InPlace / InPlace | – |
-  | AlterColumn default only | ≥ 8.0.12 / 5.7 | `ALTER COLUMN \`c\` SET DEFAULT …` / `DROP DEFAULT` | Instant | – |
-  | AlterColumn comment only, or varchar growth within the same length-byte class | any | `MODIFY COLUMN <full definition>` INPLACE | InPlace | – |
-  | AlterColumn nullable → NOT NULL / NOT NULL → nullable | any | `MODIFY COLUMN …` INPLACE | Rewrite | ✓ / – |
-  | AlterColumn type change (other) | any | `MODIFY COLUMN …` INPLACE | Locking | ✓ when narrowing or incompatible |
-  | AlterColumn position | any | `MODIFY COLUMN … FIRST` / `AFTER` INPLACE | Rewrite | – |
-  | SetOption DefaultCharset | any | `DEFAULT CHARSET=… COLLATE=…` INPLACE | Instant | – |
-  | SetOption Comment / AutoIncrement | any | `COMMENT='…'` / `AUTO_INCREMENT=n` INPLACE | Instant | – |
-  | SetOption Engine | any | `ENGINE=…` INPLACE | Rewrite | – |
-  | ConvertCharset | any | `CONVERT TO CHARACTER SET … COLLATE …` INPLACE; `params.columns` = affected columns | Rewrite | ✓ |
-  | CreateTable / RenameTable / DropTable | any | `CREATE TABLE …` / `RENAME TABLE a TO b` / `DROP TABLE` (no clause) | Instant | DropTable ✓ |
+  | Change | Server | SQL shape (`ALTER TABLE \`db\`.\`t\` …`) | Clause (`Safe`) | Impact | data_loss |
+  |---|---|---|---|---|---|
+  | AddColumn last | ≥ 8.0.12 | `ADD COLUMN …` | INSTANT | Instant | – |
+  | AddColumn not last | ≥ 8.0.29 / < 8.0.29 | `ADD COLUMN … AFTER \`x\`` | INSTANT / INPLACE | Instant / Rewrite | – |
+  | AddColumn | 5.7 | `ADD COLUMN …` | INPLACE | Rewrite | – |
+  | DropColumn | ≥ 8.0.29 / older | `DROP COLUMN \`c\`` | INSTANT / INPLACE | Instant / Rewrite | ✓ |
+  | RenameColumn | ≥ 8.0.28 / 8.0.0–8.0.27 / 5.7 | `RENAME COLUMN \`a\` TO \`b\`` / same / `CHANGE COLUMN \`a\` \`b\` <full definition>` | INSTANT / INPLACE / INPLACE | Instant / InPlace / InPlace | – |
+  | AlterColumn default only | ≥ 8.0.12 / 5.7 | `ALTER COLUMN \`c\` SET DEFAULT …` / `DROP DEFAULT` | INSTANT / INPLACE | Instant | – |
+  | AlterColumn comment only, or varchar growth within the same length-byte class | any | `MODIFY COLUMN <full definition>` | INPLACE | InPlace | – |
+  | AlterColumn nullable → NOT NULL / NOT NULL → nullable | any | `MODIFY COLUMN …` | INPLACE | Rewrite | ✓ / – |
+  | AlterColumn type change (other) | any | `MODIFY COLUMN …` | INPLACE | Locking | ✓ when narrowing or incompatible |
+  | AlterColumn position | any | `MODIFY COLUMN … FIRST` / `AFTER` | INPLACE | Rewrite | – |
+  | SetOption DefaultCharset | any | `DEFAULT CHARSET=… COLLATE=…` | INPLACE | Instant | – |
+  | SetOption Comment / AutoIncrement | any | `COMMENT='…'` / `AUTO_INCREMENT=n` | INPLACE | Instant | – |
+  | SetOption Engine | any | `ENGINE=…` | INPLACE | Rewrite | – |
+  | ConvertCharset | any | `CONVERT TO CHARACTER SET … COLLATE …`; `params.columns` = affected columns | INPLACE | Rewrite | ✓ |
+  | CreateTable / RenameTable / DropTable | any | `CREATE TABLE …` / `RENAME TABLE a TO b` / `DROP TABLE` | none | Instant | DropTable ✓ |
+
+  INSTANT renders `, ALGORITHM=INSTANT`; INPLACE renders `, ALGORITHM=INPLACE, LOCK=NONE`.
 
   - Column definition order: type, `CHARACTER SET`/`COLLATE` (when set), `GENERATED ALWAYS AS (…) VIRTUAL|STORED`, `NULL`/`NOT NULL`, `DEFAULT`, `ON UPDATE`, `AUTO_INCREMENT`, `COMMENT`. A change that must re-emit a column with a non-empty `unsupported` is not rendered: `validate_design` reports `ddl.unsupported_attribute {column, attribute}` (render returns `ddl.validation_failed` if called anyway).
   - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family), plus `ddl.unsupported_attribute`.
@@ -325,56 +332,58 @@ navichicken/
 
 - [ ] **Step 1: Write failing tests**
   ```rust
-  #[test] fn mysql_impact_table() // one case per table row above, for 5.7.44 / 8.0.11 / 8.0.28 / 8.0.36 / 8.4.3 / MariaDB 10.11: (sql suffix, impact, data_loss)
+  #[test] fn mysql_impact_table() // one case per table row above, for 5.7.44 / 8.0.11 / 8.0.28 / 8.0.36 / 8.4.3 / MariaDB 10.11: (clause per server version, sql suffix, impact, data_loss); e.g. SET DEFAULT on 5.7.44 ends ", ALGORITHM=INPLACE, LOCK=NONE" with Impact::Instant (F07)
   #[test] fn session_setup_sets_lock_wait_timeout() {
       assert_eq!(MySqlDialect.ddl_session_setup(&opts(v8_0_36(), 5)), ["SET SESSION lock_wait_timeout = 5"]);
   }
-  #[test] fn allow_locking_drops_algorithm_and_lock() // every statement: no "ALGORITHM=" and no "LOCK="
+  #[test] fn allow_locking_drops_algorithm_and_lock() // every statement of Task 5's change kinds: no "ALGORITHM=" and no "LOCK=" (key changes are Task 6's; F18)
   #[test] fn rename_column_57_uses_change_column_with_full_definition()
   #[test] fn modify_column_keeps_collation_on_update_and_comment()
   #[test] fn redefinition_with_unsupported_attribute_is_refused() // column unsupported ["invisible"], type change → ddl.unsupported_attribute{column:"c",attribute:"invisible"}; comment-only change on another column → fine
-  #[test] fn render_default_literals_escape()        // 'it''s' → DEFAULT 'it\'s' via render_literal, 'C:\\path', '' ; Expression kept verbatim
+  #[test] fn render_default_literals_escape()        // via render_literal, which never uses backslash escapes (F09): Literal "it's" → "DEFAULT 'it''s'";
+                                                     // Literal "C:\path" → "DEFAULT _utf8mb4 X'433A5C70617468'"; Literal "" → "DEFAULT ''"; Expression kept verbatim
   #[test] fn render_quotes_weird_identifiers_mysql() // `order`, `tên khách`, `a``b` in table/column names in every statement kind
   #[test] fn ddl_failure_maps_1845_1846_1205()
   #[test] fn render_snapshots_mysql_57_80_84()       // insta: one diff with every change kind, per version
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql ddl::`. Expected: FAIL.
 - [ ] **Step 3:** Implement; add each `explain` constant and its `ddl.explain.*` en/vi text.
-- [ ] **Step 4:** Run `INSTA_UPDATE=always cargo test -p nc-driver-mysql ddl::`, read every written `src/snapshots/*.snap` (cargo-insta is not installed; the env var writes them), then `INSTA_UPDATE=no cargo test -p nc-driver-mysql ddl:: && cargo test -p nc-app --test explain_keys_translated`. Expected: PASS.
-- [ ] **Step 5:** Commit: `git add crates/nc-driver-mysql crates/nc-core/src/ddl.rs ui/src/i18n && git commit -m "feat(mysql): render column and table changes with impact labels"`
+- [ ] **Step 4:** Run `INSTA_UPDATE=always cargo test -p nc-driver-mysql ddl::`, read every written `src/snapshots/*.snap` (cargo-insta is not installed; the env var writes them), then `INSTA_UPDATE=no cargo test -p nc-driver-mysql ddl:: && cargo test -p nc-app --test explain_keys_translated`, then the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS.
+- [ ] **Step 5:** Commit: `git add crates/nc-driver-mysql crates/nc-core/src/ddl.rs src-tauri/tests/explain_keys_translated.rs ui/src/i18n && git commit -m "feat(mysql): render column and table changes with impact labels"`
 
 ### Task 6: MySQL `render_changes`: primary key, indexes, foreign keys, checks
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/ddl/keys.rs`
-- Modify: `crates/nc-driver-mysql/src/ddl.rs`, snapshots, `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-mysql/tests/mysql.rs`
+- Modify: `crates/nc-driver-mysql/src/ddl.rs`, snapshots, `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-mysql/tests/mysql.rs`, `crates/nc-driver-mysql/Cargo.toml` (`nc-diff` as a dev-dependency: `mysql_render_create_with_fk_roundtrip` calls `diff_table`, F14)
 
 **Interfaces:**
 - Consumes: Task 5 clause rule, `validate_design`, render entry point; `SchemaChange::AlterTable.has_rows`.
-- Produces (same clause rule unless stated):
+- Produces (same clause rule unless stated; the clause comes from server support, not from the Impact label, F07):
 
-  | Change | SQL shape | Impact | data_loss / lock |
-  |---|---|---|---|
-  | AddIndex | `ADD [UNIQUE\|FULLTEXT\|SPATIAL] INDEX \`ix\` (\`a\`, \`b\`(10) DESC)`, `USING BTREE\|HASH` when set | InPlace | – |
-  | DropIndex | `DROP INDEX \`ix\`` | Instant | unique ✓ |
-  | RenameIndex | `RENAME INDEX \`a\` TO \`b\`` | Instant | – |
-  | AddPrimaryKey / ReplacePrimaryKey | `ADD PRIMARY KEY (…)` / `DROP PRIMARY KEY, ADD PRIMARY KEY (…)` (one statement, so an `AUTO_INCREMENT` column always stays keyed) | Rewrite | – |
-  | DropPrimaryKey | `DROP PRIMARY KEY` | Locking | – |
-  | AddForeignKey, `has_rows != Some(false)` | `ADD CONSTRAINT \`fk\` FOREIGN KEY (…) REFERENCES \`db\`.\`t\` (…) ON DELETE … ON UPDATE …, ALGORITHM=COPY` | Locking | `requires_lock` (design §4) |
-  | AddForeignKey, empty table | same SQL, `ALGORITHM=COPY` | Instant | – |
-  | DropForeignKey | `DROP FOREIGN KEY \`fk\`` | Instant | – |
-  | AddCheck / DropCheck | `ADD CONSTRAINT \`c\` CHECK (…)` / `DROP CHECK \`c\`` (MariaDB `DROP CONSTRAINT`) | Locking / Instant | – |
+  | Change | SQL shape | Clause (`Safe`) | Impact | data_loss / lock |
+  |---|---|---|---|---|
+  | AddIndex | `ADD [UNIQUE\|FULLTEXT\|SPATIAL] INDEX \`ix\` (\`a\`, \`b\`(10) DESC)`, `USING BTREE\|HASH` when set | INPLACE | InPlace | – |
+  | DropIndex | `DROP INDEX \`ix\`` | INPLACE | Instant | unique ✓ |
+  | RenameIndex | `RENAME INDEX \`a\` TO \`b\`` | ≥ 8.0: INSTANT / 5.7: INPLACE | Instant | – |
+  | AddPrimaryKey / ReplacePrimaryKey | `ADD PRIMARY KEY (…)` / `DROP PRIMARY KEY, ADD PRIMARY KEY (…)` (one statement, so an `AUTO_INCREMENT` column always stays keyed) | INPLACE | Rewrite | – |
+  | DropPrimaryKey | `DROP PRIMARY KEY` | INPLACE (the server refuses; "Run again with lock") | Locking | – |
+  | AddForeignKey, `has_rows != Some(false)` | `ADD CONSTRAINT \`fk\` FOREIGN KEY (…) REFERENCES \`db\`.\`t\` (…) ON DELETE … ON UPDATE …, ALGORITHM=COPY` | COPY in both lock modes (F18) | Locking | `requires_lock` (design §4) |
+  | AddForeignKey, empty table | same SQL, `ALGORITHM=COPY` | COPY in both lock modes (F18) | Instant | – |
+  | DropForeignKey | `DROP FOREIGN KEY \`fk\`` | INPLACE | Instant | – |
+  | AddCheck / DropCheck | `ADD CONSTRAINT \`c\` CHECK (…)` / `DROP CHECK \`c\`` (MariaDB `DROP CONSTRAINT`) | INPLACE / INSTANT | Locking / Instant | – |
 
   - `validate_design` adds `ddl.check_unsupported {version}` for any check on MySQL < 8.0.16.
   - `CreateTable` renders PK and checks inline; secondary indexes and FKs arrive as separate changes (Task 2).
 
 - [ ] **Step 1: Write failing tests**
   ```rust
-  #[test] fn mysql_keys_impact_table() // each row above on 5.7 and 8.0
+  #[test] fn mysql_keys_impact_table() // each row above on 5.7 and 8.0: (clause per server version, sql, impact, flags); e.g. DropIndex and DropForeignKey end ", ALGORITHM=INPLACE, LOCK=NONE" (F07)
   #[test] fn fk_on_table_with_rows_requires_lock_and_copy() {
       let s = render(add_fk(has_rows(Some(true))), v8_0_36(), LockMode::Safe);
       assert!(s[0].sql.ends_with(", ALGORITHM=COPY") && s[0].requires_lock && s[0].impact == Impact::Locking);
   }
+  #[test] fn fk_keeps_algorithm_copy_under_allow_locking() // has_rows Some(true) and Some(false), LockMode::AllowLocking → sql ends with ", ALGORITHM=COPY", no "LOCK=" (F18)
   #[test] fn replace_primary_key_is_one_statement()
   #[test] fn checks_refused_before_8_0_16()            // 8.0.15 → ddl.check_unsupported{version:"8.0.15"}
   // integration (versions!: 5.7 + 8.0)
@@ -383,8 +392,8 @@ navichicken/
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql ddl::` and `cargo test -p nc-driver-mysql --features integration --test mysql render_ -- --test-threads=1`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run both and `cargo test -p nc-app --test explain_keys_translated`. Expected: PASS.
-- [ ] **Step 5:** Commit: `git add crates/nc-driver-mysql crates/nc-core/src/ddl.rs ui/src/i18n && git commit -m "feat(mysql): render key, index, foreign key and check changes"`
+- [ ] **Step 4:** Run both, `cargo test -p nc-app --test explain_keys_translated` and the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS.
+- [ ] **Step 5:** Commit: `git add crates/nc-driver-mysql crates/nc-core/src/ddl.rs ui/src/i18n Cargo.lock && git commit -m "feat(mysql): render key, index, foreign key and check changes"`
 
 ---
 
@@ -399,7 +408,7 @@ navichicken/
 **Interfaces:**
 - Consumes: Task 1 model types; existing `MetadataPools`, `in_schema_scope!`/`is_relation!` patterns.
 - Produces:
-  - `PgIntrospector::load_model` from `pg_catalog` (bound parameters; per-database pool): columns from `pg_attribute` (`format_type`, `attnotnull`, `pg_get_expr(adbin)`, `attidentity`, `attgenerated`, collation when ≠ the type's default, `col_description`); constraints from `pg_constraint` (`p` → PK, `u` → `Index { is_constraint: true, unique: true }`, `f` → FK with `confdeltype`/`confupdtype`, `c` → check via `pg_get_constraintdef`, `x` → `table.unsupported += "exclusion"`); other indexes from `pg_index` (method, parts, `DESC`, expression parts, `indpred` → `predicate`); `obj_description` comment; tablespace; `relkind = 'p'` → `options.partition` (`pg_get_partkeydef`); inheritance → `unsupported += "inheritance"`; inbound FKs (`confrelid` = this table) → `referenced_by`; `has_rows` from `SELECT EXISTS (SELECT 1 FROM ONLY <table> LIMIT 1)`.
+  - `PgIntrospector::load_model` from `pg_catalog` (bound parameters; per-database pool): columns from `pg_attribute` (`format_type`, `attnotnull`, `pg_get_expr(adbin)`, `attidentity`, `attgenerated`, collation when ≠ the type's default, `col_description`); constraints from `pg_constraint` (`p` → PK, `u` → `Index { is_constraint: true, unique: true }`, `f` → FK with `confdeltype`/`confupdtype`, `c` → check via `pg_get_constraintdef`, `x` → `table.unsupported += "exclusion"`; an FK or check with `convalidated = false` → `table.unsupported += "not_valid"`, so a leftover `NOT VALID` constraint is never silently adopted as applied, F06); other indexes from `pg_index` (method, parts, `DESC`, expression parts, `indpred` → `predicate`); `obj_description` comment; tablespace; `relkind = 'p'` → `options.partition` (`pg_get_partkeydef`); inheritance → `unsupported += "inheritance"`; inbound FKs (`confrelid` = this table) → `referenced_by`; `has_rows` from `SELECT EXISTS (SELECT 1 FROM ONLY <table> LIMIT 1)`.
   - `pub(crate) fn normalize_pg_type(t: &str) -> String`: `int`/`int4` → `integer`, `int8` → `bigint`, `int2` → `smallint`, `varchar(n)` → `character varying(n)`, `char(n)` → `character(n)`, `bool` → `boolean`, `float8` → `double precision`, `float4` → `real`, `timestamptz` → `timestamp with time zone`, `timestamp` → `timestamp without time zone`, `timetz`/`time` likewise, `decimal` → `numeric`; output equals `format_type` for every alias (used for designer input too, Task 10). `serial`/`bigserial`/`smallserial` typed in the designer normalize to the integer type and `validate_design` (Task 8) asks for identity instead **(plan decision: identity is the modelled form)**.
   - `pub(crate) fn normalize_pg_default(expr: &str) -> ColumnDefault`: a string literal with a redundant cast to the column's own type or `text` (`'x'::text`, `'x'::character varying`) → `Literal { value: "x" }`; numbers → `Literal`; everything else (`now()`, `CURRENT_TIMESTAMP`, `nextval('t_id_seq'::regclass)`) → `Expression` verbatim.
   - `PgDialect::normalize_type` = `normalize_pg_type`.
@@ -416,6 +425,7 @@ navichicken/
   async fn pg_load_model_reads_everything(v: &str) // identity, generated (stored), collated column, unique constraint vs unique index, partial index, FK actions, check, comment, inbound FK, has_rows
   async fn pg_load_model_partitioned_table_is_read_only_partition(v: &str)
   async fn pg_load_model_same_fingerprint_on_reload(v: &str)
+  async fn pg_load_model_marks_not_valid_constraint(v: &str) // ADD CONSTRAINT fk … NOT VALID → table.unsupported contains "not_valid" (F06)
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-postgres model::` and `cargo test -p nc-driver-postgres --features integration --test postgres load_model -- --test-threads=1`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
@@ -426,7 +436,7 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-driver-postgres/src/ddl.rs`, `crates/nc-driver-postgres/src/snapshots/*.snap`
-- Modify: `crates/nc-driver-postgres/src/{lib,dialect}.rs`, `crates/nc-driver-postgres/Cargo.toml` (dev `insta`), `crates/nc-core/src/ddl.rs` (`explain` `pg_*`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-postgres/tests/postgres.rs`
+- Modify: `crates/nc-driver-postgres/src/{lib,dialect}.rs`, `crates/nc-driver-postgres/Cargo.toml` (dev `insta`; dev `nc-diff`, because `pg_render_create_with_fk_roundtrip` calls `diff_table`, F14), `crates/nc-core/src/ddl.rs` (`explain` `pg_*`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-postgres/tests/postgres.rs`
 
 **Interfaces:**
 - Consumes: Task 1 types; Task 7 `normalize_pg_type`; `PgDialect::quote_ident`/`qualified`/`render_literal`.
@@ -444,13 +454,13 @@ navichicken/
   | SET DEFAULT / DROP DEFAULT | `ALTER COLUMN "c" SET DEFAULT …` | Instant | – |
   | Column / table comment | `COMMENT ON COLUMN "s"."t"."c" IS '…'` / `COMMENT ON TABLE …` | Instant | – |
   | AlterColumn position | not rendered: `validate_design` → `ddl.reorder_unsupported` | – | – |
-  | AddIndex, rows | `CREATE [UNIQUE] INDEX CONCURRENTLY "ix" ON "s"."t" USING btree ("a" DESC)`; `cleanup = DROP INDEX CONCURRENTLY IF EXISTS "s"."ix"` | InPlace | non-transactional |
+  | AddIndex, rows | `CREATE [UNIQUE] INDEX CONCURRENTLY "ix" ON "s"."t" USING btree ("a" DESC)`; `cleanup = DROP INDEX CONCURRENTLY IF EXISTS "s"."ix"`; `.param("index", "ix")` (unquoted index name, F24) | InPlace | non-transactional |
   | AddIndex, empty table | `CREATE [UNIQUE] INDEX "ix" ON …` | Instant | – |
   | DropIndex | rows: `DROP INDEX CONCURRENTLY "s"."ix"` (non-transactional, InPlace); empty: `DROP INDEX "s"."ix"` (Instant); `is_constraint`: `DROP CONSTRAINT "ix"` (Instant) | – | unique: data_loss |
   | RenameIndex | `ALTER INDEX "s"."a" RENAME TO "b"` | Instant | – |
   | Add/Replace PK, rows | `ADD CONSTRAINT "t_pkey" PRIMARY KEY (…)` (replace: `DROP CONSTRAINT`, then add, both transactional) | Locking | `requires_lock` |
   | Add PK, empty / Drop PK | same / `DROP CONSTRAINT "t_pkey"` | Instant | – |
-  | AddForeignKey / AddCheck, rows | `ADD CONSTRAINT "fk" FOREIGN KEY (…) REFERENCES "s"."r" (…) ON DELETE … ON UPDATE … NOT VALID` (Instant) + `VALIDATE CONSTRAINT "fk"` (InPlace, non-transactional) | – | – |
+  | AddForeignKey / AddCheck, rows | `ADD CONSTRAINT "fk" FOREIGN KEY (…) REFERENCES "s"."r" (…) ON DELETE … ON UPDATE … NOT VALID` (Instant) + `VALIDATE CONSTRAINT "fk"` (InPlace, non-transactional, `.cleanup("ALTER TABLE \"s\".\"t\" DROP CONSTRAINT IF EXISTS \"fk\"")` so a failed VALIDATE leaves no NOT VALID constraint, F06; no `index` param) | – | – |
   | AddForeignKey / AddCheck, empty | without `NOT VALID`, one statement | Instant | – |
   | DropForeignKey / DropCheck | `DROP CONSTRAINT "x"` | Instant | – |
   | SetOption Tablespace | `SET TABLESPACE "ts"` | Rewrite | `requires_lock` |
@@ -467,8 +477,9 @@ navichicken/
       assert_eq!(PgDialect.ddl_session_setup(&opts(pg16(), 5, Some(60))), ["SET lock_timeout = '5s'", "SET statement_timeout = '60s'"]);
       assert_eq!(PgDialect.ddl_session_setup(&opts(pg16(), 5, None))[1], "SET statement_timeout = 0");
   }
-  #[test] fn concurrent_index_carries_cleanup()    // transactional false, cleanup == Some("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"ix\"")
+  #[test] fn concurrent_index_carries_cleanup()    // transactional false, cleanup == Some("DROP INDEX CONCURRENTLY IF EXISTS \"public\".\"ix\""), params["index"] == "ix" (F24)
   #[test] fn fk_on_rows_is_not_valid_then_validate()
+  #[test] fn validate_constraint_carries_cleanup()  // VALIDATE statement: cleanup == Some("ALTER TABLE \"public\".\"t\" DROP CONSTRAINT IF EXISTS \"fk\""), no params["index"] (F06)
   #[test] fn rewrite_and_locking_require_lock()     // every Rewrite/Locking statement has requires_lock
   #[test] fn render_quotes_weird_identifiers_pg()   // "OrderItems", "tên khách", "a""b"
   #[test] fn ddl_failure_maps_55p03()
@@ -479,8 +490,8 @@ navichicken/
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-postgres ddl::` and `cargo test -p nc-driver-postgres --features integration --test postgres render_ -- --test-threads=1`. Expected: FAIL.
 - [ ] **Step 3:** Implement; explain constants + en/vi.
-- [ ] **Step 4:** Run both (snapshots written with `INSTA_UPDATE=always`, read, then rerun with `INSTA_UPDATE=no`) and `cargo test -p nc-app --test explain_keys_translated`. Expected: PASS.
-- [ ] **Step 5:** Commit: `git add crates/nc-driver-postgres crates/nc-core/src/ddl.rs ui/src/i18n && git commit -m "feat(postgres): render changes with lock policy, concurrent indexes and not valid constraints"`
+- [ ] **Step 4:** Run both (snapshots written with `INSTA_UPDATE=always`, read, then rerun with `INSTA_UPDATE=no`), `cargo test -p nc-app --test explain_keys_translated` and the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS.
+- [ ] **Step 5:** Commit: `git add crates/nc-driver-postgres crates/nc-core/src/ddl.rs ui/src/i18n Cargo.lock && git commit -m "feat(postgres): render changes with lock policy, concurrent indexes and not valid constraints"`
 
 ---
 
@@ -490,7 +501,7 @@ navichicken/
 
 **Files:**
 - Create: `src-tauri/src/engine/ddl.rs`, `src-tauri/src/engine/ddl/tests.rs`, `src-tauri/src/commands/ddl.rs`
-- Modify: `src-tauri/src/engine/{mod,run}.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/bindings.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `crates/nc-profile/src/repo/settings.rs`, `crates/nc-testkit/src/fake_driver.rs`, `ui/src/ipc/bindings.ts` (regenerated)
+- Modify: `src-tauri/src/engine/{mod,run}.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/bindings.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `crates/nc-profile/src/repo/settings.rs`, `crates/nc-testkit/src/fake_driver.rs`, `ui/src/ipc/bindings.ts` (regenerated), the UI test fixtures that build a `ConfirmItem` and need `ddl: null` (F14): `ui/src/features/safety/{ConfirmDialog,useGatedCall}.test.tsx`, `ui/src/features/sql-editor/SqlEditorTab.test.tsx`, `ui/src/features/redis/{KeyHeader,Console}.test.tsx`, `ui/src/features/mongo/{DocumentDialog,IndexManager,MongoCollectionTab,MongoQueryTab}.test.tsx`, `ui/src/features/table-data/TableDataTab.test.tsx`
 - Test: `src-tauri/src/engine/ddl/tests.rs`, `crates/nc-profile/src/repo/tests.rs`, `crates/nc-testkit/tests/fake_driver.rs`
 
 **Interfaces:**
@@ -500,41 +511,43 @@ navichicken/
   - `pub(super) fn ddl_gate(statements: &[DdlStatement], flavor: SqlFlavor, lexer: LexerMode, env: Environment, read_only: bool, object: &str) -> Gate`: each `sql` classified with `classify_with`; a `data_loss` statement whose kind is not already `Dangerous` becomes `Dangerous(DataLoss { object })`; items carry `ddl`.
   - `pub(super) async fn gated_with<T, F>(conn: &OpenConnection, purpose: &str, payload: &impl Serialize, gate: Gate, confirm_token: Option<String>, run: F) -> NcResult<GatedOutcome<T>>`; `gated` becomes `gate_kinds` + `gated_with` (behaviour unchanged).
   - `pub(super) fn lock_blocked(statements: &[DdlStatement], mode: LockMode) -> Option<u32>` (count of `requires_lock` statements when `mode == Safe`).
-  - `Engine::gated_ddl<T, F>(&self, conn: &OpenConnection, purpose: &str, payload: &impl Serialize, statements: &[DdlStatement], lock_mode: LockMode, lexer: LexerMode, object: &str, confirm_token: Option<String>, run: F) -> NcResult<GatedOutcome<T>>`: `lock_blocked` → `Blocked { code: "ddl.lock_required" }` (nothing runs, no token issued); else `ddl_gate` + `gated_with`. The payload must include every statement's SQL and the lock mode.
+  - `Engine::gated_ddl<T, F>(&self, conn: &OpenConnection, purpose: &str, payload: &impl Serialize, statements: &[DdlStatement], lock_mode: LockMode, lexer: LexerMode, object: &str, confirm_token: Option<String>, run: F) -> NcResult<GatedOutcome<T>>`: `lock_blocked` → `Blocked { code: "ddl.lock_required" }` (no params: `GatedOutcome` stays unchanged and the UI lists the `requires_lock` statements from the preview, F16; nothing runs, no token issued); else `ddl_gate` + `gated_with`. The payload must include every statement's SQL and the lock mode.
   - `pub struct Segment { pub range: Range<usize>, pub transactional: bool }`; `pub(super) fn segments(statements: &[DdlStatement]) -> Vec<Segment>`: consecutive transactional statements form one segment; each non-transactional statement is its own segment; order kept.
   - `#[derive(Serialize, Type)] pub struct DdlApplyReport { pub executed: u32, pub total: u32, pub failure: Option<DdlFailureView>, pub warnings: Vec<IpcError> }`; `DdlFailureView { pub statement_index: u32, pub error: IpcError, pub retry_with_lock: bool, pub original_ddl: Option<String> }`.
-  - `Engine::execute_ddl(&self, conn: &OpenConnection, database: Option<&str>, statements: &[DdlStatement], opts: &DdlOptions) -> NcResult<DdlApplyReport>`: a dedicated session (`SessionOptions { database, read_only: config.read_only }`), `dialect.ddl_session_setup(opts)` first, then segments in order: a transactional segment of a flavor with transactional DDL (Postgres) runs between `begin`/`commit` and rolls back as a whole on error (`executed` excludes it); other statements run alone. Each statement is bounded by `query_timeout`. First failure stops everything; `ddl_failure` maps it: `AlgorithmUnsupported` → `ddl.algorithm_unsupported {statement}` with `retry_with_lock = true` and the server message as `detail`; `LockTimeout` → `ddl.table_busy {statement, secs}`; a statement with `cleanup_on_failure` runs it best-effort and reports `ddl.concurrent_index_failed {index}` (`params.index` from the statement) unless the server error is SQLSTATE `42P07` (name already exists: no cleanup). `statement` params are 1-based. Setup failure is an `Err`.
+  - `Engine::execute_ddl(&self, conn: &OpenConnection, database: Option<&str>, statements: &[DdlStatement], opts: &DdlOptions) -> NcResult<DdlApplyReport>`: a dedicated session (`SessionOptions { database, read_only: config.read_only }`), `dialect.ddl_session_setup(opts)` first, then segments in order: a transactional segment of a flavor with transactional DDL (Postgres) runs between `begin`/`commit` and rolls back as a whole on error (`executed` excludes it); other statements run alone. Each statement is bounded by `query_timeout`. First failure stops everything; `ddl_failure` maps it: `AlgorithmUnsupported` → `ddl.algorithm_unsupported {statement}` with `retry_with_lock = true` and the server message as `detail`; `LockTimeout` → `ddl.table_busy {statement, secs}`; a statement with `cleanup_on_failure` runs it best-effort (unless the server error is SQLSTATE `42P07`, name already exists: no cleanup); it reports `ddl.concurrent_index_failed {index}` only when the statement carries `params.index` (`params.index` from the statement); any other cleanup-bearing failure (e.g. a PG `VALIDATE CONSTRAINT`) keeps the server error, so no new code is needed (F06). `statement` params are 1-based. Setup failure is an `Err`.
   - `Engine::ddl_options(&self, conn: &OpenConnection, lock_mode: LockMode) -> NcResult<DdlOptions>` (server from `conn.server`, lock timeout from the profile setting, statement timeout from `config.timeouts.query_secs`).
   - `ProfileSettingsRepo::ddl_lock_timeout_secs(db) -> NcResult<u32>` (absent → 5) and `set_ddl_lock_timeout_secs(db, secs: u32) -> NcResult<()>` (outside 1–600 → `settings.invalid_lock_timeout {min: 1, max: 600}`).
   - Commands (three places): `get_ddl_settings() -> DdlSettings`, `set_ddl_settings(settings: DdlSettings) -> ()`, `DdlSettings { lock_timeout_secs: u32 }`.
-  - `FakeDriver::with_model(table: Table)` (its introspector's `load_model` returns it; `set_model(&self, table)` swaps it mid-test), `with_rendered(statements: Vec<DdlStatement>)` (its dialect's `render_changes` returns them for any non-empty diff), `with_transactional_ddl(on: bool)` (fake flavor behaves like Postgres when on), `fail_statement(sql: &str, err: NcError)`; `ddl_failure` maps codes `fake.algorithm` / `fake.lock_timeout`.
+  - `FakeDriver::with_model(table: Table)` (its introspector's `load_model` returns it; `set_model(&self, table)` swaps it mid-test), `with_rendered(statements: Vec<DdlStatement>)` (its dialect's `render_changes` returns them for any non-empty diff), `with_transactional_ddl(on: bool)` (fake flavor behaves like Postgres when on), `fail_statement(sql: &str, err: NcError)`; `ddl_failure` maps codes `fake.algorithm` / `fake.lock_timeout`. Also (F03): `with_server(product: &str, version: &str)` (its `server_info` returns them instead of `"Fake"`/`"1.0.0"`, which `ServerVersion::parse` rejects; every FakeDriver engine test that reaches `ddl_options` — `execute_ddl`, `preview_*`, `apply_*` in Tasks 9, 10, 11, 14 — builds the fake with e.g. `.with_server("MySQL", "8.0.36")` or `.with_server("PostgreSQL", "16.4")`) and `with_ddl_setup(statements: Vec<String>)` (its dialect's `ddl_session_setup` returns them; default empty).
 
 - [ ] **Step 1: Write failing tests** (FakeDriver)
   ```rust
   #[test] fn segments_split_around_non_transactional() // [T, T, N, T] → [(0..2,true),(2..3,false),(3..4,true)]
   #[test] fn ddl_gate_upgrades_data_loss_and_attaches_info() // "ALTER TABLE t DROP COLUMN c" data_loss in Dev → Confirm, reason data_loss, item.ddl.data_loss
-  #[test] fn ddl_gate_drop_table_on_prod_types_name()        // type_name == Some("orders")
+  #[test] fn ddl_gate_drop_table_on_prod_types_name()        // unqualified "DROP TABLE orders" → type_name == Some("orders") (the classifier keeps qualified names; Task 11 covers the qualified case, F29)
   #[tokio::test] async fn lock_required_blocks_before_confirmation() // Prod + requires_lock + Safe → Blocked{code:"ddl.lock_required"}, executed() empty, no token pending
   #[tokio::test] async fn read_only_blocks_ddl()
   #[tokio::test] async fn mysql_like_stops_at_first_error_and_reports() // 3 non-transactional, 2nd fails → executed 1, failure.statement_index 1, 3rd never sent
   #[tokio::test] async fn transactional_segment_rolls_back()           // with_transactional_ddl; 2nd of 2 fails → executed 0, TxEvent::Rollback
   #[tokio::test] async fn algorithm_refusal_offers_retry_with_lock()    // error code ddl.algorithm_unsupported, params.statement "1", retry_with_lock
   #[tokio::test] async fn lock_timeout_maps_to_table_busy()             // params.secs == "5"
-  #[tokio::test] async fn failed_statement_runs_its_cleanup()           // cleanup SQL in executed(); code ddl.concurrent_index_failed
-  #[tokio::test] async fn setup_statements_run_first()                  // executed()[0] == ddl_session_setup(..)[0]
+  #[tokio::test] async fn failed_statement_runs_its_cleanup()           // statement with params.index "ix": cleanup SQL in executed(); code ddl.concurrent_index_failed, params.index "ix"
+  #[tokio::test] async fn failed_cleanup_statement_without_index_keeps_server_error() // cleanup set, no params.index: cleanup SQL in executed(); failure.error.code == the server error's code (F06)
+  #[tokio::test] async fn setup_statements_run_first()                  // .with_ddl_setup(vec!["SET fake_lock_timeout = 5".into()]) → executed()[0] == "SET fake_lock_timeout = 5" (F03)
   #[test] fn lock_timeout_setting_defaults_and_bounds()                 // default 5; set 0 → settings.invalid_lock_timeout; set 30 → 30
   ```
+  `crates/nc-testkit/tests/fake_driver.rs` (F21): `fake_driver_scripts_ddl_hooks` covers `with_model` + `set_model` (`load_model` returns the swapped table), `with_rendered` (returned for a non-empty diff), `fail_statement`, `with_server` (`server_info` == the given product/version, and `ServerVersion::parse` accepts it) and `with_ddl_setup`.
   Existing `gated` tests, `capability_grants_only_core_dialog_and_app_commands` and `build_rs_lists_every_registered_command` stay green.
 - [ ] **Step 2:** Run `cargo test -p nc-app ddl:: && cargo test -p nc-profile`. Expected: FAIL.
 - [ ] **Step 3:** Implement; register the two commands; regenerate bindings (`ConfirmItem.ddl` appears; UI fixtures building `ConfirmItem` add `ddl: null`).
-- [ ] **Step 4:** Run `cargo test -p nc-app -p nc-profile -p nc-testkit && pnpm -C ui typecheck && pnpm -C ui exec vitest run src/features/safety`. Expected: PASS.
+- [ ] **Step 4:** Run `cargo test -p nc-app -p nc-profile -p nc-testkit && pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (the full UI gate, because this task stages `ui/`, F10). Expected: PASS.
 - [ ] **Step 5:** Commit: `git add src-tauri crates/nc-profile crates/nc-testkit ui/src && git commit -m "feat(app): ddl safety gate, lock policy and statement executor"`
 
 ### Task 10: App: table design commands and integration tests
 
 **Files:**
 - Create: `src-tauri/src/engine/table_design.rs`, `src-tauri/src/engine/table_design/tests.rs`, `src-tauri/tests/ddl_integration.rs`
-- Modify: `src-tauri/Cargo.toml` (`nc-diff`), `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/ddl.rs`, `src-tauri/src/bindings.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `crates/nc-driver-{mysql,postgres}/src/lib.rs` (`Capabilities::DDL`), `ui/src/ipc/bindings.ts`
+- Modify: `src-tauri/Cargo.toml` (`nc-diff`), `src-tauri/src/engine/mod.rs`, `src-tauri/src/commands/ddl.rs`, `src-tauri/src/bindings.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `crates/nc-driver-{mysql,postgres}/src/lib.rs` (`Capabilities::DDL`, and their existing `driver_info` unit tests, which assert the exact capability set and `!contains(DDL)`, updated to expect `DDL`, F13), `crates/nc-testkit/src/fake_driver.rs` (`with_rendered_when_rows(statements: Vec<DdlStatement>)`: its dialect's `render_changes` returns these instead of the `with_rendered` ones when any `AlterTable.has_rows != Some(false)`, for the F04 test), `ui/src/ipc/bindings.ts`
 
 **Interfaces:**
 - Consumes: `nc_diff::{diff_table, validate_table, merge_draft}` (Tasks 2–3); dialect hooks (Tasks 5–8); Task 9 `gated_ddl`, `execute_ddl`, `ddl_options`, `DdlApplyReport`, `TokenHasher`.
@@ -543,17 +556,17 @@ navichicken/
   - `load_table_model(conn_id, table: TableRef) -> TableDesign` (missing table → `db.object_not_found`).
   - `new_table_design(conn_id, database: String, schema: Option<String>) -> TableDesign`: empty `Table` (no columns, `options` from `SchemaModel.defaults` and engine `InnoDB` on MySQL), `fingerprint = ""`.
   - `DesignRequest { table: TableRef, original: Option<Table>, draft: Table, convert_charset: Option<CharsetChoice>, lock_mode: LockMode }`. For a new table (`original = None`) the table that is checked and created is `draft.table` (the tab's `table` has an empty name until the user types one).
-  - `preview_table_changes(conn_id, request: DesignRequest) -> TablePreview` with `TablePreview { statements: Vec<DdlStatement>, issues: Vec<ValidationIssue>, summary: ChangeSummary, server_fingerprint: Option<String>, preview_hash: String }`: normalizes draft types (`normalize_type`), loads the table and every FK-referenced table (one `load_model` with `tables`), `validate_table` + `validate_design`, `diff_table`; statements are rendered only when there are no issues; `server_fingerprint` = current server table (`None` when it does not exist); `preview_hash` = `TokenHasher` over every statement's SQL and the lock mode.
-  - `apply_table_changes(conn_id, request: DesignRequest, expected_fingerprint: String, preview_hash: String, confirm_token: Option<String>) -> GatedOutcome<DdlApplyReport>`, in this order: reload; `expected_fingerprint == ""` and the table exists → `ddl.table_exists`; otherwise fingerprint ≠ → `ddl.fingerprint_mismatch {table}`; issues → `ddl.validation_failed {count}`; empty diff → `ddl.no_changes`; re-render; hash ≠ `preview_hash` → `ddl.preview_stale`; `gated_ddl` (purpose `"table_design"`, object = qualified table name); `execute_ddl`.
+  - `preview_table_changes(conn_id, request: DesignRequest) -> TablePreview` with `TablePreview { statements: Vec<DdlStatement>, issues: Vec<ValidationIssue>, summary: ChangeSummary, server_fingerprint: Option<String>, preview_hash: String }`: normalizes draft types (`normalize_type`), loads the table and every FK-referenced table (one `load_model` with `tables`), `validate_table` + `validate_design`, `diff_table`; every `SchemaChange::AlterTable.has_rows` is then set from the table just loaded, never from `request.original` (the fingerprint ignores `has_rows`, so a table that gained rows since the designer opened must still re-render with `CONCURRENTLY` / `NOT VALID` / `requires_lock`; F04); statements are rendered only when there are no issues; `server_fingerprint` = current server table (`None` when it does not exist); `preview_hash` = `TokenHasher` over every statement's SQL and the lock mode.
+  - `apply_table_changes(conn_id, request: DesignRequest, expected_fingerprint: String, preview_hash: String, confirm_token: Option<String>) -> GatedOutcome<DdlApplyReport>`, in this order: reload; `expected_fingerprint == ""` and the table exists → `ddl.table_exists`; otherwise fingerprint ≠ → `ddl.fingerprint_mismatch {table}`, and also `ddl.fingerprint_mismatch {table}` when `request.original` is `Some` and `table_fingerprint(original) != expected_fingerprint` (a stale or wrong client original, F28); issues → `ddl.validation_failed {count}`; empty diff → `ddl.no_changes`; re-render (with `has_rows` from the reloaded table, as in preview, F04); hash ≠ `preview_hash` → `ddl.preview_stale`; `gated_ddl` (purpose `"table_design"`, object = qualified table name); `execute_ddl`.
   - `reload_table_design(conn_id, table: TableRef, original: Table, draft: Table) -> TableDesignReload { design: TableDesign, draft: Table, conflicts: Vec<MergeConflict> }` (`design.table` = `MergeOutcome.original`).
   - Both SQL drivers advertise `Capabilities::DDL` (the UI shows design menus by the `"ddl"` capability).
 
 - [ ] **Step 1: Write failing tests**
-  - Unit (FakeDriver): `preview_reports_issues_without_statements`; `preview_hash_changes_with_lock_mode`; `apply_refuses_changed_fingerprint` (`set_model` between preview and apply → `ddl.fingerprint_mismatch`, nothing executed); `apply_refuses_stale_preview`; `apply_new_table_refuses_existing_table`; `reload_merges_and_keeps_rename`; `apply_on_prod_confirms_then_runs_once`.
+  - Unit (FakeDriver): `preview_reports_issues_without_statements`; `preview_hash_changes_with_lock_mode`; `apply_refuses_changed_fingerprint` (`set_model` between preview and apply → `ddl.fingerprint_mismatch`, nothing executed); `apply_refuses_stale_preview`; `apply_new_table_refuses_existing_table`; `reload_merges_and_keeps_rename`; `apply_on_prod_confirms_then_runs_once`; `apply_repreviews_when_table_gained_rows` (`with_rendered` + `with_rendered_when_rows`; `set_model` with `has_rows` `Some(false)` → `Some(true)` between preview and apply → `ddl.preview_stale`, `executed()` empty; F04); `apply_refuses_original_not_matching_fingerprint` (`request.original` differs from the table `expected_fingerprint` was taken from → `ddl.fingerprint_mismatch`, nothing executed; F28). Every FakeDriver here is built with `with_server` (Task 9, F03).
   - Integration `src-tauri/tests/ddl_integration.rs` (engine methods called directly, like `data_integration.rs`; one `versions!` macro over MySQL `"5.7"`, `"8.0"` and one over PG `"12"`, `"16"`):
     ```rust
     async fn design_create_table_with_fk_roundtrip(kind, v)      // customers via SQL; orders + FK via new_table_design/preview/apply;
-                                                                 // load_table_model → diff_table(Some(&loaded), &loaded_draft_from_ui) empty; SHOW CREATE / pg constraint has the FK
+                                                                 // load_table_model → diff_table(Some(&loaded), &loaded_draft_from_ui, None) empty (F22); SHOW CREATE / pg constraint has the FK
     async fn design_rename_column_keeps_data(kind, v)            // 3 rows; statement contains "RENAME COLUMN" (8.0, PG) or "CHANGE COLUMN" (5.7); same 3 values after
     async fn mysql_locking_alter_refused_then_runs_with_lock(v)  // int → bigint on a table with rows: report.failure.error.code == "ddl.algorithm_unsupported",
                                                                  // retry_with_lock, column still int; reload + preview with AllowLocking: no "ALGORITHM="; apply → bigint
@@ -567,19 +580,23 @@ navichicken/
                                                                  // reload/merge → preview has only the index statement
     async fn pg_failed_concurrent_index_leaves_no_invalid_index(v) // unique index over duplicates → ddl.concurrent_index_failed;
                                                                  // SELECT count(*) FROM pg_index WHERE NOT indisvalid == 0
-    async fn design_defaults_roundtrip_without_false_diff(kind, v) // Review Focus 2 defaults: apply, reload → empty diff
+    async fn pg_failed_validate_leaves_no_constraint(v)          // FK over orphan rows (table has rows → NOT VALID + VALIDATE) → failure keeps the server error;
+                                                                 // SELECT count(*) FROM pg_constraint WHERE conname = 'fk' == 0 (F06)
+    async fn mysql_auto_increment_with_primary_key_order(v)      // table t(id int NOT NULL, x int), no PK; draft: id auto_increment + PK(id), applied with
+                                                                 // LockMode::AllowLocking → succeeds (no 1075); then drop PK + auto_increment off → succeeds (F05)
+    async fn design_defaults_roundtrip_without_false_diff(kind, v) // Review Focus 2 defaults, incl. 'C:\path' on MySQL 5.7 and 8.0 (rendered as _utf8mb4 X'…', F09): apply, reload → empty diff
     async fn unrelated_change_preserves_generated_and_partition(kind, v) // comment change on another column; generated expr, partition text unchanged
     ```
 - [ ] **Step 2:** Run `cargo test -p nc-app table_design` and `cargo test -p nc-app --features integration --test ddl_integration -- --test-threads=1`. Expected: FAIL.
 - [ ] **Step 3:** Implement; register the five commands; regenerate bindings.
-- [ ] **Step 4:** Run both and `pnpm -C ui typecheck`. Expected: PASS on MySQL 5.7/8.0 and PG 12/16.
-- [ ] **Step 5:** Commit: `git add src-tauri crates/nc-driver-mysql/src/lib.rs crates/nc-driver-postgres/src/lib.rs Cargo.lock ui/src/ipc/bindings.ts && git commit -m "feat(app): table design load, preview, apply and draft reload"`
+- [ ] **Step 4:** Run both, `cargo test -p nc-driver-mysql -p nc-driver-postgres --lib` (the updated `driver_info` tests, F13) and the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS on MySQL 5.7/8.0 and PG 12/16.
+- [ ] **Step 5:** Commit: `git add src-tauri crates/nc-driver-mysql/src/lib.rs crates/nc-driver-postgres/src/lib.rs crates/nc-testkit Cargo.lock ui/src/ipc/bindings.ts && git commit -m "feat(app): table design load, preview, apply and draft reload"`
 
 ### Task 11: Database, schema, drop object and rename table operations
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/objects.rs`, `crates/nc-driver-postgres/src/objects.rs`, `src-tauri/src/engine/objects.rs`, `src-tauri/src/engine/objects/tests.rs`
-- Modify: `crates/nc-core/src/{ddl,driver}.rs`, both drivers' `lib.rs`/`dialect.rs`/`introspect.rs`, `src-tauri/src/commands/ddl.rs`, three registration files, `src-tauri/tests/ddl_integration.rs`, `ui/src/i18n/{en,vi}.json` (explain keys), `ui/src/ipc/bindings.ts`
+- Modify: `crates/nc-core/src/{ddl,driver}.rs`, both drivers' `lib.rs`/`dialect.rs`/`introspect.rs`, `src-tauri/src/engine/mod.rs` (`mod objects;`, F14), `src-tauri/src/commands/ddl.rs`, three registration files, `src-tauri/tests/ddl_integration.rs`, `ui/src/i18n/{en,vi}.json` (explain keys), `ui/src/ipc/bindings.ts`
 
 **Interfaces:**
 - Consumes: Task 9 `gated_ddl`, `execute_ddl`; Phase 1 classifier (`DROP DATABASE` → `DropDatabase`, `DROP TABLE` → `DropTable`, PG `DROP SCHEMA` → `DropOther{schema}`).
@@ -591,17 +608,17 @@ navichicken/
 
 - [ ] **Step 1: Write failing tests**
   - Unit (render): `mysql_create_database_with_charset_and_collation`; `pg_create_database_owner_encoding_template_non_transactional`; `pg_drop_schema_cascade_is_data_loss`; `drop_object_renders_per_kind` (both engines, quoted names).
-  - Unit (engine, FakeDriver): `drop_database_on_prod_needs_typed_name` (`items[0].type_name == Some("shop")`); `drop_schema_on_prod_needs_typed_name`; `drop_view_confirms_in_dev`; `create_database_blocked_read_only`.
-  - Integration (MySQL 5.7/8.0, PG 12/16): `mysql_create_alter_drop_database` (`SHOW CREATE DATABASE` contains `utf8mb4_unicode_ci`, then `latin1`; gone after drop); `pg_create_database_with_owner_and_encoding`; `pg_create_and_drop_schema_cascade`; `drop_and_rename_table` (both engines).
+  - Unit (engine, FakeDriver built with `with_server`, Task 9 F03): `drop_database_on_prod_needs_typed_name` (`items[0].type_name == Some("shop")`); `drop_schema_on_prod_needs_typed_name`; `drop_view_confirms_in_dev`; `create_database_blocked_read_only`; `drop_table_on_prod_types_qualified_name` (`DropObject` of table `shop.orders` renders `` DROP TABLE `shop`.`orders` ``; `items[0].type_name == Some("shop.orders")`, the exact text the confirm dialog asks for; classifier unchanged, F29).
+  - Integration (MySQL 5.7/8.0, PG 12/16): `mysql_create_alter_drop_database` (on `containers::mysql_container(v)`, never the shared `NC_TEST_MYSQL_URL` server, because it creates other databases, F23; `SHOW CREATE DATABASE` contains `utf8mb4_unicode_ci`, then `latin1`; gone after drop); `pg_create_database_with_owner_and_encoding`; `pg_create_and_drop_schema_cascade`; `drop_and_rename_table` (both engines).
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql -p nc-driver-postgres objects:: && cargo test -p nc-app objects` and the integration file. Expected: FAIL.
 - [ ] **Step 3:** Implement; register the eight commands; regenerate bindings.
-- [ ] **Step 4:** Run again plus `cargo test -p nc-app --test explain_keys_translated && pnpm -C ui typecheck`. Expected: PASS.
+- [ ] **Step 4:** Run again plus `cargo test -p nc-app --test explain_keys_translated && pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (the full UI gate, because this task stages `ui/`, F10). Expected: PASS.
 - [ ] **Step 5:** Commit: `git add crates src-tauri ui/src && git commit -m "feat: database, schema, drop object and rename table operations"`
 
 ### Task 12: Object identity: PG overloads, object-header parsing, signatures
 
 **Files:**
-- Modify: `crates/nc-core/src/{schema,ddl,driver}.rs`, `crates/nc-driver-postgres/src/{introspect,objects}.rs`, `crates/nc-driver-mysql/src/{introspect,objects}.rs`, `src-tauri/src/commands/explorer.rs` (tests), `ui/src/ipc/bindings.ts`, every UI file that builds an `ObjectRef_Serialize` literal (find them with `pnpm -C ui typecheck` after regenerating; expected in `ui/src/features/explorer/*.test.tsx` and `ui/src/app/*.test.ts`)
+- Modify: `crates/nc-core/src/{schema,ddl,driver}.rs`, `crates/nc-driver-postgres/src/{introspect,objects,dialect}.rs`, `crates/nc-driver-mysql/src/{introspect,objects,dialect}.rs` (`dialect.rs` holds `impl SqlDialect`, so `object_header` lands there, F14), `crates/nc-driver-postgres/tests/postgres.rs` (`pg_list_objects_lists_each_overload`, F14), both drivers' `Cargo.toml` (dev `proptest`, F27), `src-tauri/src/commands/explorer.rs` (tests), `ui/src/ipc/bindings.ts`, every UI file that builds an `ObjectRef_Serialize` literal (find them with `pnpm -C ui typecheck` after regenerating; expected in `ui/src/features/explorer/*.test.tsx` and `ui/src/app/*.test.ts`)
 
 **Interfaces:**
 - Consumes: `nc_core::sql::lexer` (comments/strings skipped), Task 7 `normalize_pg_type`.
@@ -615,33 +632,40 @@ navichicken/
   ```rust
   #[test] fn header_parses_quoted_and_qualified_names() // MySQL "CREATE DEFINER=`root`@`%` PROCEDURE `shop`.`do it`()" → kind Procedure, schema Some("shop"), name "do it", definer Some("`root`@`%`")
   #[test] fn header_skips_comments_and_or_replace()       // "/* x */ CREATE OR REPLACE VIEW v AS …" → or_replace
-  #[test] fn pg_header_reads_signature_and_trigger_table() // "CREATE FUNCTION s.f(a int, OUT b text, VARIADIC c int[]) …" → signature ["integer","integer[]"... per rule]
+  #[test] fn pg_header_reads_signature_and_trigger_table() // "CREATE FUNCTION s.f(a int, OUT b text, VARIADIC c int[]) …" → signature == Some(vec!["integer", "VARIADIC integer[]"])
+                                                          // (VARIADIC kept as a prefix, as pg_get_function_identity_arguments prints it);
+                                                          // "CREATE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()" → kind Trigger, name "trg", schema Some("s"), table Some("t") (F21)
   #[test] fn pg_signature_types_normalize() {
       assert_eq!(pg_signature_types("a integer, b character varying"), pg_signature_types("int4, varchar"));
       assert_eq!(pg_signature_types("x int DEFAULT 1, OUT y text"), vec!["integer"]);
   }
   #[test] fn header_unrecognized_errors()                // "SELECT 1" → ddl.object_header_unrecognized
+  // proptest (spec §16 "proptest cho parser", F27), in both drivers:
+  proptest! { #[test] fn header_parser_never_panics(s in ".*") }          // object_header(&s) returns Ok or Err, never panics
+  proptest! { #[test] fn header_roundtrips_quoted_names(schema in ".{1,20}", name in ".{1,20}") } // CREATE VIEW <quote_ident(schema)>.<quote_ident(name)> AS SELECT 1 → header schema/name == inputs
+  proptest! { #[test] fn pg_signature_types_never_panics(s in ".*") }    // nc-driver-postgres only
   // integration versions!(16, 12)
   async fn pg_list_objects_lists_each_overload(v: &str)  // f(integer) and f(text) → two ObjectRefs, signatures "integer" / "text"; object_ddl of each returns only its own CREATE
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql -p nc-driver-postgres objects::` and `cargo test -p nc-driver-postgres --features integration --test postgres overload -- --test-threads=1`. Expected: FAIL.
 - [ ] **Step 3:** Implement; regenerate bindings; add `signature: null` to TS literals.
-- [ ] **Step 4:** Run again plus `cargo test -p nc-app && pnpm -C ui typecheck && pnpm -C ui exec vitest run src/features/explorer src/app`. Expected: PASS.
-- [ ] **Step 5:** Commit: `git add crates src-tauri ui/src && git commit -m "feat: object identity with postgres overloads and create-header parsing"`
+- [ ] **Step 4:** Run again plus `cargo test -p nc-app && pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (the full UI gate, because this task stages `ui/`, F10). Expected: PASS.
+- [ ] **Step 5:** Commit: `git add crates src-tauri ui/src Cargo.lock && git commit -m "feat: object identity with postgres overloads and create-header parsing"`
 
 ### Task 13: Object apply plans (views, routines, triggers)
 
 **Files:**
-- Modify: `crates/nc-core/src/{ddl,driver}.rs`, `crates/nc-driver-{mysql,postgres}/src/{objects,introspect}.rs`, `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`
+- Modify: `crates/nc-core/src/{ddl,driver}.rs`, `crates/nc-core/src/sql/split.rs` (+ its `sql` module re-export; F01), `crates/nc-driver-{mysql,postgres}/src/{objects,introspect,dialect}.rs` (`dialect.rs` holds `impl SqlDialect`, so `plan_object_apply` lands there, F14), `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`
 
 **Interfaces:**
 - Consumes: Task 12 `object_header`, `pg_signature_types`, `ObjectRef.signature`.
 - Produces:
+  - Compound-statement-aware splitting for object edits (F01; design §6: the app sends a whole `CREATE PROCEDURE` without the user typing `DELIMITER`, but `split_with` ends MySQL statements only at `;` or a `DELIMITER` directive, and T21 templates and `SHOW CREATE` output have no `DELIMITER`): `pub fn split_object_statements(script: &str, flavor: SqlFlavor, mode: LexerMode) -> Vec<StatementSpan>` in `crates/nc-core/src/sql/split.rs`, next to `split_with`. For MySQL, when a statement starts `CREATE [OR REPLACE] [DEFINER = …] [SQL SECURITY …] PROCEDURE|FUNCTION|TRIGGER|EVENT`, it tracks `BEGIN … END` nesting (plus `CASE … END CASE`, `IF … END IF`, `LOOP … END LOOP`, `REPEAT … END REPEAT`, `WHILE … END WHILE`, labelled blocks `lbl: BEGIN … END lbl`) with the existing lexer (strings and comments skipped), so the routine body stays one statement; statements after it (`COMMENT`, `GRANT`, …) still split at `;`. Text that has `DELIMITER` lines keeps today's `split_with` behaviour. For PostgreSQL it equals `split_with` (dollar quotes already handled).
   - `ObjectEdit { original: Option<ObjectRef>, kind: ObjectKind, database: String, schema: Option<String>, text: String }` (`original = None`: "New…"; IPC type).
   - `ObjectStep::{Run { statement: DdlStatement, recreates: bool }, RequireDefiner { definer: String }, Probe { create: String, drop: String, object: String }}`; `ObjectPlan { steps: Vec<ObjectStep>, recreates: bool }`.
-  - `SqlDialect::plan_object_apply(&self, edit: &ObjectEdit, statements: &[String], server: &ServerVersion) -> NcResult<ObjectPlan>` (`statements` = the editor text split by the caller with `split_with`, so MySQL `DELIMITER` lines are already gone and each routine body is one statement). The first statement is the object's `CREATE`; in edit mode its kind must equal `original.kind` (`ddl.object_kind_mismatch {expected, found}`) and its name `original.name` (`ddl.object_renamed {expected, found}`); further statements (`COMMENT ON`, `GRANT`, …) become `Run` steps in order.
+  - `SqlDialect::plan_object_apply(&self, edit: &ObjectEdit, statements: &[String], server: &ServerVersion) -> NcResult<ObjectPlan>` (`statements` = the editor text split by the caller with `split_object_statements` (not `split_with`, F01), so MySQL `DELIMITER` lines are already gone and each routine or trigger body, with or without `DELIMITER`, is one statement). The first statement is the object's `CREATE`; in edit mode its kind must equal `original.kind` (`ddl.object_kind_mismatch {expected, found}`) and its name `original.name` (`ddl.object_renamed {expected, found}`); further statements (`COMMENT ON`, `GRANT`, …) become `Run` steps in order.
     - MySQL view (edit): `CREATE OR REPLACE VIEW` (inserted when missing).
-    - MySQL routine (edit): `Probe { create: text with the name replaced by "<name>__nc_probe_<8 hex>" (same body, same DEFINER), drop: "DROP PROCEDURE|FUNCTION `db`.`<probe>`" }`, `Run(DROP …, recreates)`, `Run(CREATE …, recreates)`; explain `mysql_routine_recreate` (grants on the routine may be lost).
+    - MySQL routine (edit): `Probe { create: text with the name replaced by "<name>__nc_probe_<8 hex>" (same body, same DEFINER), drop: "DROP PROCEDURE|FUNCTION `db`.`<probe>`" }` (`<8 hex>` = `nc_core::ddl::probe_suffix(text: &str) -> String`, the first 8 hex chars of the SHA-256 of the edit text: deterministic, so preview, confirmation and apply carry the same probe SQL in the gate payload, F25), `Run(DROP …, recreates)`, `Run(CREATE …, recreates)`; explain `mysql_routine_recreate` (grants on the routine may be lost).
     - MySQL trigger (edit): `RequireDefiner { definer }` (header's, or `CURRENT_USER`), `Run(DROP TRIGGER …)`, `Run(CREATE TRIGGER …)`; no probe (it would fire on real data).
     - PG view/function/procedure, same signature: `CREATE OR REPLACE …` (inserted when missing). Signature changed: `Run(DROP FUNCTION|PROCEDURE "s"."f"(<original signature>))` + `Run(CREATE …)`, explain `pg_signature_changed`; PG runs both in one transaction.
     - PG trigger: server ≥ 14 → `CREATE OR REPLACE TRIGGER`; older → `DROP TRIGGER "t" ON "s"."table"` + `CREATE TRIGGER` (one transaction).
@@ -659,29 +683,38 @@ navichicken/
   #[test] fn pg_trigger_or_replace_from_14()            // 13 → DROP + CREATE; 14 → OR REPLACE
   #[test] fn trailing_statements_become_run_steps()
   #[test] fn definer_matching_normalizes_quotes()       // "`app`@`%`" == "'app'@'%'" == "app@%"
+  #[test] fn probe_name_is_deterministic()              // same text → same probe create/drop SQL; different text → different suffix (F25)
+  // nc-core sql/split.rs (F01):
+  #[test] fn split_object_keeps_mysql_compound_body_whole() // the Task 21 MySQL procedure template (BEGIN … END with ≥ 2 inner statements, no DELIMITER) → 1 statement
+  #[test] fn split_object_roundtrips_show_create_procedure() // SHOW CREATE PROCEDURE-style text with nested IF … END IF / LOOP … END LOOP and a label, then "GRANT EXECUTE …;" → 2 statements, the first byte-equal to the CREATE
+  #[test] fn split_object_with_delimiter_matches_split_with() // text with DELIMITER $$ … $$ → same spans as split_with
   ```
-- [ ] **Step 2:** Run `cargo test -p nc-driver-mysql -p nc-driver-postgres objects::`. Expected: FAIL.
+- [ ] **Step 2:** Run `cargo test -p nc-core split_object && cargo test -p nc-driver-mysql -p nc-driver-postgres objects::`. Expected: FAIL.
 - [ ] **Step 3:** Implement; explain constants + en/vi.
-- [ ] **Step 4:** Run again and `cargo test -p nc-app --test explain_keys_translated`. Expected: PASS.
+- [ ] **Step 4:** Run again, `cargo test -p nc-app --test explain_keys_translated` and the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS.
 - [ ] **Step 5:** Commit: `git add crates ui/src/i18n && git commit -m "feat: apply plans for views, routines and triggers"`
 
 ### Task 14: App: preview and apply object DDL
 
 **Files:**
-- Modify: `src-tauri/src/engine/objects.rs`, `src-tauri/src/engine/objects/tests.rs`, `src-tauri/src/commands/ddl.rs`, three registration files, `src-tauri/tests/ddl_integration.rs`, `crates/nc-testkit/src/fake_driver.rs` (scripted `plan_object_apply`, `definer_allowed`), `ui/src/ipc/bindings.ts`
+- Modify: `src-tauri/src/engine/objects.rs`, `src-tauri/src/engine/objects/tests.rs`, `src-tauri/src/engine/ddl.rs` (the `execute_ddl` split below, F08/F14), `src-tauri/src/commands/ddl.rs`, three registration files, `src-tauri/tests/ddl_integration.rs`, `crates/nc-testkit/src/fake_driver.rs` (scripted `plan_object_apply`, `definer_allowed`), `ui/src/ipc/bindings.ts`
 
 **Interfaces:**
 - Consumes: Task 13 `ObjectEdit`, `ObjectPlan`, `plan_object_apply`, `definer_allowed`; Task 9 `gated_ddl`, `execute_ddl`, `DdlApplyReport`/`DdlFailureView`; `object_ddl`.
 - Produces:
-  - `preview_object_ddl(conn_id, edit: ObjectEdit) -> ObjectPreview` with `ObjectPreview { statements: Vec<DdlStatement> /*Run steps, in order*/, recreates: bool, probe: bool, definer_check: Option<String> }`. Split uses the session's refreshed lexer mode.
-  - `apply_object_ddl(conn_id, edit: ObjectEdit, confirm_token: Option<String>) -> GatedOutcome<DdlApplyReport>`: one `gated_ddl` over all `Run` statements (purpose `"object_ddl"`, payload = edit + statements); then, before anything is sent: `RequireDefiner` → `definer_allowed` false → `Err(ddl.definer_not_allowed {definer})`; `Probe` → run `create` then `drop` on the apply session; a failing `create` → `Err(ddl.probe_failed {object})` with the server message as `detail` (a failing `drop` after a successful `create` is retried once and reported as a warning). When the plan recreates, the current DDL is read with `object_ddl(original)` before the first `Run`. Execution: Postgres one transaction; MySQL in order, stop on error; a `CREATE` failing after its `DROP` ran → `failure.error.code = "ddl.recreate_failed"`, `failure.original_ddl = Some(<DDL read before>)`.
+  - `preview_object_ddl(conn_id, edit: ObjectEdit) -> ObjectPreview` with `ObjectPreview { statements: Vec<DdlStatement> /*Run steps, in order*/, recreates: bool, probe: Option<String> /*the temporary probe object's name, F25*/, definer_check: Option<String>, identity: ObjectRef }`. `identity` = the object the first statement creates, from `object_header` (kind, database, schema, name; PG function/procedure `signature` = `pg_signature_types(args).join(", ")`, else `None`), so the UI can switch a "new" tab to edit mode without parsing SQL (F17). Split uses `split_object_statements` (Task 13, F01) with the session's refreshed lexer mode.
+  - Executor split (F08): Task 9's `execute_ddl` is split into `Engine::open_ddl_session(&self, conn: &OpenConnection, database: Option<&str>, opts: &DdlOptions) -> NcResult<DdlSession>` (dedicated session, `ddl_session_setup` run; setup failure is an `Err`) and `Engine::run_ddl(&self, session: &mut DdlSession, statements: &[DdlStatement], opts: &DdlOptions) -> NcResult<DdlApplyReport>` (segments, failure mapping, cleanup); `execute_ddl` = `open_ddl_session` + `run_ddl`, behaviour unchanged, Task 9's tests stay green. Object apply runs the definer check, probe and `object_ddl` read on the same `DdlSession` as its `Run` statements (so `lock_wait_timeout` holds for the probe), and maps `ddl.recreate_failed` on top of the report: no second executor.
+  - `apply_object_ddl(conn_id, edit: ObjectEdit, confirm_token: Option<String>) -> GatedOutcome<DdlApplyReport>`: one `gated_ddl` over all `Run` statements (purpose `"object_ddl"`, payload = edit + statements + the probe's `create`/`drop` SQL when the plan has a `Probe`, so the confirmation token covers the probe, F25); then, before anything is sent: `RequireDefiner` → `definer_allowed` false → `Err(ddl.definer_not_allowed {definer})`; `Probe` → run `create` then `drop` on the apply session (the probe is a net no-op mandated by design §6; it is not listed in `statements`, and `object_editor.probe_note` names the temporary object, F25); a failing `create` → `Err(ddl.probe_failed {object})` with the server message as `detail` (a failing `drop` after a successful `create` is retried once and reported as a warning). When the plan recreates, the current DDL is read with `object_ddl(original)` before the first `Run`. Execution: Postgres one transaction; MySQL in order, stop on error; a `CREATE` failing after its `DROP` ran → `failure.error.code = "ddl.recreate_failed"`, `failure.original_ddl = Some(<DDL read before>)`.
 
 - [ ] **Step 1: Write failing tests**
-  - Unit (FakeDriver): `definer_refused_before_any_statement` (executed() empty); `probe_failure_leaves_object_untouched`; `recreate_failure_returns_original_ddl`; `object_apply_confirms_drop_in_dev` (gate item reason `drop_other` for the recreate DROP).
+  - Unit (FakeDriver built with `with_server`, Task 9 F03): `definer_refused_before_any_statement` (executed() empty); `probe_failure_leaves_object_untouched`; `recreate_failure_returns_original_ddl`; `object_apply_confirms_drop_in_dev` (gate item reason `drop_other` for the recreate DROP); `preview_returns_identity_and_probe_name` (`identity.name` from the header, `probe == Some("<name>__nc_probe_<8 hex>")`, F17/F25); `probe_sql_is_in_gate_payload` (changing only the probe SQL invalidates the confirmation token, F25).
   - Integration (MySQL 5.7/8.0, PG 12/16):
     ```rust
-    async fn mysql_edit_routine_with_foreign_definer_stops_before_drop(v) // routine DEFINER=`root`@`%`; user nc_low (CREATE/ALTER ROUTINE, EXECUTE on db) edits it →
+    async fn mysql_edit_routine_with_foreign_definer_stops_before_drop(v) // on containers::mysql_container(v) (it creates user nc_low, which would leak on a shared
+                                                                          // NC_TEST_MYSQL_URL server, F23); routine DEFINER=`root`@`%`; user nc_low (CREATE/ALTER ROUTINE, EXECUTE on db) edits it →
                                                                           // Err ddl.probe_failed; SHOW CREATE PROCEDURE == original
+    async fn mysql_create_and_edit_multi_statement_routine(v)             // Task 21 procedure template with ≥ 2 inner statements, no DELIMITER → created as one statement;
+                                                                          // Edit with the SHOW CREATE PROCEDURE text, body changed → applies; CALL returns the new result (F01)
     async fn mysql_edit_trigger_definer_not_allowed(v)                    // Err ddl.definer_not_allowed; trigger unchanged
     async fn mysql_edit_routine_recreates_without_leftover_probe(v)       // body changed; no ROUTINE_NAME LIKE '%\_\_nc\_probe\_%'
     async fn mysql_edit_view_uses_or_replace(v)
@@ -691,7 +724,7 @@ navichicken/
     ```
 - [ ] **Step 2:** Run `cargo test -p nc-app objects` and the integration file. Expected: FAIL.
 - [ ] **Step 3:** Implement; register both commands; regenerate bindings.
-- [ ] **Step 4:** Run again and `pnpm -C ui typecheck`. Expected: PASS.
+- [ ] **Step 4:** Run again and the full UI gate `pnpm -C ui check-i18n && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (this task stages `ui/`, F10). Expected: PASS.
 - [ ] **Step 5:** Commit: `git add src-tauri crates/nc-testkit ui/src/ipc/bindings.ts && git commit -m "feat(app): preview and apply view, routine and trigger ddl"`
 
 ---
@@ -735,7 +768,7 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
   - `addColumn(draft, afterId?: string): { draft; id }` (name `""`, type `""`, nullable true); `updateColumn(draft, id, patch: Partial<Column>)`; `moveColumn(draft, id, dir: "up" | "down")`; `removeColumn(draft, id)` (references in indexes/FKs are left for validation to flag); same `add/update/remove` trio for `Index`, `ForeignKey`, `Check`; `setOptions(draft, patch: Partial<TableOptions>)`; `resetDraft(state): TableDesignState` (draft = original).
   - `elementMarks(original: Table | null, draft: Table): Map<string, "new" | "renamed" | "changed">` and `removedElements(original, draft): { kind; id; name }[]` (UI shows them with "Undo remove"); `restoreElement(state, kind, id)`.
   - `issuesByElement(issues: ValidationIssue[]): Map<string, ValidationIssue[]>` (key `"<id>:<field>"`, and `"table"` for issues without element).
-  - `typeSuggestions(kind: DataSourceKind): string[]` (MySQL / PG lists mirroring the drivers' type lists) and `isReadOnlyColumn(c: Column): boolean` (`generated` set).
+  - `typeSuggestions(kind: DataSourceKind): string[]` (MySQL / PG lists mirroring the drivers' type lists) and `isReadOnlyColumn(c: Column): boolean` (`generated` set). The mirror is a data list across two languages with no shared runtime, and Rust `validate_design` stays authoritative: not duplicated logic, reviewers do not flag it (F26).
 
 - [ ] **Step 1: Write failing tests:** `addColumn_after_id_inserts_in_place`; `moveColumn_up_down_clamps`; `rename_marks_renamed_not_new`; `remove_then_restore_keeps_original_id`; `issuesByElement_groups_by_field`; `typeSuggestions_differ_per_engine`.
 - [ ] **Step 2:** Run `pnpm -C ui exec vitest run src/features/table-design`. Expected: FAIL.
@@ -798,14 +831,14 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
     - `blocked` `ddl.lock_required` → dialog `table_design.lock_required` listing the `requires_lock` statements with "Run with lock" (sets `lockMode: "allow_locking"`, the preview re-renders, the user applies again through the gate) and "Cancel";
     - report with `failure.retry_with_lock` (`ddl.algorithm_unsupported`) → message + "Run again with lock" (reload + merge, `lockMode: "allow_locking"`, back to the preview);
     - `ddl.table_busy` → message `errors.ddl.table_busy` with `secs`;
-    - `failure` on statement k > 0 (partial) → banner `table_design.partially_applied` (`executed`/`total`), automatic reload + merge, preview from scratch;
+    - `failure` with `report.executed > 0` (partial; not the failing statement index, because a rolled-back PG segment reports `executed = 0` with a failing index > 0, F19) → banner `table_design.partially_applied` (`executed`/`total`), automatic reload + merge, preview from scratch;
     - error `ddl.fingerprint_mismatch` → banner `table_design.changed_on_server` + "Reload" → `reload_table_design`; `ddl.preview_stale` → silent re-preview;
     - success → `load_table_model` replaces original and draft, `lockMode` back to `safe`, explorer queries of the connection invalidated.
-  - `ConflictsPanel`: one row per `MergeConflict` (`table_design.conflict.removed_on_server` / `changed_on_server` / `name_taken`), "Use mine" for `ChangedOnServer` (writes `draft_value` back to that field), "Dismiss".
+  - `ConflictsPanel`: one row per `MergeConflict` (`table_design.conflict.removed_on_server` / `changed_on_server` / `name_taken`), "Use mine" for `ChangedOnServer` (restores that field's value from the pre-merge draft the tab still holds, matched by (element id, field); `draft_value: String` is for display only, since it cannot faithfully restore `nullable`, `default`, column lists or FK actions, F20), "Dismiss".
   - Restore: a tab with `restored: true` calls `reload_table_design` once its connection is open; `db.object_not_found` → notice `table_design.table_gone` with "Close" and "Keep as new table" (`isNew: true`, `original: null`, `fingerprint: ""`). A tab with `designStale` shows `table_design.stale_dropped` / `stale_renamed` with "Reload" / "Close".
   - `SettingsDialog`: number field `settings.ddl_lock_timeout` (1–600 s) via `get_ddl_settings` / `set_ddl_settings`.
 
-- [ ] **Step 1: Write failing tests:** `PreviewPanel_lists_statements_with_badges_and_explanations`; `PreviewPanel_open_in_editor_opens_sql_tab`; `ConfirmDialog_data_loss_banner_in_dev`; `apply_lock_required_offers_run_with_lock` (second preview has `lock_mode: "allow_locking"`); `apply_algorithm_refused_offers_retry_and_reloads`; `apply_fingerprint_mismatch_reload_shows_conflicts`; `conflict_use_mine_restores_draft_value`; `partial_failure_reloads_and_repreviews`; `restored_design_tab_merges_on_open`; `restored_design_tab_for_dropped_table_shows_notice`; `SettingsDialog_saves_lock_timeout`.
+- [ ] **Step 1: Write failing tests:** `PreviewPanel_lists_statements_with_badges_and_explanations`; `PreviewPanel_open_in_editor_opens_sql_tab`; `ConfirmDialog_data_loss_banner_in_dev`; `apply_lock_required_offers_run_with_lock` (second preview has `lock_mode: "allow_locking"`); `apply_algorithm_refused_offers_retry_and_reloads`; `apply_fingerprint_mismatch_reload_shows_conflicts`; `conflict_use_mine_restores_draft_value` (a `ChangedOnServer` on `nullable` restores the pre-merge boolean, F20); `partial_failure_reloads_and_repreviews`; `rolled_back_failure_is_not_partial` (`executed: 0`, `failure.statement_index: 1` → no `partially_applied` banner, F19); `restored_design_tab_merges_on_open`; `restored_design_tab_for_dropped_table_shows_notice`; `SettingsDialog_saves_lock_timeout`.
 - [ ] **Step 2:** Run `pnpm -C ui exec vitest run src/features/table-design src/features/safety src/app`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again and the UI gate. Expected: PASS.
@@ -834,14 +867,14 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 
 **Files:**
 - Create: `ui/src/features/object-editor/{ObjectEditorTab.tsx,objectTemplates.ts,queries.ts}` (+ tests)
-- Modify: `ui/src/app/TabsHost.tsx`, `ui/src/features/explorer/ObjectTree.tsx`, `ui/src/features/explorer/objectKindIcon.tsx` (overload label), `ui/src/i18n/{en,vi}.json`
+- Modify: `ui/src/app/TabsHost.tsx`, `ui/src/features/explorer/ObjectTree.tsx`, `ui/src/features/explorer/ObjectTree.test.tsx` (`ObjectTree_group_new_opens_template_tab`, `ObjectTree_pg_overloads_show_signature`, F14), `ui/src/features/explorer/objectKindIcon.tsx` (overload label), `ui/src/i18n/{en,vi}.json`
 
 **Interfaces:**
-- Consumes: Task 14 `preview_object_ddl`, `apply_object_ddl`; Task 12 `ObjectRef.signature`; Task 15 `openObjectEditTab`, `ObjectEditState`; Task 11 `dropObject`; `editorSetup` (`baseExtensions`, `sqlLanguage`); `useGatedCall`.
+- Consumes: Task 14 `preview_object_ddl` (`ObjectPreview.identity`, `ObjectPreview.probe`), `apply_object_ddl`; Task 12 `ObjectRef.signature`; Task 15 `openObjectEditTab`, `ObjectEditState`; Task 20 `schemaActions.dropObject` (over Task 11's `drop_object` command, F24); `editorSetup` (`baseExtensions`, `sqlLanguage`); `useGatedCall`.
 - Produces:
-  - `objectTemplates.ts`: `templateFor(kind: DataSourceKind, objectKind: ObjectKind, ctx: { database: string; schema: string | null; table?: string }): string` for MySQL VIEW / PROCEDURE / FUNCTION / TRIGGER (bodies with `BEGIN … END`, no `DELIMITER` lines needed) and PG VIEW / FUNCTION (`LANGUAGE plpgsql`, `$$` body) / PROCEDURE / TRIGGER (trigger function + `CREATE TRIGGER … EXECUTE FUNCTION`); names are placeholders `new_view`, `new_procedure`, …
+  - `objectTemplates.ts`: `templateFor(kind: DataSourceKind, objectKind: ObjectKind, ctx: { database: string; schema: string | null; table?: string }): string` for MySQL VIEW / PROCEDURE / FUNCTION / TRIGGER (bodies with `BEGIN … END`, no `DELIMITER` lines needed: Task 13's `split_object_statements` keeps the body one statement, F01) and PG VIEW / FUNCTION (`LANGUAGE plpgsql`, `$$` body) / PROCEDURE / TRIGGER (trigger function + `CREATE TRIGGER … EXECUTE FUNCTION`); names are placeholders `new_view`, `new_procedure`, …
   - Menus: Views / Procedures / Functions / Triggers group → "New…" (template, mode `new`); object → "Edit" (text from `object_ddl`, mode `edit`, identity = the `ObjectRef` incl. `signature`), "Drop…" (`dropObject`). PG function/procedure nodes show `name(signature)`.
-  - `ObjectEditorTab`: CodeMirror SQL editor, toolbar Apply; Apply → `preview_object_ddl` → summary dialog (statements; `object_editor.recreates_warning` when `recreates`; `object_editor.probe_note` when `probe`; `object_editor.definer_check` when set) → `apply_object_ddl` via `useGatedCall`; `failure.original_ddl` → dialog `object_editor.recreate_failed` with the DDL, "Copy" and "Open in editor"; errors `ddl.object_renamed`, `ddl.definer_not_allowed`, `ddl.probe_failed` shown inline; success in mode `new` switches the tab to mode `edit` on the created object (identity from the header name) and invalidates the explorer.
+  - `ObjectEditorTab`: CodeMirror SQL editor, toolbar Apply; Apply → `preview_object_ddl` → summary dialog (statements; `object_editor.recreates_warning` when `recreates`; `object_editor.probe_note` with `{{object}}` = `probe` when it is set (names the temporary object, F25); `object_editor.definer_check` when set) → `apply_object_ddl` via `useGatedCall`; `failure.original_ddl` → dialog `object_editor.recreate_failed` with the DDL, "Copy" and "Open in editor"; errors `ddl.object_renamed`, `ddl.definer_not_allowed`, `ddl.probe_failed` shown inline; success in mode `new` switches the tab to mode `edit` on the created object (identity = `ObjectPreview.identity` from the preview, never re-parsed in TypeScript, F17) and invalidates the explorer.
 
 - [ ] **Step 1: Write failing tests:** `templateFor_each_engine_and_kind` (MySQL procedure template has no `DELIMITER`; PG function template has `LANGUAGE plpgsql`); `ObjectTree_group_new_opens_template_tab`; `ObjectTree_pg_overloads_show_signature`; `ObjectEditorTab_apply_previews_then_gated_apply`; `ObjectEditorTab_recreate_failure_shows_original_ddl`; `ObjectEditorTab_new_switches_to_edit_after_create`.
 - [ ] **Step 2:** Run `pnpm -C ui exec vitest run src/features/object-editor src/features/explorer`. Expected: FAIL.
@@ -864,14 +897,15 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 - Produces:
   - `e2eXpath.ts`: `designerCellXpath(row: number, field: string): string` (pure, tested in vitest); `helpers.ts`: `designerInput(row: number, field: string)`, `openDesigner(connection: string, table: string)`.
   - `designer.e2e.ts` (MySQL and Postgres, Linux + Windows): create `customers` via SQL; Tables group → "New table" → name `orders_<unique>`, columns `id` (PK, auto-increment/identity) and `customer_id`, FK to `customers(id)` → DDL preview shows `CREATE TABLE` and the FK statement → Apply → `SHOW CREATE TABLE` / `\d`-equivalent query shows the FK; insert a row; "Design table" → rename `customer_id` to `customer` → preview shows one `RENAME COLUMN` (or `CHANGE COLUMN`) statement → Apply → `SELECT customer FROM …` returns the row.
-  - CI: the `integration` job runs `cargo test -p nc-app --features integration --test ddl_integration -- --test-threads=1` (the workspace run already covers the driver tests and `nc-diff`).
+  - CI (F15): the `integration` job's workspace line (`ci.yml:64`) gains `--exclude nc-app` (it becomes `cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo --exclude nc-app`), and a new step after it, commented like Phase 2's Redis/Mongo steps, runs `cargo test -p nc-app --features integration -- --test-threads=1` (the new `ddl_integration` suite single-threaded, plus nc-app's existing integration files, so nothing runs twice and nothing runs in parallel; the workspace run still covers the driver tests and `nc-diff`).
   - README / README.vi: "Features (Phase 3a)" and a usage guide "Table designer" (impact labels, run with lock, PG blocking rule, concurrent change and reload, drafts kept across restarts) and "Views, routines, triggers" (MySQL recreate with probe, DEFINER, PG overloads).
   - `docs/acceptance/phase-3a.md` (Vietnamese like phase-2.md, macOS/Windows/Linux columns): design §9 acceptance — create a table with an FK in the designer and the server DDL matches; rename a column on a table with data keeps the data; on MySQL 8 a locking ALTER is blocked by default and runs after "Run again with lock"; on Prod every operation confirms — plus: PG `Rewrite` blocked then run with lock, PG lock_timeout message with a second session holding a lock, concurrent change → reload keeps a pending rename, draft survives app restart, charset convert lists affected columns, MySQL routine edit with a foreign DEFINER stops before DROP, PG overloads listed separately, drop database/schema on Prod asks for the name, read-only connection blocks every DDL.
 
-- [ ] **Step 1:** Write `designerCellXpath_builds_row_field_xpath` (vitest) and `designer.e2e.ts`; run `pnpm -C ui exec vitest run src/test && pnpm -C ui e2e` on Linux with local MySQL 8 / PostgreSQL. Expected: FAIL (helpers missing).
-- [ ] **Step 2:** Add the helpers and the CI line.
-- [ ] **Step 3:** Run `pnpm -C ui e2e`. Expected: PASS. Push the branch and check the `integration` and `e2e` jobs are green on ubuntu and windows.
-- [ ] **Step 4:** Write the docs and the checklist; run the checklist on one machine per OS before tagging.
+Standing environment rules bind this task (F02): the implementer does **not** run `pnpm -C ui e2e` or the real Tauri app locally (macOS has no tauri-driver), does not touch the local laradock containers, and does not push. Running e2e (in CI on ubuntu and windows), pushing and watching CI, and running the acceptance checklist on one machine per OS before tagging are done by the controller / user (a manual release step).
+- [ ] **Step 1:** Write `designerCellXpath_builds_row_field_xpath` (vitest) and `designer.e2e.ts`; run `pnpm -C ui exec vitest run src/test`. Expected: FAIL (helpers missing).
+- [ ] **Step 2:** Add the helpers and the CI changes (F15).
+- [ ] **Step 3:** Run `pnpm -C ui exec vitest run src/test && pnpm -C ui typecheck && pnpm -C ui lint && pnpm -C ui exec vitest run` (`typecheck` also runs `tsc -p e2e`, so `designer.e2e.ts` and the helpers compile). Expected: PASS. No e2e run, no push (F02).
+- [ ] **Step 4:** Write the docs and the checklist (written, not run: the per-OS checklist run is the controller's / user's release step, F02).
 - [ ] **Step 5:** Commit: `git add ui/e2e ui/src/test .github/workflows/ci.yml README.md README.vi.md docs/acceptance/phase-3a.md && git commit -m "chore: phase 3a e2e, ci, docs and acceptance checklist"`
 
 ---
