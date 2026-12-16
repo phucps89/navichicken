@@ -12,12 +12,12 @@ use super::online::{
 };
 use super::table::{TableState, is_virtual};
 use super::types::{
-    ColumnType, GEOMETRIES, appends_labels, grows_in_place, has_charset, is_narrowing,
+    ColumnType, GEOMETRIES, appends_labels, base_of, grows_in_place, has_charset, is_narrowing,
     text_capacity,
 };
 use super::{keys_not_rendered, refused};
 use crate::dialect::MySqlDialect;
-use crate::model::{base_type, charset_of, normalize_mysql_type};
+use crate::model::{charset_of, normalize_mysql_type};
 
 pub(super) fn ident(name: &str) -> String {
     MySqlDialect.quote_ident(name)
@@ -57,7 +57,7 @@ pub(super) fn comment_literal(comment: &str) -> String {
 fn default_sql(c: &Column) -> Option<String> {
     Some(match c.default.as_ref()? {
         // A quoted `1` would be the bits of the character.
-        ColumnDefault::Literal { value } if base_type(&c.data_type) == "bit" => value.clone(),
+        ColumnDefault::Literal { value } if base_of(&c.data_type) == "bit" => value.clone(),
         ColumnDefault::Literal { value } => {
             MySqlDialect.render_literal(&Value::Text(value.clone()))
         }
@@ -474,7 +474,7 @@ pub(super) fn sets_default_only(
                 || sql.starts_with("x'")
         }
         None => {
-            let base = base_type(&to.data_type);
+            let base = base_of(&to.data_type);
             let base = base.as_str();
             !to.nullable
                 || !(base == "json" || text_capacity(base).is_some() || GEOMETRIES.contains(&base))

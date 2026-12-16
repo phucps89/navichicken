@@ -63,7 +63,12 @@ pub struct MergeOutcome {
 ///      element's of the same name and definition (the change ran); else
 ///      the draft element's of the same name that renames an original
 ///      element, when every field of the server element is the original's
-///      or the draft's value (the rename ran, a later edit did not); else
+///      or the draft's value (the rename ran, a later edit did not). A column
+///      that has the draft's new type may also differ in the charset and
+///      collation, which a type without them drops and which are no edit of
+///      the draft. Only without a record of what ran (with one, the renames
+///      that ran are known), and only when the original's old name is gone
+///      from the server or now names another element of the draft; else
 ///      the original element's of the same name; else a new id (added on
 ///      the server).
 ///
@@ -96,9 +101,6 @@ pub struct MergeOutcome {
 ///    name, inbound foreign keys, `has_rows` and `unsupported` come from
 ///    `fresh`.
 ///
-/// A column the draft retypes has the charset and collation the server left
-/// it with, once the server has the new type: they are no edit of the draft.
-///
 /// Names compare exactly; a clash in case only (MySQL) is left to
 /// validation (`ddl.duplicate_name`).
 pub fn merge_draft(
@@ -107,8 +109,6 @@ pub fn merge_draft(
     fresh: &Table,
     applied: Option<&[SchemaChange]>,
 ) -> MergeOutcome {
-    let settled = settle_retyped(original, draft, fresh);
-    let draft = &settled;
     // With a record of what ran, merge against what the server should hold.
     let rebased = applied.map(|changes| rebase(original, changes));
     let original = rebased.as_ref().unwrap_or(original);
@@ -212,7 +212,8 @@ fn merge_elements<T: Element>(
     confirm_swaps: bool,
     conflicts: &mut Vec<MergeConflict>,
 ) -> Merged<T> {
-    let merged_original = assign_ids(original, draft, fresh);
+    // Without a record, what ran is told from the server's elements.
+    let merged_original = assign_ids(original, draft, fresh, confirm_swaps);
     let originals = by_id(original);
     let drafts = by_id(draft);
     let server_ids: HashSet<&ElementId> = merged_original.iter().map(|f| f.id()).collect();
@@ -459,10 +460,13 @@ fn rename_references(t: &mut Table, from: &str, to: &str) {
 /// 3. the draft element of the same name that renames an original element,
 ///    when every field of the server element is the original's or the
 ///    draft's value (the rename ran, a later edit did not: MySQL stops at
-///    the first failing statement);
+///    the first failing statement), a retyped column's charset and collation
+///    aside ([`Element::retyped`]). Only when `find_renames`, and when the
+///    original's old name was given up ([`gave_up_name`]): otherwise the
+///    element is one a colleague added;
 /// 4. the original element of the same name (changed on the server);
 /// 5. a new id (added on the server).
-fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T]) -> Vec<T> {
+fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T], find_renames: bool) -> Vec<T> {
     if let Some(same) = relabel(original, fresh).or_else(|| relabel(draft, fresh)) {
         return same;
     }
@@ -481,12 +485,22 @@ fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T]) -> Vec<T> {
     claim(fresh, &mut ids, &mut claimed, draft, |_, f, d| {
         f.with_id(d.id()) == *d
     });
-    claim(fresh, &mut ids, &mut claimed, draft, |_, f, d| {
-        d.key() == f.key()
-            && originals
-                .get(d.id())
-                .is_some_and(|o| o.key() != d.key() && T::explained(f, o, d))
-    });
+    if find_renames {
+        let unknown: HashSet<&str> = fresh
+            .iter()
+            .zip(&ids)
+            .filter(|(_, id)| id.is_none())
+            .map(|(f, _)| f.key())
+            .collect();
+        claim(fresh, &mut ids, &mut claimed, draft, |_, f, d| {
+            d.key() == f.key()
+                && originals.get(d.id()).is_some_and(|o| {
+                    o.key() != d.key()
+                        && (T::explained(f, o, d) || T::retyped(f, o, d))
+                        && gave_up_name(*o, &originals, draft, &unknown)
+                })
+        });
+    }
     claim(fresh, &mut ids, &mut claimed, original, |_, f, o| {
         o.key() == f.key()
     });
@@ -495,6 +509,35 @@ fn assign_ids<T: Element>(original: &[T], draft: &[T], fresh: &[T]) -> Vec<T> {
         .zip(ids)
         .map(|(f, id)| f.with_id(&id.unwrap_or_else(ElementId::new)))
         .collect()
+}
+
+/// Whether the server no longer has `o` under its old name. That name is gone,
+/// or names an element known to be another one, or one the draft renames to it
+/// and that gave up its own name in turn (a chain or a swap of names).
+/// `unknown` holds the names of the server elements without an id yet.
+fn gave_up_name<T: Element>(
+    o: &T,
+    originals: &HashMap<&ElementId, &T>,
+    draft: &[T],
+    unknown: &HashSet<&str>,
+) -> bool {
+    let mut name = o.key();
+    // Each step follows one rename of the draft.
+    for _ in 0..=draft.len() {
+        if !unknown.contains(name) {
+            return true;
+        }
+        let taker = draft.iter().filter(|d| d.key() == name).find_map(|d| {
+            let from = originals.get(d.id())?.key();
+            (from != name).then_some(from)
+        });
+        match taker {
+            Some(from) if from == o.key() => return true,
+            Some(from) => name = from,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Gives each server element without an id yet the id of the first
@@ -595,29 +638,6 @@ fn relabel<T: Element>(reference: &[T], fresh: &[T]) -> Option<Vec<T>> {
     Some(relabelled)
 }
 
-/// The draft with what a type change took along: a column retyped to one
-/// without a character set loses its charset and collation on the server,
-/// while the draft still has the original's. Where the draft left them alone
-/// and the server has the new type, they are the server's.
-fn settle_retyped(original: &Table, draft: &Table, fresh: &Table) -> Table {
-    let mut draft = draft.clone();
-    for d in &mut draft.columns {
-        let Some(o) = original.columns.iter().find(|o| o.id == d.id) else {
-            continue;
-        };
-        let untouched = (&d.charset, &d.collation) == (&o.charset, &o.collation);
-        let on_server = fresh.columns.iter().find(|f| f.name == d.name);
-        if let Some(f) = on_server.filter(|f| f.data_type == d.data_type)
-            && d.data_type != o.data_type
-            && untouched
-        {
-            d.charset = f.charset.clone();
-            d.collation = f.collation.clone();
-        }
-    }
-    draft
-}
-
 /// When `fresh` is the draft (ids, `auto_increment` and `has_rows` aside)
 /// and not the original, the draft fully ran: `fresh` under the draft's
 /// ids, with nothing pending.
@@ -715,10 +735,16 @@ trait Element: Fields + Clone + PartialEq {
     fn key(&self) -> &str;
     /// The name a conflict shows.
     fn label(&self) -> &str;
+    /// Whether `f` is `o` with the type `d` gives it, which may have cost it a
+    /// charset and collation the draft left alone: every other field has
+    /// `o`'s or `d`'s value. Columns only.
+    fn retyped(_f: &Self, _o: &Self, _d: &Self) -> bool {
+        false
+    }
 }
 
 macro_rules! element {
-    ($t:ty, $kind:ident, $ordered:expr) => {
+    ($t:ty, $kind:ident, $ordered:expr $(, $retyped:item)?) => {
         impl Element for $t {
             const KIND: ElementKind = ElementKind::$kind;
             const ORDERED: bool = $ordered;
@@ -737,10 +763,28 @@ macro_rules! element {
             fn label(&self) -> &str {
                 &self.name
             }
+            $($retyped)?
         }
     };
 }
-element!(Column, Column, true);
+element!(
+    Column,
+    Column,
+    true,
+    fn retyped(f: &Self, o: &Self, d: &Self) -> bool {
+        let text = |c: &Self| (c.charset.clone(), c.collation.clone());
+        let (charset, collation) = text(d);
+        let aside = Self {
+            charset,
+            collation,
+            ..f.clone()
+        };
+        f.data_type == d.data_type
+            && d.data_type != o.data_type
+            && text(d) == text(o)
+            && Self::explained(&aside, o, d)
+    }
+);
 element!(Index, Index, false);
 element!(ForeignKey, ForeignKey, false);
 element!(Check, Check, false);
@@ -955,12 +999,150 @@ mod tests {
         assert_eq!(merged.draft.columns, draft.columns);
     }
 
+    /// `orders` with `note` as `varchar(50)` latin1 and a last column `body`
+    /// as `text` with `charset` and `collation`.
+    fn two_text_columns(charset: Option<&str>, collation: Option<&str>) -> Table {
+        let (mut orig, _) = orders();
+        orig.columns[2].data_type = "varchar(50)".into();
+        orig.columns[2].charset = Some("latin1".into());
+        orig.columns[2].collation = Some("latin1_bin".into());
+        let mut body = column("body", "text");
+        body.charset = charset.map(str::to_owned);
+        body.collation = collation.map(str::to_owned);
+        orig.columns.push(body);
+        orig
+    }
+
+    /// A reload on which nothing of the draft ran leaves it as it was, also
+    /// when a server column already has the new name and type.
+    #[test]
+    fn retype_into_a_name_in_use_stays_pending_as_it_was() {
+        for (charset, collation) in [
+            (None, None),
+            (Some("utf8mb4"), Some("utf8mb4_bin")),
+            // Only the collation is another.
+            (Some("latin1"), Some("latin1_swedish_ci")),
+        ] {
+            let orig = two_text_columns(charset, collation);
+            // `body` is dropped and `note` takes its name and type.
+            let mut replaced = orig.clone();
+            replaced.columns.remove(3);
+            replaced.columns[2].name = "body".into();
+            replaced.columns[2].data_type = "text".into();
+            // `note` and `body` swap names, `note` gets the type of `body`.
+            let mut swapped = orig.clone();
+            swapped.columns[2].name = "body".into();
+            swapped.columns[2].data_type = "text".into();
+            swapped.columns[3].name = "note".into();
+            for draft in [replaced, swapped] {
+                let same = reload(&orig);
+                // A change of no concern to the draft.
+                let mut elsewhere = reload(&orig);
+                elsewhere.columns[1].comment = Some("x".into());
+                for fresh in [same, elsewhere] {
+                    for applied in [None, Some(&[][..])] {
+                        let merged = merge_draft(&orig, &draft, &fresh, applied);
+                        let at = format!("{:?} {collation:?} {applied:?}", draft.columns[2]);
+                        assert_eq!(merged.conflicts, [], "{at}");
+                        assert_eq!(merged.draft.columns[2..], draft.columns[2..], "{at}");
+                        assert_eq!(merged.original.columns[2..], orig.columns[2..], "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A colleague's column with the new name and type is not the draft's
+    /// while the column the draft renames is still there.
+    #[test]
+    fn retype_does_not_adopt_a_colleagues_column() {
+        let orig = two_text_columns(None, None);
+        let mut draft = orig.clone();
+        draft.columns[2].name = "amount".into();
+        draft.columns[2].data_type = "int".into();
+        let mut fresh = reload(&orig);
+        fresh.columns[2].comment = Some("x".into());
+        fresh.columns.push(column("amount", "int"));
+        // Also when the new column does not look like the draft's, only
+        // explained by it: the old type under the new name.
+        let mut as_renamed = fresh.clone();
+        as_renamed.columns[4] = Column {
+            id: ElementId::new(),
+            name: "amount".into(),
+            ..orig.columns[2].clone()
+        };
+        for fresh in [fresh, as_renamed] {
+            for applied in [None, Some(&[][..])] {
+                let merged = merge_draft(&orig, &draft, &fresh, applied);
+                assert_eq!(
+                    reasons(&merged),
+                    [ConflictReason::NameTakenOnServer],
+                    "{applied:?}"
+                );
+                let pending = &merged.draft.columns[2];
+                assert_eq!(pending.id, orig.columns[2].id);
+                assert_eq!(pending.name, "amount");
+                assert_eq!(pending.data_type, "int");
+                assert_eq!(pending.charset, orig.columns[2].charset);
+                let theirs = &merged.draft.columns[4];
+                assert!(orig.columns.iter().all(|c| c.id != theirs.id));
+            }
+        }
+    }
+
+    /// Renames in a chain free each other's names: both are found although a
+    /// later edit of each did not run.
+    #[test]
+    fn chained_renames_that_ran_are_found_by_their_freed_names() {
+        let (orig, mut draft) = orders();
+        draft.columns[1].name = "note".into();
+        draft.columns[2].name = "remark".into();
+        let mut fresh = reload(&draft);
+        for (i, c) in draft.columns.iter_mut().enumerate().skip(1) {
+            c.comment = Some(format!("c{i}"));
+        }
+        fresh.columns[0].comment = Some("colleague".into());
+        let merged = merge_draft(&orig, &draft, &fresh, None);
+        assert_eq!(merged.conflicts, []);
+        for i in 1..3 {
+            assert_eq!(merged.original.columns[i].id, orig.columns[i].id);
+            assert_eq!(merged.draft.columns[i], draft.columns[i]);
+        }
+    }
+
+    /// A swap of names with a retype that ran is done, with or without a
+    /// record: the old name is on the server, but as the other column.
+    #[test]
+    fn swap_with_a_retype_that_ran_is_applied() {
+        let orig = two_text_columns(None, None);
+        let mut draft = orig.clone();
+        draft.columns[2].name = "body".into();
+        draft.columns[2].data_type = "int".into();
+        draft.columns[3].name = "note".into();
+        let mut fresh = reload(&draft);
+        fresh.columns[2].charset = None;
+        fresh.columns[2].collation = None;
+        let ran = diff_table(Some(&orig), &draft, None).changes;
+        for applied in [None, Some(ran.as_slice())] {
+            let merged = merge_draft(&orig, &draft, &fresh, applied);
+            assert_eq!(merged.conflicts, [], "{applied:?}");
+            let left = diff_table(Some(&merged.original), &merged.draft, None);
+            assert_eq!(left.changes, [], "{applied:?}");
+            assert_eq!(merged.draft.columns[2].id, orig.columns[2].id);
+            assert_eq!(merged.draft.columns[3].id, orig.columns[3].id);
+        }
+    }
+
     /// [`merge_draft`] without a record of what ran.
     fn merge(original: &Table, draft: &Table, fresh: &Table) -> MergeOutcome {
         merge_draft(original, draft, fresh, None)
     }
 
     /// `t` as `load_model` returns it: the same table under new ids.
+    fn reasons(merged: &MergeOutcome) -> Vec<ConflictReason> {
+        merged.conflicts.iter().map(|c| c.reason.clone()).collect()
+    }
+
     fn reload(t: &Table) -> Table {
         let mut t = t.clone();
         t.id = ElementId::new();

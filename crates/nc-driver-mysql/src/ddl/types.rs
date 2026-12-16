@@ -129,9 +129,15 @@ pub(super) fn label(sql: &str) -> Option<Vec<u8>> {
     (sql.starts_with('\'') && closed).then(|| unquote(sql.as_bytes()))
 }
 
+/// The first word of a type, with aliases resolved: what the user typed may be
+/// `character varying(20)`.
+pub(super) fn base_of(data_type: &str) -> String {
+    base_type(&normalize_mysql_type(data_type))
+}
+
 /// Whether columns of the type have a character set and a collation.
 pub(super) fn has_charset(data_type: &str) -> bool {
-    let base = base_type(data_type);
+    let base = base_of(data_type);
     matches!(base.as_str(), "char" | "varchar" | "enum" | "set") || base.ends_with("text")
 }
 

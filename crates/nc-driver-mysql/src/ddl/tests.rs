@@ -828,6 +828,10 @@ fn expressions_stay_inside_their_clause() {
         "NULL UNIQUE",
         "1 + 1",
         "uuid()",
+        "`a`",
+        // With `ANSI_QUOTES` the name ends at the first quote after `\\`.
+        r#"("a\") NOT NULL CHECK (id <> '"' and id <> '\'')"#,
+        r#"("a\")"#,
         "(1 --\u{7f})",
         "(1 --\u{1})",
         "1 --\u{7f}",
@@ -1044,6 +1048,24 @@ fn charset_is_only_written_for_text_types() {
             format!("MODIFY COLUMN `c` {to}{with_charset}")
         );
     }
+    // Aliases of these types as well.
+    for (alias, name) in [
+        ("character varying(30)", "varchar(30)"),
+        ("CHAR VARYING(30)", "varchar(30)"),
+        ("character(30)", "char(30)"),
+    ] {
+        assert_eq!(
+            body(retyped(alias), v8_0_36()),
+            format!("MODIFY COLUMN `c` {name}{with_charset}")
+        );
+    }
+    let alias = with(text.clone(), |c| {
+        c.data_type = "character varying(20)".into()
+    });
+    let recoded = one(change(&alias, |c| c.charset = None), v8_0_36());
+    assert_eq!((recoded.impact, recoded.data_loss), (Impact::Locking, true));
+    let grown = one(retyped("character varying(30)"), v5_7());
+    assert_eq!((grown.impact, grown.data_loss), (Impact::InPlace, false));
     // What such a column is left with changes nothing.
     let number = with(text.clone(), |c| c.data_type = "int".into());
     let cleared = change(&number, |c| {
@@ -1120,6 +1142,11 @@ fn loaded_defaults_are_accepted() {
         ("uuid()", "", "char(36)", MariaDb),
         ("nextval(`shop`.`a``b`)", "", "bigint", MariaDb),
         ("(1 + 2)", "", "int", MariaDb),
+        // Another column.
+        ("`a`", "", "int", MariaDb),
+        ("`a`` b`", "", "int", MariaDb),
+        // `\\"` in a string is a backslash and a quote.
+        (r#"concat('\\"',`b`)"#, generated, "varchar(20)", MySql),
         (
             "(current_timestamp() + interval 1 day)",
             "",
@@ -1199,6 +1226,10 @@ fn removing_a_default() {
     assert_eq!(
         body(drop(column("c", "json")), v8_0_36()),
         "MODIFY COLUMN `c` json NULL"
+    );
+    assert_eq!(
+        body(drop(column("c", "geomcollection")), v8_0_36()),
+        "MODIFY COLUMN `c` geometrycollection NULL"
     );
     // `SET DEFAULT CURRENT_TIMESTAMP` is a syntax error.
     assert_eq!(
@@ -1311,6 +1342,9 @@ fn narrowing() {
         ("text", "varchar(1000)"),
         ("longtext", "text"),
         ("varchar(300)", "tinytext"),
+        ("character varying(20)", "varchar(10)"),
+        ("numeric(10,2)", "dec(9,2)"),
+        ("int8", "integer"),
         ("varchar(20)", "varbinary(80)"),
         ("varchar(20)", "int"),
         ("datetime(6)", "datetime(3)"),

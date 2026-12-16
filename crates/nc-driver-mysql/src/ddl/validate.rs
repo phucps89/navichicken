@@ -8,8 +8,8 @@ use nc_core::model::{
 
 use super::columns::sets_default_only;
 use super::online::{RENAME_COLUMN, supports};
-use super::types::{ColumnType, label};
-use crate::model::{base_type, inside, skip_quoted, unquoted};
+use super::types::{ColumnType, base_of, label};
+use crate::model::{inside, skip_quoted, unquoted};
 
 /// What [`render`] refuses in `diff`: a column it must write out that has an
 /// unknown type or something that cannot be repeated. A column the diff
@@ -103,7 +103,7 @@ fn attribute_issue(c: &Column, field: Option<&str>, attribute: &str) -> Validati
 fn default_issue(c: &Column, server: &ServerVersion) -> Option<ValidationIssue> {
     let fits = match &c.default {
         None => true,
-        Some(ColumnDefault::Literal { value }) if base_type(&c.data_type) == "bit" => {
+        Some(ColumnDefault::Literal { value }) if base_of(&c.data_type) == "bit" => {
             !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
         }
         Some(ColumnDefault::Literal { .. }) => true,
@@ -152,7 +152,7 @@ fn column_issues(
 /// A `TIMESTAMP NOT NULL` left without a default where the server then adds
 /// attributes, also when only the default is dropped.
 fn timestamp_issue(c: &Column, server: &ServerVersion) -> Option<ValidationIssue> {
-    let is_bare = base_type(&c.data_type) == "timestamp"
+    let is_bare = base_of(&c.data_type) == "timestamp"
         && !c.nullable
         && c.default.is_none()
         && c.generated.is_none();
@@ -170,7 +170,7 @@ fn hides_nullability(c: &Column, server: &ServerVersion) -> bool {
 /// Whether `sql` is a default and nothing more: what follows one would be read
 /// as further attributes of the column (`0 NOT NULL`, `1 UNIQUE`), which the
 /// labels do not know of. That leaves one group in parentheses, one constant,
-/// the current time and, on MariaDB, one function call.
+/// the current time and, on MariaDB, one function call or one column.
 fn is_default(sql: &str, product: SqlProduct) -> bool {
     let sql = sql.trim();
     if !is_one_expression(sql) {
@@ -181,7 +181,7 @@ fn is_default(sql: &str, product: SqlProduct) -> bool {
         || is_group(sql)
         || is_constant(sql)
         || is_current_time(sql)
-        || product == SqlProduct::MariaDb && is_call(sql)
+        || product == SqlProduct::MariaDb && (is_call(sql) || is_name(sql))
 }
 
 /// `( .. )` from the first character to the last.
@@ -235,9 +235,14 @@ fn is_current_time(sql: &str) -> bool {
 
 /// `name( .. )`, as MariaDB shows a default that is one function call.
 fn is_call(sql: &str) -> bool {
-    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let end = sql.find(|c: char| !is_name(c)).unwrap_or(sql.len());
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let end = sql.find(|c: char| !in_name(c)).unwrap_or(sql.len());
     end > 0 && is_group(&sql[end..])
+}
+
+/// A name in backticks, as MariaDB shows a default that is another column.
+fn is_name(sql: &str) -> bool {
+    sql.starts_with('`') && skip_quoted(format!("{sql} ").as_bytes(), 0) == sql.len()
 }
 
 /// Whether `sql` stays one expression wherever it is put: its quotes and
@@ -252,6 +257,9 @@ fn is_one_expression(sql: &str) -> bool {
     for (i, _) in unquoted(s) {
         match s[i] {
             b'\'' | b'"' | b'`' if skip_quoted(s, i) > sql.len() => return false,
+            // With `ANSI_QUOTES` a backslash does not escape in here, and the
+            // text ends elsewhere. No server prints such a string.
+            b'"' if s[i..skip_quoted(s, i)].contains(&b'\\') => return false,
             b'(' => open += 1,
             b')' if open == 0 => return false,
             b')' => open -= 1,
