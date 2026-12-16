@@ -320,7 +320,7 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/ddl.rs`, `crates/nc-driver-mysql/src/snapshots/*.snap`
-- Modify: `crates/nc-driver-mysql/src/{lib,dialect}.rs`, `crates/nc-driver-mysql/Cargo.toml` (dev `insta`), `crates/nc-core/src/ddl.rs` (`explain` constants `mysql_*`), `ui/src/i18n/{en,vi}.json` (`ddl.explain.mysql_*`), `src-tauri/tests/explain_keys_translated.rs` (now also asserts the key set is non-empty, `assert!(!keys.is_empty())`, like `error_codes_translated`'s `>= 45`; F21)
+- Modify: `crates/nc-driver-mysql/src/{lib,dialect}.rs`, `crates/nc-driver-mysql/Cargo.toml` (dev `insta`, `nc-diff`), `crates/nc-driver-mysql/tests/mysql.rs` (round-trip), `crates/nc-core/src/ddl.rs` (`explain` constants `mysql_*`), `ui/src/i18n/{en,vi}.json` (`ddl.explain.mysql_*`), `src-tauri/tests/explain_keys_translated.rs` (now also asserts the key set is non-empty, `assert!(!keys.is_empty())`, like `error_codes_translated`'s `>= 45`; F21)
 
 **Interfaces:**
 - Consumes: Task 1 `SchemaDiff`, `DdlStatement`, `DdlOptions`, `LockMode`, `ServerVersion`; Task 4 `normalize_mysql_type`; `MySqlDialect::quote_ident` / `qualified` / `render_literal`.
@@ -331,40 +331,49 @@ navichicken/
   | AddColumn last | ≥ 8.0.12 | `ADD COLUMN …` | INSTANT | Instant | – |
   | AddColumn not last | ≥ 8.0.29 / < 8.0.29 | `ADD COLUMN … AFTER \`x\`` | INSTANT / INPLACE | Instant / Rewrite | – |
   | AddColumn | 5.7 | `ADD COLUMN …` | INPLACE | Rewrite | – |
+  | AddColumn VIRTUAL generated, last | ≥ 8.0.12 / older | `ADD COLUMN …` | INSTANT / INPLACE | Instant | – |
+  | AddColumn with `AUTO_INCREMENT`, STORED generated, or with a `DEFAULT (expr)` | any | `ADD COLUMN …` | INPLACE (refused, 1845/1846) | Locking | – |
   | DropColumn | ≥ 8.0.29 / older | `DROP COLUMN \`c\`` | INSTANT / INPLACE | Instant / Rewrite | ✓ |
-  | RenameColumn | ≥ 8.0.28 / 8.0.0–8.0.27 / 5.7 | `RENAME COLUMN \`a\` TO \`b\`` / same / `CHANGE COLUMN \`a\` \`b\` <full definition>` | INSTANT / INPLACE / INPLACE | Instant / InPlace / InPlace | – |
-  | AlterColumn default only | ≥ 8.0.12 / 5.7 | `ALTER COLUMN \`c\` SET DEFAULT …` / `DROP DEFAULT` | INSTANT / INPLACE | Instant | – |
-  | AlterColumn comment only, or varchar growth within the same length-byte class | any | `MODIFY COLUMN <full definition>` | INPLACE | InPlace | – |
+  | RenameColumn | ≥ 8.0.28 / 8.0.0–8.0.27 / 5.7 | `RENAME COLUMN \`a\` TO \`b\`` / same / `CHANGE COLUMN \`a\` \`b\` <full definition>` | INSTANT / INPLACE / INPLACE | Instant / InPlace / InPlace (5.7 STORED generated: Locking) | – |
+  | AlterColumn default only | ≥ 8.0.12 / 5.7 | `ALTER COLUMN \`c\` SET DEFAULT …`; no default: `SET DEFAULT NULL` when nullable (`DROP DEFAULT` would leave no default at all), else `DROP DEFAULT`; `MODIFY COLUMN …` for `CURRENT_TIMESTAMP` (a syntax error in `SET DEFAULT`) and for no default on a nullable text/blob/json/geometry column (error 1101) | INSTANT / INPLACE | Instant | – |
+  | AlterColumn `ON UPDATE` only; `enum`/`set` labels appended at the end, same storage size | ≥ 8.0.12 / older | `MODIFY COLUMN …` | INSTANT / INPLACE | Instant | – |
+  | AlterColumn comment only, or varchar/varbinary growth within the same length-byte class (column without its own charset: the class must match for every charset, 1–4 bytes per character) | any | `MODIFY COLUMN <full definition>` | INPLACE | InPlace (comment of a STORED generated column before 8.0.28: Locking) | – |
   | AlterColumn nullable → NOT NULL / NOT NULL → nullable | any | `MODIFY COLUMN …` | INPLACE | Rewrite | ✓ / – |
-  | AlterColumn type change (other) | any | `MODIFY COLUMN …` | INPLACE | Locking | ✓ when narrowing or incompatible |
+  | AlterColumn type change (other, including `enum`/`set` labels removed, renamed, reordered, inserted, or past a storage size) | any | `MODIFY COLUMN …` | INPLACE (refused) | Locking | ✓ when narrowing or incompatible; label removed, renamed or reordered ✓ |
+  | AlterColumn charset / collation / generated expression; type, nullability or position of a generated column | any | `MODIFY COLUMN …` | INPLACE (refused, except on 8.0 for the collation of a column without an index) | Locking | charset ✓, generated ✓ |
+  | AlterColumn `AUTO_INCREMENT` on / off | any | `MODIFY COLUMN …` | INPLACE (refused) | Locking | on ✓ (a row holding 0 gets a new number) / – |
   | AlterColumn position | any | `MODIFY COLUMN … FIRST` / `AFTER` | INPLACE | Rewrite | – |
   | SetOption DefaultCharset | any | `DEFAULT CHARSET=… COLLATE=…` | INPLACE | Instant | – |
   | SetOption Comment / AutoIncrement | any | `COMMENT='…'` / `AUTO_INCREMENT=n` | INPLACE | Instant | – |
-  | SetOption Engine | any | `ENGINE=…` | INPLACE | Rewrite | – |
-  | ConvertCharset | any | `CONVERT TO CHARACTER SET … COLLATE …`; `params.columns` = affected columns | INPLACE | Rewrite | ✓ |
+  | SetOption Engine (nc-diff emits it only for another engine) | any | `ENGINE=…` | INPLACE (refused) | Locking | ✓ when the target does not keep rows (`BLACKHOLE`, `MEMORY`, unknown) |
+  | Any ALTER that the same diff's engine change makes run on a non-InnoDB table | any | as above | INPLACE | Locking | as above |
+  | ConvertCharset | any | `CONVERT TO CHARACTER SET … COLLATE …`; `params.columns` = affected columns | INPLACE (refused, except on 8.0 for utf8mb3 → utf8mb4 or another collation when no converted column is indexed) | Locking | ✓ |
   | CreateTable / RenameTable / DropTable | any | `CREATE TABLE …` / `RENAME TABLE a TO b` / `DROP TABLE` | none | Instant | DropTable ✓ |
 
   INSTANT renders `, ALGORITHM=INSTANT`; INPLACE renders `, ALGORITHM=INPLACE, LOCK=NONE`.
+
+  Every row was probed on real 5.7.44, 8.0.28 and 8.0.46 servers (8.0.11, 8.4 and MariaDB follow the documentation). Where the server refuses `ALGORITHM=INPLACE, LOCK=NONE`, the clause stays (the server is the guard) and the label is Locking. The labels assume an ordinary InnoDB table: with a `FULLTEXT` or `SPATIAL` index, `ROW_FORMAT=COMPRESSED`, a virtual column or another engine, a server may refuse a clause that works otherwise, which the diff does not tell the renderer.
 
   - **Change groups (Task-2-review I3).** Consecutive `SchemaChange::AlterTable` entries with the same `group: Some(n)` (nc-diff sets them; they are adjacent and on one table) render as **one** `ALTER TABLE \`db\`.\`t\` <clause>, <clause>, …` statement, member clauses in diff order. The reason is MySQL error 1075: an `AUTO_INCREMENT` column must be keyed at the end of every statement. In 3a a group is a new `AUTO_INCREMENT` column + the `AddPrimaryKey`/`ReplacePrimaryKey`/`AddIndex` that keys it, or the `DropIndex` + `AddIndex` of a changed index that keys such a column. The statement's:
     - impact is the strongest member's (`Instant` < `InPlace` < `Rewrite` < `Locking`);
     - `data_loss` and `requires_lock` are the OR of the members';
     - `explain_key` and `params` are the last member's;
-    - `Safe` clause is the weakest member's: `ALGORITHM=INSTANT` only when every member supports INSTANT on this server, otherwise `ALGORITHM=INPLACE, LOCK=NONE`.
+    - `Safe` clause is the weakest member's: `ALGORITHM=INSTANT` only when every member supports INSTANT on this server, otherwise `ALGORITHM=INPLACE, LOCK=NONE`; each member is then labelled as it runs in place (an added column is Rewrite, not Instant).
 
     `AllowLocking` appends nothing, as for single changes. A group member is never also rendered alone.
 
   - Column definition order: type, `CHARACTER SET`/`COLLATE` (when set), `GENERATED ALWAYS AS (…) VIRTUAL|STORED`, `NULL`/`NOT NULL`, `DEFAULT`, `ON UPDATE`, `AUTO_INCREMENT`, `COMMENT`. A change that must re-emit a column with a non-empty `unsupported` is not rendered: `validate_design` reports `ddl.unsupported_attribute {column, attribute}` (render returns `ddl.validation_failed` if called anyway).
-  - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family), plus `ddl.unsupported_attribute`.
-  - `MySqlDialect::ddl_session_setup(opts)` = `["SET SESSION lock_wait_timeout = <opts.lock_timeout_secs>"]`.
+  - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family) or has anything after the type, plus `ddl.unsupported_attribute`. Only columns the diff writes out are checked. `ddl.unsupported_attribute` also covers what would not survive rendering: `attribute` = `default` / `generated` / `on_update` for an expression that is not one closed expression (a list, `;`, a comment), `identity`, and `timestamp_without_default` for a `TIMESTAMP NOT NULL` without default on MySQL < 8.0.2 and MariaDB < 10.10, where the server adds `DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` on its own.
+  - Character sets: the model says `utf8mb3` / `utf8mb3_*`; MySQL before 8.0.30 and MariaDB before 10.6 get `utf8` / `utf8_*`.
+  - `MySqlDialect::ddl_session_setup(opts)` = `SET SESSION lock_wait_timeout = <opts.lock_timeout_secs>`, then `SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))`: model expressions and `enum` labels, and rendered comments, use backslash escapes.
   - `MySqlDialect::ddl_failure`: `db.server_error` with `server_code` 1845 or 1846 → `AlgorithmUnsupported`; 1205 → `LockTimeout`.
-  - `fn is_narrowing(from: &str, to: &str) -> bool` (varchar/char length down, decimal precision/scale down, integer family down, text → varchar, any family change except int→bigint-style widening).
+  - `fn is_narrowing(from: &str, to: &str) -> bool` (varchar/char length down, decimal precision/scale down, integer family down, text → varchar, `enum`/`set` labels that are not all kept in order, any family change except int→bigint-style widening and varchar→text).
 
 - [ ] **Step 1: Write failing tests**
   ```rust
   #[test] fn mysql_impact_table() // one case per table row above, for 5.7.44 / 8.0.11 / 8.0.28 / 8.0.36 / 8.4.3 / MariaDB 10.11: (clause per server version, sql suffix, impact, data_loss); e.g. SET DEFAULT on 5.7.44 ends ", ALGORITHM=INPLACE, LOCK=NONE" with Impact::Instant (F07)
-  #[test] fn session_setup_sets_lock_wait_timeout() {
-      assert_eq!(MySqlDialect.ddl_session_setup(&opts(v8_0_36(), 5)), ["SET SESSION lock_wait_timeout = 5"]);
+  #[test] fn session_setup_sets_lock_wait_timeout_and_backslash_escapes() {
+      assert_eq!(MySqlDialect.ddl_session_setup(&opts(v8_0_36(), 5)), ["SET SESSION lock_wait_timeout = 5", "SET SESSION sql_mode = TRIM(…)"]);
   }
   #[test] fn allow_locking_drops_algorithm_and_lock() // every statement of Task 5's change kinds: no "ALGORITHM=" and no "LOCK=" (key changes are Task 6's; F18)
   #[test] fn rename_column_57_uses_change_column_with_full_definition()
@@ -375,6 +384,9 @@ navichicken/
   #[test] fn render_quotes_weird_identifiers_mysql() // `order`, `tên khách`, `a``b` in table/column names in every statement kind
   #[test] fn ddl_failure_maps_1845_1846_1205()
   #[test] fn change_group_renders_as_one_alter_table() // two column changes sharing group Some(1) (e.g. AddColumn + AlterColumn type) → exactly one statement "ALTER TABLE `shop`.`orders` ADD COLUMN …, MODIFY COLUMN …, ALGORITHM=INPLACE, LOCK=NONE", impact = the stronger member's, data_loss = OR; an ungrouped change next to it stays its own statement (Task-2-review I3)
+  #[test] fn enum_and_set_labels()                  // appended → Instant; 255→256, set 8→9 → Locking; removed/renamed/reordered → data_loss
+  // integration (5.7 + 8.0): CREATE and ALTERs run on the server, load_model equals the draft, and the server accepts the Safe clause exactly when the label is not Locking
+  async fn mysql_render_columns_roundtrip(v: &str)
   #[test] fn render_snapshots_mysql_57_80_84()       // insta: one diff with every change kind, per version
   ```
 - [ ] **Step 2:** Run `cargo test -p nc-driver-mysql ddl::`. Expected: FAIL.
@@ -386,7 +398,7 @@ navichicken/
 
 **Files:**
 - Create: `crates/nc-driver-mysql/src/ddl/keys.rs`
-- Modify: `crates/nc-driver-mysql/src/ddl.rs`, snapshots, `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-mysql/tests/mysql.rs`, `crates/nc-driver-mysql/Cargo.toml` (`nc-diff` as a dev-dependency: `mysql_render_create_with_fk_roundtrip` calls `diff_table`, F14)
+- Modify: `crates/nc-driver-mysql/src/ddl.rs`, snapshots, `crates/nc-core/src/ddl.rs` (`explain`), `ui/src/i18n/{en,vi}.json`, `crates/nc-driver-mysql/tests/mysql.rs` (`nc-diff` is already a dev-dependency since Task 5)
 
 **Interfaces:**
 - Consumes: Task 5 clause rule, `validate_design`, render entry point; `SchemaChange::AlterTable.has_rows`.
@@ -394,9 +406,10 @@ navichicken/
 
   | Change | SQL shape | Clause (`Safe`) | Impact | data_loss / lock |
   |---|---|---|---|---|
-  | AddIndex | `ADD [UNIQUE\|FULLTEXT\|SPATIAL] INDEX \`ix\` (\`a\`, \`b\`(10) DESC)`, `USING BTREE\|HASH` when set | INPLACE | InPlace | – |
+  | AddIndex | `ADD [UNIQUE] INDEX \`ix\` (\`a\`, \`b\`(10) DESC)`, `USING BTREE\|HASH` when set | INPLACE | InPlace | – |
+  | AddIndex FULLTEXT / SPATIAL / with an expression part | `ADD FULLTEXT\|SPATIAL INDEX …`, `ADD INDEX \`ix\` ((expr))` | INPLACE (refused, 1846: needs at least `LOCK=SHARED`) | Locking | – |
   | DropIndex | `DROP INDEX \`ix\`` | INPLACE | Instant | unique ✓ |
-  | RenameIndex | `RENAME INDEX \`a\` TO \`b\`` | ≥ 8.0: INSTANT / 5.7: INPLACE | Instant | – |
+  | RenameIndex | `RENAME INDEX \`a\` TO \`b\`` | INPLACE (INSTANT is refused with 1845, also on 8.0.46) | Instant | – |
   | AddPrimaryKey / ReplacePrimaryKey | `ADD PRIMARY KEY (…)` / `DROP PRIMARY KEY, ADD PRIMARY KEY (…)` (one statement, so an `AUTO_INCREMENT` column always stays keyed) | INPLACE | Rewrite | – |
   | DropPrimaryKey | `DROP PRIMARY KEY` | INPLACE (the server refuses; "Run again with lock") | Locking | – |
   | AddForeignKey, `has_rows != Some(false)` | `ADD CONSTRAINT \`fk\` FOREIGN KEY (…) REFERENCES \`db\`.\`t\` (…) ON DELETE … ON UPDATE …, ALGORITHM=COPY` | COPY in both lock modes (F18) | Locking | `requires_lock` (design §4) |
@@ -404,9 +417,12 @@ navichicken/
   | DropForeignKey | `DROP FOREIGN KEY \`fk\`` | INPLACE | Instant | – |
   | AddCheck / DropCheck | `ADD CONSTRAINT \`c\` CHECK (…)` / `DROP CHECK \`c\`` (MariaDB `DROP CONSTRAINT`) | INPLACE / INSTANT | Locking / Instant | – |
 
+  - Probed on 5.7.44, 8.0.28 and 8.0.46 (checks on 8.0 only; expression parts, `USING HASH` and primary key changes with an `AUTO_INCREMENT` column on 5.7.44 and 8.0.46 only, expression parts being 8.0 syntax). `AddIndex`, `DropIndex` (also FULLTEXT, SPATIAL and unique), `DropForeignKey`, `RenameIndex` and the group `DROP INDEX, ADD UNIQUE INDEX` run in place without a rebuild; `AddPrimaryKey` and `ReplacePrimaryKey` rebuild in place (with an `AUTO_INCREMENT` column too); `DropPrimaryKey`, `AddForeignKey` and `AddCheck` are refused in place; `DropCheck` runs INSTANT. On a table that already has a FULLTEXT index, anything that rebuilds it in place (primary key) is refused.
+  - Silent differences to handle, since the server gives no error: 5.7 parses `DESC` in a key part and ignores it, and InnoDB stores `USING HASH` as BTREE, so that `load_model` would not equal the draft.
+  - Plug in at `Renderer::member` (a key change gives a `Member`: its SQL, clause and labels) and `inline_keys` (the key lines of `CREATE TABLE`) in `ddl.rs`; both return `db.not_implemented` for keys until then. `AddForeignKey` needs a third `Clause`, `ALGORITHM=COPY`, kept in both lock modes.
   - `validate_design` adds `ddl.check_unsupported {version}` for any check on MySQL < 8.0.16.
   - `CreateTable` renders PK and checks inline; secondary indexes and FKs arrive as separate changes (Task 2). The exception is an index that keys an `AUTO_INCREMENT` column the PK does not start with: Task 2 leaves it in `CreateTable.table.indexes`, so render every index in `table.indexes` inline (`[UNIQUE] KEY \`ix\` (…)`) (Task-2-review I3).
-  - Change groups render as one statement, per Task 5's group rule. Example: `ALTER TABLE … ADD COLUMN \`id\` int NOT NULL AUTO_INCREMENT FIRST, ADD PRIMARY KEY (\`id\`), ALGORITHM=INPLACE, LOCK=NONE` (Rewrite), and `… DROP INDEX \`ix_id\`, ADD UNIQUE INDEX \`ix_id\` (\`id\`), …` (InPlace, data_loss from the unique drop) (Task-2-review I3).
+  - Change groups render as one statement, per Task 5's group rule. Example: `ALTER TABLE … ADD COLUMN \`id\` int NOT NULL AUTO_INCREMENT FIRST, ADD PRIMARY KEY (\`id\`), ALGORITHM=INPLACE, LOCK=NONE` (Locking: the server refuses, adding an `AUTO_INCREMENT` column needs a lock), and `… DROP INDEX \`ix_id\`, ADD UNIQUE INDEX \`ix_id\` (\`id\`), …` (InPlace, data_loss from the unique drop) (Task-2-review I3).
 
 - [ ] **Step 1: Write failing tests**
   ```rust
@@ -417,7 +433,7 @@ navichicken/
   }
   #[test] fn fk_keeps_algorithm_copy_under_allow_locking() // has_rows Some(true) and Some(false), LockMode::AllowLocking → sql ends with ", ALGORITHM=COPY", no "LOCK=" (F18)
   #[test] fn replace_primary_key_is_one_statement()
-  #[test] fn auto_increment_key_groups_render_as_one_statement() // diff_table-shaped input: AddColumn id(AUTO_INCREMENT)+AddPrimaryKey(id) in group 1 → one statement, Impact::Rewrite; DropIndex+AddIndex of a changed index keying an AUTO_INCREMENT column in group 1 → one statement; CreateTable with PK (tenant_id, id) + KEY ix_id(id), id AUTO_INCREMENT → KEY inline in CREATE TABLE (Task-2-review I3)
+  #[test] fn auto_increment_key_groups_render_as_one_statement() // diff_table-shaped input: AddColumn id(AUTO_INCREMENT)+AddPrimaryKey(id) in group 1 → one statement, Impact::Locking; DropIndex+AddIndex of a changed index keying an AUTO_INCREMENT column in group 1 → one statement; CreateTable with PK (tenant_id, id) + KEY ix_id(id), id AUTO_INCREMENT → KEY inline in CREATE TABLE (Task-2-review I3)
   #[test] fn checks_refused_before_8_0_16()            // 8.0.15 → ddl.check_unsupported{version:"8.0.15"}
   // integration (versions!: 5.7 + 8.0)
   async fn mysql_render_create_with_fk_roundtrip(v: &str)   // render diff_table(None, orders-with-FK) → execute raw → load_model → fingerprint equals the draft's (ids aside)
