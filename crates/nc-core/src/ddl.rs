@@ -328,8 +328,19 @@ pub mod explain {
     pub const MYSQL_TABLE_AUTO_INCREMENT: &str = "mysql_table_auto_increment";
     /// `params.engine`.
     pub const MYSQL_ENGINE: &str = "mysql_engine";
-    /// Any change of a table that is not InnoDB while it runs.
+    // The table keeps a change from running online that others run so:
+    // it is not InnoDB,
     pub const MYSQL_OTHER_ENGINE: &str = "mysql_other_engine";
+    // has a full-text index,
+    pub const MYSQL_FULLTEXT_TABLE: &str = "mysql_fulltext_table";
+    // a spatial index,
+    pub const MYSQL_SPATIAL_TABLE: &str = "mysql_spatial_table";
+    // a virtual column or an index on an expression,
+    pub const MYSQL_VIRTUAL_COLUMN_TABLE: &str = "mysql_virtual_column_table";
+    // is partitioned,
+    pub const MYSQL_PARTITIONED_TABLE: &str = "mysql_partitioned_table";
+    // or is not known.
+    pub const MYSQL_UNKNOWN_TABLE: &str = "mysql_unknown_table";
     /// `params.charset`, `params.columns` (empty).
     pub const MYSQL_CONVERT_CHARSET: &str = "mysql_convert_charset";
     /// `params.charset`, `params.columns`: those with their own collation.

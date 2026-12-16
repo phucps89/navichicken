@@ -2489,14 +2489,15 @@ async fn ddl_options(conn: &dyn Connection, lock_mode: LockMode) -> DdlOptions {
 
 /// A session as the apply engine prepares it, from one with
 /// `NO_BACKSLASH_ESCAPES`.
-async fn ddl_session(conn: &dyn Connection, opts: &DdlOptions) -> Box<dyn SqlSession> {
+async fn ddl_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
+    let opts = ddl_options(conn, LockMode::Safe).await;
     let mut s = default_session(conn).await;
     run(
         s.as_mut(),
         "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')",
     )
     .await;
-    for sql in MySqlDialect.ddl_session_setup(opts) {
+    for sql in MySqlDialect.ddl_session_setup(&opts) {
         run(s.as_mut(), &sql).await;
     }
     let mode = run(s.as_mut(), "SELECT @@sql_mode").await.rows();
@@ -2513,8 +2514,11 @@ async fn ddl_session(conn: &dyn Connection, opts: &DdlOptions) -> Box<dyn SqlSes
 /// Applies the edits of `draft` to `original`. Every label is checked on the
 /// way: in safe mode the server runs a statement exactly when it is not
 /// labelled Locking, and one it refuses runs without its clause.
+///
+/// `s` comes from [`ddl_session`].
 async fn apply_draft(
     conn: &dyn Connection,
+    s: &mut dyn SqlSession,
     db: &TestDb,
     original: Option<&Table>,
     draft: &Table,
@@ -2529,9 +2533,8 @@ async fn apply_draft(
     let statements = MySqlDialect.render_changes(&diff, &safe).unwrap();
     let unguarded = MySqlDialect.render_changes(&diff, &locking).unwrap();
     assert_eq!(statements.len(), unguarded.len());
-    let mut s = ddl_session(conn, &safe).await;
     for (statement, unguarded) in statements.iter().zip(&unguarded) {
-        match try_run(s.as_mut(), &statement.sql).await {
+        match try_run(s, &statement.sql).await {
             Ok(_) => assert_ne!(statement.impact, Impact::Locking, "{}", statement.sql),
             Err(e) => {
                 assert_eq!(
@@ -2541,7 +2544,7 @@ async fn apply_draft(
                     statement.sql
                 );
                 assert_eq!(statement.impact, Impact::Locking, "{}", statement.sql);
-                run(s.as_mut(), &unguarded.sql).await;
+                run(s, &unguarded.sql).await;
             }
         }
     }
@@ -2574,6 +2577,7 @@ fn new_column(name: &str, data_type: &str) -> Column {
 async fn mysql_render_columns_roundtrip(version: &str) {
     let db = containers::mysql(version).await;
     let conn = connect(&db).await;
+    let mut ddl = ddl_session(conn.as_ref()).await;
     let is_8_0 = version == "8.0";
     let draft = Table {
         id: ElementId::new(),
@@ -2630,7 +2634,7 @@ async fn mysql_render_columns_roundtrip(version: &str) {
         has_rows: None,
         unsupported: vec![],
     };
-    let (_, created) = apply_draft(conn.as_ref(), &db, None, &draft).await;
+    let (_, created) = apply_draft(conn.as_ref(), ddl.as_mut(), &db, None, &draft).await;
     let mut s = default_session(conn.as_ref()).await;
     let name = MySqlDialect.qualified(&draft.table);
     for id in [1, 2] {
@@ -2652,7 +2656,8 @@ async fn mysql_render_columns_roundtrip(version: &str) {
         ..new_column("extra", "varchar(10)")
     });
     edited.options.comment = None;
-    let (statements, after) = apply_draft(conn.as_ref(), &db, Some(&created), &edited).await;
+    let (statements, after) =
+        apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&created), &edited).await;
     let impacts: Vec<Impact> = statements.iter().map(|s| s.impact).collect();
     let add = if is_8_0 {
         Impact::Instant
@@ -2683,7 +2688,8 @@ async fn mysql_render_columns_roundtrip(version: &str) {
     let moved = edited.columns.pop().unwrap();
     edited.columns.insert(0, moved);
     edited.columns.insert(2, new_column("giữa", "int"));
-    let (statements, after) = apply_draft(conn.as_ref(), &db, Some(&after), &edited).await;
+    let (statements, after) =
+        apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&after), &edited).await;
     let lossy: Vec<&str> = statements
         .iter()
         .filter(|s| s.data_loss)
@@ -2719,8 +2725,188 @@ async fn mysql_render_columns_roundtrip(version: &str) {
     let mut edited = after.clone();
     edited.options.engine = Some("MyISAM".into());
     edited.columns.push(new_column("cuối", "int"));
-    apply_draft(conn.as_ref(), &db, Some(&after), &edited).await;
+    apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&after), &edited).await;
     db.cleanup().await;
+}
+
+type Edit = fn(&mut Table);
+
+/// Edits the designer makes to a table with the columns of
+/// [`mysql_render_labels_per_table_kind`], each a diff of its own.
+fn designer_edits() -> Vec<(&'static str, Edit)> {
+    fn col<'a>(t: &'a mut Table, name: &str) -> &'a mut Column {
+        t.columns.iter_mut().find(|c| c.name == name).unwrap()
+    }
+    vec![
+        ("default", |t| col(t, "qty").default = literal("5")),
+        ("comment", |t| {
+            col(t, "long_note").comment = Some("ghi chú".into())
+        }),
+        ("longer text", |t| {
+            col(t, "long_note").data_type = "varchar(200)".into()
+        }),
+        ("label", |t| {
+            col(t, "state").data_type = "enum('a','b','c')".into()
+        }),
+        ("table comment", |t| t.options.comment = Some("bảng".into())),
+        ("rename", |t| {
+            col(t, "long_note").name = "longer_note".into();
+            let parts = t.indexes.iter_mut().flat_map(|i| &mut i.parts);
+            for part in parts.filter(|p| p.column.as_deref() == Some("long_note")) {
+                part.column = Some("longer_note".into());
+            }
+        }),
+        ("not null", |t| col(t, "qty").nullable = false),
+        ("nullable", |t| col(t, "qty").nullable = true),
+        ("type", |t| col(t, "qty").data_type = "bigint".into()),
+        ("move", |t| {
+            let moved = t.columns.remove(2);
+            t.columns.insert(1, moved);
+        }),
+        ("move last", |t| {
+            let moved = t.columns.remove(1);
+            t.columns.push(moved);
+        }),
+        ("add last", |t| t.columns.push(new_column("z1", "int"))),
+        ("add two last", |t| {
+            t.columns.push(new_column("z2", "int"));
+            t.columns.push(new_column("z3", "varchar(10)"));
+        }),
+        ("add first", |t| {
+            t.columns.insert(0, new_column("a0", "int"))
+        }),
+        ("add between", |t| {
+            t.columns.insert(2, new_column("m1", "int"))
+        }),
+        ("drop", |t| t.columns.retain(|c| c.name != "m1")),
+        ("several at once", |t| {
+            t.columns.insert(2, new_column("m2", "int"));
+            col(t, "qty").comment = Some("sl".into());
+            col(t, "longer_note").data_type = "varchar(300)".into();
+            t.columns.retain(|c| c.name != "z1");
+        }),
+    ]
+}
+
+/// The label tells whether the server runs a change online, whatever the
+/// table is: [`apply_draft`] checks that for every statement.
+async fn mysql_render_labels_per_table_kind(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let is_8_0 = version == "8.0";
+    // Name, more columns, more keys, options.
+    let mut kinds = vec![
+        ("plain", "", "", "ENGINE = InnoDB"),
+        (
+            "full_text",
+            "",
+            ", FULLTEXT KEY ft (body)",
+            "ENGINE = InnoDB",
+        ),
+        ("spatial", "", ", SPATIAL KEY sp (place)", "ENGINE = InnoDB"),
+        (
+            "compressed",
+            "",
+            "",
+            "ENGINE = InnoDB ROW_FORMAT = COMPRESSED",
+        ),
+        ("key_block", "", "", "ENGINE = InnoDB KEY_BLOCK_SIZE = 8"),
+        (
+            "virtual_column",
+            ", twice INT GENERATED ALWAYS AS (id * 2) VIRTUAL",
+            "",
+            "ENGINE = InnoDB",
+        ),
+        (
+            "virtual_indexed",
+            ", twice INT GENERATED ALWAYS AS (id * 2) VIRTUAL",
+            ", KEY ix_twice (twice)",
+            "ENGINE = InnoDB",
+        ),
+        ("myisam", "", "", "ENGINE = MyISAM"),
+        (
+            "everything",
+            ", twice INT GENERATED ALWAYS AS (id * 2) VIRTUAL",
+            ", FULLTEXT KEY ft (body), SPATIAL KEY sp (place)",
+            "ENGINE = InnoDB",
+        ),
+    ];
+    if is_8_0 {
+        kinds.push((
+            "expression_index",
+            "",
+            ", KEY ex ((id + 1))",
+            "ENGINE = InnoDB",
+        ));
+    }
+    for (kind, columns, keys, options) in kinds {
+        let sql = format!(
+            "CREATE TABLE `{kind}` (
+                id INT NOT NULL, qty INT NULL, long_note VARCHAR(100) NULL,
+                state ENUM('a','b') NULL, body TEXT NULL, place POINT NOT NULL{columns},
+                PRIMARY KEY (id), KEY ix_note (long_note(10)){keys}
+            ) {options} DEFAULT CHARSET = utf8mb4"
+        );
+        run(s.as_mut(), &sql).await;
+        let sql = format!(
+            "INSERT INTO `{kind}` (id, qty, long_note, state, body, place) VALUES
+                (1, 1, 'x', 'a', 'b', ST_GeomFromText('POINT(1 1)')),
+                (2, 2, 'y', 'b', 'c', ST_GeomFromText('POINT(2 2)'))"
+        );
+        run(s.as_mut(), &sql).await;
+        check_designer_edits(conn.as_ref(), &db, kind).await;
+        let rows = run(
+            s.as_mut(),
+            &format!("SELECT id, qty, longer_note, state, body FROM `{kind}` ORDER BY id"),
+        )
+        .await
+        .rows();
+        let text = |v: &str| Value::Text(v.into());
+        assert_eq!(
+            rows,
+            [
+                vec![
+                    Value::Int(1),
+                    Value::Int(1),
+                    text("x"),
+                    text("a"),
+                    text("b")
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(2),
+                    text("y"),
+                    text("b"),
+                    text("c")
+                ],
+            ],
+            "{kind}"
+        );
+    }
+    // Neither text nor geometry columns go with partitions and full text.
+    run(
+        s.as_mut(),
+        "CREATE TABLE partitioned (
+            id INT NOT NULL, qty INT NULL, long_note VARCHAR(100) NULL, state ENUM('a','b') NULL,
+            PRIMARY KEY (id)
+        ) DEFAULT CHARSET = utf8mb4 PARTITION BY HASH (id) PARTITIONS 2",
+    )
+    .await;
+    check_designer_edits(conn.as_ref(), &db, "partitioned").await;
+    db.cleanup().await;
+}
+
+async fn check_designer_edits(conn: &dyn Connection, db: &TestDb, table: &str) {
+    let mut ddl = ddl_session(conn).await;
+    let mut current = load_table(conn, db, table).await;
+    for (name, edit) in designer_edits() {
+        let mut draft = current.clone();
+        edit(&mut draft);
+        let (statements, after) = apply_draft(conn, ddl.as_mut(), db, Some(&current), &draft).await;
+        assert!(!statements.is_empty(), "{table}: {name}");
+        current = after;
+    }
 }
 
 // ---------------------------------------------------------------- matrix
@@ -2797,6 +2983,7 @@ versions!(
         mysql_load_model_with_broken_tables,
         mysql_load_model_hidden_columns,
         mysql_render_columns_roundtrip,
+        mysql_render_labels_per_table_kind,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.

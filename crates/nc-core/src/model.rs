@@ -438,9 +438,17 @@ pub enum SchemaChange {
 #[serde(rename_all = "snake_case")]
 pub struct SchemaDiff {
     pub changes: Vec<SchemaChange>,
+    /// Every existing table the changes alter, as it was loaded: before any
+    /// of them ran and under the name it had then. Renderers read from it
+    /// what decides how a change runs (its engine, indexes, columns, charset).
+    /// A table missing here is one nothing is known about; a created one is
+    /// in its `CreateTable`.
+    #[serde(default)]
+    pub tables: Vec<Table>,
 }
 
 impl SchemaDiff {
+    /// Whether there is nothing to run, whatever `tables` holds.
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
@@ -767,8 +775,14 @@ mod tests {
                 },
                 group: None,
             }],
+            tables: vec![],
         };
         assert!(!diff.is_empty());
+        let only_tables = SchemaDiff {
+            tables: vec![orders()],
+            ..SchemaDiff::default()
+        };
+        assert!(only_tables.is_empty());
         let json = serde_json::to_value(&diff).unwrap();
         assert_eq!(json["changes"][0]["kind"], "alter_table");
         assert_eq!(json["changes"][0]["change"]["kind"], "set_option");
@@ -779,8 +793,9 @@ mod tests {
         assert_eq!(json["changes"][0]["group"], serde_json::Value::Null);
         let back: SchemaDiff = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(back, diff);
-        // A change saved before `group` existed loads as standing alone.
+        // A diff saved before `tables` and `group` existed still loads.
         let mut old = json;
+        old.as_object_mut().unwrap().remove("tables");
         old["changes"][0].as_object_mut().unwrap().remove("group");
         assert_eq!(serde_json::from_value::<SchemaDiff>(old).unwrap(), diff);
         assert_eq!(

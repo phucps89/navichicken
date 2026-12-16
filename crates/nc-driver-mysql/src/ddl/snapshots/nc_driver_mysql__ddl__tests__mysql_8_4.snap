@@ -1,5 +1,5 @@
 ---
-source: crates/nc-driver-mysql/src/ddl.rs
+source: crates/nc-driver-mysql/src/ddl/tests.rs
 expression: text
 ---
 -- Instant mysql_create_table [table=orders]

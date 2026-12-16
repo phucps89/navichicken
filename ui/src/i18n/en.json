@@ -638,6 +638,11 @@
       "mysql_table_auto_increment": "Sets the next AUTO_INCREMENT value to {{value}}, or to the highest value in use plus one if that is greater.",
       "mysql_engine": "Moves the table to the storage engine {{engine}}. The table is copied and writes wait until it is done.",
       "mysql_other_engine": "The table does not use InnoDB when this runs, so it may be copied, and writes wait until it is done.",
+      "mysql_fulltext_table": "The table has a full-text index, so it is copied for this change and writes wait until it is done.",
+      "mysql_spatial_table": "The table has a spatial index, so writes wait while it is rebuilt for this change.",
+      "mysql_virtual_column_table": "The table has a virtual column or an index on an expression, so it is copied for this change and writes wait until it is done.",
+      "mysql_partitioned_table": "The table is partitioned, so this server copies it for this change and writes wait until it is done.",
+      "mysql_unknown_table": "The structure of the table is not known here, so this is expected to lock it.",
       "mysql_convert_charset": "Converts the text columns to {{charset}}. Writes wait until it is done, and characters that {{charset}} does not have are lost.",
       "mysql_convert_charset_columns": "Converts the text columns to {{charset}}, including those with a collation of their own ({{columns}}). Writes wait until it is done, and characters that {{charset}} does not have are lost."
     }

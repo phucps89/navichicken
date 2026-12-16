@@ -1,0 +1,224 @@
+//! What is known about the tables of a diff at each of its statements.
+
+use nc_core::TableRef;
+use nc_core::model::{
+    Column, ColumnPosition, Index, SchemaChange, SchemaDiff, Table, TableChange, TableOption,
+};
+
+use crate::model::charset_of;
+
+/// A table as the statements rendered so far leave it.
+#[derive(Debug, Clone)]
+pub(super) struct TableState {
+    table: Table,
+    /// InnoDB keeps the hidden column of a full-text index it dropped.
+    dropped_fulltext: bool,
+}
+
+pub(super) fn is_virtual(column: &Column) -> bool {
+    column.generated.as_ref().is_some_and(|g| !g.stored)
+}
+
+impl TableState {
+    fn new(table: &Table) -> Self {
+        Self {
+            table: table.clone(),
+            dropped_fulltext: false,
+        }
+    }
+
+    /// A table created without naming an engine gets the server's default,
+    /// which is taken for InnoDB; a loaded one has its engine.
+    pub(super) fn is_innodb(&self) -> bool {
+        let engine = self.table.options.engine.as_deref();
+        engine.is_none_or(|e| e.eq_ignore_ascii_case("innodb"))
+    }
+
+    /// `method` is `FULLTEXT` or `SPATIAL`.
+    fn has_index(&self, method: &str) -> bool {
+        let is = |i: &Index| {
+            let own = i.method.as_deref();
+            own.is_some_and(|m| m.eq_ignore_ascii_case(method))
+        };
+        self.table.indexes.iter().any(is)
+    }
+
+    pub(super) fn has_fulltext_index(&self) -> bool {
+        self.has_index("FULLTEXT")
+    }
+
+    pub(super) fn has_spatial_index(&self) -> bool {
+        self.has_index("SPATIAL")
+    }
+
+    /// Such an index is kept on a hidden virtual column after all others.
+    fn has_expression_index(&self) -> bool {
+        let mut parts = self.table.indexes.iter().flat_map(|i| &i.parts);
+        parts.any(|p| p.expression.is_some())
+    }
+
+    /// Whether `change` gives a virtual column that stays another place in the
+    /// column order (an expression index has a hidden one).
+    pub(super) fn shifts_virtual_column(&self, change: &TableChange) -> bool {
+        let mut after = self.clone();
+        after.apply(change);
+        let (before, after) = (&self.table.columns, &after.table.columns);
+        let shifted = before.iter().enumerate().any(|(i, c)| {
+            let now = after.iter().position(|a| a.name == c.name);
+            is_virtual(c) && now.is_some_and(|now| now != i)
+        });
+        shifted || self.has_expression_index() && before.len() != after.len()
+    }
+
+    pub(super) fn is_partitioned(&self) -> bool {
+        let mut other = self.table.unsupported.iter();
+        self.table.options.partition.is_some() || other.any(|o| o == "partitioned")
+    }
+
+    /// Whether InnoDB may add and drop columns of this table instantly.
+    /// `KEY_BLOCK_SIZE` alone makes it compressed too.
+    pub(super) fn has_instant_columns(&self) -> bool {
+        let compressed = self.table.unsupported.iter().any(|o| {
+            let o = o.to_ascii_lowercase();
+            o == "row_format=compressed" || o.starts_with("key_block_size=")
+        });
+        !(compressed || self.has_fulltext_index() || self.dropped_fulltext)
+    }
+
+    /// Whether a column added at `position` comes after all others.
+    pub(super) fn is_last(&self, position: &ColumnPosition) -> bool {
+        match position {
+            ColumnPosition::Last => true,
+            ColumnPosition::First => self.table.columns.is_empty(),
+            ColumnPosition::After { column } => {
+                self.table.columns.last().is_some_and(|c| c.name == *column)
+            }
+        }
+    }
+
+    /// The charset of a text column that names none.
+    pub(super) fn charset(&self) -> Option<String> {
+        let options = &self.table.options;
+        let of_collation = || options.collation.as_deref().map(charset_of);
+        options.charset.clone().or_else(of_collation)
+    }
+
+    fn insert(&mut self, column: Column, position: &ColumnPosition) {
+        let columns = &mut self.table.columns;
+        let at = match position {
+            ColumnPosition::First => 0,
+            ColumnPosition::Last => columns.len(),
+            ColumnPosition::After { column } => columns
+                .iter()
+                .position(|c| c.name == *column)
+                .map_or(columns.len(), |i| i + 1),
+        };
+        columns.insert(at, column);
+    }
+
+    /// Foreign keys and checks are not followed: no label depends on them.
+    fn apply(&mut self, change: &TableChange) {
+        let table = &mut self.table;
+        match change {
+            TableChange::AddColumn { column, position } => self.insert(column.clone(), position),
+            TableChange::DropColumn { column } => {
+                table.columns.retain(|c| c.name != column.name);
+                for index in &mut table.indexes {
+                    let kept = |c: &Option<String>| c.as_ref() != Some(&column.name);
+                    index.parts.retain(|p| kept(&p.column));
+                }
+                table.indexes.retain(|i| !i.parts.is_empty());
+            }
+            TableChange::RenameColumn { from, column } => {
+                for c in table.columns.iter_mut().filter(|c| c.name == *from) {
+                    *c = column.clone();
+                }
+                let parts = table.indexes.iter_mut().flat_map(|i| &mut i.parts);
+                for part in parts.filter(|p| p.column.as_ref() == Some(from)) {
+                    part.column = Some(column.name.clone());
+                }
+            }
+            TableChange::AlterColumn { from, to, position } => match position {
+                Some(position) => {
+                    table.columns.retain(|c| c.name != from.name);
+                    self.insert(to.clone(), position);
+                }
+                None => {
+                    for c in table.columns.iter_mut().filter(|c| c.name == from.name) {
+                        *c = to.clone();
+                    }
+                }
+            },
+            TableChange::AddPrimaryKey { key } | TableChange::ReplacePrimaryKey { to: key, .. } => {
+                table.primary_key = Some(key.clone());
+            }
+            TableChange::DropPrimaryKey { .. } => table.primary_key = None,
+            TableChange::AddIndex { index } => table.indexes.push(index.clone()),
+            TableChange::DropIndex { index } => {
+                let before = self.has_fulltext_index();
+                self.table.indexes.retain(|i| i.name != index.name);
+                self.dropped_fulltext |= before && !self.has_fulltext_index();
+            }
+            TableChange::RenameIndex { from, index } => {
+                for i in table.indexes.iter_mut().filter(|i| i.name == *from) {
+                    i.name = index.name.clone();
+                }
+            }
+            TableChange::SetOption { option } => match option {
+                TableOption::Engine { engine } => table.options.engine = Some(engine.clone()),
+                TableOption::DefaultCharset { charset, collation } => {
+                    table.options.charset = Some(charset.clone());
+                    table.options.collation = collation.clone();
+                }
+                TableOption::Comment { .. }
+                | TableOption::AutoIncrement { .. }
+                | TableOption::Tablespace { .. } => {}
+            },
+            TableChange::ConvertCharset {
+                charset, collation, ..
+            } => {
+                table.options.charset = Some(charset.clone());
+                table.options.collation = collation.clone();
+                for c in &mut table.columns {
+                    c.charset = None;
+                    c.collation = None;
+                }
+            }
+            TableChange::AddForeignKey { .. }
+            | TableChange::DropForeignKey { .. }
+            | TableChange::AddCheck { .. }
+            | TableChange::DropCheck { .. } => {}
+        }
+    }
+}
+
+/// The tables of a diff, followed through its changes.
+pub(super) struct Tables(Vec<TableState>);
+
+impl Tables {
+    pub(super) fn of(diff: &SchemaDiff) -> Self {
+        Self(diff.tables.iter().map(TableState::new).collect())
+    }
+
+    /// `None` for a table the diff says nothing about.
+    pub(super) fn get(&self, table: &TableRef) -> Option<&TableState> {
+        self.0.iter().find(|t| t.table.table == *table)
+    }
+
+    pub(super) fn apply(&mut self, change: &SchemaChange) {
+        match change {
+            SchemaChange::CreateTable { table } => self.0.push(TableState::new(table)),
+            SchemaChange::DropTable { table } => self.0.retain(|t| t.table.table != *table),
+            SchemaChange::RenameTable { from, to } => {
+                for t in self.0.iter_mut().filter(|t| t.table.table == *from) {
+                    t.table.table.name = to.clone();
+                }
+            }
+            SchemaChange::AlterTable { table, change, .. } => {
+                if let Some(t) = self.0.iter_mut().find(|t| t.table.table == *table) {
+                    t.apply(change);
+                }
+            }
+        }
+    }
+}

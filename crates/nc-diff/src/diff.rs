@@ -39,6 +39,8 @@ use std::collections::{HashMap, HashSet};
 ///   index that keys it (when the primary key does not start with it), and
 ///   the drop and add of a changed index that keys it share a group (see
 ///   [`order_changes`] for groups).
+/// - `SchemaDiff::tables` holds `original` when there are changes to it; it
+///   is empty for a new table.
 pub fn diff_table(
     original: Option<&Table>,
     draft: &Table,
@@ -59,7 +61,9 @@ pub fn diff_table(
                 .collect()
         }
     };
+    let altered = original.filter(|_| !changes.is_empty());
     SchemaDiff {
+        tables: altered.cloned().into_iter().collect(),
         changes: order_changes(changes),
     }
 }
@@ -631,6 +635,18 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn diff_carries_the_original_table() {
+        let (orig, mut draft) = orders();
+        assert_eq!(diff_table(Some(&orig), &draft, None), SchemaDiff::default());
+        draft.columns[2].comment = Some("x".into());
+        assert_eq!(
+            diff_table(Some(&orig), &draft, None).tables,
+            std::slice::from_ref(&orig)
+        );
+        assert_eq!(diff_table(None, &draft, None).tables, vec![]);
     }
 
     #[test]

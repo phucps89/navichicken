@@ -638,6 +638,11 @@
       "mysql_table_auto_increment": "Đặt giá trị AUTO_INCREMENT kế tiếp là {{value}}, hoặc giá trị lớn nhất đang dùng cộng một nếu số đó lớn hơn.",
       "mysql_engine": "Chuyển bảng sang storage engine {{engine}}. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong.",
       "mysql_other_engine": "Khi lệnh này chạy, bảng không dùng InnoDB nên có thể phải chép lại bảng, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_fulltext_table": "Bảng có chỉ mục full-text nên phải chép lại bảng cho thay đổi này, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_spatial_table": "Bảng có chỉ mục không gian (spatial) nên các lệnh ghi phải chờ trong khi dựng lại bảng cho thay đổi này.",
+      "mysql_virtual_column_table": "Bảng có cột ảo hoặc chỉ mục trên biểu thức nên phải chép lại bảng cho thay đổi này, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_partitioned_table": "Bảng được phân vùng nên máy chủ này phải chép lại bảng cho thay đổi này, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_unknown_table": "Không biết cấu trúc của bảng nên coi như lệnh này sẽ khoá bảng.",
       "mysql_convert_charset": "Chuyển các cột văn bản sang {{charset}}. Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất.",
       "mysql_convert_charset_columns": "Chuyển các cột văn bản sang {{charset}}, kể cả các cột có collation riêng ({{columns}}). Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất."
     }
