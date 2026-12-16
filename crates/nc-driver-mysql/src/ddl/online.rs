@@ -4,10 +4,12 @@
 //! MySQL does one of five kinds of work for a change, each with limits of its
 //! own ([`Online`]). They were probed on 5.7.44, 8.0.28 and 8.0.46 servers,
 //! for plain, `FULLTEXT`, `SPATIAL`, compressed, virtual-column,
-//! expression-index, partitioned and non-InnoDB tables. Two things no
-//! definition shows make a server refuse `INSTANT` against the prediction: a
-//! full-text index that was dropped some time ago, and the 64 column changes a
-//! table can take instantly (error 4092). It then rebuilds the table in place.
+//! expression-index, partitioned and non-InnoDB tables. Three
+//! things no definition shows make a server refuse a clause against the
+//! prediction. A full-text index that was dropped some time ago, and the 64
+//! column changes a table can take instantly (error 4092), rule out `INSTANT`:
+//! the table is then rebuilt in place. Without strict mode, making a nullable
+//! column NOT NULL in place is refused (1846), and the table is copied.
 
 use nc_core::ddl::{Impact, ServerVersion, SqlProduct, explain};
 

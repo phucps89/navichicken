@@ -96,6 +96,9 @@ pub struct MergeOutcome {
 ///    name, inbound foreign keys, `has_rows` and `unsupported` come from
 ///    `fresh`.
 ///
+/// A column the draft retypes has the charset and collation the server left
+/// it with, once the server has the new type: they are no edit of the draft.
+///
 /// Names compare exactly; a clash in case only (MySQL) is left to
 /// validation (`ddl.duplicate_name`).
 pub fn merge_draft(
@@ -104,6 +107,8 @@ pub fn merge_draft(
     fresh: &Table,
     applied: Option<&[SchemaChange]>,
 ) -> MergeOutcome {
+    let settled = settle_retyped(original, draft, fresh);
+    let draft = &settled;
     // With a record of what ran, merge against what the server should hold.
     let rebased = applied.map(|changes| rebase(original, changes));
     let original = rebased.as_ref().unwrap_or(original);
@@ -590,6 +595,29 @@ fn relabel<T: Element>(reference: &[T], fresh: &[T]) -> Option<Vec<T>> {
     Some(relabelled)
 }
 
+/// The draft with what a type change took along: a column retyped to one
+/// without a character set loses its charset and collation on the server,
+/// while the draft still has the original's. Where the draft left them alone
+/// and the server has the new type, they are the server's.
+fn settle_retyped(original: &Table, draft: &Table, fresh: &Table) -> Table {
+    let mut draft = draft.clone();
+    for d in &mut draft.columns {
+        let Some(o) = original.columns.iter().find(|o| o.id == d.id) else {
+            continue;
+        };
+        let untouched = (&d.charset, &d.collation) == (&o.charset, &o.collation);
+        let on_server = fresh.columns.iter().find(|f| f.name == d.name);
+        if let Some(f) = on_server.filter(|f| f.data_type == d.data_type)
+            && d.data_type != o.data_type
+            && untouched
+        {
+            d.charset = f.charset.clone();
+            d.collation = f.collation.clone();
+        }
+    }
+    draft
+}
+
 /// When `fresh` is the draft (ids, `auto_increment` and `has_rows` aside)
 /// and not the original, the draft fully ran: `fresh` under the draft's
 /// ids, with nothing pending.
@@ -896,6 +924,36 @@ mod tests {
     use super::*;
     use crate::diff_table;
     use crate::fixtures::*;
+
+    /// A column retyped to one without a character set loses the one it had:
+    /// the change is done, with or without a rename or a record of it.
+    #[test]
+    fn retyped_column_without_its_charset_is_applied() {
+        let (mut orig, _) = orders();
+        orig.columns[2].charset = Some("latin1".into());
+        orig.columns[2].collation = Some("latin1_bin".into());
+        for name in ["note", "amount"] {
+            let mut draft = orig.clone();
+            draft.columns[2].name = name.into();
+            draft.columns[2].data_type = "int".into();
+            let mut fresh = reload(&draft);
+            fresh.columns[2].charset = None;
+            fresh.columns[2].collation = None;
+            let ran = diff_table(Some(&orig), &draft, None).changes;
+            for applied in [None, Some(ran.as_slice())] {
+                let merged = merge_draft(&orig, &draft, &fresh, applied);
+                assert_eq!(merged.conflicts, [], "{name}");
+                assert_eq!(merged.draft.columns[2].id, orig.columns[2].id, "{name}");
+                let left = diff_table(Some(&merged.original), &merged.draft, None);
+                assert_eq!(left.changes, [], "{name}");
+            }
+        }
+        // Not run yet: the draft is still pending as it was.
+        let mut draft = orig.clone();
+        draft.columns[2].data_type = "int".into();
+        let merged = merge_draft(&orig, &draft, &reload(&orig), None);
+        assert_eq!(merged.draft.columns, draft.columns);
+    }
 
     /// [`merge_draft`] without a record of what ran.
     fn merge(original: &Table, draft: &Table, fresh: &Table) -> MergeOutcome {

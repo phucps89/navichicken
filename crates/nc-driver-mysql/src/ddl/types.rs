@@ -1,7 +1,7 @@
 //! Column types taken apart: which are valid, which lose data, and which
 //! changes leave the stored values as they are.
 
-use crate::model::{normalize_mysql_type, skip_quoted, type_tokens, unquote};
+use crate::model::{base_type, normalize_mysql_type, skip_quoted, type_tokens, unquote};
 
 const INTEGERS: [&str; 5] = ["tinyint", "smallint", "mediumint", "int", "bigint"];
 pub(super) const GEOMETRIES: [&str; 8] = [
@@ -124,9 +124,15 @@ impl ColumnType {
 
 /// The text of the quoted string `sql`; `None` when it is none or does not
 /// end.
-fn label(sql: &str) -> Option<Vec<u8>> {
+pub(super) fn label(sql: &str) -> Option<Vec<u8>> {
     let closed = skip_quoted(format!("{sql} ").as_bytes(), 0) == sql.len();
     (sql.starts_with('\'') && closed).then(|| unquote(sql.as_bytes()))
+}
+
+/// Whether columns of the type have a character set and a collation.
+pub(super) fn has_charset(data_type: &str) -> bool {
+    let base = base_type(data_type);
+    matches!(base.as_str(), "char" | "varchar" | "enum" | "set") || base.ends_with("text")
 }
 
 /// How many bytes a `text` or `blob` type holds.

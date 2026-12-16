@@ -12,7 +12,8 @@ use super::online::{
 };
 use super::table::{TableState, is_virtual};
 use super::types::{
-    ColumnType, GEOMETRIES, appends_labels, grows_in_place, is_narrowing, text_capacity,
+    ColumnType, GEOMETRIES, appends_labels, grows_in_place, has_charset, is_narrowing,
+    text_capacity,
 };
 use super::{keys_not_rendered, refused};
 use crate::dialect::MySqlDialect;
@@ -71,17 +72,20 @@ pub(super) fn definition(c: &Column, server: &ServerVersion) -> String {
         sql.push(' ');
         sql.push_str(part);
     };
-    if let Some(charset) = &c.charset {
+    // A text column that gets another type still has both in the draft.
+    let is_text = has_charset(&c.data_type);
+    if let Some(charset) = c.charset.as_ref().filter(|_| is_text) {
         push(&format!("CHARACTER SET {}", charset_name(charset, server)));
     }
-    if let Some(collation) = &c.collation {
+    if let Some(collation) = c.collation.as_ref().filter(|_| is_text) {
         push(&format!("COLLATE {}", charset_name(collation, server)));
     }
     if let Some(GeneratedColumn { expression, stored }) = &c.generated {
         let kind = if *stored { "STORED" } else { "VIRTUAL" };
         push(&format!("GENERATED ALWAYS AS ({expression}) {kind}"));
     }
-    // MariaDB has no NULL or NOT NULL on a generated column. Elsewhere it is
+    // MariaDB has no NULL or NOT NULL on a generated column, and NOT NULL on
+    // one is refused ([`super::design_issues`]). Elsewhere it is
     // always said: a 5.7 TIMESTAMP is NOT NULL otherwise.
     if c.generated.is_none() || server.product != SqlProduct::MariaDb {
         push(if c.nullable { "NULL" } else { "NOT NULL" });
@@ -228,9 +232,12 @@ impl Renderer<'_> {
 
     fn rename_column(&self, from: &str, c: &Column) -> Member {
         let instant = self.0.definition(Some(INSTANT_RENAME), Impact::Instant);
+        // InnoDB also renames it in the foreign keys that point at it, which
+        // `INSTANT` does not do.
+        let is_referenced = self.0.table.is_some_and(|t| t.is_referenced(from));
         let mut prediction = match instant.clause {
-            Clause::Instant => instant,
-            Clause::InPlace => self.0.definition(None, Impact::InPlace),
+            Clause::Instant if !is_referenced => instant,
+            _ => self.0.definition(None, Impact::InPlace),
         };
         let mut key = explain::MYSQL_RENAME_COLUMN;
         let sql = if supports(self.0.server, RENAME_COLUMN) {
@@ -309,7 +316,9 @@ impl Renderer<'_> {
         let renullable = from.nullable != to.nullable;
         let numbering = from.auto_increment != to.auto_increment;
         let regenerated = from.generated != to.generated;
-        let recoded = from.charset != to.charset || from.collation != to.collation;
+        let both_text = has_charset(&from.data_type) && has_charset(&to.data_type);
+        let other_charset = both_text && from.charset != to.charset;
+        let recoded = other_charset || both_text && from.collation != to.collation;
         let copies_generated = to.generated.as_ref().is_some_and(|g| {
             retyped
                 || renullable
@@ -353,7 +362,7 @@ impl Renderer<'_> {
         };
         let loses = renullable && !to.nullable
             || retyped && is_narrowing(&from.data_type, &to.data_type)
-            || from.charset != to.charset
+            || other_charset
             || regenerated
             // A row holding 0 is given a number.
             || to.auto_increment && !from.auto_increment;

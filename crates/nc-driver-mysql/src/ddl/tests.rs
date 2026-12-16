@@ -779,6 +779,20 @@ fn expressions_stay_inside_their_clause() {
         "b'101'",
         "0xFF00",
         "(1 - -1)",
+        " (1) ",
+        "-1",
+        "+1.5e-3",
+        ".5",
+        "'it''s; --'",
+        "x'4142'",
+        "_utf8mb4'a'",
+        "_utf8mb4 X'41'",
+        "NULL",
+        "true",
+        "now()",
+        "NOW(6)",
+        "current_timestamp()",
+        "LOCALTIMESTAMP",
     ] {
         assert_eq!(check(good), [], "{good}");
     }
@@ -794,6 +808,29 @@ fn expressions_stay_inside_their_clause() {
         "1 /* x",
         "'a",
         "('a\\')",
+        // Valid SQL, but more than a default.
+        "(0) NOT NULL",
+        "(0) NOT NULL COMMENT 'x'",
+        "(0) UNIQUE KEY COMMENT (1)",
+        "0 UNIQUE",
+        "0 NOT NULL",
+        "CURRENT_TIMESTAMP NOT NULL",
+        "CURRENT_TIMESTAMP  NOT NULL",
+        "CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP",
+        "now() NOT NULL",
+        "now() + (1)",
+        "now",
+        "'a' COLLATE utf8mb4_bin",
+        "'a' 'b'",
+        "_utf8mb4 'a' UNIQUE",
+        "b'1' UNIQUE",
+        "0x41 UNIQUE",
+        "NULL UNIQUE",
+        "1 + 1",
+        "uuid()",
+        "(1 --\u{7f})",
+        "(1 --\u{1})",
+        "1 --\u{7f}",
     ] {
         assert_eq!(
             check(bad),
@@ -809,6 +846,19 @@ fn expressions_stay_inside_their_clause() {
     });
     let found = issues(vec![alter(add(c, ColumnPosition::Last))], v8_0_36());
     assert_eq!(found[0].1, "attribute=generated column=c");
+    // `ON UPDATE` takes the current time only.
+    let updated = |sql: &str| {
+        let c = change(&column("at", "datetime"), |c| {
+            c.on_update = Some(sql.into())
+        });
+        issues(vec![alter(c)], v8_0_36())
+    };
+    for good in ["CURRENT_TIMESTAMP", "current_timestamp()", "NOW(6)"] {
+        assert_eq!(updated(good), [], "{good}");
+    }
+    for bad in ["CURRENT_TIMESTAMP NOT NULL", "(now())", "1", "now", ""] {
+        assert_eq!(updated(bad)[0].1, "attribute=on_update column=at", "{bad}");
+    }
 }
 
 /// Without `explicit_defaults_for_timestamp` the server would give such a
@@ -826,9 +876,268 @@ fn timestamp_without_default_is_refused_on_old_servers() {
     }
     for fine in [
         column("at", "timestamp"),
-        with(c, |c| c.default = expression("CURRENT_TIMESTAMP")),
+        with(c.clone(), |c| c.default = expression("CURRENT_TIMESTAMP")),
     ] {
         assert_eq!(issues(add(&fine), v5_7()), []);
+    }
+
+    // Every way to such a column: `ALTER COLUMN .. DROP DEFAULT` adds the
+    // attributes as well.
+    let dated = with(c.clone(), |c| c.default = literal("2020-01-01 00:00:00"));
+    let drop_default = |c: &Column| change(c, |c| c.default = None);
+    let precise = with(dated.clone(), |c| c.data_type = "timestamp(3)".into());
+    let mut created = orders();
+    created.columns.push(c.clone());
+    let paths = [
+        vec![alter(drop_default(&dated))],
+        vec![alter(drop_default(&precise))],
+        vec![alter(change(&column("at", "timestamp"), |c| {
+            c.nullable = false
+        }))],
+        vec![alter(change(&not_null(column("at", "datetime")), |c| {
+            c.data_type = "timestamp".into()
+        }))],
+        vec![alter(change(&c, |c| c.comment = Some("x".into())))],
+        vec![alter(TableChange::RenameColumn {
+            from: "old".into(),
+            column: c.clone(),
+        })],
+        vec![
+            in_group(named("add last"), Some(1)),
+            in_group(drop_default(&dated), Some(1)),
+        ],
+        vec![SchemaChange::CreateTable { table: created }],
+    ];
+    for changes in paths {
+        let found = issues(changes.clone(), v5_7());
+        assert_eq!(found.len(), 1, "{changes:?}");
+        assert!(found[0].1.contains(refused), "{found:?}");
+        assert!(try_render(changes.clone(), v5_7(), LockMode::Safe).is_err());
+        assert_eq!(issues(changes, v8_0_36()), []);
+    }
+    // NULL is a default like any other.
+    let nullable = with(dated, |c| c.nullable = true);
+    assert_eq!(
+        body(drop_default(&nullable), v5_7()),
+        "ALTER COLUMN `at` SET DEFAULT NULL"
+    );
+}
+
+/// 8.0 runs the rename of a column a foreign key points at in place only.
+#[test]
+fn renaming_a_referenced_column_runs_in_place() {
+    use nc_core::model::{FkAction, ForeignKey, InboundForeignKey};
+    let rename = |from: &str, to: &str| {
+        alter(TableChange::RenameColumn {
+            from: from.into(),
+            column: not_null(column(to, "int")),
+        })
+    };
+    let own = |ref_column: &str| ForeignKey {
+        id: ElementId("fk".into()),
+        name: "fk_parent".into(),
+        columns: vec!["total".into()],
+        ref_table: tref("orders"),
+        ref_columns: vec![ref_column.into()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        unsupported: vec![],
+    };
+    let mut inbound = orders();
+    inbound.referenced_by.push(InboundForeignKey {
+        name: "fk_order".into(),
+        table: tref("items"),
+        columns: vec!["order_id".into()],
+        // The server keeps the case the key was written with.
+        ref_columns: vec!["ID".into()],
+    });
+    let mut own_key = orders();
+    own_key.foreign_keys.push(own("id"));
+    let render = |t: &Table, changes: Vec<SchemaChange>, server| -> Vec<(bool, Impact)> {
+        let diff = SchemaDiff {
+            changes,
+            tables: vec![t.clone()],
+        };
+        let mut tables = Tables::of(&diff);
+        let opts = opts(server, 5);
+        diff.changes
+            .iter()
+            .map(|c| {
+                let SchemaChange::AlterTable { table, change, .. } = c else {
+                    tables.apply(c);
+                    return (false, Impact::Instant);
+                };
+                // Foreign key changes are only followed here.
+                let s = match change {
+                    TableChange::RenameColumn { .. } => {
+                        alter_table(table, tables.get(table), &[change], &opts).unwrap()
+                    }
+                    _ => DdlStatement::new("", Impact::Instant, ""),
+                };
+                tables.apply(c);
+                (s.sql.ends_with(INSTANT), s.impact)
+            })
+            .collect()
+    };
+    let in_place = (false, Impact::InPlace);
+    let instant = (true, Impact::Instant);
+    for t in [&inbound, &own_key] {
+        // Again under the new name, which the key follows.
+        let twice = vec![rename("id", "a"), rename("a", "b")];
+        assert_eq!(render(t, twice.clone(), v8_0_36()), [in_place, in_place]);
+        assert_eq!(render(t, twice, v5_7()), [in_place, in_place]);
+        // The key's own column, and one no key has.
+        let others = vec![rename("total", "a"), rename("note", "b")];
+        assert_eq!(render(t, others, v8_0_36()), [instant, instant]);
+    }
+    let without = vec![
+        alter(TableChange::DropForeignKey { fk: own("id") }),
+        rename("id", "a"),
+    ];
+    assert_eq!(render(&own_key, without, v8_0_36())[1], instant);
+    let added = vec![
+        alter(TableChange::AddForeignKey { fk: own("id") }),
+        rename("id", "a"),
+    ];
+    assert_eq!(render(&orders(), added, v8_0_36())[1], in_place);
+    // A self-reference stays one when the table is renamed.
+    let mut moved = Tables::of(&SchemaDiff {
+        changes: vec![],
+        tables: vec![own_key],
+    });
+    moved.apply(&SchemaChange::RenameTable {
+        from: tref("orders"),
+        to: "invoices".into(),
+    });
+    assert!(moved.get(&tref("invoices")).unwrap().is_referenced("id"));
+}
+
+/// A type without a character set takes no `CHARACTER SET` or `COLLATE`,
+/// which a retyped text column still has in the draft.
+#[test]
+fn charset_is_only_written_for_text_types() {
+    let text = with(column("c", "varchar(20)"), |c| {
+        c.charset = Some("latin1".into());
+        c.collation = Some("latin1_bin".into());
+    });
+    let retyped = |to: &str| change(&text, |c| c.data_type = to.into());
+    for to in [
+        "int",
+        "json",
+        "blob",
+        "varbinary(20)",
+        "datetime",
+        "bit(3)",
+        "point",
+    ] {
+        for server in [v5_7(), v8_0_36()] {
+            assert_eq!(
+                body(retyped(to), server),
+                format!("MODIFY COLUMN `c` {to} NULL")
+            );
+        }
+    }
+    let with_charset = " CHARACTER SET latin1 COLLATE latin1_bin NULL";
+    for to in ["char(20)", "text", "longtext", "enum('a')", "set('a')"] {
+        assert_eq!(
+            body(retyped(to), v8_0_36()),
+            format!("MODIFY COLUMN `c` {to}{with_charset}")
+        );
+    }
+    // What such a column is left with changes nothing.
+    let number = with(text.clone(), |c| c.data_type = "int".into());
+    let cleared = change(&number, |c| {
+        c.charset = None;
+        c.collation = None;
+        c.comment = Some("x".into());
+    });
+    let s = one(cleared, v8_0_36());
+    assert_eq!((s.impact, s.data_loss), (Impact::InPlace, false));
+    let widened = change(&number, |c| {
+        c.charset = None;
+        c.data_type = "bigint".into();
+    });
+    assert!(!one(widened, v8_0_36()).data_loss);
+}
+
+/// MariaDB has no NULL or NOT NULL on a generated column, so that such a
+/// change would be lost without an error.
+#[test]
+fn nullability_of_a_generated_column_is_refused_on_mariadb() {
+    let maria = || server(SqlProduct::MariaDb, (10, 11, 6));
+    let c = with(column("c", "int"), |c| {
+        c.generated = generated("`id` + 1", false)
+    });
+    let required = not_null(c.clone());
+    for lost in [
+        change(&c, |c| c.nullable = false),
+        change(&required, |c| c.nullable = true),
+        add(required.clone(), ColumnPosition::Last),
+    ] {
+        assert_eq!(issues(vec![alter(lost.clone())], v8_0_36()), []);
+        assert_eq!(
+            issues(vec![alter(lost)], maria())[0].1,
+            "attribute=nullability column=c"
+        );
+    }
+    let comment = change(&c, |c| c.comment = Some("x".into()));
+    assert_eq!(issues(vec![alter(comment)], maria()), []);
+}
+
+/// Every default `load_model` gives can be written again.
+#[test]
+fn loaded_defaults_are_accepted() {
+    use crate::model::normalize_default;
+    use SqlProduct::{MariaDb, MySql};
+    let generated = "DEFAULT_GENERATED";
+    for (raw, extra, data_type, product) in [
+        ("5", "", "int", MySql),
+        ("it's \\ ; -- #", "", "varchar(20)", MySql),
+        ("", "", "varchar(20)", MySql),
+        ("b'101'", "", "bit(8)", MySql),
+        ("0xFF00", "", "binary(2)", MySql),
+        ("CURRENT_TIMESTAMP", generated, "datetime", MySql),
+        ("CURRENT_TIMESTAMP(6)", generated, "timestamp(6)", MySql),
+        ("uuid()", generated, "char(36)", MySql),
+        (
+            "concat(_utf8mb4'a,;)',`b`)",
+            generated,
+            "varchar(20)",
+            MySql,
+        ),
+        ("(1 + 2)", generated, "int", MySql),
+        ("json_array()", generated, "json", MySql),
+        ("'it''s'", "", "varchar(20)", MariaDb),
+        ("-1.50", "", "decimal(5,2)", MariaDb),
+        ("b'101'", "", "bit(8)", MariaDb),
+        ("x'4142'", "", "varbinary(2)", MariaDb),
+        ("0xFF", "", "varbinary(2)", MariaDb),
+        ("_latin1'a'", "", "varchar(20)", MariaDb),
+        ("current_timestamp()", "", "timestamp", MariaDb),
+        ("current_timestamp(6)", "", "datetime(6)", MariaDb),
+        ("current_timestamp()", "", "varchar(30)", MariaDb),
+        ("curdate()", "", "date", MariaDb),
+        ("uuid()", "", "char(36)", MariaDb),
+        ("nextval(`shop`.`a``b`)", "", "bigint", MariaDb),
+        ("(1 + 2)", "", "int", MariaDb),
+        (
+            "(current_timestamp() + interval 1 day)",
+            "",
+            "datetime",
+            MariaDb,
+        ),
+        ("concat('a)',`b`)", "", "varchar(20)", MariaDb),
+    ] {
+        let version = match product {
+            MariaDb => server(MariaDb, (10, 11, 6)),
+            _ => v8_0_36(),
+        };
+        let c = with(column("c", data_type), |c| {
+            c.default = normalize_default(Some(raw), extra, data_type, product)
+        });
+        assert!(c.default.is_some(), "{raw}");
+        let found = issues(vec![alter(add(c, ColumnPosition::Last))], version);
+        assert_eq!(found, [], "{raw} of {data_type}");
     }
 }
 

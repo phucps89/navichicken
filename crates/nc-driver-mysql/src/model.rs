@@ -406,7 +406,7 @@ fn after<'a>(s: &'a [u8], keyword: &str) -> Option<&'a [u8]> {
 }
 
 /// The inside of the parentheses `s` starts with.
-fn inside(s: &[u8]) -> Option<&[u8]> {
+pub(crate) fn inside(s: &[u8]) -> Option<&[u8]> {
     if s.first() != Some(&b'(') {
         return None;
     }

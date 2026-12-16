@@ -2,7 +2,8 @@
 
 use nc_core::TableRef;
 use nc_core::model::{
-    Column, ColumnPosition, Index, SchemaChange, SchemaDiff, Table, TableChange, TableOption,
+    Column, ColumnPosition, ForeignKey, Index, SchemaChange, SchemaDiff, Table, TableChange,
+    TableOption,
 };
 
 use crate::model::charset_of;
@@ -13,6 +14,10 @@ pub(super) struct TableState {
     table: Table,
     /// InnoDB keeps the hidden column of a full-text index it dropped.
     dropped_fulltext: bool,
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 pub(super) fn is_virtual(column: &Column) -> bool {
@@ -70,6 +75,21 @@ impl TableState {
         shifted || self.has_expression_index() && before.len() != after.len()
     }
 
+    /// Whether a foreign key, of another table or of this one, points at
+    /// `column`. A key may spell the name in another case.
+    pub(super) fn is_referenced(&self, column: &str) -> bool {
+        let table = &self.table;
+        let own = table.foreign_keys.iter().filter(|fk| self.is_own(fk));
+        let own = own.flat_map(|fk| &fk.ref_columns);
+        let inbound = table.referenced_by.iter().flat_map(|fk| &fk.ref_columns);
+        own.chain(inbound).any(|c| same_name(c, column))
+    }
+
+    fn is_own(&self, fk: &ForeignKey) -> bool {
+        let (a, b) = (&fk.ref_table, &self.table.table);
+        same_name(&a.database, &b.database) && same_name(&a.name, &b.name)
+    }
+
     pub(super) fn is_partitioned(&self) -> bool {
         let mut other = self.table.unsupported.iter();
         self.table.options.partition.is_some() || other.any(|o| o == "partitioned")
@@ -116,7 +136,31 @@ impl TableState {
         columns.insert(at, column);
     }
 
-    /// Foreign keys and checks are not followed: no label depends on them.
+    /// The columns a foreign key names follow a rename.
+    fn rename_in_foreign_keys(&mut self, from: &str, to: &str) {
+        let rename = |names: &mut Vec<String>| {
+            for name in names.iter_mut().filter(|n| same_name(n, from)) {
+                *name = to.to_owned();
+            }
+        };
+        let own: Vec<bool> = self
+            .table
+            .foreign_keys
+            .iter()
+            .map(|fk| self.is_own(fk))
+            .collect();
+        for (fk, own) in self.table.foreign_keys.iter_mut().zip(own) {
+            rename(&mut fk.columns);
+            if own {
+                rename(&mut fk.ref_columns);
+            }
+        }
+        for fk in &mut self.table.referenced_by {
+            rename(&mut fk.ref_columns);
+        }
+    }
+
+    /// Checks are not followed: no label depends on them.
     fn apply(&mut self, change: &TableChange) {
         let table = &mut self.table;
         match change {
@@ -137,6 +181,7 @@ impl TableState {
                 for part in parts.filter(|p| p.column.as_ref() == Some(from)) {
                     part.column = Some(column.name.clone());
                 }
+                self.rename_in_foreign_keys(from, &column.name);
             }
             TableChange::AlterColumn { from, to, position } => match position {
                 Some(position) => {
@@ -184,10 +229,11 @@ impl TableState {
                     c.collation = None;
                 }
             }
-            TableChange::AddForeignKey { .. }
-            | TableChange::DropForeignKey { .. }
-            | TableChange::AddCheck { .. }
-            | TableChange::DropCheck { .. } => {}
+            TableChange::AddForeignKey { fk } => table.foreign_keys.push(fk.clone()),
+            TableChange::DropForeignKey { fk } => {
+                table.foreign_keys.retain(|f| f.name != fk.name);
+            }
+            TableChange::AddCheck { .. } | TableChange::DropCheck { .. } => {}
         }
     }
 }
@@ -210,8 +256,12 @@ impl Tables {
             SchemaChange::CreateTable { table } => self.0.push(TableState::new(table)),
             SchemaChange::DropTable { table } => self.0.retain(|t| t.table.table != *table),
             SchemaChange::RenameTable { from, to } => {
-                for t in self.0.iter_mut().filter(|t| t.table.table == *from) {
-                    t.table.table.name = to.clone();
+                for t in &mut self.0 {
+                    // Foreign keys follow the table.
+                    let names = t.table.foreign_keys.iter_mut().map(|fk| &mut fk.ref_table);
+                    for name in names.chain([&mut t.table.table]).filter(|n| **n == *from) {
+                        name.name = to.clone();
+                    }
                 }
             }
             SchemaChange::AlterTable { table, change, .. } => {

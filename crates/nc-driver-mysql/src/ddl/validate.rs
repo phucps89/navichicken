@@ -8,8 +8,8 @@ use nc_core::model::{
 
 use super::columns::sets_default_only;
 use super::online::{RENAME_COLUMN, supports};
-use super::types::ColumnType;
-use crate::model::{base_type, skip_quoted, unquoted};
+use super::types::{ColumnType, label};
+use crate::model::{base_type, inside, skip_quoted, unquoted};
 
 /// What [`render`] refuses in `diff`: a column it must write out that has an
 /// unknown type or something that cannot be repeated. A column the diff
@@ -41,9 +41,14 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                 }
                 TableChange::AlterColumn { from, to, position } => {
                     if sets_default_only(from, to, position.as_ref()) {
-                        issues.extend(default_issue(to));
+                        issues.extend(default_issue(to, server));
+                        issues.extend(timestamp_issue(to, server));
                     } else {
                         column_issues(to, &from.unsupported, server, &mut issues);
+                        // Reported with the column when `to` is NOT NULL.
+                        if to.nullable && !from.nullable && hides_nullability(to, server) {
+                            issues.push(attribute_issue(to, None, "nullability"));
+                        }
                     }
                 }
                 TableChange::SetOption {
@@ -95,14 +100,14 @@ fn attribute_issue(c: &Column, field: Option<&str>, attribute: &str) -> Validati
 }
 
 /// A default that would not stay a default in the statement.
-fn default_issue(c: &Column) -> Option<ValidationIssue> {
+fn default_issue(c: &Column, server: &ServerVersion) -> Option<ValidationIssue> {
     let fits = match &c.default {
         None => true,
         Some(ColumnDefault::Literal { value }) if base_type(&c.data_type) == "bit" => {
             !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
         }
         Some(ColumnDefault::Literal { .. }) => true,
-        Some(ColumnDefault::Expression { sql }) => is_one_expression(sql),
+        Some(ColumnDefault::Expression { sql }) => is_default(sql, server.product),
     };
     (!fits).then(|| attribute_issue(c, Some("default"), "default"))
 }
@@ -130,35 +135,117 @@ fn column_issues(
     if c.identity.is_some() {
         issues.push(attribute_issue(c, None, "identity"));
     }
-    issues.extend(default_issue(c));
+    issues.extend(default_issue(c, server));
     let generated = c.generated.as_ref().map(|g| g.expression.as_str());
     if generated.is_some_and(|sql| !is_one_expression(sql)) {
         issues.push(attribute_issue(c, Some("expression"), "generated"));
     }
-    if c.on_update
-        .as_deref()
-        .is_some_and(|s| !is_one_expression(s))
-    {
+    if c.on_update.as_deref().is_some_and(|s| !is_current_time(s)) {
         issues.push(attribute_issue(c, None, "on_update"));
     }
-    if base_type(&c.data_type) == "timestamp"
+    if !c.nullable && hides_nullability(c, server) {
+        issues.push(attribute_issue(c, None, "nullability"));
+    }
+    issues.extend(timestamp_issue(c, server));
+}
+
+/// A `TIMESTAMP NOT NULL` left without a default where the server then adds
+/// attributes, also when only the default is dropped.
+fn timestamp_issue(c: &Column, server: &ServerVersion) -> Option<ValidationIssue> {
+    let is_bare = base_type(&c.data_type) == "timestamp"
         && !c.nullable
         && c.default.is_none()
-        && c.generated.is_none()
-        && adds_timestamp_default(server)
-    {
-        issues.push(attribute_issue(
-            c,
-            Some("default"),
-            "timestamp_without_default",
-        ));
+        && c.generated.is_none();
+    let attribute = "timestamp_without_default";
+    (is_bare && adds_timestamp_default(server))
+        .then(|| attribute_issue(c, Some("default"), attribute))
+}
+
+/// MariaDB takes no `NULL` or `NOT NULL` for a generated column, so that one
+/// cannot be asked for.
+fn hides_nullability(c: &Column, server: &ServerVersion) -> bool {
+    server.product == SqlProduct::MariaDb && c.generated.is_some()
+}
+
+/// Whether `sql` is a default and nothing more: what follows one would be read
+/// as further attributes of the column (`0 NOT NULL`, `1 UNIQUE`), which the
+/// labels do not know of. That leaves one group in parentheses, one constant,
+/// the current time and, on MariaDB, one function call.
+fn is_default(sql: &str, product: SqlProduct) -> bool {
+    let sql = sql.trim();
+    if !is_one_expression(sql) {
+        return false;
     }
+    let word = sql.to_ascii_lowercase();
+    matches!(word.as_str(), "null" | "true" | "false")
+        || is_group(sql)
+        || is_constant(sql)
+        || is_current_time(sql)
+        || product == SqlProduct::MariaDb && is_call(sql)
+}
+
+/// `( .. )` from the first character to the last.
+fn is_group(sql: &str) -> bool {
+    inside(sql.as_bytes()).is_some_and(|i| i.len() + 2 == sql.len())
+}
+
+/// A number or a string, which may be hexadecimal or binary and may name its
+/// character set.
+fn is_constant(sql: &str) -> bool {
+    let is_string = |sql: &str| {
+        let prefix = sql.get(..1).unwrap_or_default().to_ascii_lowercase();
+        let bytes = matches!(prefix.as_str(), "b" | "x");
+        let is_hex =
+            |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        label(if bytes { &sql[1..] } else { sql }).is_some()
+            || sql.strip_prefix("0x").is_some_and(is_hex)
+    };
+    let in_charset = || {
+        let name = sql.strip_prefix('_')?;
+        let end = name.find(|c: char| !c.is_ascii_alphanumeric())?;
+        (end > 0).then(|| name[end..].trim_start())
+    };
+    is_number(sql) || is_string(sql) || in_charset().is_some_and(is_string)
+}
+
+/// `[+-]digits[.digits][e[+-]digits]`
+fn is_number(sql: &str) -> bool {
+    let sql = sql.strip_prefix(['+', '-']).unwrap_or(sql);
+    sql.starts_with(|c: char| c.is_ascii_digit() || c == '.') && sql.parse::<f64>().is_ok()
+}
+
+/// The current time with an optional precision, in any of its names. `NOW`
+/// needs its parentheses.
+fn is_current_time(sql: &str) -> bool {
+    let sql = sql.trim().to_ascii_lowercase();
+    let (name, precision) = match sql.find('(') {
+        Some(open) => (sql[..open].trim_end(), Some(&sql[open..])),
+        None => (sql.as_str(), None),
+    };
+    let is_precision = |p: &str| {
+        let digits = p.strip_prefix('(').and_then(|p| p.strip_suffix(')'));
+        digits.is_some_and(|d| d.trim().bytes().all(|b| b.is_ascii_digit()))
+    };
+    match name {
+        "current_timestamp" | "localtime" | "localtimestamp" => precision.is_none_or(is_precision),
+        "now" => precision.is_some_and(is_precision),
+        _ => false,
+    }
+}
+
+/// `name( .. )`, as MariaDB shows a default that is one function call.
+fn is_call(sql: &str) -> bool {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let end = sql.find(|c: char| !is_name(c)).unwrap_or(sql.len());
+    end > 0 && is_group(&sql[end..])
 }
 
 /// Whether `sql` stays one expression wherever it is put: its quotes and
 /// parentheses are closed, and it has no comment (which could hide the rest
 /// of the statement), `;` or list.
 fn is_one_expression(sql: &str) -> bool {
+    // After `--`, any control character starts a comment.
+    let is_blank = |b: Option<&u8>| b.is_none_or(|b| *b <= b' ' || *b == 0x7F);
     let padded = format!("{sql} ");
     let s = padded.as_bytes();
     let mut open = 0usize;
@@ -171,7 +258,7 @@ fn is_one_expression(sql: &str) -> bool {
             b',' if open == 0 => return false,
             b';' | b'#' => return false,
             b'/' if s[i..].starts_with(b"/*") => return false,
-            b'-' if s[i..].starts_with(b"--") && s.get(i + 2).is_none_or(|b| *b <= b' ') => {
+            b'-' if s[i..].starts_with(b"--") && is_blank(s.get(i + 2)) => {
                 return false;
             }
             _ => {}

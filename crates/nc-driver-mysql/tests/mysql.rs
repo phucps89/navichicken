@@ -2516,13 +2516,12 @@ async fn ddl_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
 /// labelled Locking, and one it refuses runs without its clause.
 ///
 /// `s` comes from [`ddl_session`].
-async fn apply_draft(
+async fn run_draft(
     conn: &dyn Connection,
     s: &mut dyn SqlSession,
-    db: &TestDb,
     original: Option<&Table>,
     draft: &Table,
-) -> (Vec<DdlStatement>, Table) {
+) -> Vec<DdlStatement> {
     let diff = nc_diff::diff_table(original, draft, None);
     let safe = ddl_options(conn, LockMode::Safe).await;
     let locking = ddl_options(conn, LockMode::AllowLocking).await;
@@ -2548,6 +2547,18 @@ async fn apply_draft(
             }
         }
     }
+    statements
+}
+
+/// [`run_draft`], after which the table is what the draft says.
+async fn apply_draft(
+    conn: &dyn Connection,
+    s: &mut dyn SqlSession,
+    db: &TestDb,
+    original: Option<&Table>,
+    draft: &Table,
+) -> (Vec<DdlStatement>, Table) {
+    let statements = run_draft(conn, s, original, draft).await;
     let after = load_table(conn, db, &draft.table.name).await;
     assert_model_eq(&after, draft);
     (statements, after)
@@ -2884,6 +2895,7 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
             "{kind}"
         );
     }
+    check_referenced_table(conn.as_ref(), &db).await;
     // Neither text nor geometry columns go with partitions and full text.
     run(
         s.as_mut(),
@@ -2894,6 +2906,166 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
     )
     .await;
     check_designer_edits(conn.as_ref(), &db, "partitioned").await;
+    db.cleanup().await;
+}
+
+/// A table that another one and it itself point at. The server takes the
+/// rename of such a column in place, not instantly.
+async fn check_referenced_table(conn: &dyn Connection, db: &TestDb) {
+    let mut s = default_session(conn).await;
+    for sql in [
+        "CREATE TABLE parent (
+            id INT NOT NULL, code INT NOT NULL, up INT NULL, qty INT NULL,
+            long_note VARCHAR(100) NULL, state ENUM('a','b') NULL,
+            PRIMARY KEY (id), UNIQUE KEY ux_code (code), KEY ix_up (up),
+            CONSTRAINT fk_up FOREIGN KEY (up) REFERENCES parent (code)
+        ) DEFAULT CHARSET = utf8mb4",
+        "CREATE TABLE child (
+            id INT NOT NULL PRIMARY KEY, parent_id INT NULL,
+            CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parent (id)
+        ) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO parent (id, code, up, qty) VALUES (1, 10, NULL, 1), (2, 20, 10, 2)",
+        "INSERT INTO child VALUES (1, 2)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn).await;
+    let mut current = load_table(conn, db, "parent").await;
+    assert_eq!(current.referenced_by.len(), 1);
+    // Both in one diff: the second rename meets the keys as the first left
+    // them. `up` only points at another column.
+    for renames in [
+        vec![("id", "key_id"), ("code", "key_code")],
+        vec![("key_id", "key_code"), ("key_code", "key_id")],
+        vec![("up", "upper")],
+    ] {
+        let mut draft = current.clone();
+        let target = |name: &str| {
+            let found = renames.iter().find(|(from, _)| *from == name);
+            found.map_or(name.to_owned(), |(_, to)| (*to).to_owned())
+        };
+        for c in &mut draft.columns {
+            c.name = target(&c.name);
+        }
+        let all = |names: &mut Vec<String>| {
+            for name in names.iter_mut() {
+                *name = target(name);
+            }
+        };
+        all(&mut draft.primary_key.as_mut().unwrap().columns);
+        for part in draft.indexes.iter_mut().flat_map(|i| &mut i.parts) {
+            part.column = part.column.as_deref().map(target);
+        }
+        for fk in &mut draft.foreign_keys {
+            all(&mut fk.columns);
+            all(&mut fk.ref_columns);
+        }
+        for fk in &mut draft.referenced_by {
+            all(&mut fk.ref_columns);
+        }
+        let (statements, after) = apply_draft(conn, ddl.as_mut(), db, Some(&current), &draft).await;
+        assert!(statements.iter().all(|s| s.impact != Impact::Locking));
+        current = after;
+    }
+    check_designer_edits(conn, db, "parent").await;
+}
+
+/// On 5.7 a `TIMESTAMP NOT NULL` whose default is dropped is given `ON UPDATE
+/// CURRENT_TIMESTAMP`, so that every later UPDATE overwrites it: refused.
+async fn mysql_render_timestamp_without_default(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    run(
+        ddl.as_mut(),
+        "CREATE TABLE logs (
+            id INT NOT NULL PRIMARY KEY, n INT NULL,
+            made TIMESTAMP NOT NULL DEFAULT '2020-01-01 00:00:00',
+            seen TIMESTAMP NULL DEFAULT '2020-01-01 00:00:00'
+        )",
+    )
+    .await;
+    run(
+        ddl.as_mut(),
+        "INSERT INTO logs VALUES (1, 1, '2019-05-05 05:05:05', NULL)",
+    )
+    .await;
+    let mut current = load_table(conn.as_ref(), &db, "logs").await;
+    let mut draft = current.clone();
+    draft.columns[2].default = None;
+    if version == "5.7" {
+        let opts = ddl_options(conn.as_ref(), LockMode::Safe).await;
+        let diff = nc_diff::diff_table(Some(&current), &draft, None);
+        let issues = MySqlDialect.validate_design(&draft, &diff, &opts.server);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].params["attribute"], "timestamp_without_default");
+        let refused = MySqlDialect.render_changes(&diff, &opts).unwrap_err();
+        assert_eq!(refused.code, codes::DDL_VALIDATION_FAILED);
+    } else {
+        let (_, after) =
+            apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&current), &draft).await;
+        current = after;
+    }
+    // What is allowed adds nothing either: the model comes back as asked.
+    let mut draft = current.clone();
+    draft.columns[3].default = None;
+    draft.columns[2].default = literal("2021-01-01 00:00:00");
+    apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&current), &draft).await;
+    run(ddl.as_mut(), "UPDATE logs SET n = 2").await;
+    let made = run(ddl.as_mut(), "SELECT CAST(made AS CHAR) FROM logs").await;
+    assert_eq!(
+        made.rows(),
+        [vec![Value::Text("2019-05-05 05:05:05".into())]]
+    );
+    db.cleanup().await;
+}
+
+/// A text column with a charset of its own becomes another type, and the
+/// change is not offered again once the table is reloaded. (8.0 takes a
+/// `varbinary` of the same length class in place, which the label does not
+/// promise: hence the longer one.)
+async fn mysql_render_retyped_text_column(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    for (i, to) in [
+        "int",
+        "json",
+        "blob",
+        "varbinary(400)",
+        "text",
+        "enum('1','2')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for renamed in [false, true] {
+            let name = format!("t{i}_{renamed}");
+            let sql = format!(
+                "CREATE TABLE {name} (id INT NOT NULL PRIMARY KEY,
+                    v VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin NULL
+                ) DEFAULT CHARSET = utf8mb4"
+            );
+            run(ddl.as_mut(), &sql).await;
+            run(ddl.as_mut(), &format!("INSERT INTO {name} VALUES (1, '1')")).await;
+            let original = load_table(conn.as_ref(), &db, &name).await;
+            let mut draft = original.clone();
+            draft.columns[1].data_type = to.into();
+            if renamed {
+                draft.columns[1].name = "w".into();
+            }
+            run_draft(conn.as_ref(), ddl.as_mut(), Some(&original), &draft).await;
+            let fresh = load_table(conn.as_ref(), &db, &name).await;
+            let ran = nc_diff::diff_table(Some(&original), &draft, None).changes;
+            for applied in [None, Some(ran.as_slice())] {
+                let merged = nc_diff::merge_draft(&original, &draft, &fresh, applied);
+                assert_eq!(merged.conflicts, [], "{to}");
+                assert_model_eq(&merged.draft, &fresh);
+                let left = nc_diff::diff_table(Some(&merged.original), &merged.draft, None);
+                assert_eq!(left.changes, [], "{to}");
+            }
+        }
+    }
     db.cleanup().await;
 }
 
@@ -2984,6 +3156,8 @@ versions!(
         mysql_load_model_hidden_columns,
         mysql_render_columns_roundtrip,
         mysql_render_labels_per_table_kind,
+        mysql_render_retyped_text_column,
+        mysql_render_timestamp_without_default,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
