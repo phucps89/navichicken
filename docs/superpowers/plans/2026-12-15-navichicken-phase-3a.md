@@ -366,7 +366,9 @@ navichicken/
   | not InnoDB | ≥ 8.0.28: rename, default, comment, appended labels and table comment as usual, the rest Locking; older: all Locking |
 
   - Varchar growth uses the column's charset, else the table's; with neither known, the length-byte class must match for every charset.
-  - Not visible in the model, so a Safe statement may be refused against the prediction: a full-text index dropped earlier (InnoDB keeps its hidden column), and 64 instant column changes already made (error 4092, mapped to `AlgorithmUnsupported`). Without the clause both rebuild in place.
+  - Not visible in the model, so a Safe statement may be refused against the prediction: a full-text index dropped earlier (InnoDB keeps its hidden column), and 64 instant column changes already made (error 4092, mapped to `AlgorithmUnsupported`): without the clause both rebuild in place. Also a nullable → NOT NULL change when the server is not in strict mode (error 1846; the session setup keeps the server's modes): labelled Rewrite, but without the clause the table is copied under a lock.
+  - Renaming a column a foreign key points at (`referenced_by`, or a self-reference) never runs INSTANT (8.0: error 1846): INPLACE / InPlace. The followed table keeps its foreign keys up to date through renames, drops and adds.
+  - `CHARACTER SET` / `COLLATE` are written, and compared for the label and data_loss, only for types that have a charset (char, varchar, text family, enum, set). A retyped text column keeps both in the draft; `merge_draft` (nc-diff) takes the server's values for such a column once the server has the new type, so an applied change is not offered again. The UI needs no step of its own.
 
   - **Change groups (Task-2-review I3).** Consecutive `SchemaChange::AlterTable` entries with the same `group: Some(n)` (nc-diff sets them; they are adjacent and on one table) render as **one** `ALTER TABLE \`db\`.\`t\` <clause>, <clause>, …` statement, member clauses in diff order. The reason is MySQL error 1075: an `AUTO_INCREMENT` column must be keyed at the end of every statement. In 3a a group is a new `AUTO_INCREMENT` column + the `AddPrimaryKey`/`ReplacePrimaryKey`/`AddIndex` that keys it, or the `DropIndex` + `AddIndex` of a changed index that keys such a column. The statement's:
     - impact is the strongest member's (`Instant` < `InPlace` < `Rewrite` < `Locking`);
@@ -377,7 +379,11 @@ navichicken/
     `AllowLocking` appends nothing, as for single changes. A group member is never also rendered alone.
 
   - Column definition order: type, `CHARACTER SET`/`COLLATE` (when set), `GENERATED ALWAYS AS (…) VIRTUAL|STORED`, `NULL`/`NOT NULL`, `DEFAULT`, `ON UPDATE`, `AUTO_INCREMENT`, `COMMENT`. A change that must re-emit a column with a non-empty `unsupported` is not rendered: `validate_design` reports `ddl.unsupported_attribute {column, attribute}` (render returns `ddl.validation_failed` if called anyway).
-  - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family) or has anything after the type, plus `ddl.unsupported_attribute`. Only columns the diff writes out are checked. `ddl.unsupported_attribute` also covers what would not survive rendering: `attribute` = `default` / `generated` / `on_update` for an expression that is not one closed expression (a list, `;`, a comment), `identity`, and `timestamp_without_default` for a `TIMESTAMP NOT NULL` without default on MySQL < 8.0.2 and MariaDB < 10.10, where the server adds `DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` on its own.
+  - `MySqlDialect::validate_design`: `ddl.invalid_type` when `normalize_mysql_type` yields a type outside the MySQL type list (`typeSuggestions` mirror: integer family, decimal/float/double, bit, char/varchar/binary/varbinary, text/blob families, enum/set, date/time/datetime/timestamp/year, json, geometry family) or has anything after the type, plus `ddl.unsupported_attribute`. Only columns the diff writes out are checked. `ddl.unsupported_attribute` also covers what would not survive rendering, by `attribute`:
+    - `default`: anything but one parenthesized group, one constant (number with sign, `'…'`, `b'…'`, `x'…'`, `0x…`, with an optional charset introducer), `NULL`/`TRUE`/`FALSE`, the current time (`CURRENT_TIMESTAMP[(n)]`, `NOW([n])` and synonyms) or, on MariaDB, one function call. What follows a default would be read as column attributes (`0 NOT NULL`, `1 UNIQUE`) under a label that does not know them.
+    - `on_update`: anything but the current time; `generated`: not one closed expression (a list, `;`, a comment, also `--` before any control character).
+    - `identity`; `nullability` on MariaDB, when a generated column is or becomes NOT NULL, or stops being so (MariaDB has no such clause, the change would be lost).
+    - `timestamp_without_default`: a `TIMESTAMP NOT NULL` left without default on MySQL < 8.0.2 and MariaDB < 10.10, where the server adds `ON UPDATE CURRENT_TIMESTAMP` on its own and later UPDATEs overwrite the stored times. Checked on every path that writes the column, `ALTER COLUMN … DROP DEFAULT` included. Other changes of the table leave such a column alone (probed).
   - Character sets: the model says `utf8mb3` / `utf8mb3_*`; MySQL before 8.0.30 and MariaDB before 10.6 get `utf8` / `utf8_*`.
   - `MySqlDialect::ddl_session_setup(opts)` = `SET SESSION lock_wait_timeout = <opts.lock_timeout_secs>`, then `SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))`: model expressions and `enum` labels, and rendered comments, use backslash escapes.
   - `MySqlDialect::ddl_failure`: `db.server_error` with `server_code` 1845, 1846 or 4092 → `AlgorithmUnsupported`; 1205 → `LockTimeout`.
@@ -401,9 +407,15 @@ navichicken/
   #[test] fn enum_and_set_labels()                  // appended → Instant; 255→256, set 8→9 → Locking; removed/renamed/reordered → data_loss
   // integration (5.7 + 8.0): CREATE and ALTERs run on the server, load_model equals the draft, and the server accepts the Safe clause exactly when the label is not Locking
   async fn mysql_render_columns_roundtrip(v: &str)
-  async fn mysql_render_labels_per_table_kind(v: &str) // the same for 17 designer edits of full-text, spatial, compressed, virtual-column, expression-index, partitioned and MyISAM tables
+  async fn mysql_render_labels_per_table_kind(v: &str) // the same for 17 designer edits of full-text, spatial, compressed, virtual-column, expression-index, partitioned, foreign-key parent and MyISAM tables
   #[test] fn mysql_impact_per_table()               // the probe results per table kind
   #[test] fn a_table_missing_from_the_diff_is_expected_to_lock()
+  #[test] fn renaming_a_referenced_column_runs_in_place()
+  #[test] fn charset_is_only_written_for_text_types()
+  #[test] fn loaded_defaults_are_accepted()         // every form normalize_default gives, MariaDB's included
+  #[test] fn nullability_of_a_generated_column_is_refused_on_mariadb()
+  async fn mysql_render_retyped_text_column(v: &str) // and merge_draft leaves nothing pending
+  async fn mysql_render_timestamp_without_default(v: &str) // 5.7 refuses, stored times survive an UPDATE
   #[test] fn the_first_changes_render_to_the_first_statements()
   #[test] fn render_snapshots_mysql_57_80_84()       // insta: one diff with every change kind, per version
   ```
