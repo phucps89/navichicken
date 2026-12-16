@@ -28,6 +28,7 @@
 mod connect;
 mod dialect;
 mod introspect;
+mod model;
 mod session;
 pub mod values;
 

@@ -9,6 +9,7 @@ use mysql_async::{
     ClientIdentity, Conn, DriverError, IoError, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts,
     SslOpts,
 };
+use nc_core::ddl::ServerVersion;
 use nc_core::{
     AuthMethod, ConnectParams, Connection, Endpoint, NcError, NcResult, SchemaIntrospector,
     ServerInfo, SessionOptions, SqlConnection, SqlDialect, SqlSession, TlsMaterial, TlsMode, codes,
@@ -286,11 +287,14 @@ impl MySqlConnection {
             }
         };
         drop(conn);
+        let server = server_info(&version);
+        // An unreadable version must not fail the connection.
+        let parsed = ServerVersion::parse(&server).ok();
         Ok(Self {
-            introspector: Arc::new(MySqlIntrospector::new(pool.clone(), limit)),
+            introspector: Arc::new(MySqlIntrospector::new(pool.clone(), limit, parsed)),
             opts,
             pool,
-            server: server_info(&version),
+            server,
             connect_timeout: limit,
             warnings,
             dialect: Arc::new(MySqlDialect),

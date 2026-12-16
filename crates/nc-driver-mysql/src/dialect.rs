@@ -20,7 +20,10 @@
 
 use std::fmt::Write as _;
 
+use nc_core::ddl::ServerVersion;
 use nc_core::{SqlDialect, SqlFlavor, TableRef, Value};
+
+use crate::model::normalize_mysql_type;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MySqlDialect;
@@ -87,6 +90,11 @@ impl SqlDialect for MySqlDialect {
             )
         }
     }
+
+    /// See [`normalize_mysql_type`]; the same on every version.
+    fn normalize_type(&self, data_type: &str, _server: &ServerVersion) -> String {
+        normalize_mysql_type(data_type)
+    }
 }
 
 /// A string literal that does not depend on `NO_BACKSLASH_ESCAPES`.
@@ -98,7 +106,7 @@ fn string_literal(s: &str) -> String {
     }
 }
 
-fn upper_hex(bytes: &[u8]) -> String {
+pub(crate) fn upper_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(out, "{b:02X}");

@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime};
+use nc_core::model::{
+    Check, Column, ColumnDefault, FkAction, GeneratedColumn, InboundForeignKey, Index, IndexPart,
+    ModelScope, SchemaModel, Table, TableOptions, table_fingerprint,
+};
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
@@ -1729,10 +1733,588 @@ async fn mysql_result_columns_report_source_table(version: &str) {
     db.cleanup().await;
 }
 
+// -------------------------------------------------------- table model
+
+async fn load(conn: &dyn Connection, db: &TestDb, tables: Option<&[&str]>) -> SchemaModel {
+    let scope = ModelScope {
+        database: db.database.clone(),
+        schema: None,
+        tables: tables.map(|t| t.iter().map(|n| (*n).to_owned()).collect()),
+    };
+    introspector(conn)
+        .load_model(&scope)
+        .await
+        .expect("load_model")
+}
+
+async fn load_table(conn: &dyn Connection, db: &TestDb, name: &str) -> Table {
+    let mut model = load(conn, db, Some(&[name])).await;
+    assert_eq!(model.tables.len(), 1, "{name}");
+    model.tables.remove(0)
+}
+
+/// Same table apart from ids, the `AUTO_INCREMENT` value and `has_rows`.
+fn assert_model_eq(a: &Table, b: &Table) {
+    assert_eq!(table_fingerprint(a), table_fingerprint(b), "{a:#?}\n{b:#?}");
+}
+
+fn column<'a>(t: &'a Table, name: &str) -> &'a Column {
+    t.columns
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+fn index<'a>(t: &'a Table, name: &str) -> &'a Index {
+    t.indexes
+        .iter()
+        .find(|i| i.name == name)
+        .unwrap_or_else(|| panic!("no index {name}"))
+}
+
+fn literal(v: &str) -> Option<ColumnDefault> {
+    Some(ColumnDefault::Literal { value: v.into() })
+}
+
+fn expression(sql: &str) -> Option<ColumnDefault> {
+    Some(ColumnDefault::Expression { sql: sql.into() })
+}
+
+fn index_part(column: &str, length: Option<u32>) -> IndexPart {
+    IndexPart {
+        column: Some(column.into()),
+        expression: None,
+        length,
+        descending: false,
+    }
+}
+
+/// `customers` ← `orders` ← `order_items`.
+async fn with_orders(db: &TestDb, version: &str) -> Box<dyn Connection> {
+    let conn = connect(db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let check = if version == "8.0" {
+        ", CONSTRAINT ck_qty CHECK (qty > 0)"
+    } else {
+        ""
+    };
+    for sql in [
+        "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY) DEFAULT CHARSET = utf8mb4".to_owned(),
+        format!(
+            "CREATE TABLE orders (
+                id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+                customer_id INT(11) NOT NULL,
+                code VARCHAR(40) NOT NULL DEFAULT 'it''s \\\\ NULL' COMMENT 'mã đơn',
+                legacy VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin NULL,
+                exact VARCHAR(20) COLLATE utf8mb4_bin NULL DEFAULT '',
+                qty INT NULL DEFAULT 1,
+                double_qty INT GENERATED ALWAYS AS (qty * 2) STORED,
+                updated DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP(3)
+                    ON UPDATE CURRENT_TIMESTAMP(3),
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_code (code),
+                KEY ix_prefix (customer_id, code(10)),
+                CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id)
+                    ON DELETE CASCADE ON UPDATE NO ACTION
+                {check}
+            ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci
+              COMMENT = 'đơn hàng' AUTO_INCREMENT = 100"
+        ),
+        "CREATE TABLE order_items (
+            id INT NOT NULL PRIMARY KEY,
+            order_id BIGINT UNSIGNED NOT NULL,
+            CONSTRAINT fk_items_order FOREIGN KEY (order_id) REFERENCES orders (id)
+        ) DEFAULT CHARSET = utf8mb4"
+            .to_owned(),
+    ] {
+        run(s.as_mut(), &sql).await;
+    }
+    conn
+}
+
+async fn mysql_load_model_reads_everything(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_orders(&db, version).await;
+    let model = load(conn.as_ref(), &db, Some(&["orders"])).await;
+    assert!(model.defaults.charset.is_some() && model.defaults.collation.is_some());
+    assert!(model.views.is_empty() && model.triggers.is_empty() && model.routines.is_empty());
+    assert_eq!(model.tables.len(), 1);
+    let t = &model.tables[0];
+
+    assert_eq!(t.table, tref(&db, "orders"));
+    let plain = |name: &str, data_type: &str, nullable: bool| Column {
+        id: column(t, name).id.clone(),
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable,
+        default: None,
+        auto_increment: false,
+        identity: None,
+        comment: None,
+        charset: None,
+        collation: None,
+        generated: None,
+        on_update: None,
+        unsupported: vec![],
+    };
+    assert_eq!(
+        t.columns,
+        [
+            Column {
+                auto_increment: true,
+                ..plain("id", "bigint unsigned", false)
+            },
+            plain("customer_id", "int", false),
+            Column {
+                default: literal("it's \\ NULL"),
+                comment: Some("mã đơn".into()),
+                ..plain("code", "varchar(40)", false)
+            },
+            Column {
+                charset: Some("latin1".into()),
+                collation: Some("latin1_bin".into()),
+                ..plain("legacy", "varchar(20)", true)
+            },
+            Column {
+                default: literal(""),
+                collation: Some("utf8mb4_bin".into()),
+                ..plain("exact", "varchar(20)", true)
+            },
+            Column {
+                default: literal("1"),
+                ..plain("qty", "int", true)
+            },
+            Column {
+                generated: Some(GeneratedColumn {
+                    expression: "(`qty` * 2)".into(),
+                    stored: true,
+                }),
+                ..plain("double_qty", "int", true)
+            },
+            Column {
+                default: expression("CURRENT_TIMESTAMP(3)"),
+                on_update: Some("CURRENT_TIMESTAMP(3)".into()),
+                ..plain("updated", "datetime(3)", true)
+            },
+        ]
+    );
+
+    let pk = t.primary_key.as_ref().expect("primary key");
+    assert_eq!(
+        (&pk.name, pk.columns.as_slice()),
+        (&None, &["id".to_owned()][..])
+    );
+    assert!(pk.unsupported.is_empty());
+
+    let plain_index = |name: &str, unique: bool, parts: Vec<IndexPart>| Index {
+        id: index(t, name).id.clone(),
+        name: name.into(),
+        parts,
+        unique,
+        method: Some("BTREE".into()),
+        is_constraint: false,
+        predicate: None,
+        unsupported: vec![],
+    };
+    assert_eq!(
+        t.indexes,
+        [
+            plain_index(
+                "ix_prefix",
+                false,
+                vec![
+                    index_part("customer_id", None),
+                    index_part("code", Some(10))
+                ]
+            ),
+            plain_index("uq_code", true, vec![index_part("code", None)]),
+        ]
+    );
+
+    assert_eq!(t.foreign_keys.len(), 1);
+    let fk = &t.foreign_keys[0];
+    assert_eq!(fk.name, "fk_customer");
+    assert_eq!(fk.columns, ["customer_id"]);
+    assert_eq!(fk.ref_table, tref(&db, "customers"));
+    assert_eq!(fk.ref_columns, ["id"]);
+    assert_eq!(fk.on_delete, FkAction::Cascade);
+    assert_eq!(fk.on_update, FkAction::NoAction);
+    assert!(fk.unsupported.is_empty());
+
+    let checks: Vec<(&str, &str)> = t
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.expression.as_str()))
+        .collect();
+    if version == "8.0" {
+        assert_eq!(checks, [("ck_qty", "(`qty` > 0)")]);
+        assert!(t.checks[0].unsupported.is_empty());
+    } else {
+        assert!(checks.is_empty());
+    }
+
+    assert_eq!(
+        t.options,
+        TableOptions {
+            engine: Some("InnoDB".into()),
+            charset: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_unicode_ci".into()),
+            comment: Some("đơn hàng".into()),
+            auto_increment: Some(100),
+            tablespace: None,
+            partition: None,
+        }
+    );
+    assert_eq!(
+        t.referenced_by,
+        [InboundForeignKey {
+            name: "fk_items_order".into(),
+            table: tref(&db, "order_items"),
+            columns: vec!["order_id".into()],
+            ref_columns: vec!["id".into()],
+        }]
+    );
+    assert_eq!(t.unsupported, Vec::<String>::new());
+    assert_eq!(t.has_rows, Some(false));
+
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "INSERT INTO customers VALUES (1)").await;
+    run(s.as_mut(), "INSERT INTO orders (customer_id) VALUES (1)").await;
+    let after = load_table(conn.as_ref(), &db, "orders").await;
+    assert_eq!(after.has_rows, Some(true));
+    // Not the statistics 8.0 caches for a day.
+    assert_eq!(after.options.auto_increment, Some(101));
+    assert_model_eq(t, &after);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_load_model_same_fingerprint_on_reload(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_orders(&db, version).await;
+    let first = load(conn.as_ref(), &db, None).await;
+    let names: Vec<&str> = first.tables.iter().map(|t| t.table.name.as_str()).collect();
+    assert_eq!(names, ["customers", "order_items", "orders"]);
+    let second = load(
+        conn.as_ref(),
+        &db,
+        Some(&["orders", "customers", "order_items"]),
+    )
+    .await;
+    for a in &first.tables {
+        let b = second.tables.iter().find(|b| b.table == a.table).unwrap();
+        assert_model_eq(a, b);
+        assert_ne!(a.id, b.id, "ids are fresh");
+    }
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "ALTER TABLE orders COMMENT = 'x'").await;
+    let changed = load_table(conn.as_ref(), &db, "orders").await;
+    let before = second.tables.iter().find(|t| t.table == changed.table);
+    assert_ne!(
+        table_fingerprint(before.unwrap()),
+        table_fingerprint(&changed)
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// Views and missing tables are left out; a missing database is an error.
+async fn mysql_load_model_scope(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = with_fixture(&db).await;
+    let all = load(conn.as_ref(), &db, None).await;
+    let names: Vec<&str> = all.tables.iter().map(|t| t.table.name.as_str()).collect();
+    assert_eq!(names, ["nokey", "order"]);
+    let some = load(
+        conn.as_ref(),
+        &db,
+        Some(&["order", "v-order", "no_such_table", "ORDER"]),
+    )
+    .await;
+    assert_eq!(some.tables.len(), 1);
+    let order = &some.tables[0];
+    assert_eq!(order.table, tref(&db, "order"));
+    assert_eq!(
+        order.primary_key.as_ref().unwrap().columns,
+        ["id", "tenant"]
+    );
+    assert!(column(order, "a`b").nullable && column(order, "tên khách").nullable);
+    assert!(load(conn.as_ref(), &db, Some(&[])).await.tables.is_empty());
+
+    let scope = ModelScope {
+        database: "nc_no_such_db_4711".into(),
+        schema: None,
+        tables: None,
+    };
+    let e = introspector(conn.as_ref())
+        .load_model(&scope)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DB_UNKNOWN_DATABASE, "{e:?}");
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// Text the server mangles in `information_schema` (non-ASCII and quoted
+/// expressions on 8.0, characters outside the BMP, binary defaults) is read
+/// intact, and running it again gives the same table.
+async fn mysql_load_model_text_is_lossless(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE src (
+            `tên` VARCHAR(20) NULL,
+            `odd``\n  KEY ``x`` (``a``)` INT NULL,
+            emoji VARCHAR(20) NOT NULL DEFAULT '😀?',
+            question VARCHAR(20) NULL DEFAULT 'why?',
+            now_text VARCHAR(20) NULL DEFAULT 'CURRENT_TIMESTAMP',
+            multi VARCHAR(20) NULL DEFAULT 'a\\nb) DEFAULT (',
+            raw VARBINARY(10) NULL DEFAULT X'FF00',
+            padded BINARY(4) NOT NULL DEFAULT 'ab',
+            bits BIT(3) NULL DEFAULT b'101',
+            kind ENUM('Đỏ','it''s','A,b') NOT NULL DEFAULT 'Đỏ',
+            lost ENUM('😀','ok') NULL,
+            zf INT(5) ZEROFILL NULL,
+            g VARCHAR(80) GENERATED ALWAYS AS (concat(`tên`, 'đường 😀 \\'\\\\')) VIRTUAL
+        ) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    let t = load_table(conn.as_ref(), &db, "src").await;
+    // 5.7 tells this default only once the table has a row.
+    let emoji_known = version != "5.7";
+    assert_eq!(column(&t, "emoji").unsupported.is_empty(), emoji_known);
+    run(s.as_mut(), "INSERT INTO src (zf) VALUES (1)").await;
+    let t = load_table(conn.as_ref(), &db, "src").await;
+    assert!(column(&t, "emoji").unsupported.is_empty());
+    let default = |name: &str| column(&t, name).default.clone();
+    assert_eq!(t.columns[1].name, "odd`\n  KEY `x` (`a`)");
+    assert_eq!(default("emoji"), literal("😀?"));
+    assert_eq!(default("question"), literal("why?"));
+    assert_eq!(default("now_text"), literal("CURRENT_TIMESTAMP"));
+    assert_eq!(default("multi"), literal("a\nb) DEFAULT ("));
+    assert_eq!(default("raw"), expression("0xFF00"));
+    assert_eq!(default("padded"), expression("0x61620000"));
+    assert_eq!(default("bits"), expression("b'101'"));
+    assert_eq!(default("kind"), literal("Đỏ"));
+    assert_eq!(column(&t, "kind").data_type, "enum('Đỏ','it''s','A,b')");
+    assert!(column(&t, "kind").unsupported.is_empty());
+    assert_eq!(column(&t, "zf").data_type, "int(5) unsigned zerofill");
+    // Not readable from the server at all: must not be redefined.
+    assert_eq!(column(&t, "lost").unsupported, ["unreadable_labels"]);
+
+    let g = column(&t, "g").generated.clone().expect("generated");
+    assert!(!g.stored);
+    assert!(g.expression.contains("đường 😀 \\'\\\\"), "{g:?}");
+    assert!(g.expression.contains("`tên`"), "{g:?}");
+    let (raw, emoji) = ("0xFF00", "'😀?'");
+    run(
+        s.as_mut(),
+        &format!(
+            "ALTER TABLE src
+                MODIFY g VARCHAR(80) GENERATED ALWAYS AS ({}) VIRTUAL,
+                MODIFY raw VARBINARY(10) NULL DEFAULT {raw},
+                MODIFY padded BINARY(4) NOT NULL DEFAULT 0x61620000,
+                MODIFY emoji VARCHAR(20) NOT NULL DEFAULT {emoji}",
+            g.expression
+        ),
+    )
+    .await;
+    assert_model_eq(&t, &load_table(conn.as_ref(), &db, "src").await);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// Attributes without a field in the model are named in `unsupported`.
+async fn mysql_load_model_names_unmodelled_attributes(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE odd (
+            name VARCHAR(100) NOT NULL,
+            body TEXT NULL,
+            place POINT NOT NULL,
+            fmt VARCHAR(10) COLUMN_FORMAT FIXED NULL,
+            self_name VARCHAR(100) NULL,
+            PRIMARY KEY (name(20)),
+            KEY ix_note (fmt) COMMENT 'n',
+            FULLTEXT KEY ft_body (body) WITH PARSER ngram,
+            FULLTEXT KEY ft_plain (name),
+            SPATIAL KEY sp (place)
+        ) DEFAULT CHARSET = utf8mb4 ROW_FORMAT = COMPRESSED KEY_BLOCK_SIZE = 8",
+        "CREATE TABLE tree (id INT PRIMARY KEY, parent INT NULL,
+            CONSTRAINT fk_parent FOREIGN KEY (parent) REFERENCES tree (id) ON DELETE SET NULL)",
+        "CREATE TABLE parts (id INT NOT NULL, v INT NULL) COMMENT 'PARTITION BY'
+            PARTITION BY RANGE (id)
+            (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let odd = load_table(conn.as_ref(), &db, "odd").await;
+    let pk = odd.primary_key.as_ref().unwrap();
+    assert_eq!(
+        (pk.columns.as_slice(), pk.unsupported.as_slice()),
+        (&["name".to_owned()][..], &["prefix".to_owned()][..])
+    );
+    assert_eq!(column(&odd, "fmt").unsupported, ["column_format"]);
+    assert!(column(&odd, "place").unsupported.is_empty());
+    assert_eq!(index(&odd, "ix_note").unsupported, ["comment"]);
+    assert_eq!(index(&odd, "ft_body").unsupported, ["fulltext_parser"]);
+    assert_eq!(index(&odd, "ft_body").method.as_deref(), Some("FULLTEXT"));
+    assert!(index(&odd, "ft_plain").unsupported.is_empty());
+    let sp = index(&odd, "sp");
+    assert_eq!(sp.method.as_deref(), Some("SPATIAL"));
+    assert_eq!(sp.parts, [index_part("place", None)]);
+    let mut options = odd.unsupported.clone();
+    options.sort();
+    assert_eq!(options, ["KEY_BLOCK_SIZE=8", "row_format=COMPRESSED"]);
+
+    // A self-reference is this table's own key, not another table's.
+    let tree = load_table(conn.as_ref(), &db, "tree").await;
+    assert_eq!(tree.foreign_keys[0].ref_table, tree.table);
+    assert_eq!(tree.foreign_keys[0].on_delete, FkAction::SetNull);
+    assert!(tree.referenced_by.is_empty());
+
+    let parts = load_table(conn.as_ref(), &db, "parts").await;
+    let partition = parts.options.partition.clone().expect("partition");
+    assert!(partition.starts_with("PARTITION BY RANGE ("), "{partition}");
+    assert!(
+        partition.ends_with("MAXVALUE ENGINE = InnoDB)"),
+        "{partition}"
+    );
+    assert!(parts.unsupported.is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_load_model_marks_not_enforced_check(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE c (qty INT, name VARCHAR(20),
+            CONSTRAINT a_loose CHECK (qty > 0) NOT ENFORCED,
+            CONSTRAINT b_strict CHECK (name <> 'đường \\'😀'))",
+    )
+    .await;
+    let t = load_table(conn.as_ref(), &db, "c").await;
+    let checks: Vec<&Check> = t.checks.iter().collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].name, "a_loose");
+    assert_eq!(checks[0].expression, "(`qty` > 0)");
+    assert_eq!(checks[0].unsupported, ["not_enforced"]);
+    assert_eq!(checks[1].name, "b_strict");
+    assert_eq!(checks[1].expression, "(`name` <> _utf8mb4'đường \\'😀')");
+    assert!(checks[1].unsupported.is_empty());
+    conn.close().await;
+    db.cleanup().await;
+}
+
+async fn mysql_load_model_reads_8_0_attributes(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE parent (id INT, b INT, UNIQUE KEY u (id, b))",
+        "CREATE TABLE n (
+            id INT NOT NULL,
+            b INT NULL,
+            hidden INT NULL INVISIBLE,
+            place GEOMETRY NOT NULL SRID 4326,
+            u CHAR(36) NOT NULL DEFAULT (uuid()),
+            at DATETIME NULL DEFAULT (now()),
+            txt TEXT DEFAULT (concat('đỏ', 'a\\'b')),
+            PRIMARY KEY (id DESC),
+            KEY fx (b, (concat(u, 'đ'))),
+            KEY hid (b) INVISIBLE,
+            KEY down (b DESC, u(3)),
+            CONSTRAINT fk FOREIGN KEY (id, b) REFERENCES parent (id, b) MATCH FULL
+        ) DEFAULT CHARSET = utf8mb4",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let t = load_table(conn.as_ref(), &db, "n").await;
+    assert_eq!(column(&t, "hidden").unsupported, ["invisible"]);
+    assert_eq!(column(&t, "place").unsupported, ["srid"]);
+    assert_eq!(column(&t, "u").default, expression("(uuid())"));
+    assert_eq!(column(&t, "at").default, expression("(now())"));
+    assert_eq!(
+        column(&t, "txt").default,
+        expression("(concat(_utf8mb4'đỏ',_utf8mb4'a\\'b'))")
+    );
+    assert_eq!(t.primary_key.as_ref().unwrap().unsupported, ["descending"]);
+    let fx = index(&t, "fx");
+    assert_eq!(fx.unsupported, ["expression"]);
+    assert_eq!(fx.parts[0], index_part("b", None));
+    assert_eq!(
+        fx.parts[1].expression.as_deref(),
+        Some("concat(`u`,_utf8mb4'đ')")
+    );
+    assert_eq!(index(&t, "hid").unsupported, ["invisible"]);
+    let down = index(&t, "down");
+    assert!(down.parts[0].descending && down.unsupported.is_empty());
+    assert_eq!(down.parts[1].length, Some(3));
+    assert_eq!(t.foreign_keys[0].unsupported, ["match_full"]);
+    assert_model_eq(&t, &load_table(conn.as_ref(), &db, "n").await);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// The server's configuration changes neither the model nor, after reading
+/// one, what other queries on the same pool see.
+async fn mysql_load_model_ignores_global_sql_mode(version: &str) {
+    let db = containers::mysql_container(version).await;
+    let conn = with_orders(&db, version).await;
+    let before = load_table(conn.as_ref(), &db, "orders").await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "SET GLOBAL sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'",
+    )
+    .await;
+    let other = connect(&db).await;
+    assert_model_eq(&before, &load_table(other.as_ref(), &db, "orders").await);
+    let ddl = introspector(other.as_ref())
+        .object_ddl(&oref(&db, ObjectKind::Table, "orders", None))
+        .await
+        .expect("object_ddl");
+    assert!(ddl.starts_with("CREATE TABLE \"orders\""), "{ddl}");
+    other.close().await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// A user who may alter a table but not read it gets its structure, with
+/// what could not be read marked as such.
+async fn mysql_load_model_without_select(version: &str) {
+    let db = containers::mysql_container(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, q VARCHAR(4) NULL DEFAULT 'a?') DEFAULT CHARSET = utf8mb4",
+        "CREATE USER 'ddl'@'%' IDENTIFIED BY 'test-pass'",
+        "GRANT ALTER, CREATE, DROP, INDEX, INSERT ON test.* TO 'ddl'@'%'",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut p = params(&db, TlsMode::Prefer);
+    p.config.auth.username = Some("ddl".into());
+    let limited = nc_driver_mysql::driver().connect(p).await.expect("connect");
+    let t = load_table(limited.as_ref(), &db, "t").await;
+    assert_eq!(t.has_rows, None);
+    assert_eq!(column(&t, "q").unsupported, ["unreadable_default"]);
+    limited.close().await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
-    (all: [$($case:ident),* $(,)?], tls_8_0_only: [$($tls:ident),* $(,)?] $(,)?) => {
+    (all: [$($case:ident),* $(,)?], v8_0_only: [$($only:ident),* $(,)?] $(,)?) => {
         mod v8_0 {
             $(
                 #[tokio::test(flavor = "multi_thread")]
@@ -1742,8 +2324,8 @@ macro_rules! versions {
             )*
             $(
                 #[tokio::test(flavor = "multi_thread")]
-                async fn $tls() {
-                    super::$tls("8.0").await
+                async fn $only() {
+                    super::$only("8.0").await
                 }
             )*
         }
@@ -1786,7 +2368,19 @@ versions!(
         mysql_dialect_statements_roundtrip_weird_identifiers,
         mysql_nul_in_identifier_cannot_inject,
         mysql_result_columns_report_source_table,
+        mysql_load_model_reads_everything,
+        mysql_load_model_same_fingerprint_on_reload,
+        mysql_load_model_scope,
+        mysql_load_model_text_is_lossless,
+        mysql_load_model_names_unmodelled_attributes,
+        mysql_load_model_ignores_global_sql_mode,
+        mysql_load_model_without_select,
     ],
-    // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
-    tls_8_0_only: [mysql_tls_verify_full_via_tunnel_checks_original_host],
+    v8_0_only: [
+        // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
+        mysql_tls_verify_full_via_tunnel_checks_original_host,
+        // 5.7 parses CHECK and drops it.
+        mysql_load_model_marks_not_enforced_check,
+        mysql_load_model_reads_8_0_attributes,
+    ],
 );

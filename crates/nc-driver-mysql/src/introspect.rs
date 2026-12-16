@@ -4,7 +4,7 @@
 //! Names are never spliced into `information_schema` queries: they are bound
 //! as parameters of prepared statements. `SHOW CREATE` cannot take
 //! parameters, so it quotes names with [`MySqlDialect::quote_ident`]; it is
-//! still sent as a prepared statement (see [`MySqlIntrospector::rows`]).
+//! still sent as a prepared statement (see [`query`]).
 //!
 //! MySQL has no schema level: `ObjectRef::schema` is always `None`,
 //! `list_schemas` is empty and the `schema` argument of `completion_schema`
@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Pool, Row};
+use mysql_async::{Conn, Pool, Row};
+use nc_core::ddl::ServerVersion;
+use nc_core::model::{ModelScope, SchemaModel};
 use nc_core::{
     ColumnInfo, CompletionTable, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
     SchemaIntrospector, SqlDialect, TableKeys, TableRef, codes,
@@ -84,6 +86,8 @@ const COMPLETION_SQL: &str = "SELECT c.TABLE_NAME, c.COLUMN_NAME \
 pub struct MySqlIntrospector {
     pool: Pool,
     connect_timeout: Duration,
+    /// `None` when the server's version string could not be read.
+    server: Option<ServerVersion>,
 }
 
 impl std::fmt::Debug for MySqlIntrospector {
@@ -93,25 +97,24 @@ impl std::fmt::Debug for MySqlIntrospector {
 }
 
 impl MySqlIntrospector {
-    pub(crate) fn new(pool: Pool, connect_timeout: Duration) -> Self {
+    /// A `server` of `None` (an unreadable version) fails only
+    /// [`SchemaIntrospector::load_model`].
+    pub(crate) fn new(
+        pool: Pool,
+        connect_timeout: Duration,
+        server: Option<ServerVersion>,
+    ) -> Self {
         Self {
             pool,
             connect_timeout,
+            server,
         }
     }
 
-    /// Runs `sql` on a pooled connection, always as a prepared statement
-    /// (`SHOW CREATE` included): a prepared statement is exactly one
-    /// statement, so nothing can ever reach the server as a second one, even
-    /// though `mysql_async` enables multi-statements for the text protocol.
+    /// Runs `sql` on a pooled connection (see [`query`]).
     async fn rows(&self, sql: &str, params: Vec<mysql_async::Value>) -> NcResult<Vec<Row>> {
         let mut conn = pool_conn(&self.pool, self.connect_timeout).await?;
-        let run = conn.exec(sql, params);
-        match tokio::time::timeout(QUERY_TIMEOUT, run).await {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(meta_error(&e)),
-            Err(_) => Err(timeout_error(QUERY_TIMEOUT)),
-        }
+        query(&mut conn, sql, params).await
     }
 
     async fn named_objects(
@@ -282,6 +285,36 @@ impl SchemaIntrospector for MySqlIntrospector {
     ) -> NcResult<Vec<CompletionTable>> {
         self.completion_tables(db, COMPLETION_TABLE_LIMIT).await
     }
+
+    /// The base tables in `scope` (see [`crate::model`]). A name that is no
+    /// base table (missing, or a view) is left out; an unknown database is
+    /// `db.unknown_database`; an unreadable server version is
+    /// `db.server_error` with `reason = version`.
+    async fn load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| NcError::new(codes::DB_SERVER_ERROR).with_param("reason", "version"))?;
+        let conn = pool_conn(&self.pool, self.connect_timeout).await?;
+        crate::model::load_model(conn, server, scope).await
+    }
+}
+
+/// Runs `sql`, always as a prepared statement (`SHOW CREATE` included): a
+/// prepared statement is exactly one statement, so nothing can ever reach the
+/// server as a second one, even though `mysql_async` enables multi-statements
+/// for the text protocol.
+pub(crate) async fn query(
+    conn: &mut Conn,
+    sql: &str,
+    params: Vec<mysql_async::Value>,
+) -> NcResult<Vec<Row>> {
+    let run = conn.exec(sql, params);
+    match tokio::time::timeout(QUERY_TIMEOUT, run).await {
+        Ok(Ok(rows)) => Ok(rows),
+        Ok(Err(e)) => Err(meta_error(&e)),
+        Err(_) => Err(timeout_error(QUERY_TIMEOUT)),
+    }
 }
 
 /// Maps a metadata query error. Connection-level failures keep the connect
@@ -310,7 +343,7 @@ fn not_found(database: &str, name: &str) -> NcError {
 
 /// Text of column `i`; NULL is `None`. `information_schema` and `SHOW` return
 /// strings as bytes; invalid UTF-8 is replaced rather than failing the call.
-fn text(row: &Row, i: usize) -> Option<String> {
+pub(crate) fn text(row: &Row, i: usize) -> Option<String> {
     match row.as_ref(i)? {
         mysql_async::Value::NULL => None,
         mysql_async::Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
@@ -320,7 +353,7 @@ fn text(row: &Row, i: usize) -> Option<String> {
     }
 }
 
-fn uint(row: &Row, i: usize) -> u64 {
+pub(crate) fn uint(row: &Row, i: usize) -> u64 {
     match row.as_ref(i) {
         Some(mysql_async::Value::UInt(n)) => *n,
         Some(mysql_async::Value::Int(n)) => u64::try_from(*n).unwrap_or(0),
@@ -480,6 +513,21 @@ mod tests {
         assert_eq!(meta_error(&io).code, codes::DB_CONNECT_FAILED);
     }
 
+    /// Fails before anything is sent: no server listens here.
+    #[tokio::test]
+    async fn load_model_needs_a_readable_version() {
+        let pool = Pool::new("mysql://u:p@127.0.0.1:1/db");
+        let i = MySqlIntrospector::new(pool, Duration::from_secs(1), None);
+        let scope = ModelScope {
+            database: "db".into(),
+            schema: None,
+            tables: None,
+        };
+        let e = i.load_model(&scope).await.unwrap_err();
+        assert_eq!(e.code, codes::DB_SERVER_ERROR);
+        assert_eq!(e.params["reason"], "version");
+    }
+
     /// Needs a server (Docker or `NC_TEST_MYSQL_URL`).
     #[cfg(feature = "integration")]
     #[tokio::test(flavor = "multi_thread")]
@@ -499,7 +547,11 @@ mod tests {
                 .unwrap();
         }
         drop(conn);
-        let i = MySqlIntrospector::new(pool.clone(), Duration::from_secs(10));
+        let server = ServerVersion::parse(&nc_core::ServerInfo {
+            product: "MySQL".into(),
+            version: "8.0.36".into(),
+        });
+        let i = MySqlIntrospector::new(pool.clone(), Duration::from_secs(10), server.ok());
         let tables = i.completion_tables(&db.database, 2).await.unwrap();
         let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["t1", "t2"]);
