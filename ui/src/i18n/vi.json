@@ -144,6 +144,8 @@
       "connect_failed": "Không kết nối được tới máy chủ cơ sở dữ liệu.",
       "timeout": "Máy chủ cơ sở dữ liệu không phản hồi kịp.",
       "server_error": "Máy chủ cơ sở dữ liệu báo lỗi.",
+      "server_error_metadata_changed": "Không đọc được cấu trúc bảng {{table}} một cách nhất quán. Có thể bảng vừa bị thay đổi cùng lúc.",
+      "server_error_columns_hidden": "Tài khoản này không được xem hết các cột của bảng {{table}} nên không mở được cấu trúc bảng.",
       "not_implemented": "Tính năng này chưa được hỗ trợ."
     },
     "session": {

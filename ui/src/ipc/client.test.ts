@@ -121,6 +121,16 @@ describe("ipc client", () => {
       en("errors.redis.command_refused", { replace: { command: "MONITOR" } }),
     );
 
+    // db.server_error: what the app could not use names the table, not a server error.
+    for (const reason of ["metadata_changed", "columns_hidden"]) {
+      const message = text(err({ code: "db.server_error", params: { reason, table: "orders" } }));
+      expect(message).toBe(en(`errors.db.server_error_${reason}`, { replace: { table: "orders" } }));
+      expect(message).toContain("orders");
+    }
+    expect(text(err({ code: "db.server_error", params: { server_code: "1168", table: "orders" } }))).toBe(
+      en("errors.db.server_error"),
+    );
+
     // session.connection_lost: the statement may have run unless the driver says it was not sent.
     const unknownOutcome = en("errors.session.connection_lost");
     expect(unknownOutcome).toContain("whether it took effect is unknown");

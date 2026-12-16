@@ -55,7 +55,23 @@ pub mod codes {
     pub const DB_CONNECT_FAILED: &str = "db.connect_failed";
     pub const DB_TIMEOUT: &str = "db.timeout";
     /// Any other error reported by the database server; `params` carry the
-    /// server's error code/state and `detail` its original message.
+    /// server's error code/state (`server_code`, `sqlstate`) and `detail` its
+    /// original message.
+    ///
+    /// Also an answer of the server the app cannot work with; then
+    /// `params.reason` says why:
+    /// - `version`: its version string is not understood;
+    /// - `ddl_hidden`: it does not show this user the body of a routine;
+    /// - `unexpected_catalog_row`: a catalog query returned an unknown value;
+    /// - `metadata_changed` (MySQL `load_model`): its two descriptions of a
+    ///   table disagree, most likely because the table was altered meanwhile.
+    ///   `detail` names the column, index, foreign key or check;
+    /// - `columns_hidden` (MySQL `load_model`): the user may alter the table
+    ///   but has no privilege on some of its columns, so they are not shown.
+    ///   Trying again does not help. `detail` lists them.
+    ///
+    /// `params.table` is the table being read, on every error (this code or
+    /// another) MySQL's `load_model` hits while reading one table.
     pub const DB_SERVER_ERROR: &str = "db.server_error";
     /// Placeholder for driver features that are not implemented yet.
     pub const DB_NOT_IMPLEMENTED: &str = "db.not_implemented";

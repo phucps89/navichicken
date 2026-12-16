@@ -144,6 +144,8 @@
       "connect_failed": "Cannot connect to the database server.",
       "timeout": "The database server did not respond in time.",
       "server_error": "The database server returned an error.",
+      "server_error_metadata_changed": "The structure of table {{table}} could not be read consistently. It may have been altered at the same moment.",
+      "server_error_columns_hidden": "This account may not see every column of table {{table}}, so the table's structure cannot be opened.",
       "not_implemented": "This is not supported yet."
     },
     "session": {

@@ -2311,10 +2311,175 @@ async fn mysql_load_model_without_select(version: &str) {
     db.cleanup().await;
 }
 
+/// 5.7 sorts names without regard to accents, which mixes the parts of these
+/// keys (8.0 refuses such a pair of foreign key names).
+async fn mysql_load_model_keys_differing_by_accent(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE gia (a INT, b INT, c INT, d INT, KEY ab (a, b), KEY cd (c, d))",
+        "CREATE TABLE ban (a INT, b INT, c INT, d INT,
+            KEY ix_gia (a, b), KEY ix_giá (c, d),
+            CONSTRAINT fk_gia FOREIGN KEY (a, b) REFERENCES gia (a, b) ON DELETE CASCADE,
+            CONSTRAINT fk_giá FOREIGN KEY (c, d) REFERENCES gia (c, d) ON DELETE SET NULL)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let cols = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let t = load_table(conn.as_ref(), &db, "ban").await;
+    assert_eq!(
+        index(&t, "ix_gia").parts,
+        [index_part("a", None), index_part("b", None)]
+    );
+    assert_eq!(
+        index(&t, "ix_giá").parts,
+        [index_part("c", None), index_part("d", None)]
+    );
+    assert_eq!(t.indexes.len(), 2);
+    let keys: Vec<_> = t
+        .foreign_keys
+        .iter()
+        .map(|k| {
+            (
+                k.name.as_str(),
+                k.columns.clone(),
+                k.ref_columns.clone(),
+                k.on_delete,
+            )
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (
+                "fk_gia",
+                cols(&["a", "b"]),
+                cols(&["a", "b"]),
+                FkAction::Cascade
+            ),
+            (
+                "fk_giá",
+                cols(&["c", "d"]),
+                cols(&["c", "d"]),
+                FkAction::SetNull
+            ),
+        ]
+    );
+    let inbound: Vec<_> = load_table(conn.as_ref(), &db, "gia")
+        .await
+        .referenced_by
+        .into_iter()
+        .map(|k| (k.name, k.columns, k.ref_columns))
+        .collect();
+    assert_eq!(
+        inbound,
+        [
+            ("fk_gia".to_owned(), cols(&["a", "b"]), cols(&["a", "b"])),
+            ("fk_giá".to_owned(), cols(&["c", "d"]), cols(&["c", "d"])),
+        ]
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// A table that cannot be read from but whose structure is known loads with
+/// unknown `has_rows`; one whose structure the server does not give fails the
+/// call, by name. Neither changes what is said about a healthy table.
+async fn mysql_load_model_with_broken_tables(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE discarded (id INT PRIMARY KEY, q VARCHAR(9) DEFAULT 'a?')
+            DEFAULT CHARSET = utf8mb4 COMMENT = 'd'",
+        "ALTER TABLE discarded DISCARD TABLESPACE",
+        // A foreign key whose table is gone.
+        "CREATE TABLE gone (id INT PRIMARY KEY)",
+        "CREATE TABLE orphan (id INT, CONSTRAINT fk_gone FOREIGN KEY (id) REFERENCES gone (id))",
+        "SET foreign_key_checks = 0",
+        "DROP TABLE gone",
+        "CREATE TABLE ok_table (id INT) COMMENT = 'fine'",
+        "INSERT INTO ok_table VALUES (1)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let model = load(conn.as_ref(), &db, None).await;
+    let table = |name: &str| model.tables.iter().find(|t| t.table.name == name).unwrap();
+    assert_eq!(model.tables.len(), 3);
+    assert_eq!(table("discarded").has_rows, None);
+    assert_eq!(table("discarded").options.comment.as_deref(), Some("d"));
+    assert_eq!(table("orphan").foreign_keys[0].ref_table, tref(&db, "gone"));
+    assert_eq!(table("ok_table").has_rows, Some(true));
+    assert_eq!(table("ok_table").options.comment.as_deref(), Some("fine"));
+
+    for sql in [
+        "CREATE TABLE child (id INT NOT NULL) ENGINE = MyISAM",
+        "CREATE TABLE merged (id INT NOT NULL) ENGINE = MERGE UNION = (child)",
+        "DROP TABLE child",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let scope = |tables: Option<Vec<String>>| ModelScope {
+        database: db.database.clone(),
+        schema: None,
+        tables,
+    };
+    // `SHOW CREATE TABLE` fails for it too: no partial list.
+    let i = introspector(conn.as_ref());
+    let e = i.load_model(&scope(None)).await.unwrap_err();
+    assert_eq!(e.code, codes::DB_SERVER_ERROR, "{e:?}");
+    assert_eq!(e.params["server_code"], "1168", "{e:?}");
+    assert_eq!(e.params["table"], "merged", "{e:?}");
+    let ok = load_table(conn.as_ref(), &db, "ok_table").await;
+    assert_model_eq(table("ok_table"), &ok);
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// `ALTER` shows the DDL, but `information_schema` only has the columns the
+/// user has a privilege on. No retry helps, so the error does not offer one.
+async fn mysql_load_model_hidden_columns(version: &str) {
+    let db = containers::mysql_container(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)",
+        "CREATE USER 'part'@'%' IDENTIFIED BY 'test-pass'",
+        "GRANT SELECT (id), ALTER ON test.t TO 'part'@'%'",
+        "CREATE USER 'alter_only'@'%' IDENTIFIED BY 'test-pass'",
+        "GRANT ALTER ON test.t TO 'alter_only'@'%'",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    for (user, hidden) in [("part", "`a`, `b`"), ("alter_only", "`a`, `b`, `id`")] {
+        let mut p = params(&db, TlsMode::Prefer);
+        p.config.auth.username = Some(user.into());
+        let limited = nc_driver_mysql::driver().connect(p).await.expect("connect");
+        let scope = ModelScope {
+            database: db.database.clone(),
+            schema: None,
+            tables: Some(vec!["t".into()]),
+        };
+        let e = introspector(limited.as_ref())
+            .load_model(&scope)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::DB_SERVER_ERROR, "{e:?}");
+        assert_eq!(e.params["reason"], "columns_hidden", "{e:?}");
+        assert_eq!(e.params["table"], "t", "{e:?}");
+        assert!(e.detail.as_deref().unwrap().ends_with(hidden), "{e:?}");
+        limited.close().await;
+    }
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
-    (all: [$($case:ident),* $(,)?], v8_0_only: [$($only:ident),* $(,)?] $(,)?) => {
+    (all: [$($case:ident),* $(,)?], v8_0_only: [$($only:ident),* $(,)?],
+     v5_7_only: [$($old:ident),* $(,)?] $(,)?) => {
         mod v8_0 {
             $(
                 #[tokio::test(flavor = "multi_thread")]
@@ -2334,6 +2499,12 @@ macro_rules! versions {
                 #[tokio::test(flavor = "multi_thread")]
                 async fn $case() {
                     super::$case("5.7").await
+                }
+            )*
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $old() {
+                    super::$old("5.7").await
                 }
             )*
         }
@@ -2375,6 +2546,8 @@ versions!(
         mysql_load_model_names_unmodelled_attributes,
         mysql_load_model_ignores_global_sql_mode,
         mysql_load_model_without_select,
+        mysql_load_model_with_broken_tables,
+        mysql_load_model_hidden_columns,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
@@ -2383,4 +2556,5 @@ versions!(
         mysql_load_model_marks_not_enforced_check,
         mysql_load_model_reads_8_0_attributes,
     ],
+    v5_7_only: [mysql_load_model_keys_differing_by_accent],
 );

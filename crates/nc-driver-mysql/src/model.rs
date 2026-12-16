@@ -16,7 +16,9 @@
 //!
 //! `SHOW CREATE TABLE` is also the only place that tells about attributes such
 //! as a full-text parser or a column format. Everything the model has no field
-//! for is named in the element's `unsupported` list.
+//! for is named in the element's `unsupported` list. The table comment is read
+//! there too: `TABLES.TABLE_COMMENT` may hold an error message instead, on 8.0
+//! even one about another table.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -526,6 +528,9 @@ struct TableDdl {
     keys: HashMap<String, KeyDdl>,
     /// By constraint name.
     checks: HashMap<String, CheckDdl>,
+    /// How many foreign keys it defines.
+    foreign_keys: usize,
+    comment: Option<String>,
     partition: Option<String>,
     /// Table attributes the model has no field for.
     options: Vec<String>,
@@ -541,6 +546,10 @@ impl TableDdl {
             let line = line.trim_ascii();
             if line.first() == Some(&b')') {
                 out.options = attributes(line, TABLE_ATTRIBUTES);
+                out.comment = after(line, " COMMENT=")
+                    .filter(|c| c.starts_with(b"'"))
+                    .map(|c| unquote(&c[..skip_quoted(c, 0)]))
+                    .map(|c| decode(&c, &mut out.options));
                 break;
             }
             if let Some((name, rest)) = identifier(line) {
@@ -549,15 +558,18 @@ impl TableDdl {
                 out.keys.insert(name, KeyDdl::parse(rest));
             } else if let Some((name, rest)) =
                 line.strip_prefix(b"CONSTRAINT ").and_then(identifier)
-                && let Some(check) = after(rest, "CHECK ").and_then(inside)
             {
-                let mut unsupported = Vec::new();
-                let expression = decode(check, &mut unsupported);
-                let check = CheckDdl {
-                    expression,
-                    unsupported,
-                };
-                out.checks.insert(name, check);
+                if rest.starts_with(b" FOREIGN KEY ") {
+                    out.foreign_keys += 1;
+                } else if let Some(check) = after(rest, "CHECK ").and_then(inside) {
+                    let mut unsupported = Vec::new();
+                    let expression = decode(check, &mut unsupported);
+                    let check = CheckDdl {
+                        expression,
+                        unsupported,
+                    };
+                    out.checks.insert(name, check);
+                }
             }
         }
         // `/*!50100 PARTITION BY .. */`, or bare on MariaDB.
@@ -644,13 +656,29 @@ fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
 
 // ------------------------------------------------------ model elements
 
-/// The table was altered between two of the queries that read it.
-fn metadata_changed(name: &str) -> NcError {
+/// `information_schema` and the DDL disagree about `what` (a column, a key,
+/// ..) of a table, most likely because it was altered between the two reads.
+/// The table itself is named by the caller, see [`Reader::tables`].
+fn metadata_changed(what: &str) -> NcError {
     NcError::new(codes::DB_SERVER_ERROR)
         .with_param("reason", "metadata_changed")
         .with_detail(format!(
-            "the structure of `{name}` changed while it was being read; try again"
+            "information_schema and SHOW CREATE TABLE do not agree about {what}"
         ))
+}
+
+/// Groups `items` by `key`, keeping their order within a group. The server's
+/// own order will not do: it may ignore accents and case, which mixes the
+/// parts of two keys named alike.
+fn grouped<T, K: Ord>(
+    items: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> K,
+) -> BTreeMap<K, Vec<T>> {
+    let mut out = BTreeMap::<K, Vec<T>>::new();
+    for item in items {
+        out.entry(key(&item)).or_default().push(item);
+    }
+    out
 }
 
 /// One row of `information_schema.COLUMNS`.
@@ -749,7 +777,7 @@ fn build_column(
             expression: ddl
                 .generated
                 .clone()
-                .ok_or_else(|| metadata_changed(&row.name))?,
+                .ok_or_else(|| metadata_changed(&format!("column `{}`", row.name)))?,
             stored,
         }),
         None => None,
@@ -761,7 +789,7 @@ fn build_column(
             DdlDefault::Expression(e) => raw = Some(e.clone()),
             // `CURRENT_TIMESTAMP`
             DdlDefault::Other => {}
-            _ => return Err(metadata_changed(&row.name)),
+            _ => return Err(metadata_changed(&format!("column `{}`", row.name))),
         }
     }
     let data_type = normalize_mysql_type(&row.column_type);
@@ -804,8 +832,8 @@ struct IndexRow {
     hidden: Option<String>,
 }
 
-/// Builds the primary key and the indexes from their parts, which are grouped
-/// by index and in order.
+/// Builds the primary key and the indexes, by name, from their parts. The
+/// parts of one index are in order; those of several may be mixed.
 fn build_indexes(
     rows: Vec<IndexRow>,
     ddl: &TableDdl,
@@ -813,12 +841,12 @@ fn build_indexes(
 ) -> NcResult<(Option<PrimaryKey>, Vec<Index>)> {
     let mut primary = None;
     let mut indexes = Vec::new();
-    for group in rows.chunk_by(|a, b| a.index == b.index) {
+    for group in grouped(rows, |r| r.index.clone()).into_values() {
         let first = &group[0];
         let key = ddl
             .keys
             .get(&first.index)
-            .ok_or_else(|| metadata_changed(&first.index))?;
+            .ok_or_else(|| metadata_changed(&format!("index `{}`", first.index)))?;
         let mut unsupported = Vec::new();
         if first.comment.is_some() {
             unsupported.push("comment".to_owned());
@@ -856,7 +884,7 @@ fn build_indexes(
                         .get(i)
                         .cloned()
                         .flatten()
-                        .ok_or_else(|| metadata_changed(&first.index))?,
+                        .ok_or_else(|| metadata_changed(&format!("index `{}`", first.index)))?,
                 ),
             };
             parts.push(IndexPart {
@@ -890,8 +918,9 @@ const SCHEMA_SQL: &str = "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAUL
      FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?";
 
 // `{in}` restricts a query to the tables in scope (see `Reader::by_table`);
-// the first column is that table's name.
-const TABLES_SQL: &str = "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_COLLATION, TABLE_COMMENT, \
+// the first column is that table's name. The rows are ordered only within a
+// table and key: see `grouped`.
+const TABLES_SQL: &str = "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_COLLATION, \
          AUTO_INCREMENT, CREATE_OPTIONS \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ?{in} AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')";
@@ -899,17 +928,19 @@ const COLUMNS_SQL: &str = "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLA
          COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT, CHARACTER_SET_NAME, COLLATION_NAME, {srid} \
      FROM information_schema.COLUMNS \
      WHERE TABLE_SCHEMA = ?{in} \
-     ORDER BY TABLE_NAME, ORDINAL_POSITION";
+     ORDER BY ORDINAL_POSITION";
+const COLUMN_NAMES_SQL: &str = "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
 const STATISTICS_SQL: &str = "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, COLLATION, \
          SUB_PART, INDEX_TYPE, INDEX_COMMENT, {hidden} \
      FROM information_schema.STATISTICS \
      WHERE TABLE_SCHEMA = ?{in} \
-     ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
+     ORDER BY SEQ_IN_INDEX";
 const FOREIGN_KEYS_SQL: &str = "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, \
          REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
      FROM information_schema.KEY_COLUMN_USAGE \
      WHERE TABLE_SCHEMA = ?{in} AND REFERENCED_TABLE_NAME IS NOT NULL \
-     ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION";
+     ORDER BY ORDINAL_POSITION";
 const FOREIGN_KEY_RULES_SQL: &str = "SELECT TABLE_NAME, CONSTRAINT_NAME, MATCH_OPTION, \
          UPDATE_RULE, DELETE_RULE \
      FROM information_schema.REFERENTIAL_CONSTRAINTS \
@@ -918,7 +949,7 @@ const INBOUND_SQL: &str = "SELECT REFERENCED_TABLE_NAME, CONSTRAINT_NAME, TABLE_
          TABLE_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
      FROM information_schema.KEY_COLUMN_USAGE \
      WHERE REFERENCED_TABLE_SCHEMA = ?{in} \
-     ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION";
+     ORDER BY ORDINAL_POSITION";
 /// MySQL's `CHECK_CONSTRAINTS` has no table name and mangles the expression
 /// (see the module docs), so the list comes from here and the expression from
 /// the DDL.
@@ -931,10 +962,17 @@ const MARIADB_CHECKS_SQL: &str = "SELECT TABLE_NAME, CONSTRAINT_NAME, 'YES', {le
      WHERE CONSTRAINT_SCHEMA = ?{in} \
      ORDER BY TABLE_NAME, CONSTRAINT_NAME";
 
-/// The user may not do this to the table, or to one of its columns.
-fn is_access_denied(e: &NcError) -> bool {
-    let code = e.params.get("server_code").map(String::as_str);
-    matches!(code, Some("1142" | "1143"))
+/// Whether the server answered the query with an error, so that the next one
+/// may still work: not when it gave up waiting or closed the connection.
+fn is_refused(e: &NcError) -> bool {
+    match e.params.get("server_code").map(String::as_str) {
+        // Lock wait and statement timeouts (3024 MySQL, 1969 MariaDB).
+        Some("1205" | "3024" | "1969") => false,
+        // Shutdown, killed or idle connection.
+        Some("1053" | "1927" | "4031") => false,
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Rows by the table they belong to ([`Reader::key`]).
@@ -951,7 +989,9 @@ struct Reader<'a> {
 
 /// The normalized model of the base tables in `scope`, in name order (or in
 /// the order asked for). A name that is no base table is left out; an unknown
-/// database is `db.unknown_database`.
+/// database is `db.unknown_database`. A table whose structure cannot be read
+/// fails the whole call, so that it is never taken for a missing one; the
+/// error names it in `params.table`.
 pub(crate) async fn load_model(
     conn: Conn,
     server: &ServerVersion,
@@ -1062,12 +1102,9 @@ impl Reader<'_> {
             params.extend(names.iter().map(|n| n.as_str().into()));
         }
         let rows = self.rows(&sql.replace("{in}", &condition), params).await?;
-        let mut out = ByTable::new();
-        for row in rows {
-            let name = text(&row, 0).unwrap_or_default();
-            out.entry(self.key(&name)).or_default().push(row);
-        }
-        Ok(out)
+        Ok(grouped(rows, |row| {
+            self.key(&text(row, 0).unwrap_or_default())
+        }))
     }
 
     async fn tables(&mut self) -> NcResult<Vec<Table>> {
@@ -1127,7 +1164,11 @@ impl Reader<'_> {
                 inbound: rows_of(&mut inbound),
                 checks: rows_of(&mut checks),
             };
-            out.push(self.table(&row, rows).await?);
+            let table = self
+                .table(&row, rows)
+                .await
+                .map_err(|e| e.with_param("table", text(&row, 0).unwrap_or_default()))?;
+            out.push(table);
         }
         Ok(out)
     }
@@ -1142,13 +1183,13 @@ impl Reader<'_> {
             engine: text(row, 2),
             charset: collation.as_deref().map(charset_of),
             collation,
-            comment: non_empty(text(row, 4)),
-            auto_increment: text(row, 5).and_then(|v| v.parse().ok()),
+            comment: non_empty(ddl.comment.clone()),
+            auto_increment: text(row, 4).and_then(|v| v.parse().ok()),
             tablespace: None,
             partition: ddl.partition.clone(),
         };
         let mut unsupported = create_options(
-            &text(row, 6).unwrap_or_default(),
+            &text(row, 5).unwrap_or_default(),
             options.partition.is_some(),
         );
         unsupported.extend(ddl.options.iter().cloned());
@@ -1160,9 +1201,12 @@ impl Reader<'_> {
         let indexes = rows.statistics.iter().map(index_row).collect();
         let (primary_key, indexes) = build_indexes(indexes, &ddl, options.engine.as_deref())?;
         if ddl.keys.len() != indexes.len() + usize::from(primary_key.is_some()) {
-            return Err(metadata_changed(&name));
+            return Err(metadata_changed("its indexes"));
         }
         let foreign_keys = self.foreign_keys(&rows.foreign_keys, &rows.rules)?;
+        if ddl.foreign_keys != foreign_keys.len() {
+            return Err(metadata_changed("its foreign keys"));
+        }
         let referenced_by = self.referenced_by(&table, &rows.inbound);
         let checks = checks(&rows.checks, &ddl)?;
         let has_rows = self.has_rows(&table).await?;
@@ -1186,7 +1230,7 @@ impl Reader<'_> {
         let rows = self.rows(&sql, vec![]).await?;
         match rows.first().and_then(|r| r.as_ref(1)) {
             Some(mysql_async::Value::Bytes(ddl)) => Ok(TableDdl::parse(ddl)),
-            _ => Err(metadata_changed(&table.name)),
+            _ => Err(metadata_changed("its definition")),
         }
     }
 
@@ -1197,18 +1241,19 @@ impl Reader<'_> {
         ddl: &TableDdl,
         options: &TableOptions,
     ) -> NcResult<Vec<Column>> {
-        // Also when the user may not see every column.
-        if rows.len() != ddl.columns.len() {
-            return Err(metadata_changed(&table.name));
+        let rows: Vec<ColumnRow> = rows.iter().map(column_row).collect();
+        if rows.len() != ddl.columns.len()
+            || rows.iter().any(|r| !ddl.columns.contains_key(&r.name))
+        {
+            return Err(self.columns_differ(table, ddl).await?);
         }
-        let mut columns = Vec::with_capacity(rows.len());
-        for row in rows.iter().map(column_row) {
-            let ddl = ddl
-                .columns
-                .get(&row.name)
-                .ok_or_else(|| metadata_changed(&table.name))?;
-            columns.push((row, ddl));
-        }
+        let columns: Vec<(ColumnRow, &ColumnDdl)> = rows
+            .into_iter()
+            .map(|row| {
+                let ddl = &ddl.columns[&row.name];
+                (row, ddl)
+            })
+            .collect();
         let inexact: Vec<&ColumnRow> = columns
             .iter()
             .filter(|(row, ddl)| self.is_mysql() && row.default_is_inexact(ddl))
@@ -1230,9 +1275,44 @@ impl Reader<'_> {
             .collect()
     }
 
+    /// Why `information_schema` does not show the columns in `ddl`. They are
+    /// looked up again and the DDL is read once more after that: if it still
+    /// has the same columns, the table did not change, and those missing are
+    /// hidden from this user (`reason = columns_hidden`), who can alter the
+    /// table but has no privilege on them. Trying again would not help.
+    async fn columns_differ(&mut self, table: &TableRef, ddl: &TableDdl) -> NcResult<NcError> {
+        let params = vec![table.database.as_str().into(), table.name.as_str().into()];
+        let rows = self.rows(COLUMN_NAMES_SQL, params).await?;
+        let shown: Vec<String> = rows
+            .iter()
+            .filter(|r| text(r, 0).is_some_and(|t| self.key(&t) == self.key(&table.name)))
+            .filter_map(|r| text(r, 1))
+            .collect();
+        let again = self.table_ddl(table).await?;
+        let unchanged = again.columns.len() == ddl.columns.len()
+            && again.columns.keys().all(|c| ddl.columns.contains_key(c));
+        let mut hidden: Vec<String> = ddl
+            .columns
+            .keys()
+            .filter(|c| !shown.contains(c))
+            .map(|c| format!("`{c}`"))
+            .collect();
+        hidden.sort();
+        if !unchanged || hidden.is_empty() {
+            return Ok(metadata_changed("its columns"));
+        }
+        Ok(NcError::new(codes::DB_SERVER_ERROR)
+            .with_param("reason", "columns_hidden")
+            .with_detail(format!(
+                "information_schema does not show this user {}",
+                hidden.join(", ")
+            )))
+    }
+
     /// The defaults of the text columns `names` as the server inserts them.
-    /// One is missing when the server does not say: the user may not read the
-    /// table, or (5.7) the column is NOT NULL and the table is empty.
+    /// One is missing when the server does not say: the table cannot be read
+    /// (see [`Self::has_rows`]), or (5.7) the column is NOT NULL and the table
+    /// is empty.
     async fn exact_defaults(
         &mut self,
         table: &TableRef,
@@ -1265,7 +1345,7 @@ impl Reader<'_> {
                             .collect());
                     }
                 }
-                Err(e) if is_access_denied(&e) => break,
+                Err(e) if is_refused(&e) => break,
                 Err(e) => return Err(e),
             }
         }
@@ -1273,15 +1353,14 @@ impl Reader<'_> {
     }
 
     fn foreign_keys(&self, rows: &[Row], rules: &[Row]) -> NcResult<Vec<ForeignKey>> {
-        let name = |row: &Row| text(row, 1).unwrap_or_default();
-        rows.chunk_by(|a, b| name(a) == name(b))
-            .map(|group| {
-                let first = &group[0];
-                let name = name(first);
+        grouped(rows, |row| text(row, 1).unwrap_or_default())
+            .into_iter()
+            .map(|(name, group)| {
+                let first = group[0];
                 let rule = rules
                     .iter()
                     .find(|r| text(r, 1).as_deref() == Some(&name))
-                    .ok_or_else(|| metadata_changed(&name))?;
+                    .ok_or_else(|| metadata_changed(&format!("foreign key `{name}`")))?;
                 let mut unsupported = Vec::new();
                 // Not enforced, but stored (8.0) and part of the key.
                 match text(rule, 2).unwrap_or_default().as_str() {
@@ -1299,12 +1378,12 @@ impl Reader<'_> {
                 let on_delete = action(4, "on_delete");
                 Ok(ForeignKey {
                     id: ElementId::new(),
-                    columns: names(group, 2),
+                    columns: names(&group, 2),
                     ref_table: self.table_ref(
                         &text(first, 3).unwrap_or_default(),
                         &text(first, 4).unwrap_or_default(),
                     ),
-                    ref_columns: names(group, 5),
+                    ref_columns: names(&group, 5),
                     name,
                     on_delete,
                     on_update,
@@ -1318,15 +1397,13 @@ impl Reader<'_> {
     /// those tables.
     fn referenced_by(&self, table: &TableRef, rows: &[Row]) -> Vec<InboundForeignKey> {
         let id = |row: &Row| (text(row, 2), text(row, 3), text(row, 1));
-        rows.chunk_by(|a, b| id(a) == id(b))
-            .map(|group| {
-                let (database, name, constraint) = id(&group[0]);
-                InboundForeignKey {
-                    name: constraint.unwrap_or_default(),
-                    table: self.table_ref(&database.unwrap_or_default(), &name.unwrap_or_default()),
-                    columns: names(group, 4),
-                    ref_columns: names(group, 5),
-                }
+        grouped(rows, |row| id(row))
+            .into_iter()
+            .map(|((database, name, constraint), group)| InboundForeignKey {
+                name: constraint.unwrap_or_default(),
+                table: self.table_ref(&database.unwrap_or_default(), &name.unwrap_or_default()),
+                columns: names(&group, 4),
+                ref_columns: names(&group, 5),
             })
             .filter(|fk| {
                 fk.table.database != table.database
@@ -1335,12 +1412,16 @@ impl Reader<'_> {
             .collect()
     }
 
-    /// `None` when the user may not read the table.
+    /// Whether the table holds a row. `None` means unknown, never empty:
+    /// callers must treat it as "may have rows". It is the answer when the
+    /// server refuses the query (no `SELECT` privilege, a discarded
+    /// tablespace, ..), which says nothing against the structure. Timeouts and
+    /// lost connections are errors.
     async fn has_rows(&mut self, table: &TableRef) -> NcResult<Option<bool>> {
         let sql = format!("SELECT 1 FROM {} LIMIT 1", MySqlDialect.qualified(table));
         match self.rows(&sql, vec![]).await {
             Ok(rows) => Ok(Some(!rows.is_empty())),
-            Err(e) if is_access_denied(&e) => Ok(None),
+            Err(e) if is_refused(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1361,7 +1442,7 @@ fn non_empty(s: Option<String>) -> Option<String> {
 }
 
 /// Column `i` of every row.
-fn names(rows: &[Row], i: usize) -> Vec<String> {
+fn names(rows: &[&Row], i: usize) -> Vec<String> {
     rows.iter().filter_map(|r| text(r, i)).collect()
 }
 
@@ -1412,7 +1493,7 @@ fn checks(rows: &[Row], ddl: &TableDdl) -> NcResult<Vec<Check>> {
                 let check = ddl
                     .checks
                     .get(&name)
-                    .ok_or_else(|| metadata_changed(&name))?;
+                    .ok_or_else(|| metadata_changed(&format!("check `{name}`")))?;
                 unsupported.extend(check.unsupported.iter().cloned());
                 check.expression.clone()
             };
@@ -1691,6 +1772,8 @@ c` int DEFAULT NULL,
             r"((`s` <> _utf8mb4'a\')') and (`n` < 9))"
         );
         assert_eq!(d.options, ["tablespace"]);
+        assert_eq!(d.foreign_keys, 1);
+        assert_eq!(d.comment.as_deref(), Some("DATA DIRECTORY="));
         assert_eq!(
             d.partition.as_deref(),
             Some(
@@ -1936,6 +2019,57 @@ c` int DEFAULT NULL,
         assert!(plain.parts[0].descending && !plain.parts[1].descending);
         assert_eq!(plain.parts[1].length, Some(5));
         assert_eq!(ix("sp").parts[0].length, None);
+    }
+
+    /// 5.7 sorts names without regard to accents, which mixes these parts.
+    #[test]
+    fn index_parts_are_grouped_by_exact_name() {
+        let ddl = TableDdl::parse(
+            "CREATE TABLE `t` (\n  KEY `ix_gia` (`a`,`b`),\n  KEY `ix_giá` (`c`,`d`)\n) ENGINE=InnoDB"
+                .as_bytes(),
+        );
+        let rows = [
+            ("ix_gia", "a"),
+            ("ix_giá", "c"),
+            ("ix_giá", "d"),
+            ("ix_gia", "b"),
+        ]
+        .map(|(index, column)| key_row(index, Some(column)));
+        let (_, indexes) = build_indexes(rows.into(), &ddl, None).unwrap();
+        let got: Vec<(&str, Vec<&str>)> = indexes
+            .iter()
+            .map(|i| {
+                let parts = i.parts.iter().filter_map(|p| p.column.as_deref());
+                (i.name.as_str(), parts.collect())
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [("ix_gia", vec!["a", "b"]), ("ix_giá", vec!["c", "d"])]
+        );
+    }
+
+    #[test]
+    fn disagreement_names_the_element_not_a_table() {
+        let ddl = TableDdl::default();
+        let e = build_indexes(vec![key_row("ix", Some("a"))], &ddl, None).unwrap_err();
+        assert_eq!(e.params["reason"], "metadata_changed");
+        assert!(e.detail.unwrap().ends_with("about index `ix`"));
+        assert!(!e.params.contains_key("table"));
+    }
+
+    #[test]
+    fn only_an_answered_query_counts_as_refused() {
+        let server =
+            |code: &str| NcError::new(codes::DB_SERVER_ERROR).with_param("server_code", code);
+        for code in ["1142", "1168", "1814"] {
+            assert!(is_refused(&server(code)), "{code}");
+        }
+        for code in ["1205", "3024", "1053"] {
+            assert!(!is_refused(&server(code)), "{code}");
+        }
+        assert!(!is_refused(&NcError::new(codes::DB_TIMEOUT)));
+        assert!(!is_refused(&NcError::new(codes::DB_CONNECT_FAILED)));
     }
 
     /// A primary key has a column list only.
