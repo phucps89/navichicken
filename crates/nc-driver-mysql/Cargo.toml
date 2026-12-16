@@ -26,6 +26,8 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [dev-dependencies]
+insta.workspace = true
+nc-diff = { path = "../nc-diff" }
 nc-testkit = { path = "../nc-testkit" }
 nc-tunnel = { path = "../nc-tunnel" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util"] }

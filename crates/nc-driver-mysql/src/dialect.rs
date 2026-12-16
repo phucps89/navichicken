@@ -1,5 +1,6 @@
 //! MySQL SQL rendering: identifier quoting and literals for the statements
 //! the app builds itself (paged `SELECT`, grid `UPDATE`/`INSERT`/`DELETE`).
+//! The table designer's DDL is in [`crate::ddl`].
 //!
 //! Literals must mean the same thing whether or not the session runs with
 //! `NO_BACKSLASH_ESCAPES` (the user can switch it at any time with
@@ -20,9 +21,11 @@
 
 use std::fmt::Write as _;
 
-use nc_core::ddl::ServerVersion;
-use nc_core::{SqlDialect, SqlFlavor, TableRef, Value};
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ServerVersion};
+use nc_core::model::{SchemaDiff, Table, ValidationIssue};
+use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
+use crate::ddl;
 use crate::model::normalize_mysql_type;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -94,6 +97,28 @@ impl SqlDialect for MySqlDialect {
     /// See [`normalize_mysql_type`]; the same on every version.
     fn normalize_type(&self, data_type: &str, _server: &ServerVersion) -> String {
         normalize_mysql_type(data_type)
+    }
+
+    /// What [`Self::render_changes`] would refuse, per element.
+    fn validate_design(
+        &self,
+        _draft: &Table,
+        diff: &SchemaDiff,
+        server: &ServerVersion,
+    ) -> Vec<ValidationIssue> {
+        ddl::design_issues(diff, server)
+    }
+
+    fn render_changes(&self, diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlStatement>> {
+        ddl::render(diff, opts)
+    }
+
+    fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {
+        ddl::session_setup(opts)
+    }
+
+    fn ddl_failure(&self, e: &NcError) -> DdlFailure {
+        ddl::failure(e)
     }
 }
 

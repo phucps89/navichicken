@@ -1,0 +1,85 @@
+---
+source: crates/nc-driver-mysql/src/ddl.rs
+expression: text
+---
+-- Instant mysql_create_table [table=orders]
+CREATE TABLE `shop`.`orders` (
+  `id` int NOT NULL COMMENT 'mã',
+  `note` varchar(20) CHARACTER SET utf8 COLLATE utf8_bin NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- Rewrite mysql_add_column_rewrite [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_add_column_rewrite [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL FIRST, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_add_column_rewrite [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL AFTER `id`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_add_column_instant [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int GENERATED ALWAYS AS (`id` + 1) VIRTUAL NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_column_locking [column=twice]
+ALTER TABLE `shop`.`orders` ADD COLUMN `twice` int GENERATED ALWAYS AS (`c` * 2) STORED NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_column_locking [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NOT NULL AUTO_INCREMENT FIRST, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_column_locking [column=c]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL DEFAULT (1 + 1), ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite data_loss mysql_drop_column_rewrite [column=c]
+ALTER TABLE `shop`.`orders` DROP COLUMN `c`, ALGORITHM=INPLACE, LOCK=NONE;
+-- InPlace mysql_rename_column [column=c from=old]
+ALTER TABLE `shop`.`orders` CHANGE COLUMN `old` `c` int NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_rename_column_locking [column=twice from=old]
+ALTER TABLE `shop`.`orders` CHANGE COLUMN `old` `twice` int GENERATED ALWAYS AS (`c` * 2) STORED NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_column_default [column=c]
+ALTER TABLE `shop`.`orders` ALTER COLUMN `c` SET DEFAULT '5', ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_column_default [column=c]
+ALTER TABLE `shop`.`orders` ALTER COLUMN `c` DROP DEFAULT, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_column_default [column=at]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `at` datetime NULL DEFAULT CURRENT_TIMESTAMP, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_column_default [column=at]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `at` datetime NULL ON UPDATE CURRENT_TIMESTAMP, ALGORITHM=INPLACE, LOCK=NONE;
+-- InPlace mysql_column_metadata [column=note]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `note` varchar(20) NULL COMMENT 'hi', ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_definition [column=twice]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `twice` int GENERATED ALWAYS AS (`c` * 2) STORED NULL COMMENT 'hi', ALGORITHM=INPLACE, LOCK=NONE;
+-- InPlace mysql_column_metadata [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` varchar(40) NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_type [column=c from=varchar(20) to=varchar(80)]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` varchar(80) NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite data_loss mysql_column_not_null [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NOT NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_column_nullable [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_type [column=c from=int to=bigint]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` bigint NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking data_loss mysql_column_type [column=c from=bigint to=int]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_column_labels [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` enum('a','b','c') NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking data_loss mysql_column_type [column=c from=enum('a','b') to=enum('a')]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` enum('a') NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking data_loss mysql_column_auto_increment [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NOT NULL AUTO_INCREMENT, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_auto_increment [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NOT NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_definition [column=note]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `note` varchar(20) COLLATE utf8mb4_bin NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking data_loss mysql_column_definition [column=note]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `note` varchar(20) CHARACTER SET latin1 NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_column_position [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NULL FIRST, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_column_position [column=c]
+ALTER TABLE `shop`.`orders` MODIFY COLUMN `c` int NULL AFTER `note`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_default_charset [charset=utf8mb4]
+ALTER TABLE `shop`.`orders` DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_table_comment []
+ALTER TABLE `shop`.`orders` COMMENT='it''s', ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_table_auto_increment [value=100]
+ALTER TABLE `shop`.`orders` AUTO_INCREMENT=100, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_engine [engine=MyISAM]
+ALTER TABLE `shop`.`orders` ENGINE=MyISAM, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking data_loss mysql_convert_charset_columns [charset=utf8mb4 columns=note]
+ALTER TABLE `shop`.`orders` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_column_type [column=c from=int to=bigint]
+ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NOT NULL AUTO_INCREMENT FIRST, MODIFY COLUMN `c` bigint NULL, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_rename_table [from=orders table=invoices]
+RENAME TABLE `shop`.`orders` TO `shop`.`invoices`;
+-- Instant data_loss mysql_drop_table [table=orders]
+DROP TABLE `shop`.`orders`;

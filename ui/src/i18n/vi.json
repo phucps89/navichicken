@@ -612,7 +612,35 @@
       "rewrite": "Ghi lại toàn bộ bảng",
       "locking": "Khoá bảng"
     },
-    "data_loss": "Có thể mất dữ liệu"
+    "data_loss": "Có thể mất dữ liệu",
+    "explain": {
+      "mysql_create_table": "Tạo bảng {{table}}.",
+      "mysql_drop_table": "Xoá bảng {{table}} cùng toàn bộ dữ liệu.",
+      "mysql_rename_table": "Đổi tên bảng {{from}} thành {{table}}. Truy vấn dùng tên cũ sẽ không chạy được nữa.",
+      "mysql_add_column_instant": "Thêm cột {{column}}, chỉ đổi metadata.",
+      "mysql_add_column_rewrite": "Thêm cột {{column}} bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được.",
+      "mysql_add_column_locking": "Thêm cột {{column}} có giá trị phải tính cho từng dòng. Các lệnh ghi phải chờ đến khi dựng lại bảng xong.",
+      "mysql_drop_column_instant": "Xoá cột {{column}} cùng dữ liệu của nó, chỉ đổi metadata.",
+      "mysql_drop_column_rewrite": "Xoá cột {{column}} cùng dữ liệu của nó bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được.",
+      "mysql_rename_column": "Đổi tên cột {{from}} thành {{column}}. Dữ liệu giữ nguyên.",
+      "mysql_rename_column_locking": "Đổi tên cột sinh tự động có lưu trữ {{from}} thành {{column}}. Máy chủ này phải chép lại bảng và các lệnh ghi phải chờ.",
+      "mysql_column_default": "Đổi giá trị mặc định của cột {{column}}. Các dòng đã có giữ nguyên.",
+      "mysql_column_labels": "Thêm giá trị vào cuối danh sách của cột {{column}}. Các dòng đã có giữ nguyên.",
+      "mysql_column_metadata": "Đổi ghi chú hoặc độ dài tối đa của cột {{column}}, không dựng lại bảng.",
+      "mysql_column_not_null": "Đặt cột {{column}} thành NOT NULL bằng cách dựng lại bảng. Lệnh sẽ lỗi nếu có dòng mang giá trị NULL, hoặc đổi NULL thành giá trị mặc định khi tắt strict mode.",
+      "mysql_column_nullable": "Cho phép cột {{column}} nhận NULL bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được.",
+      "mysql_column_position": "Chuyển vị trí cột {{column}} bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được.",
+      "mysql_column_type": "Đổi kiểu cột {{column}} từ {{from}} sang {{to}}. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_column_auto_increment": "Bật hoặc tắt AUTO_INCREMENT cho cột {{column}}. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong. Khi bật, dòng mang giá trị 0 sẽ được cấp số mới.",
+      "mysql_column_definition": "Đổi định nghĩa cột {{column}}. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_default_charset": "Đặt {{charset}} làm bộ ký tự cho các cột thêm sau này. Các cột đã có giữ nguyên bộ ký tự.",
+      "mysql_table_comment": "Đổi ghi chú của bảng.",
+      "mysql_table_auto_increment": "Đặt giá trị AUTO_INCREMENT kế tiếp là {{value}}, hoặc giá trị lớn nhất đang dùng cộng một nếu số đó lớn hơn.",
+      "mysql_engine": "Chuyển bảng sang storage engine {{engine}}. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_other_engine": "Khi lệnh này chạy, bảng không dùng InnoDB nên có thể phải chép lại bảng, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_convert_charset": "Chuyển các cột văn bản sang {{charset}}. Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất.",
+      "mysql_convert_charset_columns": "Chuyển các cột văn bản sang {{charset}}, kể cả các cột có collation riêng ({{columns}}). Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất."
+    }
   },
   "quick_open": {
     "title": "Tìm đối tượng",

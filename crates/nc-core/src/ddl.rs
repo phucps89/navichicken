@@ -95,8 +95,9 @@ impl ServerVersion {
     }
 }
 
-/// What running a statement does to the table while it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What running a statement does to the table while it runs, from the
+/// weakest to the strongest (the order `Ord` uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum Impact {
@@ -292,7 +293,47 @@ impl ChangeSummary {
 /// (`src-tauri/tests/explain_keys_translated.rs`). Added by the tasks that
 /// render each kind.
 pub mod explain {
-    // One string constant per statement kind, e.g. `MYSQL_ADD_COLUMN = "mysql_add_column"`.
+    pub const MYSQL_CREATE_TABLE: &str = "mysql_create_table";
+    pub const MYSQL_DROP_TABLE: &str = "mysql_drop_table";
+    /// `params.from`, `params.to`.
+    pub const MYSQL_RENAME_TABLE: &str = "mysql_rename_table";
+    /// `params.column`, as for every `mysql_*_column_*` and `mysql_column_*` key.
+    pub const MYSQL_ADD_COLUMN_INSTANT: &str = "mysql_add_column_instant";
+    pub const MYSQL_ADD_COLUMN_REWRITE: &str = "mysql_add_column_rewrite";
+    /// An `AUTO_INCREMENT` or stored generated column, or an expression default.
+    pub const MYSQL_ADD_COLUMN_LOCKING: &str = "mysql_add_column_locking";
+    pub const MYSQL_DROP_COLUMN_INSTANT: &str = "mysql_drop_column_instant";
+    pub const MYSQL_DROP_COLUMN_REWRITE: &str = "mysql_drop_column_rewrite";
+    /// `params.from`, `params.column` (the new name).
+    pub const MYSQL_RENAME_COLUMN: &str = "mysql_rename_column";
+    /// A stored generated column on 5.7.
+    pub const MYSQL_RENAME_COLUMN_LOCKING: &str = "mysql_rename_column_locking";
+    pub const MYSQL_COLUMN_DEFAULT: &str = "mysql_column_default";
+    /// `ENUM` / `SET` labels appended.
+    pub const MYSQL_COLUMN_LABELS: &str = "mysql_column_labels";
+    /// The comment, or a longer `VARCHAR` with the same length prefix.
+    pub const MYSQL_COLUMN_METADATA: &str = "mysql_column_metadata";
+    pub const MYSQL_COLUMN_NOT_NULL: &str = "mysql_column_not_null";
+    pub const MYSQL_COLUMN_NULLABLE: &str = "mysql_column_nullable";
+    pub const MYSQL_COLUMN_POSITION: &str = "mysql_column_position";
+    /// `params.from`, `params.to`: the types.
+    pub const MYSQL_COLUMN_TYPE: &str = "mysql_column_type";
+    pub const MYSQL_COLUMN_AUTO_INCREMENT: &str = "mysql_column_auto_increment";
+    /// Charset, collation or generated expression.
+    pub const MYSQL_COLUMN_DEFINITION: &str = "mysql_column_definition";
+    /// `params.charset`.
+    pub const MYSQL_DEFAULT_CHARSET: &str = "mysql_default_charset";
+    pub const MYSQL_TABLE_COMMENT: &str = "mysql_table_comment";
+    /// `params.value`.
+    pub const MYSQL_TABLE_AUTO_INCREMENT: &str = "mysql_table_auto_increment";
+    /// `params.engine`.
+    pub const MYSQL_ENGINE: &str = "mysql_engine";
+    /// Any change of a table that is not InnoDB while it runs.
+    pub const MYSQL_OTHER_ENGINE: &str = "mysql_other_engine";
+    /// `params.charset`, `params.columns` (empty).
+    pub const MYSQL_CONVERT_CHARSET: &str = "mysql_convert_charset";
+    /// `params.charset`, `params.columns`: those with their own collation.
+    pub const MYSQL_CONVERT_CHARSET_COLUMNS: &str = "mysql_convert_charset_columns";
 }
 
 #[cfg(test)]

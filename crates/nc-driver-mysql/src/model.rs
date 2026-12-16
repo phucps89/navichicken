@@ -112,7 +112,7 @@ pub(crate) fn normalize_mysql_type(t: &str) -> String {
 
 /// The words (lower case, `utf8` names resolved), quoted strings, comments
 /// and punctuation of a type.
-fn type_tokens(t: &str) -> Vec<String> {
+pub(crate) fn type_tokens(t: &str) -> Vec<String> {
     let bytes = t.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -154,7 +154,7 @@ fn normalize_charset(name: &str) -> String {
 }
 
 /// The character set a collation belongs to, which starts its name.
-fn charset_of(collation: &str) -> String {
+pub(crate) fn charset_of(collation: &str) -> String {
     let charset = collation.split('_').next().unwrap_or(collation);
     normalize_charset(charset)
 }
@@ -221,7 +221,7 @@ fn current_timestamp(sql: &str) -> Option<String> {
 }
 
 /// The first word of a type, lower case.
-fn base_type(data_type: &str) -> String {
+pub(crate) fn base_type(data_type: &str) -> String {
     type_tokens(data_type)
         .into_iter()
         .next()
@@ -230,7 +230,7 @@ fn base_type(data_type: &str) -> String {
 
 /// The bytes of a quoted SQL string: doubled quotes and backslash escapes
 /// resolved.
-fn unquote(sql: &[u8]) -> Vec<u8> {
+pub(crate) fn unquote(sql: &[u8]) -> Vec<u8> {
     let body = sql.strip_prefix(b"'").unwrap_or(sql);
     let body = body.strip_suffix(b"'").unwrap_or(body);
     let mut out = Vec::with_capacity(body.len());
@@ -328,7 +328,7 @@ fn fk_action(rule: &str) -> Option<FkAction> {
 
 /// The position after the quoted string or identifier that starts at `i`.
 /// A doubled quote does not end it, nor (except in backticks) an escaped one.
-fn skip_quoted(s: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_quoted(s: &[u8], mut i: usize) -> usize {
     let quote = s[i];
     i += 1;
     while i < s.len() {
@@ -348,7 +348,7 @@ fn skip_quoted(s: &[u8], mut i: usize) -> usize {
 /// Positions outside quotes, each with the number of parentheses around it.
 /// A quoted part counts as its opening quote, and a parenthesis belongs to
 /// the text around it.
-fn unquoted(s: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn unquoted(s: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut i = 0;

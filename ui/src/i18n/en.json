@@ -612,7 +612,35 @@
       "rewrite": "Rewrites the table",
       "locking": "Locks the table"
     },
-    "data_loss": "May lose data"
+    "data_loss": "May lose data",
+    "explain": {
+      "mysql_create_table": "Creates the table {{table}}.",
+      "mysql_drop_table": "Drops the table {{table}} with all its rows.",
+      "mysql_rename_table": "Renames the table {{from}} to {{table}}. Queries that use the old name stop working.",
+      "mysql_add_column_instant": "Adds the column {{column}} by changing metadata only.",
+      "mysql_add_column_rewrite": "Adds the column {{column}} by rebuilding the table. Reads and writes go on meanwhile.",
+      "mysql_add_column_locking": "Adds the column {{column}}, whose value is computed for every row. Writes wait until the table is rebuilt.",
+      "mysql_drop_column_instant": "Drops the column {{column}} and its data by changing metadata only.",
+      "mysql_drop_column_rewrite": "Drops the column {{column}} and its data by rebuilding the table. Reads and writes go on meanwhile.",
+      "mysql_rename_column": "Renames the column {{from}} to {{column}}. The data stays as it is.",
+      "mysql_rename_column_locking": "Renames the stored generated column {{from}} to {{column}}. This server copies the table for that, and writes wait.",
+      "mysql_column_default": "Changes the default of the column {{column}}. Existing rows stay as they are.",
+      "mysql_column_labels": "Adds values at the end of the list of the column {{column}}. Existing rows stay as they are.",
+      "mysql_column_metadata": "Changes the comment or the maximum length of the column {{column}} without rebuilding the table.",
+      "mysql_column_not_null": "Makes the column {{column}} NOT NULL by rebuilding the table. It fails if a row holds NULL, or turns NULL into a default value when strict mode is off.",
+      "mysql_column_nullable": "Lets the column {{column}} hold NULL by rebuilding the table. Reads and writes go on meanwhile.",
+      "mysql_column_position": "Moves the column {{column}} by rebuilding the table. Reads and writes go on meanwhile.",
+      "mysql_column_type": "Changes the type of the column {{column}} from {{from}} to {{to}}. The table is copied and writes wait until it is done.",
+      "mysql_column_auto_increment": "Turns AUTO_INCREMENT on or off for the column {{column}}. The table is copied and writes wait until it is done. When it is turned on, a row holding 0 gets a new number.",
+      "mysql_column_definition": "Changes the definition of the column {{column}}. The table is copied and writes wait until it is done.",
+      "mysql_default_charset": "Sets {{charset}} as the character set of columns added later. Existing columns keep theirs.",
+      "mysql_table_comment": "Changes the table comment.",
+      "mysql_table_auto_increment": "Sets the next AUTO_INCREMENT value to {{value}}, or to the highest value in use plus one if that is greater.",
+      "mysql_engine": "Moves the table to the storage engine {{engine}}. The table is copied and writes wait until it is done.",
+      "mysql_other_engine": "The table does not use InnoDB when this runs, so it may be copied, and writes wait until it is done.",
+      "mysql_convert_charset": "Converts the text columns to {{charset}}. Writes wait until it is done, and characters that {{charset}} does not have are lost.",
+      "mysql_convert_charset_columns": "Converts the text columns to {{charset}}, including those with a collation of their own ({{columns}}). Writes wait until it is done, and characters that {{charset}} does not have are lost."
+    }
   },
   "quick_open": {
     "title": "Find an object",

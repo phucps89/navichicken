@@ -26,6 +26,7 @@
 //!   `config.tls_unsupported_on_socket`.
 
 mod connect;
+mod ddl;
 mod dialect;
 mod introspect;
 mod model;

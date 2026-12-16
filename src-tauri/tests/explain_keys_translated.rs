@@ -70,6 +70,7 @@ fn translation_keys(lang: &str) -> BTreeSet<String> {
 #[test]
 fn every_ddl_explain_key_has_vi_and_en_translation() {
     let keys = explain_keys();
+    assert!(!keys.is_empty());
     for lang in ["vi", "en"] {
         let translated = translation_keys(lang);
         let missing: Vec<_> = keys

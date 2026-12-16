@@ -4295,8 +4295,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "insta",
  "mysql_async",
  "nc-core",
+ "nc-diff",
  "nc-testkit",
  "nc-tunnel",
  "rustls",

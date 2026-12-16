@@ -13,19 +13,20 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime};
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, Impact, LockMode, ServerVersion};
 use nc_core::model::{
-    Check, Column, ColumnDefault, FkAction, GeneratedColumn, InboundForeignKey, Index, IndexPart,
-    ModelScope, SchemaModel, Table, TableOptions, table_fingerprint,
+    Check, Column, ColumnDefault, ElementId, FkAction, GeneratedColumn, InboundForeignKey, Index,
+    IndexPart, ModelScope, SchemaModel, Table, TableOptions, table_fingerprint,
 };
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
     ExecSink, FilterOp, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
-    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlFlavor,
-    SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode,
-    Value, build_paged_select, codes, plan_edits,
+    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec,
+    SqlDialect, SqlFlavor, SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts,
+    TlsConfig, TlsMaterial, TlsMode, Value, build_paged_select, codes, plan_edits,
 };
-use nc_driver_mysql::MySqlConnection;
+use nc_driver_mysql::{MySqlConnection, MySqlDialect};
 use nc_testkit::containers::{self, TestDb};
 use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
 use secrecy::SecretString;
@@ -2475,6 +2476,253 @@ async fn mysql_load_model_hidden_columns(version: &str) {
     db.cleanup().await;
 }
 
+// --------------------------------------------------------------- render_changes
+
+async fn ddl_options(conn: &dyn Connection, lock_mode: LockMode) -> DdlOptions {
+    DdlOptions {
+        server: ServerVersion::parse(&conn.server_info().await.unwrap()).unwrap(),
+        lock_mode,
+        lock_timeout_secs: 5,
+        statement_timeout_secs: None,
+    }
+}
+
+/// A session as the apply engine prepares it, from one with
+/// `NO_BACKSLASH_ESCAPES`.
+async fn ddl_session(conn: &dyn Connection, opts: &DdlOptions) -> Box<dyn SqlSession> {
+    let mut s = default_session(conn).await;
+    run(
+        s.as_mut(),
+        "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')",
+    )
+    .await;
+    for sql in MySqlDialect.ddl_session_setup(opts) {
+        run(s.as_mut(), &sql).await;
+    }
+    let mode = run(s.as_mut(), "SELECT @@sql_mode").await.rows();
+    let Value::Text(mode) = &mode[0][0] else {
+        panic!("{mode:?}")
+    };
+    assert!(
+        mode.contains("STRICT_TRANS_TABLES") && !mode.contains("BACKSLASH"),
+        "{mode}"
+    );
+    s
+}
+
+/// Applies the edits of `draft` to `original`. Every label is checked on the
+/// way: in safe mode the server runs a statement exactly when it is not
+/// labelled Locking, and one it refuses runs without its clause.
+async fn apply_draft(
+    conn: &dyn Connection,
+    db: &TestDb,
+    original: Option<&Table>,
+    draft: &Table,
+) -> (Vec<DdlStatement>, Table) {
+    let diff = nc_diff::diff_table(original, draft, None);
+    let safe = ddl_options(conn, LockMode::Safe).await;
+    let locking = ddl_options(conn, LockMode::AllowLocking).await;
+    assert_eq!(
+        MySqlDialect.validate_design(draft, &diff, &safe.server),
+        vec![]
+    );
+    let statements = MySqlDialect.render_changes(&diff, &safe).unwrap();
+    let unguarded = MySqlDialect.render_changes(&diff, &locking).unwrap();
+    assert_eq!(statements.len(), unguarded.len());
+    let mut s = ddl_session(conn, &safe).await;
+    for (statement, unguarded) in statements.iter().zip(&unguarded) {
+        match try_run(s.as_mut(), &statement.sql).await {
+            Ok(_) => assert_ne!(statement.impact, Impact::Locking, "{}", statement.sql),
+            Err(e) => {
+                assert_eq!(
+                    MySqlDialect.ddl_failure(&e),
+                    DdlFailure::AlgorithmUnsupported,
+                    "{}: {e:?}",
+                    statement.sql
+                );
+                assert_eq!(statement.impact, Impact::Locking, "{}", statement.sql);
+                run(s.as_mut(), &unguarded.sql).await;
+            }
+        }
+    }
+    let after = load_table(conn, db, &draft.table.name).await;
+    assert_model_eq(&after, draft);
+    (statements, after)
+}
+
+/// A column the designer adds.
+fn new_column(name: &str, data_type: &str) -> Column {
+    Column {
+        id: ElementId::new(),
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable: true,
+        default: None,
+        auto_increment: false,
+        identity: None,
+        comment: None,
+        charset: None,
+        collation: None,
+        generated: None,
+        on_update: None,
+        unsupported: vec![],
+    }
+}
+
+/// `CREATE TABLE` and `ALTER TABLE` give what the draft says, keep the rows
+/// and run the way their labels promise.
+async fn mysql_render_columns_roundtrip(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let is_8_0 = version == "8.0";
+    let draft = Table {
+        id: ElementId::new(),
+        table: tref(&db, "đơn `hàng`"),
+        columns: vec![
+            Column {
+                nullable: false,
+                comment: Some("it's \\ 'mã'\nhai".into()),
+                ..new_column("mã `số`", "bigint unsigned")
+            },
+            Column {
+                default: literal("it's C:\\path"),
+                charset: Some("utf8mb3".into()),
+                collation: Some("utf8mb3_bin".into()),
+                ..new_column("note", "varchar(20)")
+            },
+            Column {
+                nullable: false,
+                default: literal("a\\b"),
+                ..new_column("state", "enum('a\\\\b','c''d')")
+            },
+            Column {
+                default: expression("b'101'"),
+                ..new_column("flags", "bit(8)")
+            },
+            Column {
+                default: expression("0xFF00"),
+                ..new_column("raw", "varbinary(8)")
+            },
+            Column {
+                nullable: false,
+                default: expression("CURRENT_TIMESTAMP(3)"),
+                on_update: Some("CURRENT_TIMESTAMP(3)".into()),
+                ..new_column("at", "timestamp(3)")
+            },
+            Column {
+                default: literal("1.50"),
+                ..new_column("amount", "decimal(10,2)")
+            },
+            new_column("body", "text"),
+        ],
+        primary_key: None,
+        indexes: vec![],
+        foreign_keys: vec![],
+        checks: vec![],
+        options: TableOptions {
+            engine: Some("InnoDB".into()),
+            charset: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_unicode_ci".into()),
+            comment: Some("ghi \\ 'chú'".into()),
+            ..TableOptions::default()
+        },
+        referenced_by: vec![],
+        has_rows: None,
+        unsupported: vec![],
+    };
+    let (_, created) = apply_draft(conn.as_ref(), &db, None, &draft).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let name = MySqlDialect.qualified(&draft.table);
+    for id in [1, 2] {
+        let insert = format!("INSERT INTO {name} (`mã ``số```) VALUES ({id})");
+        run(s.as_mut(), &insert).await;
+    }
+
+    // One change per column: each label is right on its own.
+    let mut edited = created.clone();
+    edited.columns[0].comment = Some("khác".into());
+    edited.columns[1].default = literal("");
+    edited.columns[2].data_type = "enum('a\\\\b','c''d','mới')".into();
+    edited.columns[3].default = None;
+    edited.columns[4].data_type = "varbinary(16)".into();
+    edited.columns[5].comment = Some("khi nào".into());
+    edited.columns[6].data_type = "decimal(12,2)".into();
+    edited.columns.push(Column {
+        default: literal("x"),
+        ..new_column("extra", "varchar(10)")
+    });
+    edited.options.comment = None;
+    let (statements, after) = apply_draft(conn.as_ref(), &db, Some(&created), &edited).await;
+    let impacts: Vec<Impact> = statements.iter().map(|s| s.impact).collect();
+    let add = if is_8_0 {
+        Impact::Instant
+    } else {
+        Impact::Rewrite
+    };
+    assert_eq!(
+        impacts,
+        [
+            Impact::InPlace, // comment
+            Impact::Instant, // default
+            Impact::Instant, // label
+            Impact::Instant, // default
+            Impact::InPlace, // length
+            Impact::InPlace, // comment
+            Impact::Locking, // type
+            Impact::Instant, // table comment
+            add,
+        ]
+    );
+
+    // Renames, moves, nullability and drops.
+    let mut edited = after.clone();
+    edited.columns[1].name = "ghi `chú`".into();
+    edited.columns[1].nullable = false;
+    edited.columns[5].default = literal("2020-01-01 00:00:00.000");
+    edited.columns.remove(7);
+    let moved = edited.columns.pop().unwrap();
+    edited.columns.insert(0, moved);
+    edited.columns.insert(2, new_column("giữa", "int"));
+    let (statements, after) = apply_draft(conn.as_ref(), &db, Some(&after), &edited).await;
+    let lossy: Vec<&str> = statements
+        .iter()
+        .filter(|s| s.data_loss)
+        .map(|s| s.explain_key.as_str())
+        .collect();
+    assert_eq!(
+        lossy,
+        [
+            if is_8_0 {
+                "mysql_drop_column_instant"
+            } else {
+                "mysql_drop_column_rewrite"
+            },
+            "mysql_column_not_null",
+        ]
+    );
+    let rows = run(
+        s.as_mut(),
+        &format!("SELECT `mã ``số```, `ghi ``chú```, state, amount FROM {name} ORDER BY 1"),
+    )
+    .await
+    .rows();
+    let row = |id: u64| {
+        vec![
+            Value::UInt(id),
+            Value::Text("it's C:\\path".into()),
+            Value::Text("a\\b".into()),
+            Value::Decimal("1.50".into()),
+        ]
+    };
+    assert_eq!(rows, [row(1), row(2)]);
+
+    let mut edited = after.clone();
+    edited.options.engine = Some("MyISAM".into());
+    edited.columns.push(new_column("cuối", "int"));
+    apply_draft(conn.as_ref(), &db, Some(&after), &edited).await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -2548,6 +2796,7 @@ versions!(
         mysql_load_model_without_select,
         mysql_load_model_with_broken_tables,
         mysql_load_model_hidden_columns,
+        mysql_render_columns_roundtrip,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.
