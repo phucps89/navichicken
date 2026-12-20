@@ -38,9 +38,11 @@ use nc_core::ddl::{
 use nc_core::model::{SchemaChange, SchemaDiff, Table, TableChange};
 use nc_core::{NcError, NcResult, SqlDialect, TableRef, codes};
 
-use columns::{Member, Renderer, charset_options, comment_literal, definition, ident, word};
+use columns::{
+    Member, Renderer, charset_options, comment_literal, definition, ident, moved_to, word,
+};
 use keys::inline_keys;
-use online::{Clause, Online};
+use online::{Clause, Online, RENAME_COLUMN, supports};
 use table::{TableState, Tables};
 pub(crate) use validate::design_issues;
 
@@ -80,11 +82,11 @@ fn refused(detail: &str) -> NcError {
 
 // ------------------------------------------------------------ rendering
 
-/// One `ALTER TABLE` of `changes`: a single change or a group. A group runs
-/// the way its most demanding member needs, carries the strongest label and
-/// is explained as its most significant member ([`most_significant`]). A
-/// member that needs `ALGORITHM=COPY` (a foreign key) gets it in both lock
-/// modes.
+/// One `ALTER TABLE` of `changes`: a single change or a group, written one
+/// clause per column and index ([`clauses`]). A group runs the way its most
+/// demanding member needs, carries the strongest label and is explained as
+/// its most significant member ([`most_significant`]). A member that needs
+/// `ALGORITHM=COPY` (a foreign key) gets it in both lock modes.
 fn alter_table(
     table: &TableRef,
     state: Option<&TableState>,
@@ -118,7 +120,10 @@ fn alter_table(
         (LockMode::Safe, true, _) => ", ALGORITHM=INSTANT",
         (LockMode::Safe, false, _) => ", ALGORITHM=INPLACE, LOCK=NONE",
     };
-    let sql: Vec<&str> = parts.iter().map(|m| m.statement.sql.as_str()).collect();
+    let sql: Vec<String> = clauses(changes, &parts, &opts.server)?
+        .into_iter()
+        .flatten()
+        .collect();
     let sql = format!(
         "ALTER TABLE {} {}{clause}",
         MySqlDialect.qualified(table),
@@ -151,6 +156,209 @@ fn alter_table(
         statement.params = [("columns".to_owned(), lost.join(", "))].into();
     }
     Ok(statement)
+}
+
+/// A column or an index, by the name it has before the statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Element {
+    Column,
+    Index,
+}
+
+/// The clause of each member of one `ALTER TABLE`, one clause per column
+/// and per index (Task-6 fix round 4); `None` for a member folded into an
+/// earlier one's clause.
+///
+/// MySQL reads the clauses of one statement against the table as it was
+/// before it, and checks the result as a whole (probed on 5.7.44 and
+/// 8.0.46):
+///
+/// - The column or index a clause acts on (`DROP`, `CHANGE`, `MODIFY`,
+///   `ALTER COLUMN`, `RENAME COLUMN`, `RENAME INDEX`) is named as before the
+///   statement, and each at most once. `RENAME COLUMN a TO b, MODIFY COLUMN b`
+///   and `… MODIFY COLUMN a` both give 1054, as do two `MODIFY` of one
+///   column; a second clause on one index gives 1176. A name a `DROP` or a
+///   rename frees can be taken by another clause, whatever the clause order:
+///   `DROP COLUMN code, CHANGE COLUMN alt code bigint`, the swap `RENAME
+///   COLUMN a TO b, RENAME COLUMN b TO a`, the same with `CHANGE` on 5.7 or
+///   with indexes.
+/// - What the statement makes is named as it leaves the table: `AFTER`
+///   names a column by its new name (1054 for the old one, or a dropped one),
+///   and an added column only once an earlier clause adds it; of two
+///   `FIRST`, the later ends up first. Key column lists name the columns of
+///   the result (1072 for an old name), an added one in any clause order.
+/// - The result is checked once: making a column nullable in the statement
+///   that drops the primary key holding it is accepted (1171 alone), and so
+///   is `ADD PRIMARY KEY (…), DROP PRIMARY KEY` (1068 without the drop).
+///
+/// `nc-diff` lists the members of a group each as the earlier ones leave
+/// the table, so a column may have several: a rename and then its new
+/// definition, or renames through a temporary name. Following the names
+/// through the members, a column's members become one clause, at the place
+/// of its first: `CHANGE COLUMN old new <definition>` when it is renamed and
+/// redefined (or renamed on a server without `RENAME COLUMN`), `RENAME
+/// COLUMN old TO new` when only renamed, `MODIFY COLUMN` when only
+/// redefined. An index's renames become one `RENAME INDEX`. A column or
+/// index with one member keeps that member's clause. Members that still
+/// name an element twice (dropped and changed, or changed after the
+/// statement adds it) are refused: no single statement does that.
+fn clauses(
+    changes: &[&TableChange],
+    parts: &[Member],
+    server: &ServerVersion,
+) -> NcResult<Vec<Option<String>>> {
+    let lower = |name: &str| name.to_lowercase();
+    // Names the statement has given (renames) and taken (adds), and those
+    // it has freed and not given again.
+    let mut renamed: Vec<(Element, String, String)> = Vec::new();
+    let mut added: Vec<(Element, String)> = Vec::new();
+    let mut freed: Vec<(Element, String)> = Vec::new();
+    // Each element the members act on, by its name before the statement.
+    let mut owners: Vec<(Element, String, Vec<usize>)> = Vec::new();
+    for (i, change) in changes.iter().enumerate() {
+        let (kind, name, to) = match change {
+            TableChange::AddColumn { column, .. } => {
+                let name = lower(&column.name);
+                freed.retain(|f| *f != (Element::Column, name.clone()));
+                added.push((Element::Column, name));
+                continue;
+            }
+            TableChange::AddIndex { index } => {
+                let name = lower(&index.name);
+                freed.retain(|f| *f != (Element::Index, name.clone()));
+                added.push((Element::Index, name));
+                continue;
+            }
+            TableChange::DropColumn { column } => (Element::Column, &column.name, None),
+            TableChange::RenameColumn { from, column } => {
+                (Element::Column, from, Some(&column.name))
+            }
+            TableChange::AlterColumn { to, .. } => (Element::Column, &to.name, None),
+            TableChange::DropIndex { index } => (Element::Index, &index.name, None),
+            TableChange::RenameIndex { from, index } => (Element::Index, from, Some(&index.name)),
+            _ => continue,
+        };
+        let key = (kind, lower(name));
+        let original = match renamed
+            .iter()
+            .position(|(k, now, _)| (*k, now.clone()) == key)
+        {
+            Some(at) => renamed.remove(at).2,
+            None if added.contains(&key) || freed.contains(&key) => {
+                return Err(refused(&format!(
+                    "`{name}` is changed in the statement that adds or drops it"
+                )));
+            }
+            None => name.clone(),
+        };
+        match to {
+            Some(to) => {
+                let to = lower(to);
+                freed.retain(|f| *f != (kind, to.clone()));
+                freed.push(key);
+                renamed.push((kind, to, original.clone()));
+            }
+            None if matches!(change, TableChange::AlterColumn { .. }) => {
+                renamed.push((kind, key.1, original.clone()));
+            }
+            None => freed.push(key),
+        }
+        match owners
+            .iter_mut()
+            .find(|(k, o, _)| *k == kind && lower(o) == lower(&original))
+        {
+            Some((.., members)) => members.push(i),
+            None => owners.push((kind, original, vec![i])),
+        }
+    }
+    let mut out: Vec<Option<String>> = parts
+        .iter()
+        .map(|m| Some(m.statement.sql.clone()))
+        .collect();
+    for (kind, original, members) in owners.iter().filter(|(.., m)| m.len() > 1) {
+        let of = |i: &usize| changes[*i];
+        if members.iter().map(of).any(|c| {
+            matches!(
+                c,
+                TableChange::DropColumn { .. } | TableChange::DropIndex { .. }
+            )
+        }) {
+            return Err(refused(&format!(
+                "`{original}` is dropped and changed in one statement"
+            )));
+        }
+        let clause = match kind {
+            Element::Column => column_clause(original, members.iter().map(of), server)?,
+            Element::Index => {
+                let last = members.iter().rev().map(of).find_map(|c| match c {
+                    TableChange::RenameIndex { index, .. } => Some(&index.name),
+                    _ => None,
+                });
+                let last = last.ok_or_else(|| refused("an index changed twice"))?;
+                format!("RENAME INDEX {} TO {}", ident(original), ident(last))
+            }
+        };
+        out[members[0]] = Some(clause);
+        for &i in &members[1..] {
+            out[i] = None;
+        }
+    }
+    Ok(out)
+}
+
+/// The one clause for the renames and definition changes of the column
+/// named `original` before the statement (see [`clauses`]).
+fn column_clause<'a>(
+    original: &str,
+    members: impl Iterator<Item = &'a TableChange>,
+    server: &ServerVersion,
+) -> NcResult<String> {
+    // The column as the members leave it, and where they move it.
+    let mut column = None;
+    let mut position = None;
+    let mut redefined = false;
+    for member in members {
+        match member {
+            TableChange::RenameColumn { column: c, .. } => column = Some(c),
+            TableChange::AlterColumn {
+                to, position: p, ..
+            } => {
+                column = Some(to);
+                redefined = true;
+                position = p.as_ref().or(position);
+            }
+            _ => {
+                return Err(refused(
+                    "a column change that is not a rename or redefinition",
+                ));
+            }
+        }
+    }
+    let column = column.ok_or_else(|| refused("a column without a change"))?;
+    let renamed = column.name != original;
+    let clause = if renamed && !redefined && supports(server, RENAME_COLUMN) {
+        format!(
+            "RENAME COLUMN {} TO {}",
+            ident(original),
+            ident(&column.name)
+        )
+    } else if renamed {
+        format!(
+            "CHANGE COLUMN {} {} {}{}",
+            ident(original),
+            ident(&column.name),
+            definition(column, server),
+            moved_to(position)?
+        )
+    } else {
+        format!(
+            "MODIFY COLUMN {} {}{}",
+            ident(original),
+            definition(column, server),
+            moved_to(position)?
+        )
+    };
+    Ok(clause)
 }
 
 /// The member a group is explained as, so that the explanation never

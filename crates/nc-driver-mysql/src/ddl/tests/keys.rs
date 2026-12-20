@@ -1437,9 +1437,9 @@ fn changes_that_conflict_with_a_key_group_join_it() {
 }
 
 /// A column made nullable while the primary key still holds it: wrong when
-/// the key keeps it (`primary_key_nullable`), and with no order that runs
-/// when only a later statement replaces the key (`ddl.change_order`; Task 2
-/// orders the change before the key, outside any foreign key group).
+/// the key keeps it (`primary_key_nullable`). When the draft replaces the
+/// key without it (the deferred Task 2 case), `nc-diff` puts the change in
+/// the key's statement, which MySQL accepts (fix round 4).
 #[test]
 fn a_key_column_made_nullable_is_refused_before_anything_runs() {
     let mut original = keyed();
@@ -1460,9 +1460,334 @@ fn a_key_column_made_nullable_is_refused_before_anything_runs() {
     );
     draft.primary_key = Some(primary_key("id"));
     let diff = nc_diff::diff_table(Some(&original), &draft, None);
+    assert_eq!(key_issues(&diff, &v8_0_36()), []);
+    for server in [v5_7(), v8_0_36()] {
+        let s = MySqlDialect
+            .render_changes(&diff, &opts(server, 5))
+            .unwrap();
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(
+            s[0].sql,
+            "ALTER TABLE `shop`.`orders` MODIFY COLUMN `code` int NULL, DROP PRIMARY KEY, \
+             ADD PRIMARY KEY (`id`), ALGORITHM=INPLACE, LOCK=NONE"
+        );
+    }
+}
+
+/// Fix round 4, rule 2: a statement is judged by the table before and after
+/// it. `ddl.change_order` is left for orders `nc-diff` does not give: the
+/// nullable column in a statement of its own before the key change, or a
+/// second primary key.
+#[test]
+fn a_statement_is_judged_as_a_whole() {
+    let mut t = keyed();
+    t.columns[1].nullable = false;
+    t.primary_key = Some(PrimaryKey {
+        columns: vec!["id".into(), "note".into()],
+        ..primary_key("id")
+    });
+    let note = t.columns[1].clone();
+    let nullable = || change(&note, |c| c.nullable = true);
+    let replace = |columns: &[&str]| TableChange::ReplacePrimaryKey {
+        from: t.primary_key.clone().unwrap(),
+        to: PrimaryKey {
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            ..primary_key("id")
+        },
+    };
+    let issues = |changes: Vec<SchemaChange>| {
+        let diff = SchemaDiff {
+            changes,
+            tables: vec![t.clone()],
+        };
+        key_issues(&diff, &v8_0_36())
+    };
+    let order = |name: &str| (codes::DDL_CHANGE_ORDER.to_owned(), format!("name={name}"));
+    // One statement, in either member order.
+    for g in [
+        vec![
+            in_group(nullable(), Some(1)),
+            in_group(replace(&["id"]), Some(1)),
+        ],
+        vec![
+            in_group(replace(&["id"]), Some(1)),
+            in_group(nullable(), Some(1)),
+        ],
+    ] {
+        assert_eq!(issues(g), []);
+    }
+    // Two statements: the key still holds `note` after the first.
+    assert_eq!(
+        issues(vec![alter(nullable()), alter(replace(&["id"]))]),
+        [order("note")]
+    );
+    // The statement's key holds it: the draft is wrong.
+    assert_eq!(
+        issues(vec![
+            in_group(replace(&["note", "id"]), Some(1)),
+            in_group(nullable(), Some(1)),
+        ]),
+        [(
+            codes::DDL_UNSUPPORTED_ATTRIBUTE.to_owned(),
+            "attribute=primary_key_nullable column=note".to_owned()
+        )]
+    );
+    // A second primary key, and the same with the old one dropped first.
+    let add = || TableChange::AddPrimaryKey {
+        key: primary_key("total"),
+    };
+    assert_eq!(issues(vec![alter(add())]), [order("PRIMARY")]);
+    let drop = TableChange::DropPrimaryKey {
+        key: t.primary_key.clone().unwrap(),
+    };
+    assert_eq!(
+        issues(vec![in_group(drop, Some(1)), in_group(add(), Some(1))]),
+        []
+    );
+}
+
+/// Fix round 4, rule 1: in one `ALTER TABLE` each column and index has one
+/// clause, naming it as it was before the statement (re-review 3, I-1 and
+/// N3 remainder (a)). The N1 draft of [`changes_that_conflict_with_a_key_group_join_it`]
+/// with renames of the dropped name and of old key columns.
+#[test]
+fn one_statement_names_each_column_once() {
+    let mut original = keyed();
+    original.indexes = vec![index("ix_total", "total")];
+    original.columns.push(not_null(column("code", "int")));
+    original.columns.push(column("alt", "int"));
+    original.primary_key = Some(PrimaryKey {
+        columns: vec!["note".into(), "code".into()],
+        ..primary_key("id")
+    });
+    original.columns[1].nullable = false;
+    let n1 = |t: &mut Table| {
+        t.columns.retain(|c| c.name != "code");
+        t.indexes.clear();
+        t.primary_key = Some(PrimaryKey {
+            columns: vec!["total".into(), "id".into()],
+            ..primary_key("id")
+        });
+    };
+    let rename = |t: &mut Table, from: &str, to: &str| {
+        for c in t.columns.iter_mut().filter(|c| c.name == from) {
+            c.name = to.into();
+        }
+    };
+    let render = |draft: &Table, server: ServerVersion| {
+        let diff = nc_diff::diff_table(Some(&original), draft, None);
+        assert_eq!(key_issues(&diff, &server), []);
+        let s = MySqlDialect
+            .render_changes(&diff, &opts(server, 5))
+            .unwrap();
+        s.into_iter().map(|s| s.sql).collect::<Vec<_>>()
+    };
+    let head = "ALTER TABLE `shop`.`orders` DROP INDEX `ix_total`, DROP PRIMARY KEY, \
+                DROP COLUMN `code`, ";
+    let tail = ", ADD PRIMARY KEY (`total`, `id`), ALGORITHM=INPLACE, LOCK=NONE";
+
+    // Renamed into the dropped name and retyped: N3 remainder (a).
+    let mut draft = original.clone();
+    n1(&mut draft);
+    rename(&mut draft, "alt", "code");
+    draft.columns[3].data_type = "bigint".into();
+    for server in [v5_7(), v8_0_36()] {
+        assert_eq!(
+            render(&draft, server),
+            [format!(
+                "{head}CHANGE COLUMN `alt` `code` bigint NULL{tail}"
+            )]
+        );
+    }
+
+    // An old key column renamed, with a comment (I-1): the rename runs by
+    // itself first, the new definition in the group.
+    let mut draft = original.clone();
+    n1(&mut draft);
+    rename(&mut draft, "note", "memo");
+    draft.columns[1].comment = Some("m".into());
+    let group = format!("{head}MODIFY COLUMN `memo` varchar(20) NOT NULL COMMENT 'm'{tail}");
+    assert_eq!(
+        render(&draft, v8_0_36()),
+        [
+            "ALTER TABLE `shop`.`orders` RENAME COLUMN `note` TO `memo`, ALGORITHM=INSTANT"
+                .to_owned(),
+            group.clone()
+        ]
+    );
+    assert_eq!(
+        render(&draft, v5_7()),
+        [
+            "ALTER TABLE `shop`.`orders` CHANGE COLUMN `note` `memo` varchar(20) NOT NULL, \
+             ALGORITHM=INPLACE, LOCK=NONE"
+                .to_owned(),
+            group
+        ]
+    );
+
+    // Renamed and moved: the rename, the move, then the group.
+    let mut draft = original.clone();
+    n1(&mut draft);
+    rename(&mut draft, "note", "memo");
+    let memo = draft.columns.remove(1);
+    draft.columns.insert(0, memo);
+    let s = render(&draft, v8_0_36());
+    assert_eq!(s.len(), 3, "{s:?}");
+    assert!(s[1].contains("MODIFY COLUMN `memo` varchar(20) NOT NULL FIRST"));
+    assert_eq!(s[2], format!("{}{tail}", head.trim_end_matches(", ")));
+
+    // A foreign key's column renamed into the freed name: it cannot run
+    // before the group (1060) nor in it, which drops its index (1553).
+    let mut draft = original.clone();
+    n1(&mut draft);
+    rename(&mut draft, "total", "code");
+    draft.primary_key = Some(PrimaryKey {
+        columns: vec!["code".into(), "id".into()],
+        ..primary_key("id")
+    });
+    draft.foreign_keys[0].columns = vec!["code".into()];
+    let diff = nc_diff::diff_table(Some(&original), &draft, None);
     assert_eq!(
         key_issues(&diff, &v8_0_36()),
-        [(codes::DDL_CHANGE_ORDER.to_owned(), "name=code".to_owned())]
+        [(codes::DDL_CHANGE_ORDER.to_owned(), "name=total".to_owned())]
+    );
+}
+
+/// Re-review 3, I-2: an old key column made nullable in a group whose key
+/// change drops no column (`ReplacePrimaryKey`) is accepted: the statement
+/// leaves it out of the key.
+#[test]
+fn a_column_made_nullable_in_a_replaced_key_group() {
+    let render = |original: &Table, draft: &Table| {
+        let diff = nc_diff::diff_table(Some(original), draft, None);
+        assert_eq!(key_issues(&diff, &v8_0_36()), []);
+        let s = MySqlDialect
+            .render_changes(&diff, &opts(v8_0_36(), 5))
+            .unwrap();
+        s.into_iter().map(|s| s.sql).collect::<Vec<_>>()
+    };
+    let key = |columns: &[&str]| PrimaryKey {
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        ..primary_key("id")
+    };
+    // P4b: the key (total, note) backs the foreign key; an index does next.
+    let mut original = keyed();
+    original.columns[1].nullable = false;
+    original.indexes.clear();
+    original.primary_key = Some(key(&["total", "note"]));
+    let mut draft = original.clone();
+    draft.primary_key = Some(key(&["id"]));
+    draft.indexes = vec![index("ix_t", "total")];
+    draft.columns[1].nullable = true;
+    assert_eq!(
+        render(&original, &draft),
+        [
+            "ALTER TABLE `shop`.`orders` MODIFY COLUMN `note` varchar(20) NULL, \
+          DROP PRIMARY KEY, ADD PRIMARY KEY (`id`), ADD INDEX `ix_t` (`total`), \
+          ALGORITHM=INPLACE, LOCK=NONE"
+        ]
+    );
+    // P5: `ix_total` backs it; the key (total, id) does next.
+    let mut original = keyed();
+    original.columns[1].nullable = false;
+    original.indexes = vec![index("ix_total", "total")];
+    original.primary_key = Some(key(&["note", "id"]));
+    let mut draft = original.clone();
+    draft.primary_key = Some(key(&["total", "id"]));
+    draft.indexes.clear();
+    draft.columns[1].nullable = true;
+    assert_eq!(
+        render(&original, &draft),
+        ["ALTER TABLE `shop`.`orders` DROP INDEX `ix_total`, \
+          MODIFY COLUMN `note` varchar(20) NULL, DROP PRIMARY KEY, \
+          ADD PRIMARY KEY (`total`, `id`), ALGORITHM=INPLACE, LOCK=NONE"]
+    );
+}
+
+/// Members of a statement that name one column or index twice in a way no
+/// single clause says are refused, never rendered as two clauses.
+#[test]
+fn a_statement_never_names_an_element_twice() {
+    let alt = column("alt", "int");
+    let mut t = orders();
+    t.columns.push(alt.clone());
+    t.indexes = vec![index("ix_a", "alt"), index("ix_b", "total")];
+    let render = |changes: Vec<TableChange>| {
+        let diff = SchemaDiff {
+            changes: changes.into_iter().map(|c| in_group(c, Some(1))).collect(),
+            tables: vec![t.clone()],
+        };
+        MySqlDialect.render_changes(&diff, &opts(v8_0_36(), 5))
+    };
+    let drop = || TableChange::DropColumn {
+        column: alt.clone(),
+    };
+    let refused = [
+        vec![drop(), change(&alt, |c| c.data_type = "bigint".into())],
+        vec![
+            add(column("z", "int"), ColumnPosition::Last),
+            change(&column("z", "int"), |c| c.data_type = "bigint".into()),
+        ],
+        vec![
+            TableChange::DropIndex {
+                index: index("ix_a", "alt"),
+            },
+            TableChange::RenameIndex {
+                from: "ix_a".into(),
+                index: index("ix_z", "alt"),
+            },
+        ],
+    ];
+    for changes in refused {
+        assert!(render(changes.clone()).is_err(), "{changes:?}");
+    }
+    // A column swap through a temporary name is one clause per column.
+    let rename_column = |from: &Column, to: &str| TableChange::RenameColumn {
+        from: from.name.clone(),
+        column: with(from.clone(), |c| c.name = to.into()),
+    };
+    let note = column("note", "varchar(20)");
+    let tmp = with(note.clone(), |c| c.name = "__nc_tmp_1".into());
+    let swap = vec![
+        rename_column(&note, "__nc_tmp_1"),
+        rename_column(&alt, "note"),
+        rename_column(&tmp, "alt"),
+    ];
+    let diff = SchemaDiff {
+        changes: swap.into_iter().map(|c| in_group(c, Some(1))).collect(),
+        tables: vec![t.clone()],
+    };
+    for (server, sql) in [
+        (
+            v8_0_36(),
+            "RENAME COLUMN `note` TO `alt`, RENAME COLUMN `alt` TO `note`, ALGORITHM=INSTANT",
+        ),
+        (
+            v5_7(),
+            "CHANGE COLUMN `note` `alt` varchar(20) NULL, CHANGE COLUMN `alt` `note` int NULL, \
+             ALGORITHM=INPLACE, LOCK=NONE",
+        ),
+    ] {
+        let s = MySqlDialect
+            .render_changes(&diff, &opts(server, 5))
+            .unwrap();
+        assert_eq!(s[0].sql, format!("ALTER TABLE `shop`.`orders` {sql}"));
+    }
+    // An index swap through a temporary name is one clause per index.
+    let rename = |from: &str, to: &str, column: &str| TableChange::RenameIndex {
+        from: from.into(),
+        index: index(to, column),
+    };
+    let s = render(vec![
+        rename("ix_a", "__nc_tmp_1", "alt"),
+        rename("ix_b", "ix_a", "total"),
+        rename("__nc_tmp_1", "ix_b", "alt"),
+    ])
+    .unwrap();
+    assert_eq!(
+        s[0].sql,
+        "ALTER TABLE `shop`.`orders` RENAME INDEX `ix_a` TO `ix_b`, \
+         RENAME INDEX `ix_b` TO `ix_a`, ALGORITHM=INPLACE, LOCK=NONE"
     );
 }
 

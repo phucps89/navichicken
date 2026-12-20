@@ -44,7 +44,11 @@ use std::collections::{HashMap, HashSet};
 ///   backs it and backs it with another one, those drops and the add of the
 ///   other one share a group. A group that touches the primary key holds
 ///   the whole key change, the drops of the columns the old key loses
-///   included (see [`bridge_foreign_key_indexes`]).
+///   included (see [`bridge_foreign_key_indexes`]), and takes the changes
+///   that could not run before it (`pull_into_group`).
+/// - A column made nullable as a `ReplacePrimaryKey` takes it out of the key
+///   shares the key change's group (MySQL error 1171 before it, see
+///   `group_released_key_columns`).
 /// - `SchemaDiff::tables` holds `original` when there are changes to it; it
 ///   is empty for a new table.
 pub fn diff_table(
@@ -504,11 +508,88 @@ fn alter_table(
     changes.extend(fk_adds);
     let mut changes: Vec<_> = changes.into_iter().map(|c| (c, None)).collect();
     changes.extend(grouped);
+    group_released_key_columns(&mut changes, &mut groups);
     let bridged = bridge_foreign_key_indexes(original, draft, &renames, &mut changes, &mut groups);
     for group in bridged {
         pull_into_group(original, draft, &mut changes, group);
     }
     changes
+}
+
+/// Whether an `AlterColumn` from `from` to `to` makes the column nullable
+/// without turning `AUTO_INCREMENT` on.
+fn makes_nullable(from: &Column, to: &Column) -> bool {
+    to.nullable && !from.nullable && !(to.auto_increment && !from.auto_increment)
+}
+
+/// MySQL refuses a nullable column in the primary key (error 1171), and a
+/// `ReplacePrimaryKey` runs after the column changes (phase 7). So an
+/// `AlterColumn` that makes nullable a column the old key holds and the new
+/// one does not shares a group with the `ReplacePrimaryKey`: one statement,
+/// whose result is what MySQL checks (Task-6 fix round 4, the deferred
+/// Task 2 case). An `AUTO_INCREMENT` toggle joins too when it turns it off
+/// (the result keeps the column out of every key, 1075 included). A move of
+/// the column stays where it was ([`join_group`]).
+fn group_released_key_columns(changes: &mut Vec<(TableChange, Option<u32>)>, groups: &mut u32) {
+    let Some(at) = changes
+        .iter()
+        .position(|(c, _)| matches!(c, TableChange::ReplacePrimaryKey { .. }))
+    else {
+        return;
+    };
+    let TableChange::ReplacePrimaryKey { from: old, to: new } = changes[at].0.clone() else {
+        unreachable!("matched a ReplacePrimaryKey")
+    };
+    let holds =
+        |key: &PrimaryKey, name: &str| key.columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+    let released: Vec<usize> = (0..changes.len())
+        .filter(|&i| match &changes[i] {
+            (TableChange::AlterColumn { from, to, .. }, None) => {
+                makes_nullable(from, to) && holds(&old, &to.name) && !holds(&new, &to.name)
+            }
+            _ => false,
+        })
+        .collect();
+    if released.is_empty() {
+        return;
+    }
+    let group = changes[at].1.unwrap_or_else(|| {
+        *groups += 1;
+        *groups
+    });
+    changes[at].1 = Some(group);
+    // Joining appends a split change at the end, which leaves earlier
+    // indexes in place.
+    for i in released {
+        join_group(changes, i, group);
+    }
+}
+
+/// Puts the change at `at` in `group`. An `AlterColumn` that also moves
+/// the column is split: the move stays where it was (as an `AlterColumn`
+/// with `from == to`), since later moves count on it, and the definition
+/// change joins the group.
+fn join_group(changes: &mut Vec<(TableChange, Option<u32>)>, at: usize, group: u32) {
+    match changes[at].0.clone() {
+        TableChange::AlterColumn {
+            from,
+            to,
+            position: Some(position),
+        } => {
+            changes[at].0 = TableChange::AlterColumn {
+                from: from.clone(),
+                to: from.clone(),
+                position: Some(position),
+            };
+            let change = TableChange::AlterColumn {
+                from,
+                to,
+                position: None,
+            };
+            changes.push((change, Some(group)));
+        }
+        _ => changes[at].1 = Some(group),
+    }
 }
 
 /// Whether `columns` are the first parts of `index`, whole and in order (an
@@ -687,19 +768,28 @@ fn bridge_foreign_key_indexes(
 /// group (Task-6 re-review N3), which is placed at its last member: MySQL
 /// would refuse them part-way. They join the group, one `ALTER TABLE`:
 ///
-/// - when the group touches the primary key, a change of a column of the
-///   old or the new key: an `AlterColumn` (not an `AUTO_INCREMENT` toggle,
-///   which `order_changes` places around the key) or a `RenameColumn`;
+/// - when the group touches the primary key, an `AlterColumn` of a column
+///   of the old or the new key (not an `AUTO_INCREMENT` toggle, which
+///   `order_changes` places around the key, unless it turns it off and makes
+///   the column nullable); a rename of such a column runs before the group,
+///   as InnoDB refuses to rename a foreign key's column in the statement
+///   that drops its index (1553);
 /// - an `AddColumn` or `RenameColumn` into a name a member frees (a dropped
 ///   column, the old name of a renamed one), a `RenameIndex` or `AddIndex`
 ///   into a name a member frees (a dropped or renamed index);
+/// - the `AddColumn` of an `AUTO_INCREMENT` column a member key starts with,
+///   which `order_changes` would put in the group later, after the
+///   positions around the group are set;
 /// - an `AlterColumn` of a column a member renames, and an `AddIndex` on a
 ///   column a member adds or renames to.
 ///
 /// An `AlterColumn` that also moves the column leaves the move where it was
-/// (as an `AlterColumn` with `from == to`), since later moves count on it.
-/// Positions outside the group that name a column the group adds or renames
-/// to are rewritten so the final order holds.
+/// ([`join_group`]). Positions outside the group that name a column the
+/// group adds or renames to are rewritten so the final order holds.
+///
+/// A column may so have several members in the group (a rename through a
+/// temporary name, a rename and a definition change): they describe one
+/// statement, and the renderer writes one clause per column.
 fn pull_into_group(
     original: &Table,
     draft: &Table,
@@ -724,8 +814,23 @@ fn pull_into_group(
         let mut freed_indexes = Vec::new();
         let mut new_columns = Vec::new();
         let mut renamed_ids = Vec::new();
+        // The first column of each key a member adds.
+        let mut keyed_first = Vec::new();
         for &i in &members {
             match &changes[i].0 {
+                TableChange::AddPrimaryKey { key }
+                | TableChange::ReplacePrimaryKey { to: key, .. } => {
+                    keyed_first.extend(key.columns.first().map(|c| lower(c)));
+                }
+                TableChange::AddIndex { index } => {
+                    keyed_first.extend(
+                        index
+                            .parts
+                            .first()
+                            .and_then(|p| p.column.as_deref())
+                            .map(lower),
+                    );
+                }
                 TableChange::DropColumn { column } => freed_columns.push(lower(&column.name)),
                 TableChange::RenameColumn { from, column } => {
                     freed_columns.push(lower(from));
@@ -768,13 +873,24 @@ fn pull_into_group(
         let conflicts = |c: &TableChange| match c {
             TableChange::AlterColumn { from, to, .. } => {
                 let changed = from != to;
-                let toggles = from.auto_increment != to.auto_increment;
-                changed && !toggles && (key_ids.contains(&&to.id) || renamed_ids.contains(&to.id))
+                // Placed around the key by `order_changes`, unless it makes
+                // the column nullable too (1171 before the key change).
+                let placed = from.auto_increment != to.auto_increment && !makes_nullable(from, to);
+                changed && !placed && (key_ids.contains(&&to.id) || renamed_ids.contains(&to.id))
             }
+            // A rename of a key column runs before the group, by itself:
+            // InnoDB refuses to rename a foreign key's column in the
+            // statement that drops its index (1553).
             TableChange::RenameColumn { column, .. } => {
-                freed_columns.contains(&lower(&column.name)) || key_ids.contains(&&column.id)
+                freed_columns.contains(&lower(&column.name))
             }
-            TableChange::AddColumn { column, .. } => freed_columns.contains(&lower(&column.name)),
+            // A new AUTO_INCREMENT column joins the key that keys it
+            // (`order_changes`), so it does now, before positions are set.
+            TableChange::AddColumn { column, .. } => {
+                let name = lower(&column.name);
+                freed_columns.contains(&name)
+                    || column.auto_increment && keyed_first.contains(&name)
+            }
             TableChange::RenameIndex { index, .. } => freed_indexes.contains(&lower(&index.name)),
             TableChange::AddIndex { index } => {
                 freed_indexes.contains(&lower(&index.name))
@@ -791,26 +907,7 @@ fn pull_into_group(
         else {
             break;
         };
-        match changes[at].0.clone() {
-            TableChange::AlterColumn {
-                from,
-                to,
-                position: Some(position),
-            } => {
-                changes[at].0 = TableChange::AlterColumn {
-                    from: from.clone(),
-                    to: from.clone(),
-                    position: Some(position),
-                };
-                let change = TableChange::AlterColumn {
-                    from,
-                    to,
-                    position: None,
-                };
-                changes.push((change, Some(group)));
-            }
-            _ => changes[at].1 = Some(group),
-        }
+        join_group(changes, at, group);
     }
     reposition_around_group(changes, group);
 }
@@ -2152,9 +2249,77 @@ mod tests {
         assert_eq!(groups(&diff), [Some(1), Some(1)]);
     }
 
-    /// What MySQL checks per statement, on names only: runs `diff` from
-    /// `original` statement by statement (a group as one) and returns the
-    /// first statement it would refuse, then checks the final column order.
+    /// Fix round 4, the deferred Task 2 case: a column the old key holds and
+    /// the new one does not, made nullable, runs in the statement of the
+    /// `ReplacePrimaryKey` (alone it gives 1171); its move stays in place.
+    /// Without a foreign key there is no other group.
+    #[test]
+    fn a_column_made_nullable_as_it_leaves_the_key_joins_the_key_change() {
+        let (mut orig, _) = orders();
+        let mut code = column("code", "int");
+        code.nullable = false;
+        orig.columns.push(code);
+        orig.primary_key = Some(primary_key(&["id", "code"]));
+        let nullable = |t: &mut Table| {
+            for c in t.columns.iter_mut().filter(|c| c.name == "code") {
+                c.nullable = true;
+            }
+        };
+        let mut draft = orig.clone();
+        draft.primary_key = Some(primary_key(&["id"]));
+        nullable(&mut draft);
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["AlterColumn", "ReplacePrimaryKey"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
+        assert_eq!(first_refused(&orig, &draft, &diff), None);
+
+        // Also moved first: the move stays among the column changes.
+        let c = draft.columns.pop().unwrap();
+        draft.columns.insert(0, c);
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            ["AlterColumn", "AlterColumn", "ReplacePrimaryKey"]
+        );
+        assert_eq!(groups(&diff), [None, Some(1), Some(1)]);
+        assert_eq!(first_refused(&orig, &draft, &diff), None);
+
+        // An AUTO_INCREMENT column that loses it on the way out.
+        let mut ai = orig.clone();
+        ai.columns[3].auto_increment = true;
+        ai.primary_key = Some(primary_key(&["code", "id"]));
+        let mut draft = ai.clone();
+        draft.columns[3].auto_increment = false;
+        draft.primary_key = Some(primary_key(&["id"]));
+        nullable(&mut draft);
+        let diff = changes(Some(&ai), &draft);
+        assert_eq!(kinds(&diff), ["AlterColumn", "ReplacePrimaryKey"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
+        assert_eq!(first_refused(&ai, &draft, &diff), None);
+
+        // Kept in the new key: the draft is wrong, nothing is grouped.
+        let mut draft = orig.clone();
+        draft.primary_key = Some(primary_key(&["code"]));
+        nullable(&mut draft);
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(groups(&diff), [None, None]);
+        assert!(first_refused(&orig, &draft, &diff).is_some_and(|f| f.contains("1171")));
+    }
+
+    /// What MySQL checks, on names and nullability only: runs `diff` from
+    /// `original` statement by statement and returns the first statement it
+    /// would refuse, then checks the final column order.
+    ///
+    /// A group is one statement (Task-6 fix round 4). Its members are
+    /// followed in order for the names, as the renderer folds them into one
+    /// clause per column and index, each naming it as it was before the
+    /// statement: so a column or index the statement adds cannot be changed
+    /// in it (1054, 1176), and one it drops is gone for the rest of it. Positions
+    /// and key columns name columns as the statement leaves them. The
+    /// constraints are checked on the statement's result only: a second
+    /// primary key (1068), a nullable primary key column (1171), a foreign
+    /// key without an index (1553), and InnoDB's refusal to rename a foreign
+    /// key's column in the statement that drops what backs it (1553 too).
     fn first_refused(original: &Table, draft: &Table, diff: &[SchemaChange]) -> Option<String> {
         let mut t = original.clone();
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -2175,7 +2340,7 @@ mod tests {
                 ColumnPosition::After { column } => {
                     match t.columns.iter().position(|x| same(&x.name, column)) {
                         Some(i) => i + 1,
-                        None => return Err(format!("after unknown {column}")),
+                        None => return Err(format!("1054 after unknown {column}")),
                     }
                 }
             };
@@ -2183,11 +2348,32 @@ mod tests {
             Ok(())
         };
         let groups = groups(diff);
+        // The columns and indexes the current statement adds, the table
+        // before it, the columns it renames and the keys it drops.
+        let mut added: Vec<String> = Vec::new();
+        let mut before = t.clone();
+        let mut renamed: Vec<String> = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
         for (i, change) in diff.iter().enumerate() {
             let SchemaChange::AlterTable { change, .. } = change else {
                 continue;
             };
+            let starts = i == 0 || groups[i].is_none() || groups[i - 1] != groups[i];
+            if starts {
+                added.clear();
+                before = t.clone();
+                renamed.clear();
+                dropped.clear();
+            }
             let refused = |why: String| Some(format!("{i}: {why}"));
+            // A clause acts on a column or index as it was before the
+            // statement.
+            let fresh = |name: &str| {
+                added
+                    .contains(&name.to_lowercase())
+                    .then(|| refused(format!("1054 {name} is added by this statement")))
+                    .flatten()
+            };
             match change {
                 TableChange::AddColumn { column, position } => {
                     if has_column(&t, &column.name) {
@@ -2196,8 +2382,12 @@ mod tests {
                     if let Err(e) = place(&mut t, column.clone(), position) {
                         return refused(e);
                     }
+                    added.push(column.name.to_lowercase());
                 }
                 TableChange::DropColumn { column } => {
+                    if let Some(r) = fresh(&column.name) {
+                        return Some(r);
+                    }
                     if !has_column(&t, &column.name) {
                         return refused(format!("1091 {}", column.name));
                     }
@@ -2213,9 +2403,13 @@ mod tests {
                     }
                 }
                 TableChange::RenameColumn { from, column } => {
+                    if let Some(r) = fresh(from) {
+                        return Some(r);
+                    }
                     if !has_column(&t, from) || has_column(&t, &column.name) {
                         return refused(format!("rename {from} -> {}", column.name));
                     }
+                    renamed.push(from.to_lowercase());
                     for c in t.columns.iter_mut().filter(|c| same(&c.name, from)) {
                         c.name = column.name.clone();
                     }
@@ -2235,16 +2429,12 @@ mod tests {
                         }
                     }
                 }
-                TableChange::AlterColumn { from, to, position } => {
-                    if !has_column(&t, &to.name) {
-                        return refused(format!("alter unknown {}", to.name));
+                TableChange::AlterColumn { to, position, .. } => {
+                    if let Some(r) = fresh(&to.name) {
+                        return Some(r);
                     }
-                    let in_key = t
-                        .primary_key
-                        .as_ref()
-                        .is_some_and(|pk| pk.columns.iter().any(|c| same(c, &to.name)));
-                    if to.nullable && !from.nullable && in_key {
-                        return refused(format!("1171 {}", to.name));
+                    if !has_column(&t, &to.name) {
+                        return refused(format!("1054 alter unknown {}", to.name));
                     }
                     let at = t
                         .columns
@@ -2275,30 +2465,36 @@ mod tests {
                     if t.primary_key.take().is_none() {
                         return refused("1091 PRIMARY".into());
                     }
+                    dropped.push("primary".into());
                 }
                 TableChange::ReplacePrimaryKey { to, .. } => {
                     if t.primary_key.is_none() {
                         return refused("1091 PRIMARY".into());
                     }
                     t.primary_key = Some(to.clone());
+                    dropped.push("primary".into());
                 }
                 TableChange::AddIndex { index } => {
                     if has_index(&t, &index.name) {
                         return refused(format!("1061 {}", index.name));
                     }
-                    let mut parts = index.parts.iter().filter_map(|p| p.column.as_deref());
-                    if let Some(p) = parts.find(|p| !has_column(&t, p)) {
-                        return refused(format!("1072 {p}"));
-                    }
                     t.indexes.push(index.clone());
+                    added.push(index.name.to_lowercase());
                 }
                 TableChange::DropIndex { index } => {
+                    if let Some(r) = fresh(&index.name) {
+                        return Some(r);
+                    }
                     if !has_index(&t, &index.name) {
                         return refused(format!("1091 {}", index.name));
                     }
                     t.indexes.retain(|i| !same(&i.name, &index.name));
+                    dropped.push(index.name.to_lowercase());
                 }
                 TableChange::RenameIndex { from, index } => {
+                    if let Some(r) = fresh(from) {
+                        return Some(r);
+                    }
                     if !has_index(&t, from) || has_index(&t, &index.name) {
                         return refused(format!("rename index {from}"));
                     }
@@ -2313,8 +2509,45 @@ mod tests {
                 _ => {}
             }
             let ends = groups[i].is_none() || groups.get(i + 1) != Some(&groups[i]);
-            if ends && !backed(&t) {
+            if !ends {
+                continue;
+            }
+            // The result of the statement.
+            let key = t
+                .primary_key
+                .iter()
+                .flat_map(|pk| pk.columns.iter().map(String::as_str));
+            let parts = t.indexes.iter().flat_map(|ix| &ix.parts);
+            let parts = parts.filter_map(|p| p.column.as_deref());
+            if let Some(p) = key.clone().chain(parts).find(|p| !has_column(&t, p)) {
+                return refused(format!("1072 {p}"));
+            }
+            let nullable = |n: &str| t.columns.iter().any(|c| same(&c.name, n) && c.nullable);
+            if let Some(c) = key.clone().find(|n| nullable(n)) {
+                return refused(format!("1171 {c}"));
+            }
+            if !backed(&t) {
                 return refused("1553".into());
+            }
+            for fk in &before.foreign_keys {
+                let by_key = before
+                    .primary_key
+                    .as_ref()
+                    .is_some_and(|pk| key_backs(pk, &fk.columns));
+                let by_index = before
+                    .indexes
+                    .iter()
+                    .filter(|i| index_backs(i, &fk.columns));
+                let mut backing = by_index.map(|i| i.name.to_lowercase());
+                let lost = by_key && dropped.iter().any(|d| d == "primary")
+                    || backing.any(|b| dropped.contains(&b));
+                let column = fk
+                    .columns
+                    .iter()
+                    .find(|c| renamed.contains(&c.to_lowercase()));
+                if let (true, Some(c)) = (lost, column) {
+                    return refused(format!("1553 {c} renamed as its index goes"));
+                }
             }
         }
         let names = |t: &Table| {
@@ -2328,7 +2561,10 @@ mod tests {
 
     /// The rows of Task-6 re-review 2: a primary key or index that backs a
     /// foreign key replaced in seven ways, each alone and with five more
-    /// edits. `(name, original, draft)`.
+    /// edits, plus those of fix round 4: two key replacements that drop no
+    /// column (`ReplacePrimaryKey` in the group), the deferred Task 2 case
+    /// (`task2`, no group for the foreign key), and four edits that rename
+    /// key columns. `(name, original, draft)`.
     pub(crate) fn backing_rows() -> Vec<(String, Table, Table)> {
         fn col(name: &str, data_type: &str, nullable: bool) -> Column {
             let mut c = column(name, data_type);
@@ -2356,6 +2592,26 @@ mod tests {
         }
         fn drop_code(t: &mut Table) {
             t.columns.retain(|c| c.name != "code");
+        }
+        /// Renames a column everywhere the draft names it.
+        fn rename(t: &mut Table, from: &str, to: &str) {
+            let names = t.columns.iter_mut().map(|c| &mut c.name);
+            let names = names.chain(t.primary_key.iter_mut().flat_map(|pk| &mut pk.columns));
+            let names = names.chain(t.foreign_keys.iter_mut().flat_map(|fk| &mut fk.columns));
+            let parts = t.indexes.iter_mut().flat_map(|i| &mut i.parts);
+            let names = names.chain(parts.filter_map(|p| p.column.as_mut()));
+            for name in names.filter(|n| *n == from) {
+                *name = to.into();
+            }
+        }
+        /// The column of the old key each edit works on.
+        fn key_column(shape: &str) -> &'static str {
+            match shape {
+                "n1" | "replace" | "replace bridge" => "note",
+                "bridge" => "id",
+                "task2" => "code",
+                _ => "customer_id",
+            }
         }
         type Shape = (&'static str, Table, fn(&mut Table));
         let shapes: Vec<Shape> = vec![
@@ -2397,6 +2653,21 @@ mod tests {
                 ix.parts.push(index("x", "alt").parts.remove(0));
                 t.indexes.push(ix);
             }),
+            // Re-review 3, P4b: the key backs the foreign key and is replaced
+            // without dropping a column; a new index backs it next.
+            ("replace", base(&["customer_id", "note"], false), |t| {
+                t.primary_key = Some(primary_key(&["id"]));
+                t.indexes.push(index("ix_c", "customer_id"));
+            }),
+            // Re-review 3, P5: the index backs it and the new key next.
+            ("replace bridge", base(&["note", "id"], true), |t| {
+                t.indexes.retain(|i| i.name != "ix_customer");
+                t.primary_key = Some(primary_key(&["customer_id", "id"]));
+            }),
+            // No foreign key backing changes: a plain `ReplacePrimaryKey`.
+            ("task2", base(&["id", "code"], true), |t| {
+                t.primary_key = Some(primary_key(&["id"]));
+            }),
         ];
         type Edit = fn(&str, &mut Table);
         let edits: Vec<(&str, Edit)> = vec![
@@ -2417,11 +2688,7 @@ mod tests {
             // A column of the old key: `note` for n1, `id` (kept key) for
             // bridge, `customer_id` for the others.
             ("key column nullable", |shape, t| {
-                let name = match shape {
-                    "n1" => "note",
-                    "bridge" => "id",
-                    _ => "customer_id",
-                };
+                let name = key_column(shape);
                 for c in t.columns.iter_mut().filter(|c| c.name == name) {
                     c.nullable = true;
                 }
@@ -2435,6 +2702,39 @@ mod tests {
                 }
                 t.indexes.push(index("ix_extra", "extra"));
             }),
+            // Re-review 3, N3 remainder (a).
+            ("renamed into, retyped", |_, t| {
+                rename(t, "alt", "code");
+                for c in t.columns.iter_mut().filter(|c| c.name == "code") {
+                    c.data_type = "bigint".into();
+                }
+            }),
+            // Re-review 3, I-1.
+            ("key column renamed, commented", |shape, t| {
+                let name = key_column(shape);
+                rename(t, name, "memo");
+                for c in t.columns.iter_mut().filter(|c| c.name == "memo") {
+                    c.comment = Some("m".into());
+                }
+            }),
+            ("key column swapped", |shape, t| {
+                let name = key_column(shape);
+                rename(t, name, "swap");
+                rename(t, "extra", name);
+                rename(t, "swap", "extra");
+            }),
+            ("key column renamed, moved", |shape, t| {
+                let name = key_column(shape);
+                rename(t, name, "memo");
+                let at = t.columns.iter().position(|c| c.name == "memo").unwrap();
+                let c = t.columns.remove(at);
+                t.columns.insert(0, c);
+            }),
+            // Into the name the group frees: the foreign key's column cannot
+            // be renamed in the statement that drops its index (1553).
+            ("key column renamed into", |shape, t| {
+                rename(t, key_column(shape), "code");
+            }),
         ];
         let mut rows = Vec::new();
         for (shape, original, change) in &shapes {
@@ -2442,15 +2742,17 @@ mod tests {
                 let mut draft = original.clone();
                 change(&mut draft);
                 apply(shape, &mut draft);
-                // `bridge` keeps `code`: a second one is no valid draft.
-                let mut names: Vec<String> = draft
-                    .columns
-                    .iter()
-                    .map(|c| c.name.to_lowercase())
-                    .collect();
-                names.sort();
-                names.dedup();
-                if names.len() == draft.columns.len() {
+                // A shape that keeps `code` (or `ix_customer`) has no room
+                // for a second one: no valid draft.
+                let unique = |mut names: Vec<String>| {
+                    let n = names.len();
+                    names.sort();
+                    names.dedup();
+                    names.len() == n
+                };
+                let columns = draft.columns.iter().map(|c| c.name.to_lowercase());
+                let indexes = draft.indexes.iter().map(|i| i.name.to_lowercase());
+                if unique(columns.collect()) && unique(indexes.collect()) {
                     rows.push((format!("{shape} + {edit}"), original.clone(), draft));
                 }
             }
@@ -2463,33 +2765,48 @@ mod tests {
     /// column of the new key made nullable (n2, ab: `primary_key_nullable`
     /// in validation) and the kept key `id` made nullable (bridge: 1171,
     /// which the MySQL renderer's order check refuses). The simulator finds
-    /// the bridge row, as the renderer does.
+    /// the bridge row, as the renderer does, and the foreign key's column
+    /// renamed into the freed name (1553, `ddl.change_order`).
     #[test]
     fn backing_key_rows_run_in_order() {
         let refused = [
             "n2 + key column nullable",
             "ab + key column nullable",
             "bridge + key column nullable",
+            "i2 + key column renamed into",
+            "surrogate + key column renamed into",
+            "n2 + key column renamed into",
+            "ab + key column renamed into",
+            "dropped + key column renamed into",
         ];
-        for (name, original, draft) in backing_rows() {
-            let diff = changes(Some(&original), &draft);
-            let found = first_refused(&original, &draft, &diff);
+        let rows = backing_rows();
+        let mut failed = Vec::new();
+        for (name, original, draft) in &rows {
+            let diff = changes(Some(original), draft);
+            let found = first_refused(original, draft, &diff);
             if refused.contains(&name.as_str()) {
-                if name.starts_with("bridge") {
+                let error = if name.ends_with("renamed into") {
+                    "1553"
+                } else {
+                    "1171"
+                };
+                if name.starts_with("bridge") || name.ends_with("renamed into") {
                     assert!(
-                        found.as_deref().is_some_and(|f| f.contains("1171")),
-                        "{name}"
+                        found.as_deref().is_some_and(|f| f.contains(error)),
+                        "{name}: {found:?}"
                     );
                 }
                 continue;
             }
-            assert_eq!(
-                found,
-                None,
-                "{name}: {:?} {:?}",
-                kinds(&diff),
-                groups(&diff)
-            );
+            if let Some(found) = found {
+                failed.push(format!(
+                    "{name}: {found} in {:?} {:?}",
+                    kinds(&diff),
+                    groups(&diff)
+                ));
+            }
         }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        assert_eq!(rows.len(), 94);
     }
 }

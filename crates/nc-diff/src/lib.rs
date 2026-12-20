@@ -17,12 +17,17 @@
 //! add of a changed index that keys such a column. Likewise MySQL keeps an
 //! index on the columns of every foreign key (error 1553): the drops of the
 //! last indexes that back a foreign key the draft keeps, and the add of the
-//! one that backs it next, share a group. These carry the same
-//! `SchemaChange::AlterTable::group` (numbered from 1 in order of
-//! appearance), sit next to each other in the ordered diff, and a MySQL
-//! renderer emits each group as one `ALTER TABLE`; a Postgres renderer may
-//! emit the members one by one. A new table keeps the index that keys such
-//! a column inside its `CreateTable` instead.
+//! one that backs it next, share a group. And MySQL refuses a nullable
+//! primary key column (error 1171): a column made nullable as the
+//! `ReplacePrimaryKey` takes it out of the key shares that change's group.
+//! These carry the same `SchemaChange::AlterTable::group` (numbered from 1
+//! in order of appearance), sit next to each other in the ordered diff, and
+//! a MySQL renderer emits each group as one `ALTER TABLE`; a Postgres
+//! renderer may emit the members one by one. The members describe one
+//! statement, each as the earlier ones leave the table (a column may have a
+//! rename and then a new definition); the renderer writes one clause per
+//! column. A new table keeps the index that keys such a column inside its
+//! `CreateTable` instead.
 
 mod diff;
 mod merge;

@@ -105,6 +105,21 @@ pub(super) fn definition(c: &Column, server: &ServerVersion) -> String {
     sql
 }
 
+/// Where `MODIFY` or `CHANGE COLUMN` puts the column: nowhere else when
+/// `None`. `Last` names no column to follow, which no diff gives.
+pub(super) fn moved_to(position: Option<&ColumnPosition>) -> NcResult<String> {
+    Ok(match position {
+        None => String::new(),
+        Some(ColumnPosition::First) => " FIRST".to_owned(),
+        Some(ColumnPosition::After { column }) => format!(" AFTER {}", ident(column)),
+        Some(ColumnPosition::Last) => {
+            return Err(refused(
+                "a column is moved last without naming the column before",
+            ));
+        }
+    })
+}
+
 pub(super) fn charset_options(
     charset: Option<&String>,
     collation: Option<&String>,
@@ -290,19 +305,10 @@ impl Renderer<'_> {
             return Ok(Member::new(sql, prediction, explain::MYSQL_COLUMN_DEFAULT)
                 .param("column", &to.name));
         }
-        let place = match position {
-            None => String::new(),
-            Some(ColumnPosition::First) => " FIRST".to_owned(),
-            Some(ColumnPosition::After { column }) => format!(" AFTER {}", ident(column)),
-            Some(ColumnPosition::Last) => {
-                return Err(refused(
-                    "a column is moved last without naming the column before",
-                ));
-            }
-        };
         let sql = format!(
-            "MODIFY COLUMN {name} {}{place}",
-            definition(to, self.0.server)
+            "MODIFY COLUMN {name} {}{}",
+            definition(to, self.0.server),
+            moved_to(position)?
         );
 
         let retyped = normalize_mysql_type(&from.data_type) != normalize_mysql_type(&to.data_type);

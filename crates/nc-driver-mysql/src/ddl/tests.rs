@@ -131,6 +131,12 @@ fn retype(from: &str, to: &str) -> TableChange {
     change(&column("c", from), |c| c.data_type = to.into())
 }
 
+/// `total` from int to bigint: in a group with a change of `c`, as one
+/// statement cannot change a column it adds (1054, Task-6 fix round 4).
+fn total_wider() -> TableChange {
+    change(&column("total", "int"), |c| c.data_type = "bigint".into())
+}
+
 fn option(option: TableOption) -> TableChange {
     TableChange::SetOption { option }
 }
@@ -1730,7 +1736,7 @@ fn key_changes_are_followed_too() {
 fn the_first_changes_render_to_the_first_statements() {
     let mut changes: Vec<SchemaChange> =
         every_change().into_iter().map(|(_, c)| alter(c)).collect();
-    changes.insert(3, in_group(named("type wider"), Some(1)));
+    changes.insert(3, in_group(total_wider(), Some(1)));
     changes.insert(3, in_group(named("add last"), Some(1)));
     for server in matrix() {
         let all = try_render(changes.clone(), server.clone(), LockMode::Safe).unwrap();
@@ -1857,7 +1863,7 @@ fn ddl_failure_maps_1845_1846_1205() {
 
 #[test]
 fn change_group_renders_as_one_alter_table() {
-    let grow = || retype("int", "bigint");
+    let grow = total_wider;
     let drop = || TableChange::DropColumn {
         column: column("old", "int"),
     };
@@ -1878,7 +1884,7 @@ fn change_group_renders_as_one_alter_table() {
         sql,
         [
             "ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL, \
-             MODIFY COLUMN `c` bigint NULL, ALGORITHM=INPLACE, LOCK=NONE",
+             MODIFY COLUMN `total` bigint NULL, ALGORITHM=INPLACE, LOCK=NONE",
             "ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NULL, \
              DROP COLUMN `old`, ALGORITHM=INSTANT",
             "ALTER TABLE `shop`.`orders` MODIFY COLUMN `note` varchar(20) NULL \
@@ -1969,7 +1975,7 @@ fn render_snapshots_mysql_57_80_84() {
     diffs.extend(every_change().into_iter().map(|(_, c)| vec![alter(c)]));
     diffs.push(vec![
         in_group(named("add auto_increment"), Some(1)),
-        in_group(named("type wider"), Some(1)),
+        in_group(total_wider(), Some(1)),
     ]);
     diffs.push(vec![SchemaChange::RenameTable {
         from: tref("orders"),

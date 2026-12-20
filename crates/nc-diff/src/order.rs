@@ -22,8 +22,10 @@ use nc_core::schema::TableRef;
 /// group's last member would run, and MySQL renders them as one `ALTER
 /// TABLE` (Postgres may render them one by one). On output, groups are
 /// numbered from 1 in order of appearance. `diff_table` groups the drop and
-/// add of a changed index that keys an `AUTO_INCREMENT` column; this
-/// function groups a new `AUTO_INCREMENT` column with the key added for it.
+/// add of a changed index that keys an `AUTO_INCREMENT` column, a foreign
+/// key's backing, and a column made nullable with the key change that
+/// releases it; this function groups a new `AUTO_INCREMENT` column with the
+/// key added for it.
 ///
 /// **`AUTO_INCREMENT` (MySQL error 1075: such a column must be the first part
 /// of a key at the end of every statement):**
@@ -36,7 +38,9 @@ use nc_core::schema::TableRef;
 ///   `AlterColumn` that also moves the column leaves the move in phase 5
 ///   (the other moves count on it) as an `AlterColumn` with `from == to`.
 ///   One that runs before the column's renames uses the name the column has
-///   then, and those renames carry the altered definition.
+///   then, and those renames carry the altered definition. One that
+///   `diff_table` already put in a group stays there: the group is one
+///   statement, and MySQL checks only its result.
 /// - An `AddColumn` of an `AUTO_INCREMENT` column runs right before the
 ///   `AddPrimaryKey` / `ReplacePrimaryKey` / `AddIndex` whose first part is
 ///   that column, in the key's group. An `AddColumn` that was to go `After`
@@ -219,6 +223,11 @@ fn place_auto_increment_change(
     }) else {
         return;
     };
+    // In a group it runs in one statement with the key change, and MySQL
+    // checks only the statement's result.
+    if group_of(&changes[at]).is_some() {
+        return;
+    }
     let SchemaChange::AlterTable {
         has_rows,
         change: TableChange::AlterColumn { from, to, position },

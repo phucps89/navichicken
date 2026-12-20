@@ -31,6 +31,17 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
         let starts = i == 0 || !same_statement(&diff.changes[i - 1], change);
         if starts {
             backing.before(&tables, change);
+            if let SchemaChange::AlterTable { table: name, .. } = change
+                && let Some(state) = tables.get(name)
+            {
+                let members = statement_at(&diff.changes, i);
+                let mut after = state.clone();
+                for member in &members {
+                    after.apply(member);
+                }
+                let end = ends.get(name).map(|t| t.table());
+                issues.extend(order_issues(state.table(), after.table(), end, &members));
+            }
         }
         match change {
             SchemaChange::CreateTable { table } => {
@@ -100,10 +111,6 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                     }
                 };
                 Keys { table, server }.change(change, &mut issues);
-                if tables.get(name).is_some() {
-                    let end = ends.get(name).map(|t| t.table());
-                    issues.extend(order_issue(table, end, change));
-                }
             }
             SchemaChange::DropTable { .. } | SchemaChange::RenameTable { .. } => {}
         }
@@ -120,43 +127,122 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
     issues
 }
 
-/// What the server would refuse in `change`, run on `table` as the changes
-/// before leave it, that the order of the changes decides: a column made
-/// nullable while the primary key still holds it (1171), or a second primary
-/// key (1068). `nc-diff` orders and groups the changes of a foreign key's
-/// backing so that neither happens there (names freed and taken again are
-/// handled by its groups too). When the key still holds the column at the
-/// end, the draft itself is wrong (`primary_key_nullable`); otherwise no
-/// order of these changes runs, and the draft is refused
-/// (`ddl.change_order`) rather than fail part-way. A change group is checked
-/// member by member in its order, drops first, as the server applies one
-/// statement.
-fn order_issue(
-    table: &Table,
+/// The members of the statement that starts at `i`: the change, and the
+/// rest of its group.
+fn statement_at(changes: &[SchemaChange], i: usize) -> Vec<&TableChange> {
+    let mut members = Vec::new();
+    for (j, change) in changes.iter().enumerate().skip(i) {
+        if j > i && !same_statement(&changes[j - 1], change) {
+            break;
+        }
+        if let SchemaChange::AlterTable { change, .. } = change {
+            members.push(change);
+        }
+    }
+    members
+}
+
+/// What the server refuses in one statement that the order of the changes
+/// decides. A change group is one statement, and MySQL checks its result
+/// as a whole (see `clauses` in the parent module), so the statement is
+/// judged by the table `before` it and the table `after` it, not member by
+/// member:
+///
+/// - a column the statement makes nullable that the primary key `after` it
+///   still holds (1171): `primary_key_nullable` when the key still holds it
+///   at the `end` of the diff (the draft is wrong), else `ddl.change_order`;
+/// - a primary key added while `before` has one the statement does not drop
+///   (1068): `ddl.change_order`;
+/// - a column of a foreign key renamed in the statement that drops an index
+///   (or the primary key) backing that foreign key `before` it: InnoDB gives
+///   1553 even when the statement backs it again (probed on 5.7.44 and
+///   8.0.46). `ddl.change_order`.
+///
+/// `nc-diff` puts a column made nullable as it leaves the key in the
+/// statement of the key change (with a foreign key's backing, or alone with
+/// a `ReplacePrimaryKey`), adds a key only after the old one is dropped, and
+/// renames a key column in a statement of its own, so its diffs get none of
+/// these, but for the last when a foreign key's column is renamed into a
+/// name the statement frees (it cannot run before the statement, 1060, nor
+/// in it). `ddl.change_order` refuses, before anything runs, what no order
+/// of these statements runs.
+fn order_issues(
+    before: &Table,
+    after: &Table,
     end: Option<&Table>,
-    change: &TableChange,
-) -> Option<ValidationIssue> {
+    members: &[&TableChange],
+) -> Vec<ValidationIssue> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let in_key = |t: &Table, name: &str| {
         let mut key = t.primary_key.iter().flat_map(|pk| &pk.columns);
         key.any(|c| same(c, name))
     };
-    match change {
-        TableChange::AlterColumn { from, to, .. }
-            if to.nullable && !from.nullable && in_key(table, &to.name) =>
+    let mut issues = Vec::new();
+    for member in members {
+        if let TableChange::AlterColumn { from, to, .. } = member
+            && to.nullable
+            && !from.nullable
+            && in_key(after, &to.name)
         {
             if end.is_some_and(|end| in_key(end, &to.name)) {
-                return Some(attribute_issue(to, None, "primary_key_nullable"));
+                issues.push(attribute_issue(to, None, "primary_key_nullable"));
+            } else {
+                let params = [("name", to.name.as_str())];
+                issues.push(issue(Some(&to.id), None, codes::DDL_CHANGE_ORDER, &params));
             }
-            let params = [("name", to.name.as_str())];
-            Some(issue(Some(&to.id), None, codes::DDL_CHANGE_ORDER, &params))
         }
-        TableChange::AddPrimaryKey { key } if table.primary_key.is_some() => {
-            let params = [("name", "PRIMARY")];
-            Some(issue(Some(&key.id), None, codes::DDL_CHANGE_ORDER, &params))
-        }
-        _ => None,
     }
+    let drops_key = members.iter().any(|m| {
+        matches!(
+            m,
+            TableChange::DropPrimaryKey { .. } | TableChange::ReplacePrimaryKey { .. }
+        )
+    });
+    let added = members.iter().find_map(|m| match m {
+        TableChange::AddPrimaryKey { key } => Some(key),
+        _ => None,
+    });
+    if let Some(key) = added
+        && before.primary_key.is_some()
+        && !drops_key
+    {
+        let params = [("name", "PRIMARY")];
+        issues.push(issue(Some(&key.id), None, codes::DDL_CHANGE_ORDER, &params));
+    }
+    // What backs each foreign key before the statement, and what it drops.
+    let dropped = |backs: &dyn Fn(&Index) -> bool, by_key: bool| {
+        members.iter().any(|m| match m {
+            TableChange::DropIndex { index } => backs(index),
+            TableChange::DropPrimaryKey { .. } | TableChange::ReplacePrimaryKey { .. } => by_key,
+            _ => false,
+        })
+    };
+    for fk in &before.foreign_keys {
+        let by_key = before
+            .primary_key
+            .as_ref()
+            .is_some_and(|pk| primary_key_covers(pk, &fk.columns));
+        let backs = |i: &Index| {
+            index_covers(i, &fk.columns) && before.indexes.iter().any(|b| same(&b.name, &i.name))
+        };
+        if !dropped(&backs, by_key) {
+            continue;
+        }
+        for member in members {
+            if let TableChange::RenameColumn { from, column } = member
+                && fk.columns.iter().any(|c| same(c, from))
+            {
+                let params = [("name", from.as_str())];
+                issues.push(issue(
+                    Some(&column.id),
+                    None,
+                    codes::DDL_CHANGE_ORDER,
+                    &params,
+                ));
+            }
+        }
+    }
+    issues
 }
 
 /// Whether `b` runs in the statement of `a`: a change group of one table.

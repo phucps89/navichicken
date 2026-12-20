@@ -3672,7 +3672,10 @@ async fn check_primary_key_changes(conn: &dyn Connection, s: &mut dyn SqlSession
 /// (a composite primary key with repeated leading values, or an index), each
 /// alone and with an edit that a misorder would break. For every row the
 /// renderer refuses it before anything runs, or every statement runs as
-/// labelled (`apply_draft`) and the table loads back as drafted.
+/// labelled (`apply_draft`) and the table loads back as drafted. Fix round 4
+/// adds two key replacements that drop no column, the deferred Task 2 case
+/// (`task2`) and four edits that rename key columns (re-review 3: I-1, I-2,
+/// N3 remainder (a)); the rows are those of `nc-diff`'s `backing_rows`.
 async fn mysql_render_backing_key_matrix(version: &str) {
     let db = containers::mysql(version).await;
     let conn = connect(&db).await;
@@ -3691,6 +3694,26 @@ async fn mysql_render_backing_key_matrix(version: &str) {
     }
     fn set_key(t: &mut Table, columns: &[&str]) {
         t.primary_key = Some(new_primary_key(columns));
+    }
+    /// Renames a column everywhere the draft names it.
+    fn rename(t: &mut Table, from: &str, to: &str) {
+        let names = t.columns.iter_mut().map(|c| &mut c.name);
+        let names = names.chain(t.primary_key.iter_mut().flat_map(|pk| &mut pk.columns));
+        let names = names.chain(t.foreign_keys.iter_mut().flat_map(|fk| &mut fk.columns));
+        let parts = t.indexes.iter_mut().flat_map(|i| &mut i.parts);
+        let names = names.chain(parts.filter_map(|p| p.column.as_mut()));
+        for name in names.filter(|n| *n == from) {
+            *name = to.into();
+        }
+    }
+    /// The column of the old key each edit works on.
+    fn key_column(shape: &str) -> &'static str {
+        match shape {
+            "n1" | "replace" | "replace bridge" => "note",
+            "bridge" => "id",
+            "task2" => "code",
+            _ => "customer_id",
+        }
     }
     let pair = "PRIMARY KEY (customer_id, code)";
     let repeated = "(1, 'a', 10, 1, 1, 1), (1, 'b', 11, 2, 2, 2)";
@@ -3752,6 +3775,33 @@ async fn mysql_render_backing_key_matrix(version: &str) {
                 t.indexes.push(new_index("ix_c2", &["customer_id", "alt"]));
             },
         ),
+        // Re-review 3, P4b: no column dropped, so a `ReplacePrimaryKey`.
+        (
+            "replace",
+            "PRIMARY KEY (customer_id, note)",
+            repeated,
+            |t| {
+                set_key(t, &["id"]);
+                t.indexes.push(new_index("ix_c", &["customer_id"]));
+            },
+        ),
+        // Re-review 3, P5.
+        (
+            "replace bridge",
+            "PRIMARY KEY (note, id), KEY ix_customer (customer_id)",
+            repeated,
+            |t| {
+                t.indexes.retain(|i| i.name != "ix_customer");
+                set_key(t, &["customer_id", "id"]);
+            },
+        ),
+        // The deferred Task 2 case with `key column nullable`: no group.
+        (
+            "task2",
+            "PRIMARY KEY (id, code), KEY ix_customer (customer_id)",
+            repeated,
+            |t| set_key(t, &["id"]),
+        ),
     ];
     type Extra = fn(&str, &mut Table);
     let edits: Vec<(&str, Extra)> = vec![
@@ -3770,11 +3820,7 @@ async fn mysql_render_backing_key_matrix(version: &str) {
             }
         }),
         ("key column nullable", |shape, t| {
-            let name = match shape {
-                "n1" => "note",
-                "bridge" => "id",
-                _ => "customer_id",
-            };
+            let name = key_column(shape);
             for c in t.columns.iter_mut().filter(|c| c.name == name) {
                 c.nullable = true;
             }
@@ -3788,20 +3834,52 @@ async fn mysql_render_backing_key_matrix(version: &str) {
             }
             t.indexes.push(new_index("ix_extra", &["extra"]));
         }),
+        ("renamed into, retyped", |_, t| {
+            rename(t, "alt", "code");
+            for c in t.columns.iter_mut().filter(|c| c.name == "code") {
+                c.data_type = "bigint".into();
+            }
+        }),
+        ("key column renamed, commented", |shape, t| {
+            let name = key_column(shape);
+            rename(t, name, "memo");
+            for c in t.columns.iter_mut().filter(|c| c.name == "memo") {
+                c.comment = Some("m".into());
+            }
+        }),
+        ("key column swapped", |shape, t| {
+            let name = key_column(shape);
+            rename(t, name, "swap");
+            rename(t, "extra", name);
+            rename(t, "swap", "extra");
+        }),
+        ("key column renamed, moved", |shape, t| {
+            let name = key_column(shape);
+            rename(t, name, "memo");
+            let at = t.columns.iter().position(|c| c.name == "memo").unwrap();
+            let c = t.columns.remove(at);
+            t.columns.insert(0, c);
+        }),
+        ("key column renamed into", |shape, t| {
+            rename(t, key_column(shape), "code");
+        }),
     ];
-    // A column of the key the draft keeps or adds, made nullable.
+    // A column of the key the draft keeps or adds, made nullable; the
+    // foreign key's column renamed into the name the group frees (InnoDB
+    // refuses to rename it in the statement that drops its index, 1553).
     let refused = [
         "n2 + key column nullable",
         "ab + key column nullable",
         "bridge + key column nullable",
+        "i2 + key column renamed into",
+        "surrogate + key column renamed into",
+        "n2 + key column renamed into",
+        "ab + key column renamed into",
+        "dropped + key column renamed into",
     ];
-    let mut n = 0;
+    let (mut n, mut tried) = (0, 0);
     for (shape, keys, rows, change) in &shapes {
         for (edit, extra) in &edits {
-            // `bridge` keeps `code`: a second one is no valid draft.
-            if *shape == "bridge" && matches!(*edit, "re-added" | "renamed into") {
-                continue;
-            }
             n += 1;
             let row = format!("{shape} + {edit}");
             let table = format!("m{n}");
@@ -3820,6 +3898,20 @@ async fn mysql_render_backing_key_matrix(version: &str) {
             let mut draft = original.clone();
             change(&mut draft);
             extra(shape, &mut draft);
+            // A shape that keeps `code` (or `ix_customer`) has no room for a
+            // second one: no valid draft.
+            let unique = |mut names: Vec<String>| {
+                let n = names.len();
+                names.sort();
+                names.dedup();
+                names.len() == n
+            };
+            let columns = draft.columns.iter().map(|c| c.name.to_lowercase());
+            let indexes = draft.indexes.iter().map(|i| i.name.to_lowercase());
+            if !unique(columns.collect()) || !unique(indexes.collect()) {
+                continue;
+            }
+            tried += 1;
             let diff = nc_diff::diff_table(Some(&original), &draft, None);
             let issues = MySqlDialect.validate_design(&draft, &diff, &server.server);
             if refused.contains(&row.as_str()) {
@@ -3835,6 +3927,7 @@ async fn mysql_render_backing_key_matrix(version: &str) {
             apply_draft(conn, ddl.as_mut(), &db, Some(&original), &draft).await;
         }
     }
+    assert_eq!(tried, 94);
     db.cleanup().await;
 }
 
