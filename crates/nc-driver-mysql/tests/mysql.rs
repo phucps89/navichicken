@@ -3668,6 +3668,176 @@ async fn check_primary_key_changes(conn: &dyn Connection, s: &mut dyn SqlSession
     }
 }
 
+/// Task-6 re-review 2, rule 3: drafts that replace what backs a foreign key
+/// (a composite primary key with repeated leading values, or an index), each
+/// alone and with an edit that a misorder would break. For every row the
+/// renderer refuses it before anything runs, or every statement runs as
+/// labelled (`apply_draft`) and the table loads back as drafted.
+async fn mysql_render_backing_key_matrix(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let conn = conn.as_ref();
+    let mut plain = default_session(conn).await;
+    for sql in [
+        "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO customers VALUES (1), (2)",
+    ] {
+        run(plain.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn).await;
+    let server = ddl_options(conn, LockMode::Safe).await;
+    fn drop_code(t: &mut Table) {
+        t.columns.retain(|c| c.name != "code");
+    }
+    fn set_key(t: &mut Table, columns: &[&str]) {
+        t.primary_key = Some(new_primary_key(columns));
+    }
+    let pair = "PRIMARY KEY (customer_id, code)";
+    let repeated = "(1, 'a', 10, 1, 1, 1), (1, 'b', 11, 2, 2, 2)";
+    type Shape = (&'static str, &'static str, &'static str, Edit);
+    let shapes: Vec<Shape> = vec![
+        ("i2", pair, repeated, |t| {
+            drop_code(t);
+            set_key(t, &["id"]);
+            t.indexes.push(new_index("ix_c", &["customer_id"]));
+        }),
+        ("surrogate", pair, repeated, |t| {
+            drop_code(t);
+            t.columns.insert(
+                0,
+                Column {
+                    nullable: false,
+                    auto_increment: true,
+                    ..new_column("sid", "int")
+                },
+            );
+            set_key(t, &["sid"]);
+            t.indexes.push(new_index("ix_c", &["customer_id"]));
+        }),
+        // The final key forbids repeated `customer_id`.
+        (
+            "n2",
+            pair,
+            "(1, 'a', 10, 1, 1, 1), (2, 'b', 11, 2, 2, 2)",
+            |t| {
+                drop_code(t);
+                set_key(t, &["customer_id"]);
+            },
+        ),
+        ("ab", pair, repeated, |t| {
+            drop_code(t);
+            set_key(t, &["customer_id", "id"]);
+        }),
+        ("dropped", pair, repeated, |t| {
+            drop_code(t);
+            t.primary_key = None;
+            t.indexes.push(new_index("ix_c", &["customer_id"]));
+        }),
+        (
+            "n1",
+            "PRIMARY KEY (note, code), KEY ix_customer (customer_id)",
+            "(1, 'a', 10, 1, 1, 1), (2, 'a', 11, 2, 2, 2)",
+            |t| {
+                drop_code(t);
+                t.indexes.retain(|i| i.name != "ix_customer");
+                set_key(t, &["customer_id", "id"]);
+            },
+        ),
+        (
+            "bridge",
+            "PRIMARY KEY (id), KEY ix_customer (customer_id)",
+            repeated,
+            |t| {
+                t.indexes.retain(|i| i.name != "ix_customer");
+                t.indexes.push(new_index("ix_c2", &["customer_id", "alt"]));
+            },
+        ),
+    ];
+    type Extra = fn(&str, &mut Table);
+    let edits: Vec<(&str, Extra)> = vec![
+        ("plain", |_, _| {}),
+        ("re-added", |_, t| {
+            t.columns.push(new_column("code", "varchar(5)"))
+        }),
+        ("renamed into", |_, t| {
+            for c in t.columns.iter_mut().filter(|c| c.name == "alt") {
+                c.name = "code".into();
+            }
+            for p in t.indexes.iter_mut().flat_map(|i| &mut i.parts) {
+                if p.column.as_deref() == Some("alt") {
+                    p.column = Some("code".into());
+                }
+            }
+        }),
+        ("key column nullable", |shape, t| {
+            let name = match shape {
+                "n1" => "note",
+                "bridge" => "id",
+                _ => "customer_id",
+            };
+            for c in t.columns.iter_mut().filter(|c| c.name == name) {
+                c.nullable = true;
+            }
+        }),
+        ("index name reused", |_, t| {
+            t.indexes.push(new_index("ix_customer", &["alt"]));
+        }),
+        ("unrelated", |_, t| {
+            for c in t.columns.iter_mut().filter(|c| c.name == "extra") {
+                c.comment = Some("x".into());
+            }
+            t.indexes.push(new_index("ix_extra", &["extra"]));
+        }),
+    ];
+    // A column of the key the draft keeps or adds, made nullable.
+    let refused = [
+        "n2 + key column nullable",
+        "ab + key column nullable",
+        "bridge + key column nullable",
+    ];
+    let mut n = 0;
+    for (shape, keys, rows, change) in &shapes {
+        for (edit, extra) in &edits {
+            // `bridge` keeps `code`: a second one is no valid draft.
+            if *shape == "bridge" && matches!(*edit, "re-added" | "renamed into") {
+                continue;
+            }
+            n += 1;
+            let row = format!("{shape} + {edit}");
+            let table = format!("m{n}");
+            for sql in [
+                format!(
+                    "CREATE TABLE {table} (customer_id INT NOT NULL, note VARCHAR(10) NOT NULL,
+                        code INT NOT NULL, id INT NOT NULL, alt INT NULL, extra INT NULL, {keys},
+                        CONSTRAINT fk_{table} FOREIGN KEY (customer_id) REFERENCES customers (id)
+                        ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4"
+                ),
+                format!("INSERT INTO {table} VALUES {rows}"),
+            ] {
+                run(plain.as_mut(), &sql).await;
+            }
+            let original = load_table(conn, &db, &table).await;
+            let mut draft = original.clone();
+            change(&mut draft);
+            extra(shape, &mut draft);
+            let diff = nc_diff::diff_table(Some(&original), &draft, None);
+            let issues = MySqlDialect.validate_design(&draft, &diff, &server.server);
+            if refused.contains(&row.as_str()) {
+                assert!(!issues.is_empty(), "{row}");
+                assert!(
+                    MySqlDialect.render_changes(&diff, &server).is_err(),
+                    "{row}"
+                );
+                assert_model_eq(&load_table(conn, &db, &table).await, &original);
+                continue;
+            }
+            assert_eq!(issues, vec![], "{row}");
+            apply_draft(conn, ddl.as_mut(), &db, Some(&original), &draft).await;
+        }
+    }
+    db.cleanup().await;
+}
+
 /// Key edits on a table of [`mysql_render_labels_per_table_kind`], each a
 /// diff of its own, after [`designer_edits`].
 fn key_edits() -> Vec<(&'static str, Edit)> {
@@ -3833,6 +4003,7 @@ versions!(
         mysql_render_create_with_fk_roundtrip,
         mysql_render_rename_keeps_data,
         mysql_render_key_changes,
+        mysql_render_backing_key_matrix,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.

@@ -91,9 +91,23 @@ fn render_keyed(
     server: ServerVersion,
     lock_mode: LockMode,
 ) -> NcResult<Vec<DdlStatement>> {
+    // A primary key is added to a table without one.
+    let mut t = keyed();
+    let adds_key = |c: &SchemaChange| {
+        matches!(
+            c,
+            SchemaChange::AlterTable {
+                change: TableChange::AddPrimaryKey { .. },
+                ..
+            }
+        )
+    };
+    if changes.iter().any(adds_key) {
+        t.primary_key = None;
+    }
     let diff = SchemaDiff {
         changes,
-        tables: vec![keyed()],
+        tables: vec![t],
     };
     let opts = DdlOptions {
         lock_mode,
@@ -1348,6 +1362,107 @@ fn a_primary_key_that_backs_a_foreign_key_and_loses_a_column() {
     assert_eq!(
         (s.impact, s.explain_key.as_str()),
         (Impact::Locking, explain::MYSQL_DROP_PRIMARY_KEY)
+    );
+}
+
+/// Task-6 re-review 2, N3: what conflicts with a key group joins it, so the
+/// whole draft is one statement the server applies at once.
+#[test]
+fn changes_that_conflict_with_a_key_group_join_it() {
+    let mut original = keyed();
+    original.indexes = vec![index("ix_total", "total")];
+    original.columns.push(not_null(column("code", "int")));
+    original.columns.push(column("alt", "int"));
+    original.primary_key = Some(PrimaryKey {
+        columns: vec!["note".into(), "code".into()],
+        ..primary_key("id")
+    });
+    original.columns[1].nullable = false;
+    let n1 = |t: &mut Table| {
+        t.columns.retain(|c| c.name != "code");
+        t.indexes.clear();
+        t.primary_key = Some(PrimaryKey {
+            columns: vec!["total".into(), "id".into()],
+            ..primary_key("id")
+        });
+    };
+    let render = |draft: &Table| {
+        let diff = nc_diff::diff_table(Some(&original), draft, None);
+        assert_eq!(key_issues(&diff, &v8_0_36()), []);
+        MySqlDialect
+            .render_changes(&diff, &opts(v8_0_36(), 5))
+            .unwrap()
+    };
+    // A rename into the dropped key column's name.
+    let mut draft = original.clone();
+    n1(&mut draft);
+    for c in draft.columns.iter_mut().filter(|c| c.name == "alt") {
+        c.name = "code".into();
+    }
+    let s = render(&draft);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(
+        s[0].sql,
+        "ALTER TABLE `shop`.`orders` DROP INDEX `ix_total`, DROP PRIMARY KEY, \
+         DROP COLUMN `code`, RENAME COLUMN `alt` TO `code`, ADD PRIMARY KEY (`total`, `id`), \
+         ALGORITHM=INPLACE, LOCK=NONE"
+    );
+    // An old key column made nullable once it leaves the key.
+    let mut draft = original.clone();
+    n1(&mut draft);
+    draft.columns[1].nullable = true;
+    let s = render(&draft);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].sql
+            .contains("DROP COLUMN `code`, MODIFY COLUMN `note` varchar(20) NULL, ADD PRIMARY KEY"),
+        "{}",
+        s[0].sql
+    );
+    // The column re-added under the dropped name, and an unrelated change
+    // outside the group.
+    let mut draft = original.clone();
+    n1(&mut draft);
+    draft.columns.push(with(column("code", "varchar(5)"), |c| {
+        c.id = ElementId("new code".into())
+    }));
+    draft.indexes.push(index("ix_alt", "alt"));
+    let s = render(&draft);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert!(
+        s[0].sql
+            .contains("DROP COLUMN `code`, ADD COLUMN `code` varchar(5) NULL")
+    );
+    assert!(s[1].sql.contains("ADD INDEX `ix_alt`"));
+}
+
+/// A column made nullable while the primary key still holds it: wrong when
+/// the key keeps it (`primary_key_nullable`), and with no order that runs
+/// when only a later statement replaces the key (`ddl.change_order`; Task 2
+/// orders the change before the key, outside any foreign key group).
+#[test]
+fn a_key_column_made_nullable_is_refused_before_anything_runs() {
+    let mut original = keyed();
+    original.columns.push(not_null(column("code", "int")));
+    original.primary_key = Some(PrimaryKey {
+        columns: vec!["id".into(), "code".into()],
+        ..primary_key("id")
+    });
+    let mut draft = original.clone();
+    draft.columns[3].nullable = true;
+    let diff = nc_diff::diff_table(Some(&original), &draft, None);
+    assert_eq!(
+        key_issues(&diff, &v8_0_36()),
+        [(
+            codes::DDL_UNSUPPORTED_ATTRIBUTE.to_owned(),
+            "attribute=primary_key_nullable column=code".to_owned()
+        )]
+    );
+    draft.primary_key = Some(primary_key("id"));
+    let diff = nc_diff::diff_table(Some(&original), &draft, None);
+    assert_eq!(
+        key_issues(&diff, &v8_0_36()),
+        [(codes::DDL_CHANGE_ORDER.to_owned(), "name=code".to_owned())]
     );
 }
 

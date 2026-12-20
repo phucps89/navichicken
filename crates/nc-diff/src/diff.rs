@@ -504,7 +504,10 @@ fn alter_table(
     changes.extend(fk_adds);
     let mut changes: Vec<_> = changes.into_iter().map(|c| (c, None)).collect();
     changes.extend(grouped);
-    bridge_foreign_key_indexes(original, draft, &renames, &mut changes, &mut groups);
+    let bridged = bridge_foreign_key_indexes(original, draft, &renames, &mut changes, &mut groups);
+    for group in bridged {
+        pull_into_group(original, draft, &mut changes, group);
+    }
     changes
 }
 
@@ -556,7 +559,8 @@ fn bridge_foreign_key_indexes(
     renames: &Renames,
     changes: &mut [(TableChange, Option<u32>)],
     groups: &mut u32,
-) {
+) -> Vec<u32> {
+    let mut bridged = Vec::new();
     let draft_fks = by_id(&draft.foreign_keys, |fk| &fk.id);
     let draft_indexes = by_id(&draft.indexes, |i| &i.id);
     let draft_columns = by_id(&draft.columns, |c| &c.id);
@@ -670,6 +674,204 @@ fn bridge_foreign_key_indexes(
         }
         for i in members {
             changes[i].1 = Some(group);
+            bridged.push(i);
+        }
+    }
+    let mut groups: Vec<u32> = bridged.iter().filter_map(|&i| changes[i].1).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// The changes of the table that cannot run before a foreign key backing
+/// group (Task-6 re-review N3), which is placed at its last member: MySQL
+/// would refuse them part-way. They join the group, one `ALTER TABLE`:
+///
+/// - when the group touches the primary key, a change of a column of the
+///   old or the new key: an `AlterColumn` (not an `AUTO_INCREMENT` toggle,
+///   which `order_changes` places around the key) or a `RenameColumn`;
+/// - an `AddColumn` or `RenameColumn` into a name a member frees (a dropped
+///   column, the old name of a renamed one), a `RenameIndex` or `AddIndex`
+///   into a name a member frees (a dropped or renamed index);
+/// - an `AlterColumn` of a column a member renames, and an `AddIndex` on a
+///   column a member adds or renames to.
+///
+/// An `AlterColumn` that also moves the column leaves the move where it was
+/// (as an `AlterColumn` with `from == to`), since later moves count on it.
+/// Positions outside the group that name a column the group adds or renames
+/// to are rewritten so the final order holds.
+fn pull_into_group(
+    original: &Table,
+    draft: &Table,
+    changes: &mut Vec<(TableChange, Option<u32>)>,
+    group: u32,
+) {
+    let lower = |s: &str| s.to_lowercase();
+    loop {
+        let members: Vec<usize> = (0..changes.len())
+            .filter(|&i| changes[i].1 == Some(group))
+            .collect();
+        let member = |f: &dyn Fn(&TableChange) -> bool| members.iter().any(|&i| f(&changes[i].0));
+        let touches_key = member(&|c| {
+            matches!(
+                c,
+                TableChange::DropPrimaryKey { .. }
+                    | TableChange::AddPrimaryKey { .. }
+                    | TableChange::ReplacePrimaryKey { .. }
+            )
+        });
+        let mut freed_columns = Vec::new();
+        let mut freed_indexes = Vec::new();
+        let mut new_columns = Vec::new();
+        let mut renamed_ids = Vec::new();
+        for &i in &members {
+            match &changes[i].0 {
+                TableChange::DropColumn { column } => freed_columns.push(lower(&column.name)),
+                TableChange::RenameColumn { from, column } => {
+                    freed_columns.push(lower(from));
+                    new_columns.push(lower(&column.name));
+                    renamed_ids.push(column.id.clone());
+                }
+                TableChange::AddColumn { column, .. } => new_columns.push(lower(&column.name)),
+                TableChange::DropIndex { index } => freed_indexes.push(lower(&index.name)),
+                TableChange::RenameIndex { from, .. } => freed_indexes.push(lower(from)),
+                _ => {}
+            }
+        }
+        let key_ids: Vec<&ElementId> = if touches_key {
+            let of = |t: &'_ Table, names: &[String]| -> Vec<ElementId> {
+                t.columns
+                    .iter()
+                    .filter(|c| names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+                    .map(|c| c.id.clone())
+                    .collect()
+            };
+            let old = original
+                .primary_key
+                .iter()
+                .flat_map(|pk| of(original, &pk.columns));
+            let new = draft
+                .primary_key
+                .iter()
+                .flat_map(|pk| of(draft, &pk.columns));
+            let ids: Vec<ElementId> = old.chain(new).collect();
+            original
+                .columns
+                .iter()
+                .chain(&draft.columns)
+                .map(|c| &c.id)
+                .filter(|id| ids.contains(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let conflicts = |c: &TableChange| match c {
+            TableChange::AlterColumn { from, to, .. } => {
+                let changed = from != to;
+                let toggles = from.auto_increment != to.auto_increment;
+                changed && !toggles && (key_ids.contains(&&to.id) || renamed_ids.contains(&to.id))
+            }
+            TableChange::RenameColumn { column, .. } => {
+                freed_columns.contains(&lower(&column.name)) || key_ids.contains(&&column.id)
+            }
+            TableChange::AddColumn { column, .. } => freed_columns.contains(&lower(&column.name)),
+            TableChange::RenameIndex { index, .. } => freed_indexes.contains(&lower(&index.name)),
+            TableChange::AddIndex { index } => {
+                freed_indexes.contains(&lower(&index.name))
+                    || index
+                        .parts
+                        .iter()
+                        .filter_map(|p| p.column.as_deref())
+                        .any(|c| new_columns.contains(&lower(c)))
+            }
+            _ => false,
+        };
+        let Some(at) =
+            (0..changes.len()).find(|&i| changes[i].1.is_none() && conflicts(&changes[i].0))
+        else {
+            break;
+        };
+        match changes[at].0.clone() {
+            TableChange::AlterColumn {
+                from,
+                to,
+                position: Some(position),
+            } => {
+                changes[at].0 = TableChange::AlterColumn {
+                    from: from.clone(),
+                    to: from.clone(),
+                    position: Some(position),
+                };
+                let change = TableChange::AlterColumn {
+                    from,
+                    to,
+                    position: None,
+                };
+                changes.push((change, Some(group)));
+            }
+            _ => changes[at].1 = Some(group),
+        }
+    }
+    reposition_around_group(changes, group);
+}
+
+/// Positions outside `group` that name a column the group adds take that
+/// column's own position; those that name a column the group renames to name
+/// its old name, which it still has then, as does a move of that column.
+fn reposition_around_group(changes: &mut [(TableChange, Option<u32>)], group: u32) {
+    let mut added: Vec<(String, ColumnPosition)> = Vec::new();
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    let mut renamed_ids: Vec<(ElementId, String)> = Vec::new();
+    for (change, g) in changes.iter() {
+        if *g != Some(group) {
+            continue;
+        }
+        match change {
+            TableChange::AddColumn { column, position } => {
+                added.push((column.name.clone(), position.clone()));
+            }
+            TableChange::RenameColumn { from, column } => {
+                renamed.push((column.name.clone(), from.clone()));
+                renamed_ids.push((column.id.clone(), from.clone()));
+            }
+            _ => {}
+        }
+    }
+    for (change, g) in changes.iter_mut() {
+        if let (TableChange::AlterColumn { from, to, .. }, None) = (change, *g)
+            && let Some((_, old)) = renamed_ids.iter().find(|(id, _)| *id == to.id)
+        {
+            from.name = old.clone();
+            to.name = old.clone();
+        }
+    }
+    for _ in 0..=added.len() {
+        let mut moved = false;
+        for (change, g) in changes.iter_mut() {
+            if *g == Some(group) {
+                continue;
+            }
+            let position = match change {
+                TableChange::AddColumn { position, .. } => position,
+                TableChange::AlterColumn {
+                    position: Some(position),
+                    ..
+                } => position,
+                _ => continue,
+            };
+            let ColumnPosition::After { column } = position else {
+                continue;
+            };
+            if let Some((_, own)) = added.iter().find(|(name, _)| name == column) {
+                *position = own.clone();
+                moved = true;
+            } else if let Some((_, old)) = renamed.iter().find(|(name, _)| name == column) {
+                *column = old.clone();
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
         }
     }
 }
@@ -1767,15 +1969,15 @@ mod tests {
         );
         assert_eq!(groups(&diff), [None; 4]);
 
-        // A prefix or a full-text index backs nothing.
+        // A prefix or a full-text index backs nothing. The changed index
+        // keeps its name, which the drop frees: it joins the group too
+        // (N3; standalone it would run first, 1061).
         let (orig, mut draft) = orders_with_keys();
         draft.indexes[0].parts[0].length = Some(4);
         draft.indexes.push(index("ix_customer_2", "customer_id"));
         let diff = changes(Some(&orig), &draft);
-        assert_eq!(kinds(&diff), ["AddIndex", "DropIndex", "AddIndex"]);
-        assert_eq!(groups(&diff), [None, Some(1), Some(1)]);
-        let tc = table_changes(&diff);
-        assert!(matches!(tc[2], TableChange::AddIndex { index } if index.name == "ix_customer_2"));
+        assert_eq!(kinds(&diff), ["DropIndex", "AddIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1), Some(1)]);
     }
 
     /// One change already grouped for an AUTO_INCREMENT column keeps a single
@@ -1948,5 +2150,346 @@ mod tests {
         let diff = changes(Some(&orig), &draft);
         assert_eq!(kinds(&diff), ["DropPrimaryKey", "AddIndex"]);
         assert_eq!(groups(&diff), [Some(1), Some(1)]);
+    }
+
+    /// What MySQL checks per statement, on names only: runs `diff` from
+    /// `original` statement by statement (a group as one) and returns the
+    /// first statement it would refuse, then checks the final column order.
+    fn first_refused(original: &Table, draft: &Table, diff: &[SchemaChange]) -> Option<String> {
+        let mut t = original.clone();
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let has_column = |t: &Table, n: &str| t.columns.iter().any(|c| same(&c.name, n));
+        let has_index = |t: &Table, n: &str| t.indexes.iter().any(|i| same(&i.name, n));
+        let backed = |t: &Table| {
+            t.foreign_keys.iter().all(|fk| {
+                t.primary_key
+                    .as_ref()
+                    .is_some_and(|pk| key_backs(pk, &fk.columns))
+                    || t.indexes.iter().any(|i| index_backs(i, &fk.columns))
+            })
+        };
+        let place = |t: &mut Table, c: Column, p: &ColumnPosition| {
+            let at = match p {
+                ColumnPosition::First => 0,
+                ColumnPosition::Last => t.columns.len(),
+                ColumnPosition::After { column } => {
+                    match t.columns.iter().position(|x| same(&x.name, column)) {
+                        Some(i) => i + 1,
+                        None => return Err(format!("after unknown {column}")),
+                    }
+                }
+            };
+            t.columns.insert(at, c);
+            Ok(())
+        };
+        let groups = groups(diff);
+        for (i, change) in diff.iter().enumerate() {
+            let SchemaChange::AlterTable { change, .. } = change else {
+                continue;
+            };
+            let refused = |why: String| Some(format!("{i}: {why}"));
+            match change {
+                TableChange::AddColumn { column, position } => {
+                    if has_column(&t, &column.name) {
+                        return refused(format!("1060 {}", column.name));
+                    }
+                    if let Err(e) = place(&mut t, column.clone(), position) {
+                        return refused(e);
+                    }
+                }
+                TableChange::DropColumn { column } => {
+                    if !has_column(&t, &column.name) {
+                        return refused(format!("1091 {}", column.name));
+                    }
+                    t.columns.retain(|c| !same(&c.name, &column.name));
+                    for ix in &mut t.indexes {
+                        ix.parts.retain(|p| {
+                            !p.column.as_deref().is_some_and(|n| same(n, &column.name))
+                        });
+                    }
+                    t.indexes.retain(|ix| !ix.parts.is_empty());
+                    if let Some(pk) = &mut t.primary_key {
+                        pk.columns.retain(|c| !same(c, &column.name));
+                    }
+                }
+                TableChange::RenameColumn { from, column } => {
+                    if !has_column(&t, from) || has_column(&t, &column.name) {
+                        return refused(format!("rename {from} -> {}", column.name));
+                    }
+                    for c in t.columns.iter_mut().filter(|c| same(&c.name, from)) {
+                        c.name = column.name.clone();
+                    }
+                    for p in t.indexes.iter_mut().flat_map(|i| &mut i.parts) {
+                        if p.column.as_deref().is_some_and(|n| same(n, from)) {
+                            p.column = Some(column.name.clone());
+                        }
+                    }
+                    for fk in &mut t.foreign_keys {
+                        for c in fk.columns.iter_mut().filter(|c| same(c, from)) {
+                            *c = column.name.clone();
+                        }
+                    }
+                    for c in t.primary_key.iter_mut().flat_map(|pk| &mut pk.columns) {
+                        if same(c, from) {
+                            *c = column.name.clone();
+                        }
+                    }
+                }
+                TableChange::AlterColumn { from, to, position } => {
+                    if !has_column(&t, &to.name) {
+                        return refused(format!("alter unknown {}", to.name));
+                    }
+                    let in_key = t
+                        .primary_key
+                        .as_ref()
+                        .is_some_and(|pk| pk.columns.iter().any(|c| same(c, &to.name)));
+                    if to.nullable && !from.nullable && in_key {
+                        return refused(format!("1171 {}", to.name));
+                    }
+                    let at = t
+                        .columns
+                        .iter()
+                        .position(|c| same(&c.name, &to.name))
+                        .unwrap();
+                    let c = t.columns.remove(at);
+                    let c = Column {
+                        nullable: to.nullable,
+                        ..c
+                    };
+                    match position {
+                        Some(p) => {
+                            if let Err(e) = place(&mut t, c, p) {
+                                return refused(e);
+                            }
+                        }
+                        None => t.columns.insert(at, c),
+                    }
+                }
+                TableChange::AddPrimaryKey { key } => {
+                    if t.primary_key.is_some() {
+                        return refused("1068".into());
+                    }
+                    t.primary_key = Some(key.clone());
+                }
+                TableChange::DropPrimaryKey { .. } => {
+                    if t.primary_key.take().is_none() {
+                        return refused("1091 PRIMARY".into());
+                    }
+                }
+                TableChange::ReplacePrimaryKey { to, .. } => {
+                    if t.primary_key.is_none() {
+                        return refused("1091 PRIMARY".into());
+                    }
+                    t.primary_key = Some(to.clone());
+                }
+                TableChange::AddIndex { index } => {
+                    if has_index(&t, &index.name) {
+                        return refused(format!("1061 {}", index.name));
+                    }
+                    let mut parts = index.parts.iter().filter_map(|p| p.column.as_deref());
+                    if let Some(p) = parts.find(|p| !has_column(&t, p)) {
+                        return refused(format!("1072 {p}"));
+                    }
+                    t.indexes.push(index.clone());
+                }
+                TableChange::DropIndex { index } => {
+                    if !has_index(&t, &index.name) {
+                        return refused(format!("1091 {}", index.name));
+                    }
+                    t.indexes.retain(|i| !same(&i.name, &index.name));
+                }
+                TableChange::RenameIndex { from, index } => {
+                    if !has_index(&t, from) || has_index(&t, &index.name) {
+                        return refused(format!("rename index {from}"));
+                    }
+                    for ix in t.indexes.iter_mut().filter(|ix| same(&ix.name, from)) {
+                        ix.name = index.name.clone();
+                    }
+                }
+                TableChange::AddForeignKey { fk } => t.foreign_keys.push(fk.clone()),
+                TableChange::DropForeignKey { fk } => {
+                    t.foreign_keys.retain(|f| f.name != fk.name);
+                }
+                _ => {}
+            }
+            let ends = groups[i].is_none() || groups.get(i + 1) != Some(&groups[i]);
+            if ends && !backed(&t) {
+                return refused("1553".into());
+            }
+        }
+        let names = |t: &Table| {
+            t.columns
+                .iter()
+                .map(|c| c.name.to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        (names(&t) != names(draft)).then(|| format!("order {:?} != {:?}", names(&t), names(draft)))
+    }
+
+    /// The rows of Task-6 re-review 2: a primary key or index that backs a
+    /// foreign key replaced in seven ways, each alone and with five more
+    /// edits. `(name, original, draft)`.
+    pub(crate) fn backing_rows() -> Vec<(String, Table, Table)> {
+        fn col(name: &str, data_type: &str, nullable: bool) -> Column {
+            let mut c = column(name, data_type);
+            c.nullable = nullable;
+            c
+        }
+        fn base(pk: &[&str], with_index: bool) -> Table {
+            let (mut t, _) = orders();
+            t.columns = vec![
+                col("customer_id", "int", false),
+                col("note", "varchar(10)", false),
+                col("code", "int", false),
+                col("id", "int", false),
+                col("alt", "int", true),
+                col("extra", "int", true),
+            ];
+            t.primary_key = Some(primary_key(pk));
+            t.indexes = if with_index {
+                vec![index("ix_customer", "customer_id")]
+            } else {
+                vec![]
+            };
+            t.foreign_keys = vec![foreign_key("fk_customer", "customer_id", "customers")];
+            t
+        }
+        fn drop_code(t: &mut Table) {
+            t.columns.retain(|c| c.name != "code");
+        }
+        type Shape = (&'static str, Table, fn(&mut Table));
+        let shapes: Vec<Shape> = vec![
+            ("i2", base(&["customer_id", "code"], false), |t| {
+                drop_code(t);
+                t.primary_key = Some(primary_key(&["id"]));
+                t.indexes.push(index("ix_c", "customer_id"));
+            }),
+            ("surrogate", base(&["customer_id", "code"], false), |t| {
+                drop_code(t);
+                let mut sid = column("sid", "int");
+                sid.nullable = false;
+                sid.auto_increment = true;
+                t.columns.insert(0, sid);
+                t.primary_key = Some(primary_key(&["sid"]));
+                t.indexes.push(index("ix_c", "customer_id"));
+            }),
+            ("n2", base(&["customer_id", "code"], false), |t| {
+                drop_code(t);
+                t.primary_key = Some(primary_key(&["customer_id"]));
+            }),
+            ("ab", base(&["customer_id", "code"], false), |t| {
+                drop_code(t);
+                t.primary_key = Some(primary_key(&["customer_id", "id"]));
+            }),
+            ("dropped", base(&["customer_id", "code"], false), |t| {
+                drop_code(t);
+                t.primary_key = None;
+                t.indexes.push(index("ix_c", "customer_id"));
+            }),
+            ("n1", base(&["note", "code"], true), |t| {
+                drop_code(t);
+                t.indexes.retain(|i| i.name != "ix_customer");
+                t.primary_key = Some(primary_key(&["customer_id", "id"]));
+            }),
+            ("bridge", base(&["id"], true), |t| {
+                t.indexes.retain(|i| i.name != "ix_customer");
+                let mut ix = index("ix_c2", "customer_id");
+                ix.parts.push(index("x", "alt").parts.remove(0));
+                t.indexes.push(ix);
+            }),
+        ];
+        type Edit = fn(&str, &mut Table);
+        let edits: Vec<(&str, Edit)> = vec![
+            ("plain", |_, _| {}),
+            ("re-added", |_, t| {
+                t.columns.push(column("code", "varchar(5)"))
+            }),
+            ("renamed into", |_, t| {
+                for c in t.columns.iter_mut().filter(|c| c.name == "alt") {
+                    c.name = "code".into();
+                }
+                for p in t.indexes.iter_mut().flat_map(|i| &mut i.parts) {
+                    if p.column.as_deref() == Some("alt") {
+                        p.column = Some("code".into());
+                    }
+                }
+            }),
+            // A column of the old key: `note` for n1, `id` (kept key) for
+            // bridge, `customer_id` for the others.
+            ("key column nullable", |shape, t| {
+                let name = match shape {
+                    "n1" => "note",
+                    "bridge" => "id",
+                    _ => "customer_id",
+                };
+                for c in t.columns.iter_mut().filter(|c| c.name == name) {
+                    c.nullable = true;
+                }
+            }),
+            ("index name reused", |_, t| {
+                t.indexes.push(index("ix_customer", "alt"));
+            }),
+            ("unrelated", |_, t| {
+                for c in t.columns.iter_mut().filter(|c| c.name == "extra") {
+                    c.comment = Some("x".into());
+                }
+                t.indexes.push(index("ix_extra", "extra"));
+            }),
+        ];
+        let mut rows = Vec::new();
+        for (shape, original, change) in &shapes {
+            for (edit, apply) in &edits {
+                let mut draft = original.clone();
+                change(&mut draft);
+                apply(shape, &mut draft);
+                // `bridge` keeps `code`: a second one is no valid draft.
+                let mut names: Vec<String> = draft
+                    .columns
+                    .iter()
+                    .map(|c| c.name.to_lowercase())
+                    .collect();
+                names.sort();
+                names.dedup();
+                if names.len() == draft.columns.len() {
+                    rows.push((format!("{shape} + {edit}"), original.clone(), draft));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Every row runs statement by statement without a refusal MySQL would
+    /// give part-way, and ends in the draft's column order. Left out: a
+    /// column of the new key made nullable (n2, ab: `primary_key_nullable`
+    /// in validation) and the kept key `id` made nullable (bridge: 1171,
+    /// which the MySQL renderer's order check refuses). The simulator finds
+    /// the bridge row, as the renderer does.
+    #[test]
+    fn backing_key_rows_run_in_order() {
+        let refused = [
+            "n2 + key column nullable",
+            "ab + key column nullable",
+            "bridge + key column nullable",
+        ];
+        for (name, original, draft) in backing_rows() {
+            let diff = changes(Some(&original), &draft);
+            let found = first_refused(&original, &draft, &diff);
+            if refused.contains(&name.as_str()) {
+                if name.starts_with("bridge") {
+                    assert!(
+                        found.as_deref().is_some_and(|f| f.contains("1171")),
+                        "{name}"
+                    );
+                }
+                continue;
+            }
+            assert_eq!(
+                found,
+                None,
+                "{name}: {:?} {:?}",
+                kinds(&diff),
+                groups(&diff)
+            );
+        }
     }
 }

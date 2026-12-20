@@ -21,6 +21,11 @@ use crate::model::{inside, skip_quoted, unquoted};
 pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     let mut tables = Tables::of(diff);
+    // The tables as the whole diff leaves them.
+    let mut ends = Tables::of(diff);
+    for change in &diff.changes {
+        ends.apply(change);
+    }
     let mut backing = Backing::default();
     for (i, change) in diff.changes.iter().enumerate() {
         let starts = i == 0 || !same_statement(&diff.changes[i - 1], change);
@@ -95,6 +100,10 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                     }
                 };
                 Keys { table, server }.change(change, &mut issues);
+                if tables.get(name).is_some() {
+                    let end = ends.get(name).map(|t| t.table());
+                    issues.extend(order_issue(table, end, change));
+                }
             }
             SchemaChange::DropTable { .. } | SchemaChange::RenameTable { .. } => {}
         }
@@ -109,6 +118,45 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
     }
     issues.extend(backing.issues());
     issues
+}
+
+/// What the server would refuse in `change`, run on `table` as the changes
+/// before leave it, that the order of the changes decides: a column made
+/// nullable while the primary key still holds it (1171), or a second primary
+/// key (1068). `nc-diff` orders and groups the changes of a foreign key's
+/// backing so that neither happens there (names freed and taken again are
+/// handled by its groups too). When the key still holds the column at the
+/// end, the draft itself is wrong (`primary_key_nullable`); otherwise no
+/// order of these changes runs, and the draft is refused
+/// (`ddl.change_order`) rather than fail part-way. A change group is checked
+/// member by member in its order, drops first, as the server applies one
+/// statement.
+fn order_issue(
+    table: &Table,
+    end: Option<&Table>,
+    change: &TableChange,
+) -> Option<ValidationIssue> {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let in_key = |t: &Table, name: &str| {
+        let mut key = t.primary_key.iter().flat_map(|pk| &pk.columns);
+        key.any(|c| same(c, name))
+    };
+    match change {
+        TableChange::AlterColumn { from, to, .. }
+            if to.nullable && !from.nullable && in_key(table, &to.name) =>
+        {
+            if end.is_some_and(|end| in_key(end, &to.name)) {
+                return Some(attribute_issue(to, None, "primary_key_nullable"));
+            }
+            let params = [("name", to.name.as_str())];
+            Some(issue(Some(&to.id), None, codes::DDL_CHANGE_ORDER, &params))
+        }
+        TableChange::AddPrimaryKey { key } if table.primary_key.is_some() => {
+            let params = [("name", "PRIMARY")];
+            Some(issue(Some(&key.id), None, codes::DDL_CHANGE_ORDER, &params))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `b` runs in the statement of `a`: a change group of one table.

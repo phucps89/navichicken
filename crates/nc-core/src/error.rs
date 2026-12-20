@@ -371,6 +371,10 @@ pub mod codes {
     /// created for it, which the server then drops without a word;
     /// `params.index`, `params.foreign_key`.
     pub const DDL_FK_INDEX_REPLACED: &str = "ddl.fk_index_replaced";
+    /// The changes cannot run in an order the server accepts: a column made
+    /// nullable while the primary key still holds it, or a second primary
+    /// key; `params.name` (the column, or `PRIMARY`).
+    pub const DDL_CHANGE_ORDER: &str = "ddl.change_order";
     /// A table with this name already exists; `params.table`.
     pub const DDL_TABLE_EXISTS: &str = "ddl.table_exists";
     /// The table changed on the server since the designer read it; nothing
