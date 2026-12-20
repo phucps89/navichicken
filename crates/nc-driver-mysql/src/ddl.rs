@@ -128,23 +128,41 @@ fn alter_table(
     let impact = statements().map(|s| s.impact).max();
     let data_loss = statements().any(|s| s.data_loss);
     let requires_lock = statements().any(|s| s.requires_lock);
+    // Columns whose data another member than the explaining one may lose.
+    let lost: Vec<String> = statements()
+        .filter(|s| s.data_loss)
+        .filter_map(|s| s.params.get("column").cloned())
+        .collect();
     let chosen = most_significant(&parts).ok_or_else(|| refused("an empty group"))?;
     let chosen = parts.swap_remove(chosen);
-    Ok(DdlStatement {
+    let chosen_loses = chosen.statement.data_loss;
+    let mut statement = DdlStatement {
         sql,
         impact: impact.unwrap_or(chosen.statement.impact),
         data_loss,
         requires_lock,
         ..chosen.statement
-    })
+    };
+    // No Locking explanation of one member tells of the data the others
+    // lose (an AUTO_INCREMENT surrogate key that replaces a key and its
+    // columns).
+    if statement.impact == Impact::Locking && data_loss && !chosen_loses && !lost.is_empty() {
+        statement.explain_key = explain::MYSQL_LOCKING_WITH_DATA_LOSS.to_owned();
+        statement.params = [("columns".to_owned(), lost.join(", "))].into();
+    }
+    Ok(statement)
 }
 
-/// The member a group is explained as: the first that loses data, else the
-/// one with the strongest impact, the earliest of those.
+/// The member a group is explained as, so that the explanation never
+/// contradicts the label: one with the strongest impact, among those the
+/// first that loses data, else the earliest.
 fn most_significant(parts: &[Member]) -> Option<usize> {
-    let loses = parts.iter().position(|m| m.statement.data_loss);
     let strongest = parts.iter().map(|m| m.statement.impact).max()?;
-    loses.or_else(|| parts.iter().position(|m| m.statement.impact == strongest))
+    let is_strongest = |m: &&Member| m.statement.impact == strongest;
+    let loses = parts
+        .iter()
+        .position(|m| is_strongest(&m) && m.statement.data_loss);
+    loses.or_else(|| parts.iter().position(|m| is_strongest(&m)))
 }
 
 fn create_table(table: &Table, server: &ServerVersion) -> NcResult<DdlStatement> {

@@ -658,7 +658,8 @@
       "mysql_add_foreign_key_empty": "Thêm khoá ngoại {{foreign_key}} tới {{table}}. Bảng được chép lại, việc này không tốn thời gian khi bảng chưa có dòng nào.",
       "mysql_drop_foreign_key": "Xoá khoá ngoại {{foreign_key}}, chỉ đổi metadata. Chỉ mục của nó vẫn giữ lại.",
       "mysql_add_check": "Thêm ràng buộc kiểm tra {{check}}. Bảng được chép lại để kiểm tra từng dòng, và các lệnh ghi phải chờ đến khi xong.",
-      "mysql_drop_check": "Xoá ràng buộc kiểm tra {{check}}, chỉ đổi metadata."
+      "mysql_drop_check": "Xoá ràng buộc kiểm tra {{check}}, chỉ đổi metadata.",
+      "mysql_locking_with_data_loss": "Dựng lại bảng trong khi khoá bảng: các lệnh ghi phải chờ đến khi xong. Dữ liệu trong {{columns}} sẽ bị mất."
     }
   },
   "quick_open": {

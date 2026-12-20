@@ -367,6 +367,9 @@ pub mod explain {
     /// `params.check`, as for `mysql_drop_check`.
     pub const MYSQL_ADD_CHECK: &str = "mysql_add_check";
     pub const MYSQL_DROP_CHECK: &str = "mysql_drop_check";
+    /// A change group that locks the table and loses data in another member
+    /// than the one that locks it; `params.columns`, comma-separated.
+    pub const MYSQL_LOCKING_WITH_DATA_LOSS: &str = "mysql_locking_with_data_loss";
 }
 
 #[cfg(test)]

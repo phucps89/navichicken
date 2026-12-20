@@ -1185,8 +1185,8 @@ fn key_labels_per_table_kind() {
     }
 }
 
-/// Task-6-review I3: a group is explained by its most significant member,
-/// the first that loses data, else the strongest, else the earliest.
+/// A group's explanation never contradicts its label: the strongest member,
+/// among those the first that loses data, else the earliest.
 #[test]
 fn a_group_is_explained_by_its_most_significant_member() {
     let render = |original: &Table, draft: &Table| {
@@ -1237,7 +1237,8 @@ fn a_group_is_explained_by_its_most_significant_member() {
         (Impact::Rewrite, explain::MYSQL_REPLACE_PRIMARY_KEY)
     );
 
-    // A changed unique index: explained by the drop that loses data.
+    // A changed unique index: explained by the stronger add, while the
+    // drop's data_loss still flags the statement.
     let mut original = keyed();
     original.indexes[0].unique = true;
     let mut draft = original.clone();
@@ -1246,8 +1247,43 @@ fn a_group_is_explained_by_its_most_significant_member() {
     assert_eq!(s.len(), 1, "{s:?}");
     assert_eq!(
         (s[0].impact, s[0].data_loss, s[0].explain_key.as_str()),
-        (Impact::InPlace, true, explain::MYSQL_DROP_INDEX)
+        (Impact::InPlace, true, explain::MYSQL_ADD_INDEX)
     );
+
+    // A surrogate AUTO_INCREMENT key replaces a key that backs a foreign key,
+    // and the column it loses: Locking, and explained as a lock that also
+    // loses `code`.
+    let mut original = keyed();
+    original.indexes.clear();
+    original.columns.push(not_null(column("code", "int")));
+    original.primary_key = Some(PrimaryKey {
+        columns: vec!["total".into(), "code".into()],
+        ..primary_key("id")
+    });
+    let mut draft = original.clone();
+    draft.columns.retain(|c| c.name != "code");
+    draft.columns.insert(
+        0,
+        with(not_null(column("sid", "int")), |c| {
+            c.id = ElementId("sid".into());
+            c.auto_increment = true;
+        }),
+    );
+    draft.primary_key = Some(primary_key("sid"));
+    draft.indexes = vec![index("ix_total", "total")];
+    let s = render(&original, &draft);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(
+        s[0].sql,
+        "ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, DROP COLUMN `code`, \
+         ADD COLUMN `sid` int NOT NULL AUTO_INCREMENT FIRST, ADD PRIMARY KEY (`sid`), \
+         ADD INDEX `ix_total` (`total`), ALGORITHM=INPLACE, LOCK=NONE"
+    );
+    assert_eq!(
+        (s[0].impact, s[0].data_loss, s[0].explain_key.as_str()),
+        (Impact::Locking, true, explain::MYSQL_LOCKING_WITH_DATA_LOSS)
+    );
+    assert_eq!(s[0].params["columns"], "code");
 }
 
 /// Task-6 re-review ruling: the primary key backs a foreign key and loses

@@ -658,7 +658,8 @@
       "mysql_add_foreign_key_empty": "Adds the foreign key {{foreign_key}} to {{table}}. The table is copied, which takes no time while it has no rows.",
       "mysql_drop_foreign_key": "Drops the foreign key {{foreign_key}} by changing metadata only. Its index stays.",
       "mysql_add_check": "Adds the check {{check}}. The table is copied to check every row, and writes wait until it is done.",
-      "mysql_drop_check": "Drops the check {{check}} by changing metadata only."
+      "mysql_drop_check": "Drops the check {{check}} by changing metadata only.",
+      "mysql_locking_with_data_loss": "Rebuilds the table under a lock: writes wait until it is done. The data in {{columns}} is lost."
     }
   },
   "quick_open": {
