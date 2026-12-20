@@ -2891,6 +2891,9 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
         run(s.as_mut(), &sql).await;
         check_designer_edits(conn.as_ref(), &db, kind).await;
         check_key_edits(conn.as_ref(), &db, kind).await;
+        if is_8_0 {
+            check_check_edits(conn.as_ref(), &db, kind).await;
+        }
         let rows = run(
             s.as_mut(),
             &format!("SELECT id, qty, longer_note, state, body FROM `{kind}` ORDER BY id"),
@@ -2931,6 +2934,9 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
     .await;
     check_designer_edits(conn.as_ref(), &db, "partitioned").await;
     check_key_edits(conn.as_ref(), &db, "partitioned").await;
+    if is_8_0 {
+        check_check_edits(conn.as_ref(), &db, "partitioned").await;
+    }
     db.cleanup().await;
 }
 
@@ -3531,6 +3537,75 @@ async fn mysql_render_key_changes(version: &str) {
             .contains("DROP INDEX `fk_item_order`, ADD INDEX `ix_wide`")
     );
 
+    // Task-6-review I2: the primary key backs a foreign key and loses a
+    // dropped column, and the draft gives the key a new index and a new
+    // primary key. Refused before anything runs, with the foreign key's
+    // column repeated or not; in two drafts (the index first) it runs.
+    for (table, rows) in [
+        ("pairs_repeated", "(1, 10, 1), (1, 11, 2)"),
+        ("pairs_unique", "(1, 10, 1), (2, 11, 2)"),
+    ] {
+        let mut plain = default_session(conn).await;
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (customer_id INT NOT NULL, code INT NOT NULL, id INT NOT NULL,
+                    PRIMARY KEY (customer_id, code),
+                    CONSTRAINT fk_{table} FOREIGN KEY (customer_id) REFERENCES customers (id)
+                    ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4"
+            ),
+            format!("INSERT INTO {table} VALUES {rows}"),
+        ] {
+            run(plain.as_mut(), &sql).await;
+        }
+        let pairs = load_table(conn, &db, table).await;
+        let mut draft = pairs.clone();
+        draft.columns.retain(|c| c.name != "code");
+        draft.primary_key.as_mut().unwrap().columns = vec!["id".into()];
+        draft.indexes = vec![new_index("ix_c", &["customer_id"])];
+        let fk_name = format!("fk_{table}");
+        assert_eq!(
+            issue_codes(&issues(&pairs, &draft)),
+            [(
+                codes::DDL_FK_INDEX_ORDER,
+                vec![
+                    ("columns", "customer_id"),
+                    ("foreign_key", fk_name.as_str())
+                ]
+            )]
+        );
+        let diff = nc_diff::diff_table(Some(&pairs), &draft, None);
+        let safe = ddl_options(conn, LockMode::Safe).await;
+        assert!(MySqlDialect.render_changes(&diff, &safe).is_err());
+        assert_model_eq(&load_table(conn, &db, table).await, &pairs);
+        let mut first = pairs.clone();
+        first.indexes = draft.indexes.clone();
+        let (_, first) = apply_draft(conn, s, &db, Some(&pairs), &first).await;
+        let mut second = first.clone();
+        second.columns.retain(|c| c.name != "code");
+        second.primary_key.as_mut().unwrap().columns = vec!["id".into()];
+        apply_draft(conn, s, &db, Some(&first), &second).await;
+    }
+    // Dropped without a new one: in one statement with the new index.
+    run(
+        default_session(conn).await.as_mut(),
+        "CREATE TABLE pk_only (customer_id INT NOT NULL, id INT NOT NULL,
+            PRIMARY KEY (customer_id, id),
+            CONSTRAINT fk_pk_only FOREIGN KEY (customer_id) REFERENCES customers (id)
+            ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4",
+    )
+    .await;
+    let pk_only = load_table(conn, &db, "pk_only").await;
+    let mut draft = pk_only.clone();
+    draft.primary_key = None;
+    draft.indexes = vec![new_index("ix_c", &["customer_id"])];
+    let (statements, _) = apply_draft(conn, s, &db, Some(&pk_only), &draft).await;
+    assert_eq!(labels(&statements), [LOCKING]);
+    assert!(
+        statements[0]
+            .sql
+            .contains("DROP PRIMARY KEY, ADD INDEX `ix_c`")
+    );
+
     // An empty table takes a foreign key without a lock.
     let notes = load_table(conn, &db, "notes").await;
     let mut draft = notes.clone();
@@ -3586,6 +3661,33 @@ fn key_edits() -> Vec<(&'static str, Edit)> {
             t.primary_key = Some(new_primary_key(&["id"]))
         }),
     ]
+}
+
+/// A check added and dropped again (8.0): only InnoDB drops it instantly
+/// (Task-6-review I1).
+async fn check_check_edits(conn: &dyn Connection, db: &TestDb, table: &str) {
+    let mut ddl = ddl_session(conn).await;
+    let current = load_table(conn, db, table).await;
+    let mut draft = current.clone();
+    draft.checks.push(Check {
+        id: ElementId::new(),
+        name: "ck_qty".into(),
+        expression: "(`qty` > 0)".into(),
+        unsupported: vec![],
+    });
+    let (statements, with_check) =
+        apply_draft(conn, ddl.as_mut(), db, Some(&current), &draft).await;
+    assert_eq!(statements[0].impact, Impact::Locking, "{table}");
+    let mut draft = with_check.clone();
+    draft.checks.clear();
+    let (statements, _) = apply_draft(conn, ddl.as_mut(), db, Some(&with_check), &draft).await;
+    let innodb = with_check.options.engine.as_deref() == Some("InnoDB");
+    let expected = if innodb {
+        Impact::Instant
+    } else {
+        Impact::Locking
+    };
+    assert_eq!(statements[0].impact, expected, "{table}");
 }
 
 async fn check_key_edits(conn: &dyn Connection, db: &TestDb, table: &str) {

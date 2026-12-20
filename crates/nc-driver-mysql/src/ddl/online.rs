@@ -146,6 +146,16 @@ impl Online<'_> {
         }
     }
 
+    /// InnoDB drops a constraint it keeps in the table definition only:
+    /// `INSTANT` from `since`. Another engine copies the table for it (8.0.46
+    /// refuses both `INSTANT` and `INPLACE` on MyISAM, 1845).
+    pub(super) fn innodb_definition(&self, since: Version, impact: Impact) -> Prediction {
+        match self.innodb() {
+            Err(blocked) => blocked,
+            Ok(_) => Prediction::new(self.clause(since), impact),
+        }
+    }
+
     /// InnoDB changes what it keeps about the table, or builds or drops a
     /// secondary index, and leaves the rows alone.
     pub(super) fn metadata(&self, impact: Impact) -> Prediction {

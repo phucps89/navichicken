@@ -1,7 +1,5 @@
 //! What the renderer refuses, reported per element before it is asked.
 
-use std::collections::HashSet;
-
 use nc_core::ddl::{ServerVersion, SqlProduct};
 use nc_core::model::{
     Check, Column, ColumnDefault, ElementId, ForeignKey, Index, PrimaryKey, SchemaChange,
@@ -23,8 +21,12 @@ use crate::model::{inside, skip_quoted, unquoted};
 pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     let mut tables = Tables::of(diff);
-    let mut added_foreign_keys = HashSet::new();
-    for change in &diff.changes {
+    let mut backing = Backing::default();
+    for (i, change) in diff.changes.iter().enumerate() {
+        let starts = i == 0 || !same_statement(&diff.changes[i - 1], change);
+        if starts {
+            backing.before(&tables, change);
+        }
         match change {
             SchemaChange::CreateTable { table } => {
                 for c in &table.columns {
@@ -48,7 +50,6 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                 }
                 for fk in &table.foreign_keys {
                     keys.foreign_key(fk, &mut issues);
-                    added_foreign_keys.insert(fk.id.clone());
                 }
                 for check in &table.checks {
                     keys.check(check, &mut issues);
@@ -83,9 +84,6 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                     TableChange::SetOption {
                         option: TableOption::Tablespace { .. },
                     } => issues.push(option_issue("tablespace")),
-                    TableChange::AddForeignKey { fk } => {
-                        added_foreign_keys.insert(fk.id.clone());
-                    }
                     _ => {}
                 }
                 let unknown;
@@ -101,29 +99,117 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
             SchemaChange::DropTable { .. } | SchemaChange::RenameTable { .. } => {}
         }
         tables.apply(change);
+        let ends = diff
+            .changes
+            .get(i + 1)
+            .is_none_or(|next| !same_statement(change, next));
+        if ends {
+            backing.after(&tables, change);
+        }
     }
-    let before = Tables::of(diff);
-    for state in tables.all() {
-        let table = state.table();
-        let was_covered = |fk: &ForeignKey| {
-            let mut tables = before.all();
-            let before = tables.find(|t| t.table().id == table.id);
-            before.is_some_and(|t| {
-                let mut keys = t.table().foreign_keys.iter();
-                keys.any(|old| old.id == fk.id && is_covered(t.table(), old))
-            })
+    issues.extend(backing.issues(&tables));
+    issues
+}
+
+/// Whether `b` runs in the statement of `a`: a change group of one table.
+fn same_statement(a: &SchemaChange, b: &SchemaChange) -> bool {
+    match (a, b) {
+        (
+            SchemaChange::AlterTable {
+                table: t1,
+                group: Some(g1),
+                ..
+            },
+            SchemaChange::AlterTable {
+                table: t2,
+                group: Some(g2),
+                ..
+            },
+        ) => t1 == t2 && g1 == g2,
+        _ => false,
+    }
+}
+
+/// Follows, statement by statement, the index each foreign key needs: InnoDB
+/// creates one for a key added without it, and refuses a statement that
+/// leaves a key without one (1553).
+#[derive(Default)]
+struct Backing {
+    /// The table a statement changes, its foreign keys before it, and
+    /// whether each was backed.
+    statement: Option<(TableRef, Vec<(ElementId, bool)>)>,
+    /// Foreign keys left without an index by a statement: id, name, columns.
+    lost: Vec<(ElementId, String, Vec<String>)>,
+}
+
+impl Backing {
+    fn before(&mut self, tables: &Tables, change: &SchemaChange) {
+        self.statement = match change {
+            SchemaChange::AlterTable { table, .. } => tables.get(table).map(|state| {
+                let t = state.table();
+                let fks = t.foreign_keys.iter();
+                (
+                    table.clone(),
+                    fks.map(|fk| (fk.id.clone(), is_covered(t, fk))).collect(),
+                )
+            }),
+            SchemaChange::CreateTable { table } => Some((table.table.clone(), Vec::new())),
+            _ => None,
         };
-        for fk in &table.foreign_keys {
-            let checked = added_foreign_keys.contains(&fk.id) || was_covered(fk);
-            if checked && !is_covered(table, fk) {
-                let columns = fk.columns.join(", ");
-                let params = [("foreign_key", fk.name.as_str()), ("columns", &columns)];
-                let code = codes::DDL_FK_NEEDS_INDEX;
-                issues.push(issue(Some(&fk.id), Some("columns"), code, &params));
+    }
+
+    fn after(&mut self, tables: &Tables, change: &SchemaChange) {
+        let Some((table, before)) = self.statement.take() else {
+            return;
+        };
+        // A renamed table is followed under its new name.
+        let name = match change {
+            SchemaChange::RenameTable { to, .. } => TableRef {
+                name: to.clone(),
+                ..table
+            },
+            _ => table,
+        };
+        let Some(state) = tables.get(&name) else {
+            return;
+        };
+        let t = state.table();
+        for fk in &t.foreign_keys {
+            let was = before.iter().find(|(id, _)| *id == fk.id);
+            // Backed before, or added by this statement.
+            let checked = was.is_none_or(|(_, backed)| *backed);
+            let known = self.lost.iter().any(|(id, ..)| *id == fk.id);
+            if checked && !known && !is_covered(t, fk) {
+                self.lost
+                    .push((fk.id.clone(), fk.name.clone(), fk.columns.clone()));
             }
         }
     }
-    issues
+
+    /// `ddl.fk_index_order` when the diff ends with an index for the key but
+    /// gives it too late, else `ddl.fk_needs_index`.
+    fn issues(&self, tables: &Tables) -> Vec<ValidationIssue> {
+        let backed_at_end = |id: &ElementId| {
+            tables.all().any(|state| {
+                let t = state.table();
+                let mut fks = t.foreign_keys.iter();
+                fks.any(|fk| fk.id == *id && is_covered(t, fk))
+            })
+        };
+        self.lost
+            .iter()
+            .map(|(id, name, columns)| {
+                let code = if backed_at_end(id) {
+                    codes::DDL_FK_INDEX_ORDER
+                } else {
+                    codes::DDL_FK_NEEDS_INDEX
+                };
+                let columns = columns.join(", ");
+                let params = [("foreign_key", name.as_str()), ("columns", &columns)];
+                issue(Some(id), Some("columns"), code, &params)
+            })
+            .collect()
+    }
 }
 
 /// What MySQL would take differently from what a key says, without an error:

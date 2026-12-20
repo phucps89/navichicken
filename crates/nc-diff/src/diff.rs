@@ -42,7 +42,9 @@ use std::collections::{HashMap, HashSet};
 /// - A foreign key the draft keeps must stay backed by an index (MySQL error
 ///   1553): when the draft drops or changes every index or primary key that
 ///   backs it and backs it with another one, those drops and the add of the
-///   other one share a group.
+///   other one share a group, with the new primary key when the group
+///   touches the primary key (see [`bridge_foreign_key_indexes`] for the one
+///   draft left ungrouped).
 /// - `SchemaDiff::tables` holds `original` when there are changes to it; it
 ///   is empty for a new table.
 pub fn diff_table(
@@ -539,6 +541,14 @@ fn key_backs(key: &PrimaryKey, columns: &[String]) -> bool {
 /// keeps as it is, when every index (or primary key) that backs it is
 /// dropped or changed and the draft backs it with a new or changed one,
 /// those drops and the add of that one share a group: one statement.
+///
+/// A group that touches the primary key also takes the new primary key
+/// (`DROP PRIMARY KEY, ADD PRIMARY KEY (..), ADD INDEX ..`). One exception:
+/// a `DropPrimaryKey` of a key that loses a dropped column must run before
+/// that column is dropped, and the new key after the columns it needs are
+/// added, so no single place fits. Such a draft is left ungrouped, and the
+/// renderer's validation refuses it (MySQL `ddl.fk_index_order`) rather than
+/// let it fail part-way.
 fn bridge_foreign_key_indexes(
     original: &Table,
     draft: &Table,
@@ -548,6 +558,25 @@ fn bridge_foreign_key_indexes(
 ) {
     let draft_fks = by_id(&draft.foreign_keys, |fk| &fk.id);
     let draft_indexes = by_id(&draft.indexes, |i| &i.id);
+    let draft_columns = by_id(&draft.columns, |c| &c.id);
+    let dropped: HashSet<&str> = original
+        .columns
+        .iter()
+        .filter(|c| !draft_columns.contains_key(&c.id))
+        .map(|c| c.name.as_str())
+        .collect();
+    let key_loses_a_column = original
+        .primary_key
+        .as_ref()
+        .is_some_and(|pk| pk.columns.iter().any(|c| dropped.contains(c.as_str())));
+    let is_key_change = |c: &TableChange| {
+        matches!(
+            c,
+            TableChange::DropPrimaryKey { .. }
+                | TableChange::AddPrimaryKey { .. }
+                | TableChange::ReplacePrimaryKey { .. }
+        )
+    };
     for fk in &original.foreign_keys {
         let own_table = fk.ref_table == original.table;
         let Some(kept) = draft_fks.get(&fk.id) else {
@@ -603,6 +632,21 @@ fn bridge_foreign_key_indexes(
         let Some(backing) = backing else { continue };
         if !members.contains(&backing) {
             members.push(backing);
+        }
+        if members.iter().any(|&i| is_key_change(&changes[i].0)) {
+            let drops_key = members
+                .iter()
+                .any(|&i| matches!(changes[i].0, TableChange::DropPrimaryKey { .. }));
+            if drops_key && key_loses_a_column {
+                continue;
+            }
+            let new_key: Vec<usize> = changes
+                .iter()
+                .enumerate()
+                .filter(|(i, (c, _))| is_key_change(c) && !members.contains(i))
+                .map(|(i, _)| i)
+                .collect();
+            members.extend(new_key);
         }
         if members.len() < 2 {
             continue;
@@ -1742,6 +1786,64 @@ mod tests {
         draft.indexes[0].unique = true;
         let diff = changes(Some(&orig), &draft);
         assert_eq!(kinds(&diff), ["DropIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
+    }
+
+    /// Task-6-review I2: a primary key that backs a foreign key and loses a
+    /// dropped column is dropped before the column, as always, and stays out
+    /// of the foreign key's group: no place fits both (the renderer refuses
+    /// the draft). Its new key is never added before the old one is gone.
+    #[test]
+    fn primary_key_losing_a_column_is_not_moved_behind_the_new_key() {
+        let (mut orig, _) = orders_with_keys();
+        orig.indexes.clear();
+        let mut code = column("code", "int");
+        code.nullable = false;
+        orig.columns[1].nullable = false;
+        orig.columns.push(code);
+        orig.primary_key = Some(primary_key(&["customer_id", "code"]));
+        // A new key on a column that stays, or on a new AUTO_INCREMENT one.
+        for surrogate in [false, true] {
+            let mut draft = orig.clone();
+            draft.columns.retain(|c| c.name != "code");
+            draft.indexes = vec![index("ix_c", "customer_id")];
+            if surrogate {
+                let mut sid = column("sid", "int");
+                sid.nullable = false;
+                sid.auto_increment = true;
+                draft.columns.insert(0, sid);
+                draft.primary_key = Some(primary_key(&["sid"]));
+            } else {
+                draft.primary_key = Some(primary_key(&["id"]));
+            }
+            let diff = changes(Some(&orig), &draft);
+            let order = kinds(&diff);
+            let at = |kind: &str| order.iter().position(|k| *k == kind).unwrap();
+            assert!(at("DropPrimaryKey") < at("DropColumn"), "{order:?}");
+            assert!(at("DropPrimaryKey") < at("AddPrimaryKey"), "{order:?}");
+            assert_eq!(groups(&diff)[at("DropPrimaryKey")], None, "{order:?}");
+            if surrogate {
+                assert!(at("AddColumn") < at("AddPrimaryKey"), "{order:?}");
+                assert_eq!(
+                    groups(&diff)[at("AddColumn")],
+                    groups(&diff)[at("AddPrimaryKey")]
+                );
+            }
+        }
+    }
+
+    /// A primary key that backs a foreign key and is dropped without a
+    /// replacement goes with the new index.
+    #[test]
+    fn dropped_primary_key_of_a_foreign_key_goes_with_the_new_index() {
+        let (mut orig, _) = orders_with_keys();
+        orig.indexes.clear();
+        orig.primary_key = Some(primary_key(&["customer_id", "id"]));
+        let mut draft = orig.clone();
+        draft.primary_key = None;
+        draft.indexes = vec![index("ix_c", "customer_id")];
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropPrimaryKey", "AddIndex"]);
         assert_eq!(groups(&diff), [Some(1), Some(1)]);
     }
 }

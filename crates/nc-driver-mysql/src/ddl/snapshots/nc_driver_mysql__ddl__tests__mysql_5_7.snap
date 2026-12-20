@@ -77,7 +77,7 @@ ALTER TABLE `shop`.`orders` AUTO_INCREMENT=100, ALGORITHM=INPLACE, LOCK=NONE;
 ALTER TABLE `shop`.`orders` ENGINE=MyISAM, ALGORITHM=INPLACE, LOCK=NONE;
 -- Locking data_loss mysql_convert_charset_columns [charset=utf8mb4 columns=note]
 ALTER TABLE `shop`.`orders` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, ALGORITHM=INPLACE, LOCK=NONE;
--- Locking mysql_column_type [column=c from=int to=bigint]
+-- Locking mysql_add_column_locking [column=c]
 ALTER TABLE `shop`.`orders` ADD COLUMN `c` int NOT NULL AUTO_INCREMENT FIRST, MODIFY COLUMN `c` bigint NULL, ALGORITHM=INPLACE, LOCK=NONE;
 -- Instant mysql_rename_table [from=orders table=invoices]
 RENAME TABLE `shop`.`orders` TO `shop`.`invoices`;

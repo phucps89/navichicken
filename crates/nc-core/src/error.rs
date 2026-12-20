@@ -371,6 +371,10 @@ pub mod codes {
     /// created for it, which the server then drops without a word;
     /// `params.index`, `params.foreign_key`.
     pub const DDL_FK_INDEX_REPLACED: &str = "ddl.fk_index_replaced";
+    /// The changes give a foreign key its new index too late: a statement
+    /// before it would leave the key without one, which the server refuses
+    /// part-way; `params.foreign_key`, `params.columns` (comma-separated).
+    pub const DDL_FK_INDEX_ORDER: &str = "ddl.fk_index_order";
     /// A table with this name already exists; `params.table`.
     pub const DDL_TABLE_EXISTS: &str = "ddl.table_exists";
     /// The table changed on the server since the designer read it; nothing

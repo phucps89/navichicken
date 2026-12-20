@@ -230,7 +230,7 @@ impl Renderer<'_> {
                 };
                 Ok(Member::new(
                     format!("{verb} {}", ident(&check.name)),
-                    self.0.definition(Some(CHECKS), Impact::Instant),
+                    self.0.innodb_definition(CHECKS, Impact::Instant),
                     explain::MYSQL_DROP_CHECK,
                 )
                 .param("check", &check.name))
@@ -286,20 +286,25 @@ impl Renderer<'_> {
     /// off). A table that may have rows (`has_rows` not `Some(false)`) is
     /// locked while it is copied.
     fn add_foreign_key(&self, fk: &ForeignKey) -> NcResult<Member> {
-        let empty = self.0.has_rows == Some(false);
+        // Nothing known of the table: taken to lock it, as every change of
+        // such a table.
+        let known = self.0.table.is_some();
+        let empty = known && self.0.has_rows == Some(false);
         let (impact, key) = if empty {
             (Impact::Instant, explain::MYSQL_ADD_FOREIGN_KEY_EMPTY)
         } else {
             (Impact::Locking, explain::MYSQL_ADD_FOREIGN_KEY)
         };
-        Ok(Member::new(
-            format!("ADD {}", foreign_key_sql(fk)?),
-            Prediction::copy_algorithm(impact),
-            key,
+        let mut prediction = Prediction::copy_algorithm(impact);
+        if !known {
+            prediction.blocked = Some(explain::MYSQL_UNKNOWN_TABLE);
+        }
+        Ok(
+            Member::new(format!("ADD {}", foreign_key_sql(fk)?), prediction, key)
+                .param("foreign_key", &fk.name)
+                .param("table", &fk.ref_table.name)
+                .requires_lock_if(!empty),
         )
-        .param("foreign_key", &fk.name)
-        .param("table", &fk.ref_table.name)
-        .requires_lock_if(!empty))
     }
 }
 

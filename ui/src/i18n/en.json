@@ -306,6 +306,7 @@
       "check_unsupported": "This server version ({{version}}) does not enforce CHECK constraints.",
       "fk_needs_index": "The foreign key {{foreign_key}} needs an index whose first columns are {{columns}}, in that order. Add one, or keep the one it has.",
       "fk_index_replaced": "The index {{index}} may be the one the server created for the foreign key {{foreign_key}}. The server drops it without a word once another key covers that foreign key. Drop {{index}} in the design as well.",
+      "fk_index_order": "The foreign key {{foreign_key}} would be left without an index on {{columns}} part-way through these changes, which the server refuses. Apply the new index on its own first, then the other changes.",
       "table_exists": "A table named {{table}} already exists.",
       "fingerprint_mismatch": "The table {{table}} was changed on the server since it was opened. Nothing was run; reload it to see the changes.",
       "preview_stale": "The statements to run no longer match the preview. Nothing was run; preview the changes again.",

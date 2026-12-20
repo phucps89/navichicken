@@ -82,8 +82,9 @@ fn refused(detail: &str) -> NcError {
 
 /// One `ALTER TABLE` of `changes`: a single change or a group. A group runs
 /// the way its most demanding member needs, carries the strongest label and
-/// is explained as its last member. A member that needs `ALGORITHM=COPY`
-/// (a foreign key) gets it in both lock modes.
+/// is explained as its most significant member ([`most_significant`]). A
+/// member that needs `ALGORITHM=COPY` (a foreign key) gets it in both lock
+/// modes.
 fn alter_table(
     table: &TableRef,
     state: Option<&TableState>,
@@ -123,14 +124,23 @@ fn alter_table(
     let impact = statements().map(|s| s.impact).max();
     let data_loss = statements().any(|s| s.data_loss);
     let requires_lock = statements().any(|s| s.requires_lock);
-    let last = parts.pop().ok_or_else(|| refused("an empty group"))?;
+    let chosen = most_significant(&parts).ok_or_else(|| refused("an empty group"))?;
+    let chosen = parts.swap_remove(chosen);
     Ok(DdlStatement {
         sql,
-        impact: impact.unwrap_or(last.statement.impact),
+        impact: impact.unwrap_or(chosen.statement.impact),
         data_loss,
         requires_lock,
-        ..last.statement
+        ..chosen.statement
     })
+}
+
+/// The member a group is explained as: the first that loses data, else the
+/// one with the strongest impact, the earliest of those.
+fn most_significant(parts: &[Member]) -> Option<usize> {
+    let loses = parts.iter().position(|m| m.statement.data_loss);
+    let strongest = parts.iter().map(|m| m.statement.impact).max()?;
+    loses.or_else(|| parts.iter().position(|m| m.statement.impact == strongest))
 }
 
 fn create_table(table: &Table, server: &ServerVersion) -> NcResult<DdlStatement> {
