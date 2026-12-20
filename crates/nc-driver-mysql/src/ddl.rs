@@ -24,6 +24,7 @@
 //! `SHOW CREATE TABLE` prints them, with backslash escapes.
 
 mod columns;
+mod keys;
 mod online;
 mod table;
 #[cfg(test)]
@@ -38,6 +39,7 @@ use nc_core::model::{SchemaChange, SchemaDiff, Table, TableChange};
 use nc_core::{NcError, NcResult, SqlDialect, TableRef, codes};
 
 use columns::{Member, Renderer, charset_options, comment_literal, definition, ident, word};
+use keys::inline_keys;
 use online::{Clause, Online};
 use table::{TableState, Tables};
 pub(crate) use validate::design_issues;
@@ -76,20 +78,16 @@ fn refused(detail: &str) -> NcError {
         .with_detail(detail)
 }
 
-fn keys_not_rendered() -> NcError {
-    NcError::new(codes::DB_NOT_IMPLEMENTED)
-        .with_param("what", "render_changes")
-        .with_detail("primary keys, indexes, foreign keys and checks")
-}
-
 // ------------------------------------------------------------ rendering
 
 /// One `ALTER TABLE` of `changes`: a single change or a group. A group runs
 /// the way its most demanding member needs, carries the strongest label and
-/// is explained as its last member.
+/// is explained as its last member. A member that needs `ALGORITHM=COPY`
+/// (a foreign key) gets it in both lock modes.
 fn alter_table(
     table: &TableRef,
     state: Option<&TableState>,
+    has_rows: Option<bool>,
     changes: &[&TableChange],
     opts: &DdlOptions,
 ) -> NcResult<DdlStatement> {
@@ -98,6 +96,7 @@ fn alter_table(
             server: &opts.server,
             table: state,
             allow_instant,
+            has_rows,
         });
         changes.iter().map(|c| renderer.member(c)).collect()
     };
@@ -107,10 +106,12 @@ fn alter_table(
         // What is instant alone may rebuild the table in place.
         parts = members(false)?;
     }
-    let clause = match (opts.lock_mode, instant) {
-        (LockMode::AllowLocking, _) => "",
-        (LockMode::Safe, true) => ", ALGORITHM=INSTANT",
-        (LockMode::Safe, false) => ", ALGORITHM=INPLACE, LOCK=NONE",
+    let copy = parts.iter().any(|m| m.clause == Clause::Copy);
+    let clause = match (opts.lock_mode, instant, copy) {
+        (_, _, true) => ", ALGORITHM=COPY",
+        (LockMode::AllowLocking, _, _) => "",
+        (LockMode::Safe, true, _) => ", ALGORITHM=INSTANT",
+        (LockMode::Safe, false, _) => ", ALGORITHM=INPLACE, LOCK=NONE",
     };
     let sql: Vec<&str> = parts.iter().map(|m| m.statement.sql.as_str()).collect();
     let sql = format!(
@@ -132,26 +133,13 @@ fn alter_table(
     })
 }
 
-/// The keys and checks inside `CREATE TABLE`.
-fn inline_keys(table: &Table) -> NcResult<Vec<String>> {
-    let none = table.primary_key.is_none()
-        && table.indexes.is_empty()
-        && table.foreign_keys.is_empty()
-        && table.checks.is_empty();
-    if none {
-        Ok(Vec::new())
-    } else {
-        Err(keys_not_rendered())
-    }
-}
-
 fn create_table(table: &Table, server: &ServerVersion) -> NcResult<DdlStatement> {
     let mut lines: Vec<String> = table
         .columns
         .iter()
         .map(|c| format!("{} {}", ident(&c.name), definition(c, server)))
         .collect();
-    lines.extend(inline_keys(table)?);
+    lines.extend(inline_keys(table, server)?);
     let mut sql = format!(
         "CREATE TABLE {} (\n  {}\n)",
         MySqlDialect.qualified(&table.table),
@@ -234,7 +222,7 @@ pub(crate) fn render(diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlSt
                 table,
                 change,
                 group,
-                ..
+                has_rows,
             } => {
                 let mut members = vec![change];
                 let same_group = |next: &&SchemaChange| {
@@ -247,7 +235,7 @@ pub(crate) fn render(diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlSt
                         ran.push(next);
                     }
                 }
-                alter_table(table, tables.get(table), &members, opts)?
+                alter_table(table, tables.get(table), *has_rows, &members, opts)?
             }
         });
         for change in ran {

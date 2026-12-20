@@ -304,6 +304,8 @@
       "unsupported_attribute": "Cột {{column}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa cột này sẽ làm mất thuộc tính đó.",
       "reorder_unsupported": "Cơ sở dữ liệu này không hỗ trợ đổi thứ tự cột.",
       "check_unsupported": "Phiên bản máy chủ này ({{version}}) không áp dụng ràng buộc CHECK.",
+      "fk_needs_index": "Khoá ngoại {{foreign_key}} cần một chỉ mục có các cột đầu tiên là {{columns}}, theo đúng thứ tự đó. Hãy thêm một chỉ mục như vậy, hoặc giữ lại chỉ mục nó đang có.",
+      "fk_index_replaced": "Chỉ mục {{index}} có thể là chỉ mục máy chủ tự tạo cho khoá ngoại {{foreign_key}}. Máy chủ sẽ lặng lẽ xoá nó khi có một khoá khác bao phủ khoá ngoại đó. Hãy xoá cả {{index}} trong thiết kế.",
       "table_exists": "Đã có bảng tên {{table}}.",
       "fingerprint_mismatch": "Bảng {{table}} đã bị thay đổi trên máy chủ kể từ khi mở. Chưa có câu lệnh nào chạy; hãy tải lại để xem thay đổi.",
       "preview_stale": "Các câu lệnh sẽ chạy không còn khớp với bản xem trước. Chưa có câu lệnh nào chạy; hãy xem trước lại.",
@@ -644,7 +646,19 @@
       "mysql_partitioned_table": "Bảng được phân vùng nên máy chủ này phải chép lại bảng cho thay đổi này, và các lệnh ghi phải chờ đến khi xong.",
       "mysql_unknown_table": "Không biết cấu trúc của bảng nên coi như lệnh này sẽ khoá bảng.",
       "mysql_convert_charset": "Chuyển các cột văn bản sang {{charset}}. Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất.",
-      "mysql_convert_charset_columns": "Chuyển các cột văn bản sang {{charset}}, kể cả các cột có collation riêng ({{columns}}). Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất."
+      "mysql_convert_charset_columns": "Chuyển các cột văn bản sang {{charset}}, kể cả các cột có collation riêng ({{columns}}). Các lệnh ghi phải chờ đến khi xong, và ký tự không có trong {{charset}} sẽ bị mất.",
+      "mysql_add_index": "Tạo chỉ mục {{index}}; trong lúc đó vẫn đọc và ghi được.",
+      "mysql_add_index_locking": "Tạo chỉ mục full-text, không gian (spatial) hoặc trên biểu thức {{index}}. Các lệnh ghi phải chờ đến khi tạo xong.",
+      "mysql_drop_index": "Xoá chỉ mục {{index}}, chỉ đổi metadata. Nếu đây là chỉ mục unique, sau đó các dòng có thể trùng giá trị của nó.",
+      "mysql_rename_index": "Đổi tên chỉ mục {{from}} thành {{index}}, chỉ đổi metadata.",
+      "mysql_add_primary_key": "Thêm khoá chính ({{columns}}) bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được; lệnh sẽ lỗi nếu có giá trị trùng.",
+      "mysql_replace_primary_key": "Thay khoá chính bằng ({{columns}}) bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được; lệnh sẽ lỗi nếu có giá trị trùng.",
+      "mysql_drop_primary_key": "Xoá khoá chính. Bảng được chép lại và các lệnh ghi phải chờ đến khi xong; sau đó các dòng có thể trùng giá trị của nó.",
+      "mysql_add_foreign_key": "Thêm khoá ngoại {{foreign_key}} tới {{table}}. Bảng được chép lại để kiểm tra từng dòng, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_add_foreign_key_empty": "Thêm khoá ngoại {{foreign_key}} tới {{table}}. Bảng được chép lại, việc này không tốn thời gian khi bảng chưa có dòng nào.",
+      "mysql_drop_foreign_key": "Xoá khoá ngoại {{foreign_key}}, chỉ đổi metadata. Chỉ mục của nó vẫn giữ lại.",
+      "mysql_add_check": "Thêm ràng buộc kiểm tra {{check}}. Bảng được chép lại để kiểm tra từng dòng, và các lệnh ghi phải chờ đến khi xong.",
+      "mysql_drop_check": "Xoá ràng buộc kiểm tra {{check}}, chỉ đổi metadata."
     }
   },
   "quick_open": {

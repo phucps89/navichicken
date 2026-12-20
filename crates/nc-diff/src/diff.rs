@@ -39,6 +39,10 @@ use std::collections::{HashMap, HashSet};
 ///   index that keys it (when the primary key does not start with it), and
 ///   the drop and add of a changed index that keys it share a group (see
 ///   [`order_changes`] for groups).
+/// - A foreign key the draft keeps must stay backed by an index (MySQL error
+///   1553): when the draft drops or changes every index or primary key that
+///   backs it and backs it with another one, those drops and the add of the
+///   other one share a group.
 /// - `SchemaDiff::tables` holds `original` when there are changes to it; it
 ///   is empty for a new table.
 pub fn diff_table(
@@ -498,7 +502,128 @@ fn alter_table(
     changes.extend(fk_adds);
     let mut changes: Vec<_> = changes.into_iter().map(|c| (c, None)).collect();
     changes.extend(grouped);
+    bridge_foreign_key_indexes(original, draft, &renames, &mut changes, &mut groups);
     changes
+}
+
+/// Whether `columns` are the first parts of `index`, whole and in order (an
+/// index MySQL can back a foreign key with). Names compare without case.
+fn index_backs(index: &Index, columns: &[String]) -> bool {
+    let special = index
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("fulltext") || m.eq_ignore_ascii_case("spatial"));
+    !special
+        && !columns.is_empty()
+        && index.parts.len() >= columns.len()
+        && index.parts.iter().zip(columns).all(|(p, c)| {
+            p.length.is_none()
+                && p.column
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(c))
+        })
+}
+
+fn key_backs(key: &PrimaryKey, columns: &[String]) -> bool {
+    !columns.is_empty()
+        && key.columns.len() >= columns.len()
+        && key
+            .columns
+            .iter()
+            .zip(columns)
+            .all(|(k, c)| k.eq_ignore_ascii_case(c))
+}
+
+/// MySQL needs an index on the columns of a foreign key at all times, and
+/// refuses to drop the last one (error 1553). For a foreign key the draft
+/// keeps as it is, when every index (or primary key) that backs it is
+/// dropped or changed and the draft backs it with a new or changed one,
+/// those drops and the add of that one share a group: one statement.
+fn bridge_foreign_key_indexes(
+    original: &Table,
+    draft: &Table,
+    renames: &Renames,
+    changes: &mut [(TableChange, Option<u32>)],
+    groups: &mut u32,
+) {
+    let draft_fks = by_id(&draft.foreign_keys, |fk| &fk.id);
+    let draft_indexes = by_id(&draft.indexes, |i| &i.id);
+    for fk in &original.foreign_keys {
+        let own_table = fk.ref_table == original.table;
+        let Some(kept) = draft_fks.get(&fk.id) else {
+            continue;
+        };
+        // A changed foreign key is dropped first and added last.
+        if renames.foreign_key(fk, own_table) != **kept {
+            continue;
+        }
+        let by_key = original
+            .primary_key
+            .as_ref()
+            .filter(|pk| key_backs(pk, &fk.columns));
+        let by_index: Vec<&Index> = original
+            .indexes
+            .iter()
+            .filter(|i| index_backs(i, &fk.columns))
+            .collect();
+        let key_stays = by_key.is_some_and(|pk| {
+            let pk = renames.primary_key(pk);
+            draft
+                .primary_key
+                .as_ref()
+                .is_some_and(|d| d.columns == pk.columns)
+        });
+        let index_stays = by_index.iter().any(|i| {
+            draft_indexes.get(&i.id).is_some_and(|d| {
+                Index {
+                    name: d.name.clone(),
+                    ..renames.index(i)
+                } == **d
+            })
+        });
+        if key_stays || index_stays {
+            continue;
+        }
+        let mut members: Vec<usize> = (0..changes.len())
+            .filter(|&i| match &changes[i].0 {
+                TableChange::DropIndex { index } => by_index.iter().any(|b| b.id == index.id),
+                TableChange::DropPrimaryKey { .. } | TableChange::ReplacePrimaryKey { .. } => {
+                    by_key.is_some()
+                }
+                _ => false,
+            })
+            .collect();
+        let backing = (0..changes.len()).find(|&i| match &changes[i].0 {
+            TableChange::AddIndex { index } => index_backs(index, &kept.columns),
+            TableChange::AddPrimaryKey { key } | TableChange::ReplacePrimaryKey { to: key, .. } => {
+                key_backs(key, &kept.columns)
+            }
+            _ => false,
+        });
+        let Some(backing) = backing else { continue };
+        if !members.contains(&backing) {
+            members.push(backing);
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let group = members
+            .iter()
+            .find_map(|&i| changes[i].1)
+            .unwrap_or_else(|| {
+                *groups += 1;
+                *groups
+            });
+        let joined: Vec<u32> = members.iter().filter_map(|&i| changes[i].1).collect();
+        for (_, g) in changes.iter_mut() {
+            if g.is_some_and(|g| joined.contains(&g)) {
+                *g = Some(group);
+            }
+        }
+        for i in members {
+            changes[i].1 = Some(group);
+        }
+    }
 }
 
 /// One `AlterColumn` per kept column that changed or must move, in draft
@@ -1522,5 +1647,101 @@ mod tests {
                 index: draft.indexes[0].clone()
             }
         );
+    }
+
+    /// MySQL error 1553: a foreign key the draft keeps is never left without
+    /// an index. The drop of its last one runs with the add of the next.
+    #[test]
+    fn last_index_of_a_kept_foreign_key_is_replaced_in_one_group() {
+        // The index that backs it gets another column.
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes[0].parts.push(IndexPart {
+            column: Some("note".into()),
+            expression: None,
+            length: None,
+            descending: false,
+        });
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
+
+        // Dropped, and another one added.
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes = vec![index("ix_note", "note"), index("ix_buyer", "customer_id")];
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["AddIndex", "DropIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [None, Some(1), Some(1)]);
+        let tc = table_changes(&diff);
+        assert!(matches!(tc[2], TableChange::AddIndex { index } if index.name == "ix_buyer"));
+
+        // Backed by the primary key, which is replaced, and a new index.
+        let (mut orig, _) = orders_with_keys();
+        orig.indexes.clear();
+        orig.primary_key = Some(primary_key(&["customer_id", "id"]));
+        let mut draft = orig.clone();
+        draft.primary_key = Some(primary_key(&["id"]));
+        draft.indexes = vec![index("ix_customer", "customer_id")];
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["ReplacePrimaryKey", "AddIndex"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn foreign_key_index_changes_stand_alone_when_it_stays_backed() {
+        // Another index backs it all along.
+        let (mut orig, _) = orders_with_keys();
+        let mut both = index("ix_both", "customer_id");
+        both.parts.push(index("x", "note").parts.remove(0));
+        orig.indexes.push(both);
+        let mut draft = orig.clone();
+        draft.indexes[0].unique = true;
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(groups(&diff), [None, None]);
+
+        // The new primary key backs it too: one statement already.
+        let (mut orig, _) = orders_with_keys();
+        orig.indexes.clear();
+        orig.primary_key = Some(primary_key(&["customer_id", "id"]));
+        let mut draft = orig.clone();
+        draft.primary_key = Some(primary_key(&["customer_id", "note"]));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["ReplacePrimaryKey"]);
+        assert_eq!(groups(&diff), [None]);
+
+        // A changed foreign key is dropped before and added after.
+        let (orig, mut draft) = orders_with_keys();
+        draft.foreign_keys[0].on_delete = FkAction::Restrict;
+        draft.indexes[0].unique = true;
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(
+            kinds(&diff),
+            ["DropForeignKey", "DropIndex", "AddIndex", "AddForeignKey"]
+        );
+        assert_eq!(groups(&diff), [None; 4]);
+
+        // A prefix or a full-text index backs nothing.
+        let (orig, mut draft) = orders_with_keys();
+        draft.indexes[0].parts[0].length = Some(4);
+        draft.indexes.push(index("ix_customer_2", "customer_id"));
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["AddIndex", "DropIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [None, Some(1), Some(1)]);
+        let tc = table_changes(&diff);
+        assert!(matches!(tc[2], TableChange::AddIndex { index } if index.name == "ix_customer_2"));
+    }
+
+    /// One change already grouped for an AUTO_INCREMENT column keeps a single
+    /// group with the foreign key's.
+    #[test]
+    fn foreign_key_bridge_joins_an_auto_increment_group() {
+        let (mut orig, _) = orders_with_keys();
+        orig.primary_key = None;
+        orig.columns[1].auto_increment = true;
+        orig.columns[1].nullable = false;
+        let mut draft = orig.clone();
+        draft.indexes[0].unique = true;
+        let diff = changes(Some(&orig), &draft);
+        assert_eq!(kinds(&diff), ["DropIndex", "AddIndex"]);
+        assert_eq!(groups(&diff), [Some(1), Some(1)]);
     }
 }

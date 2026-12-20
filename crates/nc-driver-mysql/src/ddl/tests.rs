@@ -1,4 +1,7 @@
-//! What each change renders to, per server and table.
+//! What each change renders to, per server and table. Key changes are in
+//! [`keys`].
+
+mod keys;
 
 use super::table::*;
 use super::types::*;
@@ -550,19 +553,31 @@ fn create_table_emits_only_the_options_set() {
          ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin COMMENT='a\\\\b''c' \
          AUTO_INCREMENT=7"
     );
-    // What cannot be rendered is refused.
+    // What cannot be rendered is refused: keys too when they hold what the
+    // model cannot (see `keys::read_only_keys_are_never_restated`).
     for edit in [
         (|t| t.options.partition = Some("PARTITION BY HASH (a)".into())) as fn(&mut Table),
         |t| t.options.tablespace = Some("ts".into()),
         |t| t.unsupported.push("row_format=COMPRESSED".into()),
-        |t| t.primary_key = Some(primary_key("a")),
-        |t| t.indexes.push(index("ix", "a")),
+        |t| {
+            t.columns[0].nullable = false;
+            t.primary_key = Some(PrimaryKey {
+                unsupported: vec!["prefix".into()],
+                ..primary_key("a")
+            })
+        },
+        |t| {
+            t.indexes.push(Index {
+                unsupported: vec!["comment".into()],
+                ..index("ix", "a")
+            })
+        },
         |t| {
             t.checks.push(Check {
                 id: ElementId("ck".into()),
                 name: "ck".into(),
                 expression: "a > 0".into(),
-                unsupported: vec![],
+                unsupported: vec!["not_enforced".into()],
             })
         },
     ] {
@@ -974,7 +989,7 @@ fn renaming_a_referenced_column_runs_in_place() {
                 // Foreign key changes are only followed here.
                 let s = match change {
                     TableChange::RenameColumn { .. } => {
-                        alter_table(table, tables.get(table), &[change], &opts).unwrap()
+                        alter_table(table, tables.get(table), None, &[change], &opts).unwrap()
                     }
                     _ => DdlStatement::new("", Impact::Instant, ""),
                 };
@@ -1493,7 +1508,9 @@ fn mysql_impact_per_table() {
         let rows: [&str; 7] = match kind {
             "plain" => ["rnn", "rnn", "rrn", "rrn", "inn", "inn", "rrr"],
             "fulltext" => ["LLL", "LLL", "LLL", "LLL", "inn", "inn", "LLL"],
-            "spatial" => ["Lnn", "Lnn", "LLn", "LLn", "inn", "inn", "LLL"],
+            // Its index holds the column dropped here, which rules out
+            // `INSTANT` (probed on 8.0.46 in Task 6).
+            "spatial" => ["Lnn", "Lnn", "LLn", "LLL", "inn", "inn", "LLL"],
             "compressed" | "key block size" => ["rrr", "rrr", "rrr", "rrr", "inn", "inn", "rrr"],
             "virtual" => ["rnn", "rnn", "LLn", "LLn", "inn", "LLL", "rrr"],
             "expression index" => ["-nn", "-nn", "-Ln", "-Ln", "-LL", "-LL", "-rr"],
@@ -1891,24 +1908,6 @@ fn group_impact_follows_the_group_clause() {
     .unwrap();
     assert!(s[0].sql.ends_with(INPLACE));
     assert_eq!(s[0].impact, Impact::Rewrite);
-}
-
-#[test]
-fn key_changes_are_refused_not_skipped() {
-    let key = || TableChange::AddIndex {
-        index: index("ix", "c"),
-    };
-    for changes in [
-        vec![alter(key())],
-        vec![
-            in_group(named("add last"), Some(1)),
-            in_group(key(), Some(1)),
-        ],
-    ] {
-        let e = try_render(changes, v8_0_36(), LockMode::Safe).unwrap_err();
-        assert_eq!(e.code, codes::DB_NOT_IMPLEMENTED);
-        assert_eq!(e.params["what"], "render_changes");
-    }
 }
 
 #[test]

@@ -1,0 +1,38 @@
+---
+source: crates/nc-driver-mysql/src/ddl/tests/keys.rs
+expression: text
+---
+-- InPlace mysql_add_index [index=ix_x]
+ALTER TABLE `shop`.`orders` ADD INDEX `ix_x` (`total`, `note`(10)), ALGORITHM=INPLACE, LOCK=NONE;
+-- InPlace mysql_add_index [index=ux_total]
+ALTER TABLE `shop`.`orders` ADD UNIQUE INDEX `ux_total` (`total`) USING BTREE, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_index_locking [index=ft_note]
+ALTER TABLE `shop`.`orders` ADD FULLTEXT INDEX `ft_note` (`note`), ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_index_locking [index=sp_note]
+ALTER TABLE `shop`.`orders` ADD SPATIAL INDEX `sp_note` (`note`), ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_index_locking [index=ex]
+ALTER TABLE `shop`.`orders` ADD INDEX `ex` ((`total` + 1)), ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_drop_index [index=ix_both]
+ALTER TABLE `shop`.`orders` DROP INDEX `ix_both`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant data_loss mysql_drop_index [index=ux_note]
+ALTER TABLE `shop`.`orders` DROP INDEX `ux_note`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_rename_index [from=ix_both index=ix_pair]
+ALTER TABLE `shop`.`orders` RENAME INDEX `ix_both` TO `ix_pair`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_add_primary_key [columns=id]
+ALTER TABLE `shop`.`orders` ADD PRIMARY KEY (`id`), ALGORITHM=INPLACE, LOCK=NONE;
+-- Rewrite mysql_replace_primary_key [columns=total, id]
+ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, ADD PRIMARY KEY (`total`, `id`), ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_drop_primary_key []
+ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking requires_lock mysql_add_foreign_key [foreign_key=fk_note table=customers]
+ALTER TABLE `shop`.`orders` ADD CONSTRAINT `fk_note` FOREIGN KEY (`note`) REFERENCES `shop`.`customers` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION, ALGORITHM=COPY;
+-- Locking requires_lock mysql_add_foreign_key [foreign_key=fk_note table=customers]
+ALTER TABLE `shop`.`orders` ADD CONSTRAINT `fk_note` FOREIGN KEY (`note`) REFERENCES `shop`.`customers` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION, ALGORITHM=COPY;
+-- Instant mysql_add_foreign_key_empty [foreign_key=fk_note table=customers]
+ALTER TABLE `shop`.`orders` ADD CONSTRAINT `fk_note` FOREIGN KEY (`note`) REFERENCES `shop`.`customers` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION, ALGORITHM=COPY;
+-- Instant mysql_drop_foreign_key [foreign_key=fk_total]
+ALTER TABLE `shop`.`orders` DROP FOREIGN KEY `fk_total`, ALGORITHM=INPLACE, LOCK=NONE;
+-- Locking mysql_add_check [check=ck_note]
+ALTER TABLE `shop`.`orders` ADD CONSTRAINT `ck_note` CHECK (`note` <> ''), ALGORITHM=INPLACE, LOCK=NONE;
+-- Instant mysql_drop_check [check=ck_total]
+ALTER TABLE `shop`.`orders` DROP CHECK `ck_total`, ALGORITHM=INSTANT;

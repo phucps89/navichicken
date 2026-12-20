@@ -345,6 +345,28 @@ pub mod explain {
     pub const MYSQL_CONVERT_CHARSET: &str = "mysql_convert_charset";
     /// `params.charset`, `params.columns`: those with their own collation.
     pub const MYSQL_CONVERT_CHARSET_COLUMNS: &str = "mysql_convert_charset_columns";
+    /// `params.index`, as for every `mysql_*_index*` key.
+    pub const MYSQL_ADD_INDEX: &str = "mysql_add_index";
+    /// A full-text or spatial index, or one with an expression part.
+    pub const MYSQL_ADD_INDEX_LOCKING: &str = "mysql_add_index_locking";
+    pub const MYSQL_DROP_INDEX: &str = "mysql_drop_index";
+    /// `params.from`, `params.index` (the new name).
+    pub const MYSQL_RENAME_INDEX: &str = "mysql_rename_index";
+    /// `params.columns`, comma-separated.
+    pub const MYSQL_ADD_PRIMARY_KEY: &str = "mysql_add_primary_key";
+    /// `params.columns`: those of the new key.
+    pub const MYSQL_REPLACE_PRIMARY_KEY: &str = "mysql_replace_primary_key";
+    pub const MYSQL_DROP_PRIMARY_KEY: &str = "mysql_drop_primary_key";
+    /// `params.foreign_key`, `params.table` (the referenced one): a table
+    /// that may have rows.
+    pub const MYSQL_ADD_FOREIGN_KEY: &str = "mysql_add_foreign_key";
+    /// The same params, on an empty table.
+    pub const MYSQL_ADD_FOREIGN_KEY_EMPTY: &str = "mysql_add_foreign_key_empty";
+    /// `params.foreign_key`.
+    pub const MYSQL_DROP_FOREIGN_KEY: &str = "mysql_drop_foreign_key";
+    /// `params.check`, as for `mysql_drop_check`.
+    pub const MYSQL_ADD_CHECK: &str = "mysql_add_check";
+    pub const MYSQL_DROP_CHECK: &str = "mysql_drop_check";
 }
 
 #[cfg(test)]

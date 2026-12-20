@@ -32,11 +32,25 @@ impl TableState {
         }
     }
 
+    /// The table as the changes so far leave it.
+    pub(super) fn table(&self) -> &Table {
+        &self.table
+    }
+
     /// A table created without naming an engine gets the server's default,
     /// which is taken for InnoDB; a loaded one has its engine.
     pub(super) fn is_innodb(&self) -> bool {
         let engine = self.table.options.engine.as_deref();
         engine.is_none_or(|e| e.eq_ignore_ascii_case("innodb"))
+    }
+
+    /// Whether the primary key or an index has `column` as a part.
+    pub(super) fn is_in_key(&self, column: &str) -> bool {
+        let table = &self.table;
+        let in_pk = table.primary_key.iter().flat_map(|pk| &pk.columns);
+        let in_index = table.indexes.iter().flat_map(|i| &i.parts);
+        let in_index = in_index.filter_map(|p| p.column.as_ref());
+        in_pk.chain(in_index).any(|c| same_name(c, column))
     }
 
     /// `method` is `FULLTEXT` or `SPATIAL`.
@@ -160,13 +174,19 @@ impl TableState {
         }
     }
 
-    /// Checks are not followed: no label depends on them.
-    fn apply(&mut self, change: &TableChange) {
+    /// Follows `change`. Checks too, for [`super::design_issues`].
+    pub(super) fn apply(&mut self, change: &TableChange) {
         let table = &mut self.table;
         match change {
             TableChange::AddColumn { column, position } => self.insert(column.clone(), position),
             TableChange::DropColumn { column } => {
                 table.columns.retain(|c| c.name != column.name);
+                if let Some(pk) = &mut table.primary_key {
+                    pk.columns.retain(|c| *c != column.name);
+                    if pk.columns.is_empty() {
+                        table.primary_key = None;
+                    }
+                }
                 for index in &mut table.indexes {
                     let kept = |c: &Option<String>| c.as_ref() != Some(&column.name);
                     index.parts.retain(|p| kept(&p.column));
@@ -180,6 +200,10 @@ impl TableState {
                 let parts = table.indexes.iter_mut().flat_map(|i| &mut i.parts);
                 for part in parts.filter(|p| p.column.as_ref() == Some(from)) {
                     part.column = Some(column.name.clone());
+                }
+                let in_pk = table.primary_key.iter_mut().flat_map(|pk| &mut pk.columns);
+                for name in in_pk.filter(|c| *c == from) {
+                    *name = column.name.clone();
                 }
                 self.rename_in_foreign_keys(from, &column.name);
             }
@@ -233,7 +257,8 @@ impl TableState {
             TableChange::DropForeignKey { fk } => {
                 table.foreign_keys.retain(|f| f.name != fk.name);
             }
-            TableChange::AddCheck { .. } | TableChange::DropCheck { .. } => {}
+            TableChange::AddCheck { check } => table.checks.push(check.clone()),
+            TableChange::DropCheck { check } => table.checks.retain(|c| c.name != check.name),
         }
     }
 }
@@ -249,6 +274,10 @@ impl Tables {
     /// `None` for a table the diff says nothing about.
     pub(super) fn get(&self, table: &TableRef) -> Option<&TableState> {
         self.0.iter().find(|t| t.table.table == *table)
+    }
+
+    pub(super) fn all(&self) -> impl Iterator<Item = &TableState> {
+        self.0.iter()
     }
 
     pub(super) fn apply(&mut self, change: &SchemaChange) {

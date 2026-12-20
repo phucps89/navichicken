@@ -29,6 +29,8 @@ pub(super) const UTF8MB3_NAMES: Version = (8, 0, 30);
 /// generated column, the definition of a table that is not InnoDB, a virtual
 /// column of a partitioned one. Seen on 8.0.28; earlier 8.0 was not tried.
 pub(super) const IN_PLACE_8_0: Version = (8, 0, 28);
+/// `CHECK` constraints are enforced, and dropped instantly.
+pub(super) const CHECKS: Version = (8, 0, 16);
 
 /// Whether the server has a feature MySQL got in `since`. MariaDB has all of
 /// them from 10.6 on.
@@ -40,11 +42,24 @@ pub(super) fn supports(server: &ServerVersion, since: Version) -> bool {
     }
 }
 
+/// Whether descending key parts are stored as such (MySQL 8.0, MariaDB
+/// 10.8); earlier servers parse `DESC` and build an ascending part.
+pub(super) fn has_descending_keys(server: &ServerVersion) -> bool {
+    match server.product {
+        SqlProduct::MySql => server.at_least(8, 0, 0),
+        SqlProduct::MariaDb => server.at_least(10, 8, 0),
+        SqlProduct::Postgres => false,
+    }
+}
+
 /// How an `ALTER TABLE` is told to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Clause {
     Instant,
     InPlace,
+    /// `ALGORITHM=COPY` in both lock modes: adding a foreign key, which the
+    /// server refuses in place while it checks the rows (F18).
+    Copy,
 }
 
 /// The prediction for one change.
@@ -78,6 +93,11 @@ impl Prediction {
     pub(super) fn copy() -> Self {
         Self::new(Clause::InPlace, Impact::Locking)
     }
+
+    /// Asks for `ALGORITHM=COPY`, which takes `impact`.
+    pub(super) fn copy_algorithm(impact: Impact) -> Self {
+        Self::new(Clause::Copy, impact)
+    }
 }
 
 /// Predicts for one `ALTER TABLE`.
@@ -90,6 +110,8 @@ pub(super) struct Online<'a> {
     /// Off when another member of the statement needs `INPLACE`, which then
     /// is how all of it runs.
     pub(super) allow_instant: bool,
+    /// `SchemaChange::AlterTable::has_rows`: `None` (unknown) counts as rows.
+    pub(super) has_rows: Option<bool>,
 }
 
 impl Online<'_> {

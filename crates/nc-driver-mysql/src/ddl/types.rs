@@ -27,6 +27,15 @@ pub(super) struct ColumnType {
 }
 
 impl ColumnType {
+    /// The length of a `CHAR`, `VARCHAR`, `BINARY` or `VARBINARY` column.
+    pub(super) fn fixed_length(&self) -> Option<u32> {
+        let sized = matches!(
+            self.base.as_str(),
+            "char" | "varchar" | "binary" | "varbinary"
+        );
+        self.numbers.first().copied().filter(|_| sized)
+    }
+
     /// `None` for an unknown or malformed type, and for anything after it: the
     /// text goes into the statement, where `int, DROP COLUMN b` would hide a
     /// second change.

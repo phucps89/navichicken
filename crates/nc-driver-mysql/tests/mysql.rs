@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime};
 use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, Impact, LockMode, ServerVersion};
 use nc_core::model::{
-    Check, Column, ColumnDefault, ElementId, FkAction, GeneratedColumn, InboundForeignKey, Index,
-    IndexPart, ModelScope, SchemaModel, Table, TableOptions, table_fingerprint,
+    Check, Column, ColumnDefault, ElementId, FkAction, ForeignKey, GeneratedColumn,
+    InboundForeignKey, Index, IndexPart, ModelScope, PrimaryKey, SchemaModel, Table, TableOptions,
+    ValidationIssue, table_fingerprint,
 };
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
@@ -2513,7 +2514,8 @@ async fn ddl_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
 
 /// Applies the edits of `draft` to `original`. Every label is checked on the
 /// way: in safe mode the server runs a statement exactly when it is not
-/// labelled Locking, and one it refuses runs without its clause.
+/// labelled Locking (or is a Locking one that asks for the lock opt-in,
+/// `ALGORITHM=COPY`), and one it refuses runs without its clause.
 ///
 /// `s` comes from [`ddl_session`].
 async fn run_draft(
@@ -2534,7 +2536,11 @@ async fn run_draft(
     assert_eq!(statements.len(), unguarded.len());
     for (statement, unguarded) in statements.iter().zip(&unguarded) {
         match try_run(s, &statement.sql).await {
-            Ok(_) => assert_ne!(statement.impact, Impact::Locking, "{}", statement.sql),
+            Ok(_) => assert!(
+                statement.impact != Impact::Locking || statement.requires_lock,
+                "{}",
+                statement.sql
+            ),
             Err(e) => {
                 assert_eq!(
                     MySqlDialect.ddl_failure(&e),
@@ -2560,8 +2566,25 @@ async fn apply_draft(
 ) -> (Vec<DdlStatement>, Table) {
     let statements = run_draft(conn, s, original, draft).await;
     let after = load_table(conn, db, &draft.table.name).await;
-    assert_model_eq(&after, draft);
+    assert_model_eq(&after, &with_default_methods(draft));
     (statements, after)
+}
+
+/// `draft` with the method the engine gives an index that names none:
+/// `load_model` always reports one. Task 10 does this before it diffs a
+/// draft with the table read back.
+fn with_default_methods(draft: &Table) -> Table {
+    let mut t = draft.clone();
+    let engine = t.options.engine.as_deref().unwrap_or("InnoDB");
+    let default = if engine.eq_ignore_ascii_case("memory") {
+        "HASH"
+    } else {
+        "BTREE"
+    };
+    for index in t.indexes.iter_mut().filter(|i| i.method.is_none()) {
+        index.method = Some(default.into());
+    }
+    t
 }
 
 /// A column the designer adds.
@@ -2867,6 +2890,7 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
         );
         run(s.as_mut(), &sql).await;
         check_designer_edits(conn.as_ref(), &db, kind).await;
+        check_key_edits(conn.as_ref(), &db, kind).await;
         let rows = run(
             s.as_mut(),
             &format!("SELECT id, qty, longer_note, state, body FROM `{kind}` ORDER BY id"),
@@ -2906,6 +2930,7 @@ async fn mysql_render_labels_per_table_kind(version: &str) {
     )
     .await;
     check_designer_edits(conn.as_ref(), &db, "partitioned").await;
+    check_key_edits(conn.as_ref(), &db, "partitioned").await;
     db.cleanup().await;
 }
 
@@ -3081,6 +3106,500 @@ async fn check_designer_edits(conn: &dyn Connection, db: &TestDb, table: &str) {
     }
 }
 
+// ------------------------------------------------------- render_changes: keys
+
+fn key_part(column: &str, descending: bool) -> IndexPart {
+    IndexPart {
+        descending,
+        ..index_part(column, None)
+    }
+}
+
+/// An index the designer adds.
+fn new_index(name: &str, columns: &[&str]) -> Index {
+    Index {
+        id: ElementId::new(),
+        name: name.into(),
+        parts: columns.iter().map(|c| index_part(c, None)).collect(),
+        unique: false,
+        method: None,
+        is_constraint: false,
+        predicate: None,
+        unsupported: vec![],
+    }
+}
+
+fn new_primary_key(columns: &[&str]) -> PrimaryKey {
+    PrimaryKey {
+        id: ElementId::new(),
+        name: None,
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        unsupported: vec![],
+    }
+}
+
+fn new_foreign_key(name: &str, column: &str, ref_table: TableRef, ref_column: &str) -> ForeignKey {
+    ForeignKey {
+        id: ElementId::new(),
+        name: name.into(),
+        columns: vec![column.into()],
+        ref_table,
+        ref_columns: vec![ref_column.into()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        unsupported: vec![],
+    }
+}
+
+fn issue_codes(issues: &[ValidationIssue]) -> Vec<(&str, Vec<(&str, &str)>)> {
+    issues
+        .iter()
+        .map(|i| {
+            let params = i.params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            (i.code.as_str(), params.collect())
+        })
+        .collect()
+}
+
+/// `diff_table(None, draft)` with every kind of key, foreign keys to this
+/// database and another one, runs and loads back as the draft.
+async fn mysql_render_create_with_fk_roundtrip(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let is_8_0 = version == "8.0";
+    let other = format!("{}_ref", db.database);
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        format!("CREATE DATABASE `{other}`"),
+        format!(
+            "CREATE TABLE `{other}`.buyers (code VARCHAR(20) NOT NULL PRIMARY KEY)
+             DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci"
+        ),
+        "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY) DEFAULT CHARSET = utf8mb4".into(),
+    ] {
+        run(s.as_mut(), &sql).await;
+    }
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    let mut parts = new_index("ix_parts", &[]);
+    parts.parts = vec![
+        IndexPart {
+            length: Some(10),
+            ..key_part("note", is_8_0)
+        },
+        key_part("qty", false),
+    ];
+    parts.method = Some("BTREE".into());
+    let mut buyer = new_foreign_key(
+        "fk_buyer",
+        "buyer_code",
+        TableRef {
+            database: other.clone(),
+            schema: None,
+            name: "buyers".into(),
+        },
+        "code",
+    );
+    buyer.on_delete = FkAction::SetNull;
+    buyer.on_update = FkAction::Cascade;
+    let draft = Table {
+        id: ElementId::new(),
+        table: tref(&db, "orders"),
+        columns: vec![
+            Column {
+                nullable: false,
+                ..new_column("id", "int")
+            },
+            new_column("customer_id", "int"),
+            new_column("buyer_code", "varchar(20)"),
+            new_column("note", "varchar(40)"),
+            Column {
+                nullable: false,
+                ..new_column("qty", "int")
+            },
+        ],
+        primary_key: Some(new_primary_key(&["id"])),
+        indexes: vec![
+            new_index("ix_customer", &["customer_id"]),
+            parts,
+            Index {
+                unique: true,
+                ..new_index("ux_buyer", &["buyer_code"])
+            },
+        ],
+        foreign_keys: vec![
+            new_foreign_key("fk_customer", "customer_id", tref(&db, "customers"), "id"),
+            buyer,
+        ],
+        // As the server prints it back.
+        checks: if is_8_0 {
+            vec![Check {
+                id: ElementId::new(),
+                name: "ck_qty".into(),
+                expression: "(`qty` > 0)".into(),
+                unsupported: vec![],
+            }]
+        } else {
+            vec![]
+        },
+        options: TableOptions {
+            engine: Some("InnoDB".into()),
+            charset: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_unicode_ci".into()),
+            ..TableOptions::default()
+        },
+        referenced_by: vec![],
+        has_rows: None,
+        unsupported: vec![],
+    };
+    let (statements, created) = apply_draft(conn.as_ref(), ddl.as_mut(), &db, None, &draft).await;
+    let labels: Vec<(Impact, bool, bool)> = statements
+        .iter()
+        .map(|s| {
+            (
+                s.impact,
+                s.sql.ends_with(", ALGORITHM=COPY"),
+                s.requires_lock,
+            )
+        })
+        .collect();
+    let added = (Impact::InPlace, false, false);
+    let fk = (Impact::Instant, true, false);
+    assert_eq!(
+        labels,
+        [(Impact::Instant, false, false), added, added, added, fk, fk]
+    );
+    assert!(statements[0].sql.contains("CREATE TABLE"));
+    // Both rules are written: 5.7 would read a missing one as RESTRICT.
+    let fk = created
+        .foreign_keys
+        .iter()
+        .find(|f| f.name == "fk_customer")
+        .unwrap();
+    assert_eq!(
+        (fk.on_delete, fk.on_update),
+        (FkAction::NoAction, FkAction::NoAction)
+    );
+    assert_eq!(
+        index(&created, "ix_customer").method.as_deref(),
+        Some("BTREE")
+    );
+    run(s.as_mut(), "DROP TABLE orders").await;
+    run(s.as_mut(), &format!("DROP DATABASE `{other}`")).await;
+    db.cleanup().await;
+}
+
+/// The rows survive a renamed column (`CHANGE COLUMN` on 5.7).
+async fn mysql_render_rename_keeps_data(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE people (id INT NOT NULL PRIMARY KEY, full_name VARCHAR(40) NULL,
+            KEY ix_name (full_name)) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO people VALUES (1, 'An'), (2, NULL), (3, 'Bình')",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    let original = load_table(conn.as_ref(), &db, "people").await;
+    let mut draft = original.clone();
+    draft.columns[1].name = "display_name".into();
+    draft.indexes[0].parts[0].column = Some("display_name".into());
+    let (statements, _) =
+        apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&original), &draft).await;
+    assert_eq!(statements.len(), 1);
+    let verb = if version == "8.0" {
+        "RENAME COLUMN `full_name` TO `display_name`"
+    } else {
+        "CHANGE COLUMN `full_name` `display_name`"
+    };
+    assert!(statements[0].sql.contains(verb), "{}", statements[0].sql);
+    let rows = run(
+        s.as_mut(),
+        "SELECT id, display_name FROM people ORDER BY id",
+    )
+    .await
+    .rows();
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Int(1), Value::Text("An".into())],
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), Value::Text("Bình".into())],
+        ]
+    );
+    db.cleanup().await;
+}
+
+/// Key changes of tables with rows run as labelled; what the server would
+/// add, drop or refuse on its own around a foreign key never happens.
+async fn mysql_render_key_changes(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let conn = conn.as_ref();
+    let is_8_0 = version == "8.0";
+    let mut s = default_session(conn).await;
+    for sql in [
+        "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO customers VALUES (1), (2)",
+        "CREATE TABLE orders (id INT NOT NULL, customer_id INT NULL, note VARCHAR(40) NULL,
+            qty INT NOT NULL, PRIMARY KEY (id)) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO orders VALUES (1, 1, 'a', 1), (2, 2, 'b', 2), (3, NULL, 'c', 3)",
+        // The primary key backs the foreign key.
+        "CREATE TABLE order_lines (order_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY (order_id, id),
+            CONSTRAINT fk_line_order FOREIGN KEY (order_id) REFERENCES orders (id)
+            ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO order_lines VALUES (1, 1), (2, 2)",
+        // The server makes an index for this foreign key.
+        "CREATE TABLE items (id INT NOT NULL PRIMARY KEY, order_id INT NULL)
+            DEFAULT CHARSET = utf8mb4",
+        "INSERT INTO items VALUES (1, 1), (2, 3)",
+        "ALTER TABLE items ADD CONSTRAINT fk_item_order FOREIGN KEY (order_id)
+            REFERENCES orders (id) ON DELETE NO ACTION ON UPDATE NO ACTION",
+        "CREATE TABLE notes (id INT NOT NULL PRIMARY KEY, order_id INT NULL,
+            KEY ix_order (order_id)) DEFAULT CHARSET = utf8mb4",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn).await;
+    let s = ddl.as_mut();
+    let server = ddl_options(conn, LockMode::Safe).await.server;
+    let issues = |original: &Table, draft: &Table| {
+        let diff = nc_diff::diff_table(Some(original), draft, None);
+        MySqlDialect.validate_design(draft, &diff, &server)
+    };
+    let labels = |statements: &[DdlStatement]| -> Vec<(Impact, bool, bool)> {
+        statements
+            .iter()
+            .map(|s| (s.impact, s.data_loss, s.requires_lock))
+            .collect()
+    };
+    const IN_PLACE: (Impact, bool, bool) = (Impact::InPlace, false, false);
+    const INSTANT: (Impact, bool, bool) = (Impact::Instant, false, false);
+    const LOCKING: (Impact, bool, bool) = (Impact::Locking, false, false);
+
+    // A foreign key on a table with rows, and its index first.
+    let orders = load_table(conn, &db, "orders").await;
+    let mut draft = orders.clone();
+    draft
+        .indexes
+        .push(new_index("ix_customer", &["customer_id"]));
+    let customers = tref(&db, "customers");
+    let fk = new_foreign_key("fk_customer", "customer_id", customers.clone(), "id");
+    draft.foreign_keys.push(fk);
+    let (statements, orders) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+    assert_eq!(
+        labels(&statements),
+        [IN_PLACE, (Impact::Locking, false, true)]
+    );
+    assert!(statements[1].sql.ends_with(", ALGORITHM=COPY"));
+
+    // Its index changed: dropped and added in one statement (1553 else).
+    let mut draft = orders.clone();
+    draft.indexes[0].parts.push(index_part("qty", None));
+    let (statements, orders) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+    assert_eq!(labels(&statements), [IN_PLACE]);
+    assert!(
+        statements[0]
+            .sql
+            .contains("DROP INDEX `ix_customer`, ADD INDEX `ix_customer`")
+    );
+
+    // Left without one: refused before anything runs.
+    let mut draft = orders.clone();
+    draft.indexes.clear();
+    assert_eq!(
+        issue_codes(&issues(&orders, &draft)),
+        [(
+            codes::DDL_FK_NEEDS_INDEX,
+            vec![("columns", "customer_id"), ("foreign_key", "fk_customer")]
+        )]
+    );
+
+    // Dropped; its index stays.
+    let mut draft = orders.clone();
+    draft.foreign_keys.clear();
+    let (statements, orders) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+    assert_eq!(labels(&statements), [INSTANT]);
+
+    // A unique index: dropping it may let rows repeat.
+    let mut draft = orders.clone();
+    draft.indexes.push(Index {
+        unique: true,
+        ..new_index("ux_note", &["note"])
+    });
+    let (_, with_unique) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+    let without = |t: &Table, index: &str| {
+        let mut t = t.clone();
+        t.indexes.retain(|i| i.name != index);
+        t
+    };
+    let draft = without(&with_unique, "ux_note");
+    let (statements, orders) = apply_draft(conn, s, &db, Some(&with_unique), &draft).await;
+    assert_eq!(labels(&statements), [(Impact::Instant, true, false)]);
+
+    // Full text, then descending and expression parts where the server has
+    // them, and checks.
+    let mut draft = orders.clone();
+    draft.indexes.push(Index {
+        method: Some("FULLTEXT".into()),
+        ..new_index("ft_note", &["note"])
+    });
+    let (statements, with_full_text) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+    assert_eq!(labels(&statements), [LOCKING]);
+    let draft = without(&with_full_text, "ft_note");
+    let (statements, orders) = apply_draft(conn, s, &db, Some(&with_full_text), &draft).await;
+    assert_eq!(labels(&statements), [INSTANT]);
+    let mut draft = orders.clone();
+    let mut descending = new_index("ix_qty_desc", &[]);
+    descending.parts = vec![key_part("qty", true)];
+    draft.indexes.push(descending);
+    if is_8_0 {
+        let (statements, _) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+        assert_eq!(labels(&statements), [IN_PLACE]);
+        let mut draft = orders.clone();
+        let mut expression = new_index("ix_expr", &[]);
+        expression.parts = vec![IndexPart {
+            column: None,
+            expression: Some("`qty` + 1".into()),
+            length: None,
+            descending: false,
+        }];
+        draft.indexes.push(expression);
+        let statements = run_draft(conn, s, Some(&orders), &draft).await;
+        assert_eq!(labels(&statements), [LOCKING]);
+
+        let orders = load_table(conn, &db, "orders").await;
+        let mut draft = orders.clone();
+        draft.checks.push(Check {
+            id: ElementId::new(),
+            name: "ck_qty".into(),
+            expression: "(`qty` > 0)".into(),
+            unsupported: vec![],
+        });
+        let (statements, with_check) = apply_draft(conn, s, &db, Some(&orders), &draft).await;
+        assert_eq!(labels(&statements), [LOCKING]);
+        let mut draft = with_check.clone();
+        draft.checks.clear();
+        let (statements, _) = apply_draft(conn, s, &db, Some(&with_check), &draft).await;
+        assert_eq!(labels(&statements), [INSTANT]);
+    } else {
+        let found = issues(&orders, &draft);
+        let attribute = issue_codes(&found);
+        assert_eq!(attribute[0].0, codes::DDL_UNSUPPORTED_ATTRIBUTE);
+        assert!(attribute[0].1.contains(&("attribute", "descending")));
+    }
+
+    // The primary key backs a foreign key: replaced together with the index
+    // that backs it next.
+    let lines = load_table(conn, &db, "order_lines").await;
+    let mut draft = lines.clone();
+    draft.primary_key.as_mut().unwrap().columns = vec!["id".into()];
+    draft.indexes.push(new_index("ix_order", &["order_id"]));
+    let (statements, _) = apply_draft(conn, s, &db, Some(&lines), &draft).await;
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    assert_eq!(statements[0].impact, Impact::Rewrite);
+
+    // The index the server made for `fk_item_order` goes as soon as another
+    // one backs it: the draft must drop it too, and both run together.
+    let items = load_table(conn, &db, "items").await;
+    assert_eq!(
+        items
+            .indexes
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        ["fk_item_order"]
+    );
+    let mut draft = items.clone();
+    draft
+        .indexes
+        .push(new_index("ix_wide", &["order_id", "id"]));
+    assert_eq!(
+        issue_codes(&issues(&items, &draft)),
+        [(
+            codes::DDL_FK_INDEX_REPLACED,
+            vec![("foreign_key", "fk_item_order"), ("index", "fk_item_order")]
+        )]
+    );
+    draft.indexes.remove(0);
+    let (statements, _) = apply_draft(conn, s, &db, Some(&items), &draft).await;
+    assert_eq!(labels(&statements), [IN_PLACE]);
+    assert!(
+        statements[0]
+            .sql
+            .contains("DROP INDEX `fk_item_order`, ADD INDEX `ix_wide`")
+    );
+
+    // An empty table takes a foreign key without a lock.
+    let notes = load_table(conn, &db, "notes").await;
+    let mut draft = notes.clone();
+    let fk = new_foreign_key("fk_note_order", "order_id", tref(&db, "orders"), "id");
+    draft.foreign_keys.push(fk);
+    let (statements, _) = apply_draft(conn, s, &db, Some(&notes), &draft).await;
+    assert_eq!(labels(&statements), [INSTANT]);
+    assert!(statements[0].sql.ends_with(", ALGORITHM=COPY"));
+    db.cleanup().await;
+}
+
+/// Key edits on a table of [`mysql_render_labels_per_table_kind`], each a
+/// diff of its own, after [`designer_edits`].
+fn key_edits() -> Vec<(&'static str, Edit)> {
+    fn find<'a>(t: &'a mut Table, name: &str) -> &'a mut Index {
+        t.indexes.iter_mut().find(|i| i.name == name).unwrap()
+    }
+    vec![
+        ("add index", |t| {
+            t.indexes.push(new_index("ix_qty", &["qty"]))
+        }),
+        ("rename index", |t| {
+            find(t, "ix_qty").name = "ix_amount".into()
+        }),
+        ("change index", |t| {
+            find(t, "ix_amount").parts.push(index_part("id", None))
+        }),
+        ("add unique", |t| {
+            t.indexes.push(Index {
+                unique: true,
+                ..new_index("ux_id_qty", &["id", "qty"])
+            })
+        }),
+        ("drop unique", |t| {
+            t.indexes.retain(|i| i.name != "ux_id_qty")
+        }),
+        ("drop index", |t| {
+            t.indexes.retain(|i| i.name != "ix_amount")
+        }),
+        ("replace primary key", |t| {
+            t.columns
+                .iter_mut()
+                .find(|c| c.name == "qty")
+                .unwrap()
+                .nullable = false;
+            t.primary_key.as_mut().unwrap().columns = vec!["id".into(), "qty".into()];
+        }),
+        ("primary key back", |t| {
+            t.primary_key.as_mut().unwrap().columns = vec!["id".into()];
+        }),
+        ("drop primary key", |t| t.primary_key = None),
+        ("add primary key", |t| {
+            t.primary_key = Some(new_primary_key(&["id"]))
+        }),
+    ]
+}
+
+async fn check_key_edits(conn: &dyn Connection, db: &TestDb, table: &str) {
+    let mut ddl = ddl_session(conn).await;
+    let mut current = load_table(conn, db, table).await;
+    for (name, edit) in key_edits() {
+        let mut draft = current.clone();
+        edit(&mut draft);
+        let (statements, after) = apply_draft(conn, ddl.as_mut(), db, Some(&current), &draft).await;
+        assert!(!statements.is_empty(), "{table}: {name}");
+        current = after;
+    }
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -3158,6 +3677,9 @@ versions!(
         mysql_render_labels_per_table_kind,
         mysql_render_retyped_text_column,
         mysql_render_timestamp_without_default,
+        mysql_render_create_with_fk_roundtrip,
+        mysql_render_rename_keeps_data,
+        mysql_render_key_changes,
     ],
     v8_0_only: [
         // Needs a TLS handshake, which the stock 5.7 image cannot do with rustls.

@@ -14,7 +14,10 @@
 //! take effect together, because MySQL requires an `AUTO_INCREMENT` column
 //! to be the first part of a key at the end of every statement (error 1075):
 //! a new `AUTO_INCREMENT` column and the key added for it, and the drop and
-//! add of a changed index that keys such a column. These carry the same
+//! add of a changed index that keys such a column. Likewise MySQL keeps an
+//! index on the columns of every foreign key (error 1553): the drops of the
+//! last indexes that back a foreign key the draft keeps, and the add of the
+//! one that backs it next, share a group. These carry the same
 //! `SchemaChange::AlterTable::group` (numbered from 1 in order of
 //! appearance), sit next to each other in the ordered diff, and a MySQL
 //! renderer emits each group as one `ALTER TABLE`; a Postgres renderer may

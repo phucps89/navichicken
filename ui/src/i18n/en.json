@@ -304,6 +304,8 @@
       "unsupported_attribute": "The column {{column}} has an attribute the app cannot reproduce ({{attribute}}); changing the column would lose it.",
       "reorder_unsupported": "This database cannot change the order of columns.",
       "check_unsupported": "This server version ({{version}}) does not enforce CHECK constraints.",
+      "fk_needs_index": "The foreign key {{foreign_key}} needs an index whose first columns are {{columns}}, in that order. Add one, or keep the one it has.",
+      "fk_index_replaced": "The index {{index}} may be the one the server created for the foreign key {{foreign_key}}. The server drops it without a word once another key covers that foreign key. Drop {{index}} in the design as well.",
       "table_exists": "A table named {{table}} already exists.",
       "fingerprint_mismatch": "The table {{table}} was changed on the server since it was opened. Nothing was run; reload it to see the changes.",
       "preview_stale": "The statements to run no longer match the preview. Nothing was run; preview the changes again.",
@@ -644,7 +646,19 @@
       "mysql_partitioned_table": "The table is partitioned, so this server copies it for this change and writes wait until it is done.",
       "mysql_unknown_table": "The structure of the table is not known here, so this is expected to lock it.",
       "mysql_convert_charset": "Converts the text columns to {{charset}}. Writes wait until it is done, and characters that {{charset}} does not have are lost.",
-      "mysql_convert_charset_columns": "Converts the text columns to {{charset}}, including those with a collation of their own ({{columns}}). Writes wait until it is done, and characters that {{charset}} does not have are lost."
+      "mysql_convert_charset_columns": "Converts the text columns to {{charset}}, including those with a collation of their own ({{columns}}). Writes wait until it is done, and characters that {{charset}} does not have are lost.",
+      "mysql_add_index": "Builds the index {{index}} while reads and writes go on.",
+      "mysql_add_index_locking": "Builds the full-text, spatial or expression index {{index}}. Writes wait until it is built.",
+      "mysql_drop_index": "Drops the index {{index}} by changing metadata only. If it is unique, rows may then repeat its values.",
+      "mysql_rename_index": "Renames the index {{from}} to {{index}} by changing metadata only.",
+      "mysql_add_primary_key": "Adds the primary key ({{columns}}) by rebuilding the table. Reads and writes go on meanwhile; it fails if values repeat.",
+      "mysql_replace_primary_key": "Replaces the primary key with ({{columns}}) by rebuilding the table. Reads and writes go on meanwhile; it fails if values repeat.",
+      "mysql_drop_primary_key": "Drops the primary key. The table is copied and writes wait until it is done; rows may then repeat its values.",
+      "mysql_add_foreign_key": "Adds the foreign key {{foreign_key}} to {{table}}. The table is copied to check every row, and writes wait until it is done.",
+      "mysql_add_foreign_key_empty": "Adds the foreign key {{foreign_key}} to {{table}}. The table is copied, which takes no time while it has no rows.",
+      "mysql_drop_foreign_key": "Drops the foreign key {{foreign_key}} by changing metadata only. Its index stays.",
+      "mysql_add_check": "Adds the check {{check}}. The table is copied to check every row, and writes wait until it is done.",
+      "mysql_drop_check": "Drops the check {{check}} by changing metadata only."
     }
   },
   "quick_open": {

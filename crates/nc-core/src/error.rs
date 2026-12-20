@@ -363,6 +363,14 @@ pub mod codes {
     /// `CHECK` constraints are not enforced by this server version;
     /// `params.version`.
     pub const DDL_CHECK_UNSUPPORTED: &str = "ddl.check_unsupported";
+    /// A foreign key would have no index on its columns, which InnoDB then
+    /// creates (an index the design does not have) or refuses to drop;
+    /// `params.foreign_key`, `params.columns` (comma-separated).
+    pub const DDL_FK_NEEDS_INDEX: &str = "ddl.fk_needs_index";
+    /// A new key backs a foreign key whose index may be the one the server
+    /// created for it, which the server then drops without a word;
+    /// `params.index`, `params.foreign_key`.
+    pub const DDL_FK_INDEX_REPLACED: &str = "ddl.fk_index_replaced";
     /// A table with this name already exists; `params.table`.
     pub const DDL_TABLE_EXISTS: &str = "ddl.table_exists";
     /// The table changed on the server since the designer read it; nothing

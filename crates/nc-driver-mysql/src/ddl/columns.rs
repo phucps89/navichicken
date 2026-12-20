@@ -10,12 +10,12 @@ use super::online::{
     Clause, IN_PLACE_8_0, INSTANT, INSTANT_ANY_COLUMN, INSTANT_RENAME, Online, Prediction,
     RENAME_COLUMN, UTF8MB3_NAMES, supports,
 };
+use super::refused;
 use super::table::{TableState, is_virtual};
 use super::types::{
     ColumnType, GEOMETRIES, appends_labels, base_of, grows_in_place, has_charset, is_narrowing,
     text_capacity,
 };
-use super::{keys_not_rendered, refused};
 use crate::dialect::MySqlDialect;
 use crate::model::{charset_of, normalize_mysql_type};
 
@@ -125,7 +125,7 @@ pub(super) struct Member {
 impl Member {
     /// `explain_key` is for a change that runs as it should; one the table
     /// keeps from that says so instead.
-    fn new(sql: String, prediction: Prediction, explain_key: &'static str) -> Self {
+    pub(super) fn new(sql: String, prediction: Prediction, explain_key: &'static str) -> Self {
         let key = prediction.blocked.unwrap_or(explain_key);
         Self {
             statement: DdlStatement::new(sql, prediction.impact, key).non_transactional(),
@@ -133,13 +133,18 @@ impl Member {
         }
     }
 
-    fn param(mut self, name: &str, value: impl ToString) -> Self {
+    pub(super) fn param(mut self, name: &str, value: impl ToString) -> Self {
         self.statement = self.statement.param(name, value);
         self
     }
 
-    fn data_loss_if(mut self, loss: bool) -> Self {
+    pub(super) fn data_loss_if(mut self, loss: bool) -> Self {
         self.statement.data_loss |= loss;
+        self
+    }
+
+    pub(super) fn requires_lock_if(mut self, lock: bool) -> Self {
+        self.statement.requires_lock |= lock;
         self
     }
 }
@@ -148,8 +153,7 @@ impl Member {
 pub(super) struct Renderer<'a>(pub(super) Online<'a>);
 
 impl Renderer<'_> {
-    /// Keys and constraints are not rendered yet: an error, never a skipped
-    /// change.
+    /// Keys and constraints are rendered in [`super::keys`].
     pub(super) fn member(&self, change: &TableChange) -> NcResult<Member> {
         let table = self.0.table;
         let shifts_virtual = table.is_some_and(|t| t.shifts_virtual_column(change));
@@ -177,7 +181,7 @@ impl Renderer<'_> {
             | TableChange::AddForeignKey { .. }
             | TableChange::DropForeignKey { .. }
             | TableChange::AddCheck { .. }
-            | TableChange::DropCheck { .. } => Err(keys_not_rendered()),
+            | TableChange::DropCheck { .. } => self.key_member(change),
         }
     }
 
@@ -216,8 +220,13 @@ impl Renderer<'_> {
     }
 
     fn drop_column(&self, c: &Column, shifts_virtual: bool) -> Member {
+        // `INSTANT` is refused while a key holds the column, which a change
+        // group that replaces the key leaves for later.
+        let in_key = self.0.table.is_some_and(|t| t.is_in_key(&c.name));
         let prediction = if is_virtual(c) {
             self.0.drop_virtual_column()
+        } else if in_key {
+            self.0.rebuild(shifts_virtual)
         } else {
             self.0.column(INSTANT_ANY_COLUMN, shifts_virtual)
         };

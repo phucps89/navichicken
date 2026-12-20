@@ -1,21 +1,29 @@
 //! What the renderer refuses, reported per element before it is asked.
 
-use nc_core::codes;
+use std::collections::HashSet;
+
 use nc_core::ddl::{ServerVersion, SqlProduct};
 use nc_core::model::{
-    Column, ColumnDefault, SchemaChange, SchemaDiff, TableChange, TableOption, ValidationIssue,
+    Check, Column, ColumnDefault, ElementId, ForeignKey, Index, PrimaryKey, SchemaChange,
+    SchemaDiff, Table, TableChange, TableOption, ValidationIssue,
 };
+use nc_core::{TableRef, codes};
 
 use super::columns::sets_default_only;
-use super::online::{RENAME_COLUMN, supports};
+use super::keys::{IndexKind, index_covers, is_covered, may_be_implicit, primary_key_covers};
+use super::online::{CHECKS, RENAME_COLUMN, has_descending_keys, supports};
+use super::table::Tables;
 use super::types::{ColumnType, base_of, label};
 use crate::model::{inside, skip_quoted, unquoted};
 
 /// What [`render`] refuses in `diff`: a column it must write out that has an
-/// unknown type or something that cannot be repeated. A column the diff
-/// leaves alone, or changes without restating it, may have both.
+/// unknown type or something that cannot be repeated, and a key the server
+/// would take differently from what it says (see [`Keys`]). A column
+/// the diff leaves alone, or changes without restating it, may have both.
 pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
+    let mut tables = Tables::of(diff);
+    let mut added_foreign_keys = HashSet::new();
     for change in &diff.changes {
         match change {
             SchemaChange::CreateTable { table } => {
@@ -31,35 +39,286 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
                     .flatten()
                     .chain(table.unsupported.iter().map(String::as_str));
                 issues.extend(names.map(option_issue));
+                let keys = Keys { table, server };
+                if let Some(key) = &table.primary_key {
+                    keys.primary_key(key, &mut issues);
+                }
+                for index in &table.indexes {
+                    keys.index(index, &mut issues);
+                }
+                for fk in &table.foreign_keys {
+                    keys.foreign_key(fk, &mut issues);
+                    added_foreign_keys.insert(fk.id.clone());
+                }
+                for check in &table.checks {
+                    keys.check(check, &mut issues);
+                }
             }
-            SchemaChange::AlterTable { change, .. } => match change {
-                TableChange::AddColumn { column, .. } => {
-                    column_issues(column, &[], server, &mut issues);
-                }
-                TableChange::RenameColumn { column, .. } if !supports(server, RENAME_COLUMN) => {
-                    column_issues(column, &[], server, &mut issues);
-                }
-                TableChange::AlterColumn { from, to, position } => {
-                    if sets_default_only(from, to, position.as_ref()) {
-                        issues.extend(default_issue(to, server));
-                        issues.extend(timestamp_issue(to, server));
-                    } else {
-                        column_issues(to, &from.unsupported, server, &mut issues);
-                        // Reported with the column when `to` is NOT NULL.
-                        if to.nullable && !from.nullable && hides_nullability(to, server) {
-                            issues.push(attribute_issue(to, None, "nullability"));
+            SchemaChange::AlterTable {
+                table: name,
+                change,
+                ..
+            } => {
+                match change {
+                    TableChange::AddColumn { column, .. } => {
+                        column_issues(column, &[], server, &mut issues);
+                    }
+                    TableChange::RenameColumn { column, .. }
+                        if !supports(server, RENAME_COLUMN) =>
+                    {
+                        column_issues(column, &[], server, &mut issues);
+                    }
+                    TableChange::AlterColumn { from, to, position } => {
+                        if sets_default_only(from, to, position.as_ref()) {
+                            issues.extend(default_issue(to, server));
+                            issues.extend(timestamp_issue(to, server));
+                        } else {
+                            column_issues(to, &from.unsupported, server, &mut issues);
+                            // Reported with the column when `to` is NOT NULL.
+                            if to.nullable && !from.nullable && hides_nullability(to, server) {
+                                issues.push(attribute_issue(to, None, "nullability"));
+                            }
                         }
                     }
+                    TableChange::SetOption {
+                        option: TableOption::Tablespace { .. },
+                    } => issues.push(option_issue("tablespace")),
+                    TableChange::AddForeignKey { fk } => {
+                        added_foreign_keys.insert(fk.id.clone());
+                    }
+                    _ => {}
                 }
-                TableChange::SetOption {
-                    option: TableOption::Tablespace { .. },
-                } => issues.push(option_issue("tablespace")),
-                _ => {}
-            },
+                let unknown;
+                let table = match tables.get(name) {
+                    Some(state) => state.table(),
+                    None => {
+                        unknown = unknown_table(name);
+                        &unknown
+                    }
+                };
+                Keys { table, server }.change(change, &mut issues);
+            }
             SchemaChange::DropTable { .. } | SchemaChange::RenameTable { .. } => {}
+        }
+        tables.apply(change);
+    }
+    let before = Tables::of(diff);
+    for state in tables.all() {
+        let table = state.table();
+        let was_covered = |fk: &ForeignKey| {
+            let mut tables = before.all();
+            let before = tables.find(|t| t.table().id == table.id);
+            before.is_some_and(|t| {
+                let mut keys = t.table().foreign_keys.iter();
+                keys.any(|old| old.id == fk.id && is_covered(t.table(), old))
+            })
+        };
+        for fk in &table.foreign_keys {
+            let checked = added_foreign_keys.contains(&fk.id) || was_covered(fk);
+            if checked && !is_covered(table, fk) {
+                let columns = fk.columns.join(", ");
+                let params = [("foreign_key", fk.name.as_str()), ("columns", &columns)];
+                let code = codes::DDL_FK_NEEDS_INDEX;
+                issues.push(issue(Some(&fk.id), Some("columns"), code, &params));
+            }
         }
     }
     issues
+}
+
+/// What MySQL would take differently from what a key says, without an error:
+/// it would never load back as the draft, which would then stay pending.
+///
+/// - `DESC` where the server builds an ascending part (MySQL 5.7, MariaDB
+///   before 10.8): `descending`.
+/// - `USING HASH` where the engine builds a B-tree (InnoDB, MyISAM):
+///   `using_hash`; an unknown method: `index_type`.
+/// - A prefix as long as the whole `CHAR` / `VARCHAR` / `BINARY` /
+///   `VARBINARY` column, which the server drops: `prefix_length`.
+/// - A primary key on a nullable column, which the server makes NOT NULL:
+///   `primary_key_nullable`.
+/// - A foreign key on a table that is not InnoDB, which MyISAM and others
+///   ignore: `engine`.
+/// - An expression (key part, check) that would not stay inside its
+///   parentheses: `expression`.
+///
+/// These are `ddl.unsupported_attribute` with `params.column` the column,
+/// or else the element. Two concern the index InnoDB needs for a foreign
+/// key: `ddl.fk_needs_index` when a foreign key the diff adds, or one that
+/// had an index, has none at the end (InnoDB would create one the draft
+/// does not have, or refuse to drop the last one, 1553), and
+/// `ddl.fk_index_replaced` when a key the diff adds backs a foreign key
+/// whose index may be the one InnoDB made for it ([`may_be_implicit`]),
+/// which it then drops without a word. Dropping that index in the same
+/// draft is the way out: `nc-diff` runs the drop and the new key in one
+/// statement. `ddl.check_unsupported` for a check on MySQL before 8.0.16,
+/// which parses and ignores it.
+struct Keys<'a> {
+    /// The table as the changes before leave it.
+    table: &'a Table,
+    server: &'a ServerVersion,
+}
+
+impl Keys<'_> {
+    fn change(&self, change: &TableChange, issues: &mut Vec<ValidationIssue>) {
+        match change {
+            TableChange::AddIndex { index } => {
+                self.index(index, issues);
+                let covers = |fk: &ForeignKey| index_covers(index, &fk.columns);
+                self.implicit_index(&index.id, &index.name, covers, issues);
+            }
+            TableChange::AddPrimaryKey { key } | TableChange::ReplacePrimaryKey { to: key, .. } => {
+                self.primary_key(key, issues);
+                let covers = |fk: &ForeignKey| primary_key_covers(key, &fk.columns);
+                self.implicit_index(&key.id, "PRIMARY", covers, issues);
+            }
+            TableChange::AddForeignKey { fk } => self.foreign_key(fk, issues),
+            TableChange::AddCheck { check } => self.check(check, issues),
+            // None to drop: `load_model` reads none there.
+            TableChange::DropCheck { check } => {
+                issues.extend(check_version_issue(check, self.server))
+            }
+            _ => {}
+        }
+    }
+
+    fn column(&self, name: &str) -> Option<&Column> {
+        let columns = self.table.columns.iter();
+        columns
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    fn index(&self, index: &Index, issues: &mut Vec<ValidationIssue>) {
+        let push = |issues: &mut Vec<ValidationIssue>, column: &str, attribute: &str| {
+            issues.push(key_issue(
+                &index.id,
+                column,
+                attribute,
+                ("index", &index.name),
+            ));
+        };
+        for part in &index.parts {
+            let column = part.column.as_deref().unwrap_or(&index.name);
+            if part.descending && !has_descending_keys(self.server) {
+                push(issues, column, "descending");
+            }
+            if let (Some(length), Some(c)) = (part.length, part.column.as_deref()) {
+                let whole = self
+                    .column(c)
+                    .and_then(|c| ColumnType::parse(&c.data_type))
+                    .and_then(|t| t.fixed_length());
+                if whole.is_some_and(|whole| length >= whole) {
+                    push(issues, column, "prefix_length");
+                }
+            }
+            if part
+                .expression
+                .as_deref()
+                .is_some_and(|e| !is_one_expression(e))
+            {
+                push(issues, column, "expression");
+            }
+        }
+        match IndexKind::of(index) {
+            None => push(issues, &index.name, "index_type"),
+            Some(IndexKind::Plain(Some("HASH"))) if !self.has_hash_indexes() => {
+                push(issues, &index.name, "using_hash");
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// MEMORY and NDB build hash indexes; the others a B-tree, InnoDB and
+    /// MyISAM without a word (8.0 adds a note).
+    fn has_hash_indexes(&self) -> bool {
+        let engine = self.table.options.engine.as_deref().unwrap_or("InnoDB");
+        let engine = engine.to_ascii_lowercase();
+        matches!(engine.as_str(), "memory" | "heap" | "ndb" | "ndbcluster")
+    }
+
+    fn primary_key(&self, key: &PrimaryKey, issues: &mut Vec<ValidationIssue>) {
+        for name in &key.columns {
+            if let Some(c) = self.column(name).filter(|c| c.nullable) {
+                issues.push(attribute_issue(c, None, "primary_key_nullable"));
+            }
+        }
+    }
+
+    fn foreign_key(&self, fk: &ForeignKey, issues: &mut Vec<ValidationIssue>) {
+        let engine = self.table.options.engine.as_deref().unwrap_or("InnoDB");
+        let keeps = matches!(
+            engine.to_ascii_lowercase().as_str(),
+            "innodb" | "ndb" | "ndbcluster"
+        );
+        if !keeps {
+            let issue = key_issue(&fk.id, &fk.name, "engine", ("foreign_key", &fk.name));
+            issues.push(issue);
+        }
+    }
+
+    fn check(&self, check: &Check, issues: &mut Vec<ValidationIssue>) {
+        check_issues(check, self.server, issues);
+    }
+
+    /// See [`Keys`]: `covers` tells which foreign keys the new key backs.
+    fn implicit_index(
+        &self,
+        id: &ElementId,
+        added: &str,
+        covers: impl Fn(&ForeignKey) -> bool,
+        issues: &mut Vec<ValidationIssue>,
+    ) {
+        for fk in self.table.foreign_keys.iter().filter(|fk| covers(fk)) {
+            let mut implicit = self.table.indexes.iter().filter(|i| {
+                !i.name.eq_ignore_ascii_case(added)
+                    && may_be_implicit(i, fk, &self.table.table.name)
+            });
+            if let Some(index) = implicit.next() {
+                let params = [("index", index.name.as_str()), ("foreign_key", &fk.name)];
+                let code = codes::DDL_FK_INDEX_REPLACED;
+                issues.push(issue(Some(id), None, code, &params));
+            }
+        }
+    }
+}
+
+/// A table the diff says nothing about: no columns, keys or engine to go by.
+fn unknown_table(name: &TableRef) -> Table {
+    Table {
+        id: ElementId(String::new()),
+        table: name.clone(),
+        columns: Vec::new(),
+        primary_key: None,
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        options: Default::default(),
+        referenced_by: Vec::new(),
+        has_rows: None,
+        unsupported: Vec::new(),
+    }
+}
+
+/// MySQL before 8.0.16 parses a check and ignores it.
+fn check_version_issue(check: &Check, server: &ServerVersion) -> Option<ValidationIssue> {
+    let ignored = server.product == SqlProduct::MySql && !supports(server, CHECKS);
+    ignored.then(|| {
+        let version = format!("{}.{}.{}", server.major, server.minor, server.patch);
+        let params = [("version", version.as_str())];
+        issue(Some(&check.id), None, codes::DDL_CHECK_UNSUPPORTED, &params)
+    })
+}
+
+fn check_issues(check: &Check, server: &ServerVersion, issues: &mut Vec<ValidationIssue>) {
+    issues.extend(check_version_issue(check, server));
+    if !is_one_expression(&check.expression) {
+        let field = Some("expression");
+        let attribute = ("check", check.name.as_str());
+        let mut issue = key_issue(&check.id, &check.name, "expression", attribute);
+        issue.field = field.map(str::to_owned);
+        issues.push(issue);
+    }
 }
 
 /// Whether a `TIMESTAMP NOT NULL` without a default may get one, and `ON
@@ -73,13 +332,13 @@ fn adds_timestamp_default(server: &ServerVersion) -> bool {
 }
 
 fn issue(
-    c: Option<&Column>,
+    element: Option<&ElementId>,
     field: Option<&str>,
     code: &str,
     params: &[(&str, &str)],
 ) -> ValidationIssue {
     ValidationIssue {
-        element: c.map(|c| c.id.clone()),
+        element: element.cloned(),
         field: field.map(str::to_owned),
         code: code.to_owned(),
         params: params
@@ -96,7 +355,29 @@ fn option_issue(name: &str) -> ValidationIssue {
 
 fn attribute_issue(c: &Column, field: Option<&str>, attribute: &str) -> ValidationIssue {
     let params = [("column", c.name.as_str()), ("attribute", attribute)];
-    issue(Some(c), field, codes::DDL_UNSUPPORTED_ATTRIBUTE, &params)
+    issue(
+        Some(&c.id),
+        field,
+        codes::DDL_UNSUPPORTED_ATTRIBUTE,
+        &params,
+    )
+}
+
+/// `ddl.unsupported_attribute` of a key or check `element`; `column` is the
+/// column at fault or the element's name, `named` names the element.
+fn key_issue(
+    element: &ElementId,
+    column: &str,
+    attribute: &str,
+    named: (&str, &str),
+) -> ValidationIssue {
+    let params = [("column", column), ("attribute", attribute), named];
+    issue(
+        Some(element),
+        None,
+        codes::DDL_UNSUPPORTED_ATTRIBUTE,
+        &params,
+    )
 }
 
 /// A default that would not stay a default in the statement.
@@ -126,7 +407,7 @@ fn column_issues(
             ("data_type", c.data_type.as_str()),
         ];
         let code = codes::DDL_INVALID_TYPE;
-        issues.push(issue(Some(c), Some("data_type"), code, &params));
+        issues.push(issue(Some(&c.id), Some("data_type"), code, &params));
     }
     let forgotten = also.iter().filter(|a| !c.unsupported.contains(a));
     for attribute in c.unsupported.iter().chain(forgotten) {
