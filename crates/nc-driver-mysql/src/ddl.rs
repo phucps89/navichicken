@@ -92,12 +92,16 @@ fn alter_table(
     changes: &[&TableChange],
     opts: &DdlOptions,
 ) -> NcResult<DdlStatement> {
+    let adds_primary_key = changes
+        .iter()
+        .any(|c| matches!(c, TableChange::AddPrimaryKey { .. }));
     let members = |allow_instant| -> NcResult<Vec<Member>> {
         let renderer = Renderer(Online {
             server: &opts.server,
             table: state,
             allow_instant,
             has_rows,
+            adds_primary_key,
         });
         changes.iter().map(|c| renderer.member(c)).collect()
     };

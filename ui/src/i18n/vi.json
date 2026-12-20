@@ -306,7 +306,6 @@
       "check_unsupported": "Phiên bản máy chủ này ({{version}}) không áp dụng ràng buộc CHECK.",
       "fk_needs_index": "Khoá ngoại {{foreign_key}} cần một chỉ mục có các cột đầu tiên là {{columns}}, theo đúng thứ tự đó. Hãy thêm một chỉ mục như vậy, hoặc giữ lại chỉ mục nó đang có.",
       "fk_index_replaced": "Chỉ mục {{index}} có thể là chỉ mục máy chủ tự tạo cho khoá ngoại {{foreign_key}}. Máy chủ sẽ lặng lẽ xoá nó khi có một khoá khác bao phủ khoá ngoại đó. Hãy xoá cả {{index}} trong thiết kế.",
-      "fk_index_order": "Khoá ngoại {{foreign_key}} sẽ bị thiếu chỉ mục trên {{columns}} giữa chừng các thay đổi này, và máy chủ sẽ từ chối. Hãy áp dụng riêng chỉ mục mới trước, rồi mới đến các thay đổi còn lại.",
       "table_exists": "Đã có bảng tên {{table}}.",
       "fingerprint_mismatch": "Bảng {{table}} đã bị thay đổi trên máy chủ kể từ khi mở. Chưa có câu lệnh nào chạy; hãy tải lại để xem thay đổi.",
       "preview_stale": "Các câu lệnh sẽ chạy không còn khớp với bản xem trước. Chưa có câu lệnh nào chạy; hãy xem trước lại.",

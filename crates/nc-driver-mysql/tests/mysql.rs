@@ -3537,74 +3537,12 @@ async fn mysql_render_key_changes(version: &str) {
             .contains("DROP INDEX `fk_item_order`, ADD INDEX `ix_wide`")
     );
 
-    // Task-6-review I2: the primary key backs a foreign key and loses a
-    // dropped column, and the draft gives the key a new index and a new
-    // primary key. Refused before anything runs, with the foreign key's
-    // column repeated or not; in two drafts (the index first) it runs.
-    for (table, rows) in [
-        ("pairs_repeated", "(1, 10, 1), (1, 11, 2)"),
-        ("pairs_unique", "(1, 10, 1), (2, 11, 2)"),
-    ] {
-        let mut plain = default_session(conn).await;
-        for sql in [
-            format!(
-                "CREATE TABLE {table} (customer_id INT NOT NULL, code INT NOT NULL, id INT NOT NULL,
-                    PRIMARY KEY (customer_id, code),
-                    CONSTRAINT fk_{table} FOREIGN KEY (customer_id) REFERENCES customers (id)
-                    ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4"
-            ),
-            format!("INSERT INTO {table} VALUES {rows}"),
-        ] {
-            run(plain.as_mut(), &sql).await;
-        }
-        let pairs = load_table(conn, &db, table).await;
-        let mut draft = pairs.clone();
-        draft.columns.retain(|c| c.name != "code");
-        draft.primary_key.as_mut().unwrap().columns = vec!["id".into()];
-        draft.indexes = vec![new_index("ix_c", &["customer_id"])];
-        let fk_name = format!("fk_{table}");
-        assert_eq!(
-            issue_codes(&issues(&pairs, &draft)),
-            [(
-                codes::DDL_FK_INDEX_ORDER,
-                vec![
-                    ("columns", "customer_id"),
-                    ("foreign_key", fk_name.as_str())
-                ]
-            )]
-        );
-        let diff = nc_diff::diff_table(Some(&pairs), &draft, None);
-        let safe = ddl_options(conn, LockMode::Safe).await;
-        assert!(MySqlDialect.render_changes(&diff, &safe).is_err());
-        assert_model_eq(&load_table(conn, &db, table).await, &pairs);
-        let mut first = pairs.clone();
-        first.indexes = draft.indexes.clone();
-        let (_, first) = apply_draft(conn, s, &db, Some(&pairs), &first).await;
-        let mut second = first.clone();
-        second.columns.retain(|c| c.name != "code");
-        second.primary_key.as_mut().unwrap().columns = vec!["id".into()];
-        apply_draft(conn, s, &db, Some(&first), &second).await;
-    }
-    // Dropped without a new one: in one statement with the new index.
-    run(
-        default_session(conn).await.as_mut(),
-        "CREATE TABLE pk_only (customer_id INT NOT NULL, id INT NOT NULL,
-            PRIMARY KEY (customer_id, id),
-            CONSTRAINT fk_pk_only FOREIGN KEY (customer_id) REFERENCES customers (id)
-            ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4",
-    )
-    .await;
-    let pk_only = load_table(conn, &db, "pk_only").await;
-    let mut draft = pk_only.clone();
-    draft.primary_key = None;
-    draft.indexes = vec![new_index("ix_c", &["customer_id"])];
-    let (statements, _) = apply_draft(conn, s, &db, Some(&pk_only), &draft).await;
-    assert_eq!(labels(&statements), [LOCKING]);
-    assert!(
-        statements[0]
-            .sql
-            .contains("DROP PRIMARY KEY, ADD INDEX `ix_c`")
-    );
+    // Task-6 re-review ruling: a primary key change that touches the index
+    // a foreign key needs, with columns the old key loses, is one statement.
+    // The data repeats what it can: a part-way order would hit 1553, 1062 or
+    // 1068 here. `apply_draft` checks every label and that the table loads
+    // back as drafted.
+    check_primary_key_changes(conn, s, &db).await;
 
     // An empty table takes a foreign key without a lock.
     let notes = load_table(conn, &db, "notes").await;
@@ -3615,6 +3553,119 @@ async fn mysql_render_key_changes(version: &str) {
     assert_eq!(labels(&statements), [INSTANT]);
     assert!(statements[0].sql.ends_with(", ALGORITHM=COPY"));
     db.cleanup().await;
+}
+
+/// The primary key changes of Task-6 re-review, each on a table of its own
+/// with repeated values: `(name, columns and keys, rows, edit, labels)`.
+async fn check_primary_key_changes(conn: &dyn Connection, s: &mut dyn SqlSession, db: &TestDb) {
+    fn drop_code(t: &mut Table) {
+        t.columns.retain(|c| c.name != "code");
+    }
+    fn backing_index(t: &mut Table) {
+        t.indexes = vec![new_index("ix_c", &["customer_id"])];
+    }
+    let pair_key = "customer_id INT NOT NULL, code INT NOT NULL, id INT NOT NULL,
+        PRIMARY KEY (customer_id, code)";
+    let repeated = "(1, 10, 1), (1, 11, 2)";
+    let cases: Vec<(&str, &str, &str, Edit, Impact)> = vec![
+        (
+            "pk_new_index",
+            pair_key,
+            repeated,
+            |t| {
+                drop_code(t);
+                t.primary_key = Some(new_primary_key(&["id"]));
+                backing_index(t);
+            },
+            Impact::Rewrite,
+        ),
+        (
+            "pk_surrogate",
+            pair_key,
+            repeated,
+            |t| {
+                drop_code(t);
+                t.columns.insert(
+                    0,
+                    Column {
+                        nullable: false,
+                        auto_increment: true,
+                        ..new_column("sid", "int")
+                    },
+                );
+                t.primary_key = Some(new_primary_key(&["sid"]));
+                backing_index(t);
+            },
+            Impact::Locking,
+        ),
+        // N2: the final key forbids repeated `customer_id`.
+        (
+            "pk_shrinks",
+            pair_key,
+            "(1, 10, 1), (2, 11, 2)",
+            |t| {
+                drop_code(t);
+                t.primary_key = Some(new_primary_key(&["customer_id"]));
+            },
+            Impact::Rewrite,
+        ),
+        (
+            "pk_keeps_first",
+            pair_key,
+            repeated,
+            |t| {
+                drop_code(t);
+                t.primary_key = Some(new_primary_key(&["customer_id", "id"]));
+            },
+            Impact::Rewrite,
+        ),
+        (
+            "pk_dropped",
+            pair_key,
+            repeated,
+            |t| {
+                drop_code(t);
+                t.primary_key = None;
+                backing_index(t);
+            },
+            Impact::Locking,
+        ),
+        // N1: the old key backs nothing and loses `code`; `note` repeats.
+        (
+            "pk_n1",
+            "customer_id INT NOT NULL, note VARCHAR(10) NOT NULL, code INT NOT NULL,
+                id INT NOT NULL, PRIMARY KEY (note, code), KEY ix_customer (customer_id)",
+            "(1, 'a', 10, 1), (1, 'a', 11, 2)",
+            |t| {
+                drop_code(t);
+                t.indexes.clear();
+                t.primary_key = Some(new_primary_key(&["customer_id", "id"]));
+            },
+            Impact::Rewrite,
+        ),
+    ];
+    let mut plain = default_session(conn).await;
+    for (table, columns, rows, edit, impact) in cases {
+        for sql in [
+            format!(
+                "CREATE TABLE {table} ({columns},
+                    CONSTRAINT fk_{table} FOREIGN KEY (customer_id) REFERENCES customers (id)
+                    ON DELETE NO ACTION ON UPDATE NO ACTION) DEFAULT CHARSET = utf8mb4"
+            ),
+            format!("INSERT INTO {table} VALUES {rows}"),
+        ] {
+            run(plain.as_mut(), &sql).await;
+        }
+        let original = load_table(conn, db, table).await;
+        let mut draft = original.clone();
+        edit(&mut draft);
+        let (statements, _) = apply_draft(conn, s, db, Some(&original), &draft).await;
+        assert_eq!(statements.len(), 1, "{table}: {statements:?}");
+        assert!(statements[0].sql.contains("DROP PRIMARY KEY"), "{table}");
+        assert!(statements[0].sql.contains("DROP COLUMN `code`"), "{table}");
+        assert_eq!(statements[0].impact, impact, "{table}");
+        assert!(statements[0].data_loss, "{table}");
+    }
 }
 
 /// Key edits on a table of [`mysql_render_labels_per_table_kind`], each a

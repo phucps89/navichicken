@@ -107,7 +107,7 @@ pub(crate) fn design_issues(diff: &SchemaDiff, server: &ServerVersion) -> Vec<Va
             backing.after(&tables, change);
         }
     }
-    issues.extend(backing.issues(&tables));
+    issues.extend(backing.issues());
     issues
 }
 
@@ -186,27 +186,21 @@ impl Backing {
         }
     }
 
-    /// `ddl.fk_index_order` when the diff ends with an index for the key but
-    /// gives it too late, else `ddl.fk_needs_index`.
-    fn issues(&self, tables: &Tables) -> Vec<ValidationIssue> {
-        let backed_at_end = |id: &ElementId| {
-            tables.all().any(|state| {
-                let t = state.table();
-                let mut fks = t.foreign_keys.iter();
-                fks.any(|fk| fk.id == *id && is_covered(t, fk))
-            })
-        };
+    /// `ddl.fk_needs_index` for each key some statement leaves without an
+    /// index: at the end of the diff, or (an order `nc-diff` does not give)
+    /// part-way.
+    fn issues(&self) -> Vec<ValidationIssue> {
         self.lost
             .iter()
             .map(|(id, name, columns)| {
-                let code = if backed_at_end(id) {
-                    codes::DDL_FK_INDEX_ORDER
-                } else {
-                    codes::DDL_FK_NEEDS_INDEX
-                };
                 let columns = columns.join(", ");
                 let params = [("foreign_key", name.as_str()), ("columns", &columns)];
-                issue(Some(id), Some("columns"), code, &params)
+                issue(
+                    Some(id),
+                    Some("columns"),
+                    codes::DDL_FK_NEEDS_INDEX,
+                    &params,
+                )
             })
             .collect()
     }

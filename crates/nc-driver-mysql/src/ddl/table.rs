@@ -276,10 +276,6 @@ impl Tables {
         self.0.iter().find(|t| t.table.table == *table)
     }
 
-    pub(super) fn all(&self) -> impl Iterator<Item = &TableState> {
-        self.0.iter()
-    }
-
     pub(super) fn apply(&mut self, change: &SchemaChange) {
         match change {
             SchemaChange::CreateTable { table } => self.0.push(TableState::new(table)),

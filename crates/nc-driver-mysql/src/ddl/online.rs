@@ -112,6 +112,9 @@ pub(super) struct Online<'a> {
     pub(super) allow_instant: bool,
     /// `SchemaChange::AlterTable::has_rows`: `None` (unknown) counts as rows.
     pub(super) has_rows: Option<bool>,
+    /// The statement also adds a primary key: dropping the old one is then
+    /// part of a rebuild in place, not a copy.
+    pub(super) adds_primary_key: bool,
 }
 
 impl Online<'_> {

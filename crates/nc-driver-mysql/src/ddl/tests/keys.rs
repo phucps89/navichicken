@@ -1250,10 +1250,9 @@ fn a_group_is_explained_by_its_most_significant_member() {
     );
 }
 
-/// Task-6-review I2: the primary key backs a foreign key and loses a
-/// dropped column, and the new index for the key comes with a new primary
-/// key: no order runs it without a refusal part-way, so it is refused
-/// before anything runs. Without the dropped column it is one statement.
+/// Task-6 re-review ruling: the primary key backs a foreign key and loses
+/// a dropped column; the whole key change is one statement, which the
+/// server applies at once (no 1553, 1062 or 1068 part-way).
 #[test]
 fn a_primary_key_that_backs_a_foreign_key_and_loses_a_column() {
     let mut original = keyed();
@@ -1263,42 +1262,55 @@ fn a_primary_key_that_backs_a_foreign_key_and_loses_a_column() {
         columns: vec!["total".into(), "code".into()],
         ..primary_key("id")
     });
+    let render = |draft: &Table| {
+        let diff = nc_diff::diff_table(Some(&original), draft, None);
+        assert_eq!(key_issues(&diff, &v8_0_36()), []);
+        let mut s = MySqlDialect
+            .render_changes(&diff, &opts(v8_0_36(), 5))
+            .unwrap();
+        assert_eq!(s.len(), 1, "{s:?}");
+        s.remove(0)
+    };
     let mut draft = original.clone();
     draft.columns.retain(|c| c.name != "code");
     draft.primary_key = Some(primary_key("id"));
     draft.indexes = vec![index("ix_total", "total")];
-    let diff = nc_diff::diff_table(Some(&original), &draft, None);
+    let s = render(&draft);
     assert_eq!(
-        key_issues(&diff, &v8_0_36()),
-        [(
-            codes::DDL_FK_INDEX_ORDER.to_owned(),
-            "columns=total foreign_key=fk_total".to_owned()
-        )]
+        s.sql,
+        "ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, DROP COLUMN `code`, \
+         ADD PRIMARY KEY (`id`), ADD INDEX `ix_total` (`total`), ALGORITHM=INPLACE, LOCK=NONE"
     );
-    // Applied in two drafts it runs: the index first.
-    let mut first = original.clone();
-    first.indexes = vec![index("ix_total", "total")];
-    let diff = nc_diff::diff_table(Some(&original), &first, None);
-    assert_eq!(key_issues(&diff, &v8_0_36()), []);
-    let diff = nc_diff::diff_table(Some(&first), &draft, None);
-    assert_eq!(key_issues(&diff, &v8_0_36()), []);
+    // Explained by the column it loses: data_loss comes first.
+    assert_eq!(
+        (s.impact, s.data_loss, s.explain_key.as_str()),
+        (Impact::Rewrite, true, explain::MYSQL_DROP_COLUMN_REWRITE)
+    );
+
+    // The key keeps backing the foreign key without `code` (N2).
+    let mut draft = original.clone();
+    draft.columns.retain(|c| c.name != "code");
+    draft.primary_key = Some(primary_key("total"));
+    let s = render(&draft);
+    assert_eq!(
+        s.sql,
+        "ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, DROP COLUMN `code`, \
+         ADD PRIMARY KEY (`total`), ALGORITHM=INPLACE, LOCK=NONE"
+    );
+    assert_eq!((s.impact, s.data_loss), (Impact::Rewrite, true));
 
     // Dropped without a new one: with the new index, under a lock.
     let mut draft = original.clone();
     draft.primary_key = None;
     draft.indexes = vec![index("ix_total", "total")];
-    let diff = nc_diff::diff_table(Some(&original), &draft, None);
-    let s = MySqlDialect
-        .render_changes(&diff, &opts(v8_0_36(), 5))
-        .unwrap();
-    assert_eq!(s.len(), 1, "{s:?}");
+    let s = render(&draft);
     assert_eq!(
-        s[0].sql,
+        s.sql,
         "ALTER TABLE `shop`.`orders` DROP PRIMARY KEY, ADD INDEX `ix_total` (`total`), \
          ALGORITHM=INPLACE, LOCK=NONE"
     );
     assert_eq!(
-        (s[0].impact, s[0].explain_key.as_str()),
+        (s.impact, s.explain_key.as_str()),
         (Impact::Locking, explain::MYSQL_DROP_PRIMARY_KEY)
     );
 }

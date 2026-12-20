@@ -200,9 +200,15 @@ impl Renderer<'_> {
                 let sql = format!("DROP PRIMARY KEY, ADD {}", primary_key_sql(to)?);
                 Ok(self.primary_key(sql, to, explain::MYSQL_REPLACE_PRIMARY_KEY))
             }
+            // Alone, the server refuses it in place; with a new key in the
+            // same statement it rebuilds the table in place (8.0.46).
             TableChange::DropPrimaryKey { .. } => Ok(Member::new(
                 "DROP PRIMARY KEY".to_owned(),
-                Prediction::copy(),
+                if self.0.adds_primary_key {
+                    self.0.rebuild(false)
+                } else {
+                    Prediction::copy()
+                },
                 explain::MYSQL_DROP_PRIMARY_KEY,
             )),
             TableChange::AddForeignKey { fk } => self.add_foreign_key(fk),
