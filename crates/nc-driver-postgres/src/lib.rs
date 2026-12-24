@@ -5,7 +5,7 @@
 //!   database, max 2 connections each, for at most 2 databases at a time) +
 //!   one dedicated server connection per editor session ([`PgSession`]).
 //! * [`PgDialect`]: identifier quoting and literals that do not depend on
-//!   `standard_conforming_strings`.
+//!   `standard_conforming_strings`, and the table designer's DDL (`ddl`).
 //! * [`PgIntrospector`]: catalog lists, keys, DDL, completion data and the
 //!   normalized table model (`model`).
 //! * [`tls`]: rustls settings per [`TlsMode`].
@@ -27,6 +27,7 @@
 //!   mode applies.
 
 mod connect;
+mod ddl;
 mod dialect;
 mod introspect;
 mod model;

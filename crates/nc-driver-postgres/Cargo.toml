@@ -28,6 +28,9 @@ deadpool-postgres = { version = "0.15", default-features = false, features = ["r
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+insta.workspace = true
+# `pg_render_create_with_fk_roundtrip` and the other render tests diff a draft (F14).
+nc-diff = { path = "../nc-diff" }
 nc-testkit = { path = "../nc-testkit" }
 nc-tunnel = { path = "../nc-tunnel" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util"] }

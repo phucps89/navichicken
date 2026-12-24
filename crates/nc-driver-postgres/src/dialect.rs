@@ -16,8 +16,9 @@
 
 use std::fmt::Write as _;
 
-use nc_core::ddl::ServerVersion;
-use nc_core::{SqlDialect, SqlFlavor, TableRef, Value};
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ServerVersion};
+use nc_core::model::{SchemaDiff, Table, ValidationIssue};
+use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgDialect;
@@ -94,10 +95,34 @@ impl SqlDialect for PgDialect {
             _ => self.quote_ident(&t.name),
         }
     }
+
+    /// See [`crate::ddl::design_issues`].
+    fn validate_design(
+        &self,
+        _draft: &Table,
+        diff: &SchemaDiff,
+        _server: &ServerVersion,
+    ) -> Vec<ValidationIssue> {
+        crate::ddl::design_issues(diff)
+    }
+
+    /// See [`crate::ddl::render`]; the same on every version and in both
+    /// lock modes (`LockMode` only lifts `requires_lock`, in the apply gate).
+    fn render_changes(&self, diff: &SchemaDiff, _opts: &DdlOptions) -> NcResult<Vec<DdlStatement>> {
+        crate::ddl::render(diff)
+    }
+
+    fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {
+        crate::ddl::session_setup(opts)
+    }
+
+    fn ddl_failure(&self, e: &NcError) -> DdlFailure {
+        crate::ddl::failure(e)
+    }
 }
 
 /// A string literal that does not depend on `standard_conforming_strings`.
-fn string_literal(s: &str) -> String {
+pub(crate) fn string_literal(s: &str) -> String {
     if !s.chars().any(needs_escape) {
         return format!("'{}'", s.replace('\'', "''"));
     }

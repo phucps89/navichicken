@@ -1,0 +1,62 @@
+---
+source: crates/nc-driver-postgres/src/ddl.rs
+expression: snapshot(&statements)
+---
+[Instant] ALTER TABLE "public"."t" DROP CONSTRAINT "fk_old"
+  explain pg_drop_foreign_key {"foreign_key": "fk_old"}
+[Instant] ALTER TABLE "public"."t" DROP CONSTRAINT "t_cv_check"
+  explain pg_drop_check {"check": "t_cv_check"}
+[Instant, data_loss] DROP INDEX "public"."t_v"
+  explain pg_drop_index {"index": "t_v"}
+[Instant] DROP INDEX "public"."t_lower_e"
+  explain pg_drop_index {"index": "t_lower_e"}
+[Instant, data_loss] ALTER TABLE "public"."t" DROP COLUMN "e"
+  explain pg_drop_column {"column": "e"}
+[Instant] ALTER TABLE "public"."t" RENAME COLUMN "n" TO "amount"
+  explain pg_rename_column {"column": "amount", "from": "n"}
+[Instant] ALTER TABLE "public"."t" ALTER COLUMN "amount" TYPE numeric(12,2)
+  explain pg_column_type {"column": "amount", "from": "numeric(10,2)", "to": "numeric(12,2)"}
+[Instant] COMMENT ON COLUMN "public"."t"."amount" IS 'tiền'
+  explain pg_column_comment {"column": "amount"}
+[Rewrite, requires_lock] ALTER TABLE "public"."t" ALTER COLUMN "a" TYPE bigint USING "a"::bigint
+  explain pg_column_type_rewrite {"column": "a", "from": "integer", "to": "bigint"}
+[Locking, data_loss, requires_lock] ALTER TABLE "public"."t" ALTER COLUMN "a" SET NOT NULL
+  explain pg_column_not_null {"column": "a"}
+[Instant] ALTER TABLE "public"."t" ALTER COLUMN "a" SET DEFAULT '0'
+  explain pg_column_default {"column": "a"}
+[Rewrite, requires_lock] ALTER TABLE "public"."t" SET TABLESPACE "fast"
+  explain pg_set_tablespace {"tablespace": "fast"}
+[Instant] ALTER TABLE "public"."t" ADD COLUMN "at" timestamp with time zone DEFAULT (now())
+  explain pg_add_column {"column": "at"}
+[Locking, requires_lock] ALTER TABLE "public"."t" ADD CONSTRAINT "t_pkey" PRIMARY KEY ("id")
+  explain pg_add_primary_key {"columns": "id"}
+[Instant] ALTER TABLE "public"."t" ADD CONSTRAINT "ck" CHECK ((a >= 0)) NOT VALID
+  explain pg_add_check_not_valid {"check": "ck"}
+[Instant] ALTER TABLE "public"."t" ADD CONSTRAINT "fk_r" FOREIGN KEY ("a") REFERENCES "public"."r" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID
+  explain pg_add_foreign_key_not_valid {"foreign_key": "fk_r", "table": "r"}
+[Instant] CREATE TABLE "public"."log" (
+  "line" text
+)
+  explain pg_create_table {"table": "log"}
+[InPlace, after_transaction] CREATE UNIQUE INDEX CONCURRENTLY "t_cv_key" ON "public"."t" USING btree ("cv")
+  explain pg_add_index_concurrently {"index": "t_cv_key"}
+  cleanup DROP INDEX CONCURRENTLY IF EXISTS "public"."t_cv_key"
+[Instant, after_transaction] ALTER TABLE "public"."t" ADD CONSTRAINT "t_cv_key" UNIQUE USING INDEX "t_cv_key"
+  explain pg_attach_unique {"name": "t_cv_key"}
+  cleanup DROP INDEX CONCURRENTLY IF EXISTS "public"."t_cv_key"
+[InPlace, after_transaction] ALTER TABLE "public"."t" VALIDATE CONSTRAINT "ck"
+  explain pg_validate_check {"check": "ck"}
+  cleanup ALTER TABLE "public"."t" DROP CONSTRAINT IF EXISTS "ck"
+[InPlace, after_transaction] ALTER TABLE "public"."t" VALIDATE CONSTRAINT "fk_r"
+  explain pg_validate_foreign_key {"foreign_key": "fk_r", "table": "r"}
+  cleanup ALTER TABLE "public"."t" DROP CONSTRAINT IF EXISTS "fk_r"
+[Instant] DROP INDEX "public"."t_v"
+  explain pg_drop_index {"index": "t_v"}
+[Instant] ALTER TABLE "public"."t" ALTER COLUMN "v" TYPE text
+  explain pg_column_type {"column": "v", "from": "character varying(10)", "to": "text"}
+[Rewrite, requires_lock] ALTER TABLE "public"."t" ALTER COLUMN "a" TYPE bigint USING "a"::bigint
+  explain pg_column_type_rewrite {"column": "a", "from": "integer", "to": "bigint"}
+[Locking, requires_lock] CREATE INDEX "ix" ON "public"."t" USING btree ("a")
+  explain pg_add_index_locking {"index": "ix"}
+[Locking, requires_lock] ALTER TABLE "public"."t" ADD CONSTRAINT "fk" FOREIGN KEY ("a") REFERENCES "public"."r" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION
+  explain pg_add_foreign_key_locking {"foreign_key": "fk", "table": "r"}

@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
-use nc_core::ddl::{ServerVersion, SqlProduct};
+use nc_core::ddl::{
+    DdlFailure, DdlOptions, DdlStatement, Impact, LockMode, ServerVersion, SqlProduct,
+};
 use nc_core::model::{
-    Check, Column, ColumnDefault, FkAction, ForeignKey, GeneratedColumn, IdentityKind,
-    InboundForeignKey, Index, IndexPart, ModelScope, SchemaModel, Table, TableOptions,
+    Check, Column, ColumnDefault, ElementId, FkAction, ForeignKey, GeneratedColumn, IdentityKind,
+    InboundForeignKey, Index, IndexPart, ModelScope, PrimaryKey, SchemaModel, Table, TableOptions,
     table_fingerprint,
 };
 use nc_core::{
@@ -2849,6 +2851,695 @@ async fn pg_load_model_has_rows_under_limited_privileges(version: &str) {
     conn.close().await;
 }
 
+// --------------------------------------------------------------- render_changes
+
+async fn ddl_options(conn: &dyn Connection) -> DdlOptions {
+    DdlOptions {
+        server: ServerVersion::parse(&conn.server_info().await.unwrap()).unwrap(),
+        lock_mode: LockMode::Safe,
+        lock_timeout_secs: 5,
+        statement_timeout_secs: None,
+    }
+}
+
+/// A session as the apply engine prepares it.
+async fn ddl_session(conn: &dyn Connection) -> Box<dyn SqlSession> {
+    let opts = ddl_options(conn).await;
+    let mut s = default_session(conn).await;
+    for sql in PgDialect.ddl_session_setup(&opts) {
+        run(s.as_mut(), &sql).await;
+    }
+    s
+}
+
+/// The statements that turn `original` into `draft`, which
+/// `validate_design` accepts.
+async fn render_draft(
+    conn: &dyn Connection,
+    original: Option<&Table>,
+    draft: &Table,
+) -> Vec<DdlStatement> {
+    let diff = nc_diff::diff_table(original, draft, None);
+    let opts = ddl_options(conn).await;
+    assert_eq!(
+        PgDialect.validate_design(draft, &diff, &opts.server),
+        vec![]
+    );
+    PgDialect.render_changes(&diff, &opts).unwrap()
+}
+
+/// Renders and runs `draft` as the apply engine does (the transactional
+/// statements in one transaction, then each other one alone), and checks
+/// that the table reads back as the draft. `s` comes from [`ddl_session`].
+async fn apply_draft(
+    conn: &dyn Connection,
+    s: &mut dyn SqlSession,
+    db: &TestDb,
+    original: Option<&Table>,
+    draft: &Table,
+) -> Vec<DdlStatement> {
+    let statements = render_draft(conn, original, draft).await;
+    run(s, "BEGIN").await;
+    for st in statements.iter().filter(|st| st.transactional) {
+        run(s, &st.sql).await;
+    }
+    run(s, "COMMIT").await;
+    for st in statements.iter().filter(|st| !st.transactional) {
+        run(s, &st.sql).await;
+    }
+    let schema = draft.table.schema.as_deref().unwrap();
+    let after = load_one(conn, db, schema, &draft.table.name).await;
+    assert_model_eq(&after, draft);
+    statements
+}
+
+/// A column the designer adds.
+fn new_column(name: &str, data_type: &str) -> Column {
+    Column {
+        id: ElementId::new(),
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable: true,
+        default: None,
+        auto_increment: false,
+        identity: None,
+        comment: None,
+        charset: None,
+        collation: None,
+        generated: None,
+        on_update: None,
+        unsupported: vec![],
+    }
+}
+
+fn new_index(name: &str, parts: Vec<IndexPart>) -> Index {
+    Index {
+        id: ElementId::new(),
+        name: name.into(),
+        parts,
+        unique: false,
+        method: Some("btree".into()),
+        is_constraint: false,
+        predicate: None,
+        unsupported: vec![],
+    }
+}
+
+fn new_check(name: &str, expression: &str) -> Check {
+    Check {
+        id: ElementId::new(),
+        name: name.into(),
+        expression: expression.into(),
+        unsupported: vec![],
+    }
+}
+
+fn new_foreign_key(name: &str, column: &str, ref_table: TableRef, ref_column: &str) -> ForeignKey {
+    ForeignKey {
+        id: ElementId::new(),
+        name: name.into(),
+        columns: vec![column.into()],
+        ref_table,
+        ref_columns: vec![ref_column.into()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        unsupported: vec![],
+    }
+}
+
+fn column_mut<'a>(t: &'a mut Table, name: &str) -> &'a mut Column {
+    t.columns
+        .iter_mut()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+/// A new table with every kind of column, key and check reads back as
+/// drafted; on an empty table every statement is instant.
+async fn pg_render_create_with_fk_roundtrip(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE SCHEMA \"Cửa hàng\"",
+        "CREATE TABLE \"Cửa hàng\".customers (id integer PRIMARY KEY)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    let t = |name: &str| TableRef {
+        database: db.database.clone(),
+        schema: Some("Cửa hàng".into()),
+        name: name.into(),
+    };
+    let mut fk = new_foreign_key("fk_customer", "customer_id", t("customers"), "id");
+    fk.on_delete = FkAction::Cascade;
+    let draft = Table {
+        id: ElementId::new(),
+        table: t("Order Items"),
+        columns: vec![
+            Column {
+                identity: Some(IdentityKind::ByDefault),
+                nullable: false,
+                ..new_column("id", "bigint")
+            },
+            Column {
+                nullable: false,
+                ..new_column("customer_id", "integer")
+            },
+            Column {
+                nullable: false,
+                default: Some(ColumnDefault::Literal { value: "0".into() }),
+                ..new_column("qty", "integer")
+            },
+            Column {
+                comment: Some("ghi chú".into()),
+                collation: Some("C".into()),
+                ..new_column("note", "character varying(40)")
+            },
+            Column {
+                default: Some(ColumnDefault::Expression {
+                    sql: "now()".into(),
+                }),
+                ..new_column("tên \"món\"", "timestamp with time zone")
+            },
+        ],
+        primary_key: Some(PrimaryKey {
+            id: ElementId::new(),
+            name: Some("Order Items_pkey".into()),
+            columns: vec!["id".into()],
+            unsupported: vec![],
+        }),
+        indexes: vec![
+            Index {
+                unique: true,
+                is_constraint: true,
+                ..new_index(
+                    "uq_customer_qty",
+                    vec![part("customer_id", false), part("qty", false)],
+                )
+            },
+            new_index("ix_qty", vec![part("qty", true)]),
+            new_index(
+                "ix_lower_note",
+                vec![IndexPart {
+                    column: None,
+                    expression: Some("lower((note)::text)".into()),
+                    length: None,
+                    descending: false,
+                }],
+            ),
+        ],
+        foreign_keys: vec![fk],
+        checks: vec![new_check("ck_qty", "(qty >= 0)")],
+        options: TableOptions {
+            comment: Some("Đơn hàng".into()),
+            ..TableOptions::default()
+        },
+        referenced_by: vec![],
+        has_rows: None,
+        unsupported: vec![],
+    };
+    let statements = apply_draft(conn.as_ref(), ddl.as_mut(), &db, None, &draft).await;
+    assert!(
+        statements[0].sql.starts_with("CREATE TABLE"),
+        "{statements:#?}"
+    );
+    for st in &statements {
+        assert_eq!(
+            (st.impact, st.transactional, st.requires_lock),
+            (Impact::Instant, true, false),
+            "{}",
+            st.sql
+        );
+    }
+    assert!(
+        statements
+            .iter()
+            .any(|st| st.sql.contains("FOREIGN KEY") && !st.sql.ends_with("NOT VALID"))
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// The rows survive a renamed column, and its index follows it.
+async fn pg_render_rename_keeps_data(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE people (id integer PRIMARY KEY, full_name text)",
+        "CREATE INDEX ix_name ON people (full_name)",
+        "INSERT INTO people VALUES (1, 'An'), (2, NULL), (3, 'Bình')",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut ddl = ddl_session(conn.as_ref()).await;
+    let original = load_one(conn.as_ref(), &db, "public", "people").await;
+    let mut draft = original.clone();
+    draft.columns[1].name = "display_name".into();
+    draft.indexes[0].parts[0].column = Some("display_name".into());
+    let statements = apply_draft(conn.as_ref(), ddl.as_mut(), &db, Some(&original), &draft).await;
+    assert_eq!(statements.len(), 1, "{statements:#?}");
+    assert_eq!(
+        statements[0].sql,
+        "ALTER TABLE \"public\".\"people\" RENAME COLUMN \"full_name\" TO \"display_name\""
+    );
+    assert_eq!(statements[0].impact, Impact::Instant);
+    let rows = run(
+        s.as_mut(),
+        "SELECT id, display_name FROM people ORDER BY id",
+    )
+    .await
+    .rows();
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Int(1), text("An")],
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), text("Bình")],
+        ]
+    );
+    conn.close().await;
+    db.cleanup().await;
+}
+
+/// What a statement did on the server.
+#[derive(Debug)]
+struct Seen {
+    /// A table (or partition) of the family got a new `relfilenode`.
+    rewritten: bool,
+    /// Rows the statement read (sequential scans and index builds), within
+    /// its transaction; `None` for a `CONCURRENTLY` statement.
+    rows_read: Option<i64>,
+    /// A writer with a short `lock_timeout` timed out while the statement
+    /// held its lock.
+    writer_waits: bool,
+}
+
+/// Sessions that watch the apply session: catalog reads, a writer, and one
+/// that holds a snapshot and a lock so that a concurrent statement waits.
+struct Watch {
+    obs: Box<dyn SqlSession>,
+    writer: Box<dyn SqlSession>,
+    holder: Box<dyn SqlSession>,
+}
+
+/// `<column> = t OR <column> IN (t's partitions)`.
+fn family(column: &str, t: &TableRef) -> String {
+    let regclass = format!(
+        "{}::regclass",
+        PgDialect.render_literal(&Value::Text(PgDialect.qualified(t)))
+    );
+    format!(
+        "({column} = {regclass} OR {column} IN \
+         (SELECT inhrelid FROM pg_catalog.pg_inherits WHERE inhparent = {regclass}))"
+    )
+}
+
+/// Rows read in `s`'s transaction from `t` and its partitions.
+async fn rows_read(s: &mut dyn SqlSession, t: &TableRef) -> i64 {
+    let sql = format!(
+        "SELECT coalesce(sum(seq_tup_read), 0)::bigint FROM pg_catalog.pg_stat_xact_user_tables \
+         WHERE {}",
+        family("relid", t)
+    );
+    match scalar(s, &sql).await {
+        Value::Int(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+impl Watch {
+    async fn new(conn: &dyn Connection) -> Self {
+        let mut writer = default_session(conn).await;
+        run(writer.as_mut(), "SET lock_timeout = '300ms'").await;
+        Watch {
+            obs: default_session(conn).await,
+            writer,
+            holder: default_session(conn).await,
+        }
+    }
+
+    async fn files(&mut self, t: &TableRef) -> Value {
+        let sql = format!(
+            "SELECT string_agg(c.relname || '=' || c.relfilenode, ',' ORDER BY c.relname) \
+             FROM pg_catalog.pg_class c WHERE {}",
+            family("c.oid", t)
+        );
+        scalar(self.obs.as_mut(), &sql).await
+    }
+
+    async fn writer_waits(&mut self, t: &TableRef) -> bool {
+        let sql = format!("UPDATE {} SET id = id WHERE false", PgDialect.qualified(t));
+        match try_run(self.writer.as_mut(), &sql).await {
+            Ok(_) => false,
+            Err(e) if PgDialect.ddl_failure(&e) == DdlFailure::LockTimeout => true,
+            Err(e) => panic!("{sql}: {e:?}"),
+        }
+    }
+
+    /// Until a backend waits for a lock in a `CONCURRENTLY` statement.
+    async fn until_waiting(&mut self) {
+        let sql = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+                   WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() \
+                   AND query LIKE '%CONCURRENTLY%'";
+        for _ in 0..100 {
+            if scalar(self.obs.as_mut(), sql).await == Value::Int(1) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("the concurrent statement never waited");
+    }
+
+    /// Runs `st` in `s` and watches it. A `CONCURRENTLY` statement runs
+    /// while the holder keeps a snapshot and a lock on the table, so that
+    /// it waits; the writer writes meanwhile. Any other statement runs in a
+    /// transaction of its own; the writer tries while it is open.
+    async fn run(
+        &mut self,
+        s: Box<dyn SqlSession>,
+        t: &TableRef,
+        st: &DdlStatement,
+    ) -> (Box<dyn SqlSession>, Seen) {
+        let before = self.files(t).await;
+        let (s, rows_read, writer_waits) = if st.sql.contains(" CONCURRENTLY ") {
+            run(
+                self.holder.as_mut(),
+                "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            )
+            .await;
+            let hold = format!("SELECT count(*) FROM {}", PgDialect.qualified(t));
+            run(self.holder.as_mut(), &hold).await;
+            let sql = st.sql.clone();
+            let task = tokio::spawn(async move {
+                let mut s = s;
+                let result = try_run(s.as_mut(), &sql).await.map(|_| ());
+                (s, result)
+            });
+            self.until_waiting().await;
+            let waits = self.writer_waits(t).await;
+            run(self.holder.as_mut(), "COMMIT").await;
+            let (s, result) = task.await.unwrap();
+            result.unwrap_or_else(|e| panic!("{}: {e:?}", st.sql));
+            (s, None, waits)
+        } else {
+            let mut s = s;
+            run(s.as_mut(), "BEGIN").await;
+            let read = rows_read(s.as_mut(), t).await;
+            run(s.as_mut(), &st.sql).await;
+            let read = rows_read(s.as_mut(), t).await - read;
+            let waits = self.writer_waits(t).await;
+            run(s.as_mut(), "COMMIT").await;
+            (s, Some(read), waits)
+        };
+        let rewritten = self.files(t).await != before;
+        let seen = Seen {
+            rewritten,
+            rows_read,
+            writer_waits,
+        };
+        (s, seen)
+    }
+
+    /// Applies `edit` to `name` of schema `lab` one statement at a time,
+    /// checks every label against what the server did, and that the table
+    /// reads back as drafted with its 50 rows. Returns the labels.
+    async fn draft(
+        &mut self,
+        s: &mut Option<Box<dyn SqlSession>>,
+        conn: &dyn Connection,
+        db: &TestDb,
+        name: &str,
+        edit: impl FnOnce(&mut Table),
+    ) -> Vec<Impact> {
+        let original = load_one(conn, db, "lab", name).await;
+        let mut draft = original.clone();
+        edit(&mut draft);
+        let statements = render_draft(conn, Some(&original), &draft).await;
+        for st in &statements {
+            let (back, seen) = self.run(s.take().unwrap(), &original.table, st).await;
+            *s = Some(back);
+            let what = format!("{} [{:?}]: {seen:?}", st.sql, st.impact);
+            match st.impact {
+                Impact::Instant => assert!(!seen.rewritten && seen.rows_read == Some(0), "{what}"),
+                Impact::InPlace => {
+                    assert!(!seen.rewritten && !seen.writer_waits, "{what}");
+                    assert!(seen.rows_read.is_none_or(|n| n > 0), "{what}");
+                }
+                Impact::Locking => assert!(
+                    !seen.rewritten && seen.writer_waits && seen.rows_read.is_some_and(|n| n > 0),
+                    "{what}"
+                ),
+                Impact::Rewrite => assert!(seen.rewritten && seen.writer_waits, "{what}"),
+            }
+        }
+        let after = load_one(conn, db, "lab", name).await;
+        assert_model_eq(&after, &draft);
+        let count = format!("SELECT count(*) FROM lab.{name}");
+        assert_eq!(scalar(self.obs.as_mut(), &count).await, Value::Int(50));
+        statements.iter().map(|st| st.impact).collect()
+    }
+}
+
+const LABEL_FIXTURE: &[&str] = &[
+    "CREATE SCHEMA lab",
+    "CREATE TABLE lab.r (id integer PRIMARY KEY)",
+    "INSERT INTO lab.r SELECT generate_series(1, 50)",
+    "CREATE TABLE lab.items (id integer NOT NULL, v varchar(10), \
+     cv varchar(10) CONSTRAINT items_cv_check CHECK (length(cv) < 9), e varchar(10), \
+     n numeric(10,2), a integer, code integer)",
+    "INSERT INTO lab.items SELECT g, 'v' || g, 'c' || g, 'e' || g, g, g, g \
+     FROM generate_series(1, 50) g",
+    "CREATE INDEX items_v ON lab.items (v)",
+    "CREATE INDEX items_lower_e ON lab.items (lower(e))",
+    "CREATE TABLE lab.events (id integer NOT NULL, v varchar(10), a integer) \
+     PARTITION BY RANGE (id)",
+    "CREATE TABLE lab.events_1 PARTITION OF lab.events FOR VALUES FROM (0) TO (25)",
+    "CREATE TABLE lab.events_2 PARTITION OF lab.events FOR VALUES FROM (25) TO (100)",
+    "INSERT INTO lab.events SELECT g, 'v' || g, g FROM generate_series(1, 50) g",
+    "CREATE INDEX events_v ON lab.events (v)",
+    // An existing directory the server owns, outside its data directory.
+    "CREATE TABLESPACE nc_ts LOCATION '/var/lib/postgresql'",
+];
+
+/// Every kind of change runs on a table with rows (and on a partitioned
+/// one) the way its label says (Task 8 ruling): `Instant` reads no row and
+/// rewrites nothing, `InPlace` lets a writer through, `Locking` reads the
+/// rows while a writer waits, `Rewrite` writes a new `relfilenode` while a
+/// writer waits.
+async fn pg_render_labels_match_the_server(version: &str) {
+    use Impact::{InPlace, Instant, Locking, Rewrite};
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let c = conn.as_ref();
+    let mut s = default_session(c).await;
+    for sql in LABEL_FIXTURE {
+        run(s.as_mut(), sql).await;
+    }
+    let mut w = Watch::new(c).await;
+    let mut ddl = Some(ddl_session(c).await);
+    let lab = |name: &str| TableRef {
+        database: db.database.clone(),
+        schema: Some("lab".into()),
+        name: name.into(),
+    };
+    let d = &mut ddl;
+
+    let adds = w
+        .draft(d, c, &db, "items", |t| {
+            t.columns.push(new_column("note", "text"));
+            t.columns.push(Column {
+                nullable: false,
+                default: Some(ColumnDefault::Literal { value: "0".into() }),
+                ..new_column("qty", "integer")
+            });
+            t.columns.push(Column {
+                default: Some(ColumnDefault::Expression {
+                    sql: "now()".into(),
+                }),
+                ..new_column("at", "timestamp with time zone")
+            });
+        })
+        .await;
+    assert_eq!(adds, [Instant, Instant, Instant]);
+    let volatile = w
+        .draft(d, c, &db, "items", |t| {
+            t.columns.push(Column {
+                default: Some(ColumnDefault::Expression {
+                    sql: "random()".into(),
+                }),
+                ..new_column("r", "double precision")
+            });
+        })
+        .await;
+    assert_eq!(volatile, [Rewrite]);
+    let identity = w
+        .draft(d, c, &db, "items", |t| {
+            t.columns.push(Column {
+                identity: Some(IdentityKind::ByDefault),
+                nullable: false,
+                ..new_column("seq", "bigint")
+            });
+        })
+        .await;
+    assert_eq!(identity, [Rewrite]);
+    // Longer types: `v` has a plain index, `n` nothing.
+    let relabels = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "v").data_type = "character varying(20)".into();
+            column_mut(t, "n").data_type = "numeric(12,2)".into();
+        })
+        .await;
+    assert_eq!(relabels, [Instant, Instant]);
+    // The same, but `cv` has a check and `e` an index on an expression.
+    let dependents = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "cv").data_type = "character varying(20)".into();
+            column_mut(t, "e").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(dependents, [Locking, Locking]);
+    let retype = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "a").data_type = "bigint".into()
+        })
+        .await;
+    assert_eq!(retype, [Rewrite]);
+    let not_null = w
+        .draft(d, c, &db, "items", |t| column_mut(t, "a").nullable = false)
+        .await;
+    assert_eq!(not_null, [Locking]);
+    let metadata = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "note").comment = Some("ghi chú".into());
+            let qty = column_mut(t, "qty");
+            qty.nullable = true;
+            qty.default = Some(ColumnDefault::Literal { value: "1".into() });
+        })
+        .await;
+    assert_eq!(metadata, [Instant, Instant, Instant]);
+    let index = w
+        .draft(d, c, &db, "items", |t| {
+            t.indexes.push(new_index("items_a", vec![part("a", false)]));
+        })
+        .await;
+    assert_eq!(index, [InPlace]);
+    let unique = w
+        .draft(d, c, &db, "items", |t| {
+            t.indexes.push(Index {
+                unique: true,
+                is_constraint: true,
+                ..new_index("items_id_key", vec![part("id", false)])
+            });
+        })
+        .await;
+    assert_eq!(unique, [InPlace, Instant]);
+    let dropped = w
+        .draft(d, c, &db, "items", |t| {
+            t.indexes.retain(|i| i.name != "items_v")
+        })
+        .await;
+    assert_eq!(dropped, [InPlace]);
+    let renamed = w
+        .draft(d, c, &db, "items", |t| {
+            let i = t.indexes.iter_mut().find(|i| i.name == "items_lower_e");
+            i.unwrap().name = "items_e_lower".into();
+        })
+        .await;
+    assert_eq!(renamed, [Instant]);
+    let pk = w
+        .draft(d, c, &db, "items", |t| {
+            t.primary_key = Some(PrimaryKey {
+                id: ElementId::new(),
+                name: Some("items_pkey".into()),
+                columns: vec!["id".into()],
+                unsupported: vec![],
+            });
+        })
+        .await;
+    assert_eq!(pk, [Locking]);
+    let constraints = w
+        .draft(d, c, &db, "items", |t| {
+            let fk = new_foreign_key("items_code_fk", "code", lab("r"), "id");
+            t.foreign_keys.push(fk);
+            t.checks.push(new_check("items_a_check", "(a >= 0)"));
+        })
+        .await;
+    assert_eq!(constraints, [Instant, Instant, InPlace, InPlace]);
+    let drops = w
+        .draft(d, c, &db, "items", |t| {
+            t.foreign_keys.clear();
+            t.checks.retain(|k| k.name != "items_a_check");
+            t.primary_key = None;
+        })
+        .await;
+    assert_eq!(drops, [Instant, Instant, Instant]);
+    let columns = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "note").name = "remark".into();
+            t.columns.retain(|k| k.name != "r");
+        })
+        .await;
+    assert_eq!(columns, [Instant, Instant]);
+    let moved = w
+        .draft(d, c, &db, "items", |t| {
+            t.options.tablespace = Some("nc_ts".into())
+        })
+        .await;
+    assert_eq!(moved, [Rewrite]);
+
+    // A partitioned table: no CONCURRENTLY, no NOT VALID foreign key, and
+    // its indexes are rebuilt by a type change that keeps the rows.
+    let p_index = w
+        .draft(d, c, &db, "events", |t| {
+            t.indexes
+                .push(new_index("events_a", vec![part("a", false)]));
+        })
+        .await;
+    assert_eq!(p_index, [Locking]);
+    let p_relabel = w
+        .draft(d, c, &db, "events", |t| {
+            column_mut(t, "v").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(p_relabel, [Locking]);
+    let p_constraints = w
+        .draft(d, c, &db, "events", |t| {
+            let fk = new_foreign_key("events_a_fk", "a", lab("r"), "id");
+            t.foreign_keys.push(fk);
+            t.checks.push(new_check("events_a_check", "(a >= 0)"));
+        })
+        .await;
+    assert_eq!(p_constraints, [Instant, Locking, InPlace]);
+    let p_retype = w
+        .draft(d, c, &db, "events", |t| {
+            column_mut(t, "a").data_type = "bigint".into()
+        })
+        .await;
+    assert_eq!(p_retype, [Rewrite]);
+    let p_metadata = w
+        .draft(d, c, &db, "events", |t| {
+            t.indexes.retain(|i| i.name != "events_v");
+            t.columns.push(Column {
+                default: Some(ColumnDefault::Literal { value: "1".into() }),
+                ..new_column("b", "integer")
+            });
+        })
+        .await;
+    assert_eq!(p_metadata, [Instant, Instant]);
+    let p_moved = w
+        .draft(d, c, &db, "events", |t| {
+            t.options.tablespace = Some("nc_ts".into())
+        })
+        .await;
+    assert_eq!(p_moved, [Instant]);
+
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -2905,4 +3596,7 @@ versions!(
     pg_load_model_has_rows_under_limited_privileges,
     pg_load_model_pins_session_settings,
     pg_normalize_type_keeps_server_spellings,
+    pg_render_create_with_fk_roundtrip,
+    pg_render_rename_keeps_data,
+    pg_render_labels_match_the_server,
 );

@@ -370,6 +370,77 @@ pub mod explain {
     /// A change group that locks the table and loses data in another member
     /// than the one that locks it; `params.columns`, comma-separated.
     pub const MYSQL_LOCKING_WITH_DATA_LOSS: &str = "mysql_locking_with_data_loss";
+
+    // PostgreSQL (Task 8). Labels and locks as probed on 12 and 16.
+    pub const PG_CREATE_TABLE: &str = "pg_create_table";
+    pub const PG_DROP_TABLE: &str = "pg_drop_table";
+    /// `params.from`, `params.table` (the new name).
+    pub const PG_RENAME_TABLE: &str = "pg_rename_table";
+    /// `params.table`.
+    pub const PG_TABLE_COMMENT: &str = "pg_table_comment";
+    /// `params.tablespace`: a table with storage, rewritten.
+    pub const PG_SET_TABLESPACE: &str = "pg_set_tablespace";
+    /// `params.tablespace`: a partitioned table, only future partitions.
+    pub const PG_SET_TABLESPACE_PARTITIONED: &str = "pg_set_tablespace_partitioned";
+    /// `params.column`, as for every `pg_*_column*`, `pg_column_*` and
+    /// `pg_drop_identity` key.
+    pub const PG_ADD_COLUMN: &str = "pg_add_column";
+    /// An identity, a stored generated column, a default that may differ per
+    /// row, or a type that may check every row.
+    pub const PG_ADD_COLUMN_REWRITE: &str = "pg_add_column_rewrite";
+    pub const PG_DROP_COLUMN: &str = "pg_drop_column";
+    /// `params.from`, `params.column` (the new name).
+    pub const PG_RENAME_COLUMN: &str = "pg_rename_column";
+    /// `params.from`, `params.to`: the types. The rows are kept as they are.
+    pub const PG_COLUMN_TYPE: &str = "pg_column_type";
+    /// The same params: rows kept, but a check or an index is checked or
+    /// rebuilt under the lock.
+    pub const PG_COLUMN_TYPE_LOCKING: &str = "pg_column_type_locking";
+    /// The same params: every row rewritten.
+    pub const PG_COLUMN_TYPE_REWRITE: &str = "pg_column_type_rewrite";
+    pub const PG_COLUMN_NOT_NULL: &str = "pg_column_not_null";
+    pub const PG_COLUMN_NULLABLE: &str = "pg_column_nullable";
+    pub const PG_COLUMN_DEFAULT: &str = "pg_column_default";
+    /// `SET GENERATED ALWAYS | BY DEFAULT`.
+    pub const PG_COLUMN_IDENTITY: &str = "pg_column_identity";
+    pub const PG_DROP_IDENTITY: &str = "pg_drop_identity";
+    pub const PG_COLUMN_COMMENT: &str = "pg_column_comment";
+    /// `params.index`, as for `pg_add_index_*`, `pg_drop_index`,
+    /// `pg_drop_unique` and `pg_rename_index` (with `params.from`). An empty
+    /// table.
+    pub const PG_ADD_INDEX: &str = "pg_add_index";
+    /// `CREATE INDEX CONCURRENTLY`; its `params.index` is also what the apply
+    /// engine reports when the build fails (`ddl.concurrent_index_failed`).
+    pub const PG_ADD_INDEX_CONCURRENTLY: &str = "pg_add_index_concurrently";
+    /// A partitioned table with rows: built while writers wait.
+    pub const PG_ADD_INDEX_LOCKING: &str = "pg_add_index_locking";
+    /// `ADD CONSTRAINT .. UNIQUE USING INDEX`; `params.name` (not `index`:
+    /// its failure is not a failed build).
+    pub const PG_ATTACH_UNIQUE: &str = "pg_attach_unique";
+    pub const PG_DROP_INDEX: &str = "pg_drop_index";
+    /// `params.name`, for the same reason as `pg_attach_unique`.
+    pub const PG_DROP_INDEX_CONCURRENTLY: &str = "pg_drop_index_concurrently";
+    /// A unique constraint.
+    pub const PG_DROP_UNIQUE: &str = "pg_drop_unique";
+    pub const PG_RENAME_INDEX: &str = "pg_rename_index";
+    /// `params.columns`, comma-separated, as for the other primary key keys.
+    pub const PG_ADD_PRIMARY_KEY: &str = "pg_add_primary_key";
+    pub const PG_ADD_PRIMARY_KEY_EMPTY: &str = "pg_add_primary_key_empty";
+    pub const PG_DROP_PRIMARY_KEY: &str = "pg_drop_primary_key";
+    /// `params.foreign_key`, `params.table` (the referenced one), as for
+    /// every `pg_*_foreign_key*` key but `pg_drop_foreign_key` (no table).
+    /// An empty table.
+    pub const PG_ADD_FOREIGN_KEY: &str = "pg_add_foreign_key";
+    pub const PG_ADD_FOREIGN_KEY_NOT_VALID: &str = "pg_add_foreign_key_not_valid";
+    /// A partitioned table, which takes no `NOT VALID` foreign key.
+    pub const PG_ADD_FOREIGN_KEY_LOCKING: &str = "pg_add_foreign_key_locking";
+    pub const PG_VALIDATE_FOREIGN_KEY: &str = "pg_validate_foreign_key";
+    pub const PG_DROP_FOREIGN_KEY: &str = "pg_drop_foreign_key";
+    /// `params.check`, as for every `pg_*_check*` key. An empty table.
+    pub const PG_ADD_CHECK: &str = "pg_add_check";
+    pub const PG_ADD_CHECK_NOT_VALID: &str = "pg_add_check_not_valid";
+    pub const PG_VALIDATE_CHECK: &str = "pg_validate_check";
+    pub const PG_DROP_CHECK: &str = "pg_drop_check";
 }
 
 #[cfg(test)]
