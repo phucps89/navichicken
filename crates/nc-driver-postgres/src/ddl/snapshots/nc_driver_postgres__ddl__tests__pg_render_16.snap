@@ -1,5 +1,5 @@
 ---
-source: crates/nc-driver-postgres/src/ddl.rs
+source: crates/nc-driver-postgres/src/ddl/tests.rs
 expression: snapshot(&statements)
 ---
 [Instant] ALTER TABLE "public"."t" DROP CONSTRAINT "fk_old"

@@ -663,13 +663,16 @@ const INBOUND_SQL: &str = concat!(
 
 /// Opens the catalog transaction and pins the settings that decide how
 /// constants in defaults and expressions print (dates, times, intervals,
-/// floats), so the model does not depend on the server's or the role's
-/// settings. `SET LOCAL` ends with the transaction, so the pooled connection
+/// floats, and backslashes in strings: with `standard_conforming_strings`
+/// on, `pg_get_expr` prints `'a\b'`, off it prints `E'a\\b'`), so the model
+/// does not depend on the server's or the role's settings. The apply session
+/// pins the same values (`ddl::session_setup`). `SET LOCAL` ends with the transaction, so the pooled connection
 /// goes back unchanged. `search_path` stays as the connection has it: names
 /// are printed as they resolve there, and the apply session uses the same.
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
      SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'; \
-     SET LOCAL IntervalStyle = 'postgres'; SET LOCAL extra_float_digits = 3";
+     SET LOCAL IntervalStyle = 'postgres'; SET LOCAL extra_float_digits = 3; \
+     SET LOCAL standard_conforming_strings = on";
 
 /// The normalized model of the tables (plain and partitioned) in `scope`, in
 /// name order or in the order asked for, read on `client` (a connection to

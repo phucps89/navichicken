@@ -3540,6 +3540,93 @@ async fn pg_render_labels_match_the_server(version: &str) {
     db.cleanup().await;
 }
 
+/// In a session with `standard_conforming_strings` off: the check refuses
+/// `x\y` and a new row gets the default `a\b`.
+async fn check_escaped_rows(s: &mut dyn SqlSession, id: i64) {
+    // `E'x\\y'` is `x\y` whatever the setting.
+    let Err(e) = try_run(s, "INSERT INTO esc (id, code) VALUES (1, E'x\\\\y')").await else {
+        panic!("`x\\y` passed the check");
+    };
+    assert_eq!(e.params["sqlstate"], "23514", "{e:?}");
+    run(s, &format!("INSERT INTO esc (id, code) VALUES ({id}, 'z')")).await;
+    let note = format!("SELECT note FROM esc WHERE id = {id}");
+    assert_eq!(scalar(s, &note).await, text("a\\b"));
+}
+
+/// A default and a check holding a backslash keep their meaning when the
+/// role reads strings the old way (`standard_conforming_strings = off`):
+/// `load_model` reads and the apply session writes them under `on`.
+async fn pg_render_backslashes_under_old_string_syntax(version: &str) {
+    let db = containers::postgres(version).await;
+    let setup = connect(&db).await;
+    let mut s = default_session(setup.as_ref()).await;
+    run(
+        s.as_mut(),
+        "ALTER ROLE CURRENT_USER SET standard_conforming_strings = off",
+    )
+    .await;
+    drop(s);
+    setup.close().await;
+    // Sessions and pooled connections opened from now on start with it off.
+    let conn = connect(&db).await;
+    let c = conn.as_ref();
+    let mut s = default_session(c).await;
+    let setting = "SELECT current_setting('standard_conforming_strings')";
+    assert_eq!(scalar(s.as_mut(), setting).await, text("off"));
+    let mut ddl = ddl_session(c).await;
+    assert_eq!(scalar(ddl.as_mut(), setting).await, text("on"));
+
+    let draft = Table {
+        id: ElementId::new(),
+        table: TableRef {
+            database: db.database.clone(),
+            schema: Some("public".into()),
+            name: "esc".into(),
+        },
+        columns: vec![
+            Column {
+                nullable: false,
+                ..new_column("id", "integer")
+            },
+            Column {
+                default: Some(ColumnDefault::Literal {
+                    value: "a\\b".into(),
+                }),
+                ..new_column("note", "text")
+            },
+            new_column("code", "text"),
+        ],
+        primary_key: None,
+        indexes: vec![],
+        foreign_keys: vec![],
+        // As `pg_get_expr` prints it with standard strings on.
+        checks: vec![new_check("esc_code_check", "(code <> 'x\\y'::text)")],
+        options: TableOptions::default(),
+        referenced_by: vec![],
+        has_rows: None,
+        unsupported: vec![],
+    };
+    apply_draft(c, ddl.as_mut(), &db, None, &draft).await;
+    check_escaped_rows(s.as_mut(), 2).await;
+
+    // Written back from the model: the default is set again after a type
+    // change, and the renamed check is added again from its text.
+    let original = load_one(c, &db, "public", "esc").await;
+    let mut draft = original.clone();
+    column_mut(&mut draft, "note").data_type = "character varying".into();
+    draft.checks[0].name = "esc_code_check2".into();
+    let statements = apply_draft(c, ddl.as_mut(), &db, Some(&original), &draft).await;
+    let rewritten = |needle: &str| statements.iter().any(|st| st.sql.contains(needle));
+    assert!(rewritten("SET DEFAULT E'a\\\\b'"), "{statements:#?}");
+    assert!(
+        rewritten("CHECK ((code <> 'x\\y'::text))"),
+        "{statements:#?}"
+    );
+    check_escaped_rows(s.as_mut(), 3).await;
+    conn.close().await;
+    db.cleanup().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -3599,4 +3686,5 @@ versions!(
     pg_render_create_with_fk_roundtrip,
     pg_render_rename_keeps_data,
     pg_render_labels_match_the_server,
+    pg_render_backslashes_under_old_string_syntax,
 );
