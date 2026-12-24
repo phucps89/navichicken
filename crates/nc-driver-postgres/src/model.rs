@@ -73,19 +73,18 @@ const QUOTED_KEYWORDS: &[&str] = &[
 /// Other schema-qualified names are kept as written: `format_type` leaves
 /// out a schema that is on the search path, which only the server knows.
 pub(crate) fn normalize_pg_type(t: &str) -> String {
-    let mut t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t = collapse_whitespace(t);
     let mut arrays = 0;
     loop {
         if t.ends_with(']') {
             let Some(open) = t.rfind('[') else { break };
             t.truncate(open);
             // `int ARRAY[3]` is one dimension.
-            let len = t.trim_end().len();
-            if len > 6 && t[len - 6..len].eq_ignore_ascii_case(" array") {
-                t.truncate(len - 6);
+            if let Some(rest) = strip_suffix_ascii(t.trim_end(), " array") {
+                t = rest.to_owned();
             }
-        } else if t.len() > 6 && t[t.len() - 6..].eq_ignore_ascii_case(" array") {
-            t.truncate(t.len() - 6);
+        } else if let Some(rest) = strip_suffix_ascii(&t, " array") {
+            t = rest.to_owned();
         } else {
             break;
         }
@@ -93,22 +92,19 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
         arrays += 1;
     }
     let brackets = "[]".repeat(arrays);
-    if t.len() > 11 && t[..11].eq_ignore_ascii_case("pg_catalog.") {
-        t = t[11..].to_owned();
+    if let Some(rest) = strip_prefix_ascii(&t, "pg_catalog.") {
+        t = rest.to_owned();
     }
-    if let Some(name) = t.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
-        if plain && !QUOTED_KEYWORDS.contains(&name) {
-            return format!("{name}{brackets}");
-        }
+    if let Some(name) = t.strip_prefix('"').and_then(|n| n.strip_suffix('"'))
+        && is_bare_identifier(name)
+    {
+        return format!("{name}{brackets}");
     }
     if t.contains('"') {
         return t + &brackets;
     }
-    let t = t.to_lowercase();
+    // Postgres folds only ASCII letters of an unquoted name.
+    let t = t.to_ascii_lowercase();
     let (name, args, rest) = match (t.find('('), t.find(')')) {
         (Some(open), Some(close)) if open < close => (
             t[..open].trim(),
@@ -155,6 +151,14 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
         "timestamp" | "timestamp without time zone" => zoned("timestamp", "without time zone"),
         "timetz" | "time with time zone" => zoned("time", "with time zone"),
         "time" | "time without time zone" => zoned("time", "without time zone"),
+        // A name `format_type` would quote (non-ASCII letters, ..).
+        _ if args.is_none()
+            && rest.is_empty()
+            && !name.contains('.')
+            && !is_bare_identifier(name) =>
+        {
+            format!("\"{name}\"")
+        }
         _ => {
             let mut out = with_args(name);
             if !rest.is_empty() {
@@ -167,20 +171,73 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
     base + &brackets
 }
 
+/// Whether `format_type` prints the name `name` without quotes: lower-case
+/// ASCII letters, digits, `_` and `$`, not starting with a digit or `$`, and
+/// not a keyword it quotes.
+fn is_bare_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
+        && !QUOTED_KEYWORDS.contains(&name)
+}
+
+/// Single spaces between words, trimmed; text between double quotes (part of
+/// a name) is kept as it is.
+fn collapse_whitespace(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let (mut quoted, mut space) = (false, false);
+    for c in t.trim().chars() {
+        if !quoted && c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `t` without the ASCII `suffix`, compared without case; never splits a
+/// character.
+fn strip_suffix_ascii<'a>(t: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = t.len().checked_sub(suffix.len())?;
+    t.get(start..)?
+        .eq_ignore_ascii_case(suffix)
+        .then(|| &t[..start])
+}
+
+/// `t` without the ASCII `prefix`, compared without case; never splits a
+/// character.
+fn strip_prefix_ascii<'a>(t: &'a str, prefix: &str) -> Option<&'a str> {
+    t.get(..prefix.len())?
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &t[prefix.len()..])
+}
+
 /// A default as `pg_get_expr` prints it, for a column of type `column_type`
 /// (as `format_type` prints it). `Literal` only where writing the bare value
 /// back gives the same default:
-/// * a string literal cast to the column's own type, type modifiers aside
-///   (`'x'::character varying` in `character varying(50)`, `'-5'::integer`,
-///   `'{}'::integer[]`), or to `text` in a `text` / `character varying`
-///   column;
-/// * a plain number in a numeric column (an integer in an integer column).
+/// * a string literal cast to exactly the column's type (`'x'::character
+///   varying(3)` in `character varying(3)`), or cast without a type modifier
+///   to the column's type (`'x'::character varying` in `character
+///   varying(50)`, `'ab'::bpchar` in `character(3)`) or to `text` in a
+///   `text` / `character varying` column, when the column's modifier cannot
+///   change the value ([`fits_modifier`]);
+/// * a plain number in a numeric column that holds it unchanged.
 ///
 /// Everything else is `Expression`, verbatim: `pg_get_expr` hides implicit
-/// coercions, so a cast to another type (`'ab   '::character(5)` in a `text`
-/// column, which trims; `'..'::timestamp without time zone` in a
-/// `timestamptz` column, read in each inserting session's time zone) is
-/// part of what the default means.
+/// coercions, so a cast to another type or modifier (`'ab   '::character(5)`
+/// in a `text` column, which trims; `'abcdef'::character varying(3)`, which
+/// truncates; `'..'::timestamp without time zone` in a `timestamptz` column,
+/// read in each inserting session's time zone) is part of what the default
+/// means.
 pub(crate) fn normalize_pg_default(expr: &str, column_type: &str) -> ColumnDefault {
     let expression = || ColumnDefault::Expression {
         sql: expr.to_owned(),
@@ -190,7 +247,8 @@ pub(crate) fn normalize_pg_default(expr: &str, column_type: &str) -> ColumnDefau
     if is_number(expr) {
         let fits = match column.as_str() {
             "smallint" | "integer" | "bigint" => !expr.contains(['.', 'e', 'E']),
-            "numeric" | "real" | "double precision" => true,
+            "real" | "double precision" => true,
+            "numeric" => fits_modifier(expr, column_type),
             _ => false,
         };
         return if fits {
@@ -219,12 +277,68 @@ pub(crate) fn normalize_pg_default(expr: &str, column_type: &str) -> ColumnDefau
     let Some(cast) = body[end..].strip_prefix("::") else {
         return expression();
     };
-    let cast = base_type(cast);
-    let text_column = matches!(column.as_str(), "text" | "character varying");
-    if cast == column || (cast == "text" && text_column) {
+    let redundant = if cast.contains('(') {
+        collapse_whitespace(cast) == collapse_whitespace(column_type)
+    } else {
+        let cast = base_type(cast);
+        let text_column = matches!(column.as_str(), "text" | "character varying");
+        (cast == column || (cast == "text" && text_column)) && fits_modifier(&value, column_type)
+    };
+    if redundant {
         literal(value)
     } else {
         expression()
+    }
+}
+
+/// Whether a column of type `column_type` keeps `value` as it is: always
+/// without a type modifier; with one, only where that is cheap to tell
+/// (lengths of `character varying(n)`, `character(n)`, `bit(n)`,
+/// `bit varying(n)`, digits of `numeric(p,s)`, fractional seconds of
+/// `timestamp(p)` / `time(p)`), and never for arrays or other types.
+fn fits_modifier(value: &str, column_type: &str) -> bool {
+    let (Some(open), Some(close)) = (column_type.find('('), column_type.find(')')) else {
+        return true;
+    };
+    if open > close || column_type.ends_with(']') {
+        return false;
+    }
+    let args: Vec<u32> = match column_type[open + 1..close]
+        .split(',')
+        .map(|a| a.trim().parse())
+        .collect()
+    {
+        Ok(args) => args,
+        Err(_) => return false,
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    match (base_type(column_type).as_str(), args.as_slice()) {
+        ("character varying" | "character" | "bit varying", [n]) => {
+            value.chars().count() <= *n as usize
+        }
+        ("bit", [n]) => value.chars().count() == *n as usize,
+        ("numeric", [p, scale]) => {
+            let v = value.strip_prefix('-').unwrap_or(value);
+            let (int, frac) = v.split_once('.').unwrap_or((v, ""));
+            let int = int.trim_start_matches('0');
+            digits(int)
+                && digits(frac)
+                && int.len() as u32 <= p.saturating_sub(*scale)
+                && frac.len() as u32 <= *scale
+        }
+        (
+            "timestamp without time zone"
+            | "timestamp with time zone"
+            | "time without time zone"
+            | "time with time zone",
+            [precision],
+        ) => {
+            let fraction = value.rsplit_once('.').map_or(0, |(_, after)| {
+                after.bytes().take_while(u8::is_ascii_digit).count()
+            });
+            fraction as u32 <= *precision
+        }
+        _ => false,
     }
 }
 
@@ -243,8 +357,7 @@ fn base_type(t: &str) -> String {
             _ => out.push(c),
         }
     }
-    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let out = out.replace(" [", "[");
+    let out = collapse_whitespace(&out).replace(" [", "[");
     match out.split_once('[') {
         Some((name, rest)) => format!("{}[{rest}", cast_alias(name)),
         None => cast_alias(&out).to_owned(),
@@ -556,15 +669,29 @@ const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
 /// per-table steps carry `params.table`; the catalog queries cover every
 /// table at once and fail without it.
 pub(crate) async fn load_model(client: Object, scope: &ModelScope) -> NcResult<SchemaModel> {
-    let res = read(&client, scope).await;
-    if res.is_err() {
-        // It may still be in the transaction or running a query.
-        drop(Object::take(client));
-    }
+    let mut held = Held(Some(client));
+    let tables = read(held.0.as_ref().expect("held until read ends"), scope).await?;
+    // Back to the pool only after a complete read.
+    drop(held.0.take());
     Ok(SchemaModel {
-        tables: res?,
+        tables,
         ..SchemaModel::default()
     })
+}
+
+/// A connection that is closed instead of going back to the pool, unless
+/// taken out first: after an error, or when the caller drops the
+/// `load_model` future, it may still be inside the transaction (with the
+/// pinned settings) or running a query, and the pool's recycling check (an
+/// empty query) would not notice.
+struct Held(Option<Object>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(Object::take(client));
+        }
+    }
 }
 
 /// A query bounded by [`QUERY_TIMEOUT`].
@@ -1019,9 +1146,71 @@ mod tests {
             ("time(2) with time zone", "time(2) with time zone"),
             // Kept as typed: whether `public` is printed depends on the search path.
             ("public.mood", "public.mood"),
+            // Fix round 2, format_type on 12.22 and 16.16: only ASCII letters
+            // fold, and a non-ASCII name is quoted.
+            ("trạng_thái", "\"trạng_thái\""),
+            ("TRạng_THái", "\"trạng_thái\""),
+            ("trạng_thái[]", "\"trạng_thái\"[]"),
+            ("\"trạng_thái\"", "\"trạng_thái\""),
+            ("\"Ệ\"", "\"Ệ\""),
+            ("\"a  b\"", "\"a  b\""),
+            ("  \"a  b\"  [] ", "\"a  b\"[]"),
+            ("public.\"Cửa hàng\"", "public.\"Cửa hàng\""),
+            ("public.độ_ưu_tiên", "public.độ_ưu_tiên"),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_pg_type(input), expected, "{input}");
+        }
+    }
+
+    /// Mixed ASCII and multi-byte text, cut at every character boundary,
+    /// never makes the normalizers panic (fix round 2).
+    #[test]
+    fn normalizers_never_panic_on_any_text() {
+        let pieces = [
+            "ệ",
+            "trạng_thái",
+            "\"",
+            "Cửa hàng",
+            "[",
+            "]",
+            "(",
+            ")",
+            " array",
+            "ARRAY",
+            "pg_catalog.",
+            "int",
+            "'",
+            "::",
+            "numeric(5,2)",
+            "  ",
+            "ư",
+            "😀",
+            "e",
+            "-",
+            ".",
+            "char varying",
+            "timestamp(3) with time zone",
+            "\"a  b\"",
+            ",",
+            "1",
+        ];
+        let mut inputs = Vec::new();
+        for a in pieces {
+            for b in pieces {
+                for c in ["", "ệ", "\"", " array", "[]", "(3)"] {
+                    inputs.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for input in &inputs {
+            for (i, _) in input.char_indices().chain([(input.len(), ' ')]) {
+                for part in [&input[..i], &input[i..]] {
+                    let t = normalize_pg_type(part);
+                    let _ = normalize_pg_default(part, &t);
+                    let _ = normalize_pg_default(&format!("'{part}'::{part}"), part);
+                }
+            }
         }
     }
 
@@ -1114,6 +1303,78 @@ mod tests {
             ("'{}'::json", "jsonb", expr("'{}'::json")),
             ("'{}'::integer[]", "integer[]", lit("{}")),
             ("'{}'::integer[]", "bigint[]", expr("'{}'::integer[]")),
+            // Fix round 2: a cast's type modifier must be the column's, and
+            // a cast without one must leave the value unchanged by it.
+            // Probed on 12.22 and 16.16 (inserted value in the comment).
+            (
+                "'abcdef'::character varying(3)", // abc
+                "character varying(10)",
+                expr("'abcdef'::character varying(3)"),
+            ),
+            (
+                "'2020-01-01 00:00:00.999'::timestamp(0) without time zone", // 00:00:01
+                "timestamp without time zone",
+                expr("'2020-01-01 00:00:00.999'::timestamp(0) without time zone"),
+            ),
+            (
+                "'{abcdef}'::character varying(3)[]", // {abc}
+                "character varying(10)[]",
+                expr("'{abcdef}'::character varying(3)[]"),
+            ),
+            (
+                "'2020-01-01 00:00:00.999'::timestamp without time zone", // 00:00:01
+                "timestamp(0) without time zone",
+                expr("'2020-01-01 00:00:00.999'::timestamp without time zone"),
+            ),
+            (
+                "'2020-01-01 00:00:00.5'::timestamp without time zone",
+                "timestamp(2) without time zone",
+                lit("2020-01-01 00:00:00.5"),
+            ),
+            (
+                "'2019-12-31 17:00:00.123+00'::timestamp with time zone",
+                "timestamp(2) with time zone",
+                expr("'2019-12-31 17:00:00.123+00'::timestamp with time zone"),
+            ),
+            (
+                "'abc  '::character varying",
+                "character varying(3)",
+                expr("'abc  '::character varying"),
+            ), // abc
+            (
+                "'abc  '::text",
+                "character varying(3)",
+                expr("'abc  '::text"),
+            ), // abc
+            ("'ab'::character varying", "character varying(3)", lit("ab")),
+            ("'ab'::bpchar", "character(3)", lit("ab")),
+            ("'abcd'::bpchar", "character(3)", expr("'abcd'::bpchar")),
+            (
+                "'x'::character varying(3)",
+                "character varying(3)",
+                lit("x"),
+            ),
+            (
+                "'{abc}'::character varying[]",
+                "character varying(10)[]",
+                expr("'{abc}'::character varying[]"),
+            ),
+            (
+                "'00:00:01.555'::interval",
+                "interval(2)",
+                expr("'00:00:01.555'::interval"),
+            ), // 00:00:01.56
+            ("'123.4'::numeric", "numeric(5,2)", lit("123.4")),
+            (
+                "'1234.5'::numeric",
+                "numeric(5,2)",
+                expr("'1234.5'::numeric"),
+            ),
+            ("'NaN'::numeric", "numeric(5,2)", expr("'NaN'::numeric")),
+            ("1.234", "numeric(5,2)", expr("1.234")), // 1.23
+            ("1.5", "numeric(5,2)", lit("1.5")),
+            ("'a'::\"a  b\"", "\"a  b\"", lit("a")),
+            ("'a'::\"a b\"", "\"a  b\"", expr("'a'::\"a b\"")),
             ("'-5'::integer", "integer", lit("-5")),
             ("'-1.5'::numeric", "numeric", lit("-1.5")),
             ("'9999999999'::bigint", "bigint", lit("9999999999")),
