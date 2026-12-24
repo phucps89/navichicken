@@ -138,7 +138,7 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
             Some(Ok(p)) if p <= 24 => "real".to_owned(),
             _ => "double precision".to_owned(),
         },
-        "decimal" | "numeric" => match &args {
+        "dec" | "decimal" | "numeric" => match &args {
             Some(a) if !a.contains(',') => format!("numeric({a},0)"),
             _ => with_args("numeric"),
         },
@@ -151,11 +151,12 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
         "timestamp" | "timestamp without time zone" => zoned("timestamp", "without time zone"),
         "timetz" | "time with time zone" => zoned("time", "with time zone"),
         "time" | "time without time zone" => zoned("time", "without time zone"),
-        // A name `format_type` would quote (non-ASCII letters, ..).
+        // An unquoted name with a character `format_type` quotes: a
+        // non-ASCII letter or `$` (keywords and spellings above stay bare).
         _ if args.is_none()
             && rest.is_empty()
-            && !name.contains('.')
-            && !is_bare_identifier(name) =>
+            && !name.contains(['.', ' '])
+            && name.contains(|c: char| !c.is_ascii() || c == '$') =>
         {
             format!("\"{name}\"")
         }
@@ -172,13 +173,13 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
 }
 
 /// Whether `format_type` prints the name `name` without quotes: lower-case
-/// ASCII letters, digits, `_` and `$`, not starting with a digit or `$`, and
-/// not a keyword it quotes.
+/// ASCII letters, digits and `_`, not starting with a digit, and not a
+/// keyword it quotes (`quote_ident`'s rule; `$` is quoted).
 fn is_bare_identifier(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && !QUOTED_KEYWORDS.contains(&name)
 }
 
@@ -278,7 +279,14 @@ pub(crate) fn normalize_pg_default(expr: &str, column_type: &str) -> ColumnDefau
         return expression();
     };
     let redundant = if cast.contains('(') {
+        // The same modifier still refuses a value that does not fit it
+        // (`'abcdef'::character varying(3)` fails at every insert).
+        let length_type = matches!(
+            base_type(column_type).trim_end_matches("[]"),
+            "character varying" | "character" | "bit" | "bit varying"
+        );
         collapse_whitespace(cast) == collapse_whitespace(column_type)
+            && (!length_type || fits_modifier(&value, column_type))
     } else {
         let cast = base_type(cast);
         let text_column = matches!(column.as_str(), "text" | "character varying");
@@ -1146,6 +1154,14 @@ mod tests {
             ("time(2) with time zone", "time(2) with time zone"),
             // Kept as typed: whether `public` is printed depends on the search path.
             ("public.mood", "public.mood"),
+            // Fix round 3: interval forms stay bare; `$` is quoted.
+            ("interval", "interval"),
+            ("interval[]", "interval[]"),
+            ("interval day to second", "interval day to second"),
+            ("interval year to month", "interval year to month"),
+            ("dec(10,2)", "numeric(10,2)"),
+            ("a$b", "\"a$b\""),
+            ("\"a$b\"", "\"a$b\""),
             // Fix round 2, format_type on 12.22 and 16.16: only ASCII letters
             // fold, and a non-ASCII name is quoted.
             ("trạng_thái", "\"trạng_thái\""),
@@ -1353,6 +1369,21 @@ mod tests {
                 "'x'::character varying(3)",
                 "character varying(3)",
                 lit("x"),
+            ),
+            (
+                "'abcdef'::character varying(3)", // value too long at every insert
+                "character varying(3)",
+                expr("'abcdef'::character varying(3)"),
+            ),
+            (
+                "'abcd'::character(3)",
+                "character(3)",
+                expr("'abcd'::character(3)"),
+            ),
+            (
+                "'{abcdef}'::character varying(3)[]",
+                "character varying(3)[]",
+                expr("'{abcdef}'::character varying(3)[]"),
             ),
             (
                 "'{abc}'::character varying[]",

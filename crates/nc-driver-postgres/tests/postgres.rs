@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
+use nc_core::ddl::{ServerVersion, SqlProduct};
 use nc_core::model::{
     Check, Column, ColumnDefault, FkAction, ForeignKey, GeneratedColumn, IdentityKind,
     InboundForeignKey, Index, IndexPart, ModelScope, SchemaModel, Table, TableOptions,
@@ -2718,6 +2719,89 @@ async fn pg_load_model_pins_session_settings(version: &str) {
     conn.close().await;
 }
 
+/// Every type as the server prints it (`format_type`) comes out of
+/// `normalize_type` unchanged: built-in base, range and multirange types
+/// and their arrays, parameterized ones with type modifiers, and user types
+/// with names that need quoting (fix round 3).
+async fn pg_normalize_type_keeps_server_spellings(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TYPE \"MixedCase\" AS ENUM ('a')",
+        "CREATE TYPE \"with  space\" AS ENUM ('a')",
+        "CREATE TYPE trạng_thái AS ENUM ('a')",
+        "CREATE TYPE \"Ệ\" AS ENUM ('a')",
+        "CREATE TYPE \"a$b\" AS ENUM ('a')",
+        "CREATE TYPE \"order\" AS ENUM ('a')",
+        "CREATE TYPE \"interval\" AS ENUM ('a')",
+        "CREATE TYPE lowq AS ENUM ('a')",
+        "CREATE TYPE _under AS ENUM ('a')",
+        "CREATE DOMAIN \"Dom ain\" AS int",
+        "CREATE SCHEMA \"Sch\"",
+        "CREATE TYPE \"Sch\".hidden AS ENUM ('a')",
+        "CREATE TABLE modded (a numeric(10,2), b numeric(10), c varchar(5), d char(5), \
+         e bit(3), f varbit(3), g timestamp(3), h timestamptz(3), i time(3), j timetz(3), \
+         k interval(3), l interval day to second(3), m interval year to month, n interval hour, \
+         o char, p bit, q float(10), r varchar(5)[], s numeric(4,1)[][], t bpchar, u varchar)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    // Base, range, multirange (14+), enum and domain types of the catalog and
+    // the test schemas, the arrays among them, and the modified columns.
+    let sql = "SELECT pg_catalog.format_type(t.oid, -1) FROM pg_catalog.pg_type t \
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+         WHERE t.typtype IN ('b', 'r', 'm', 'e', 'd') \
+           AND n.nspname IN ('pg_catalog', 'public', 'Sch') \
+         UNION ALL \
+         SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a \
+         WHERE a.attrelid = 'modded'::regclass AND a.attnum > 0";
+    let printed: Vec<String> = run(s.as_mut(), sql)
+        .await
+        .rows()
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(printed.len() > 150, "{}", printed.len());
+    let server = ServerVersion {
+        product: SqlProduct::Postgres,
+        major: version.parse().unwrap(),
+        minor: 0,
+        patch: 0,
+    };
+    let changed: Vec<(&String, String)> = printed
+        .iter()
+        .map(|t| (t, PgDialect.normalize_type(t, &server)))
+        .filter(|(t, n)| *t != n)
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    for expected in [
+        "\"MixedCase\"",
+        "\"with  space\"",
+        "\"trạng_thái\"",
+        "\"Ệ\"",
+        "\"a$b\"",
+        "\"order\"",
+        // Shadowed by the built-in `interval` on the search path.
+        "public.\"interval\"",
+        "lowq[]",
+        "\"Dom ain\"",
+        "\"Sch\".hidden",
+        "interval day to second(3)",
+        "\"bit\"",
+        "bpchar",
+    ] {
+        assert!(
+            printed.iter().any(|t| t == expected),
+            "{expected} not printed"
+        );
+    }
+    conn.close().await;
+}
+
 /// `has_rows` as a less privileged user: unknown when the server refuses the
 /// query or row level security may hide rows; never a false "empty".
 async fn pg_load_model_has_rows_under_limited_privileges(version: &str) {
@@ -2820,4 +2904,5 @@ versions!(
     pg_load_model_marks_attributes_an_alter_would_lose,
     pg_load_model_has_rows_under_limited_privileges,
     pg_load_model_pins_session_settings,
+    pg_normalize_type_keeps_server_spellings,
 );
