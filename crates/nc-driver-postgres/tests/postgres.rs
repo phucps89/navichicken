@@ -3324,6 +3324,15 @@ const LABEL_FIXTURE: &[&str] = &[
     "CREATE TABLE lab.inc (id integer NOT NULL, w varchar(10))",
     "INSERT INTO lab.inc SELECT g, 'w' || g FROM generate_series(1, 50) g",
     "CREATE INDEX inc_id_w ON lab.inc (id) INCLUDE (w)",
+    // Partitions with a check and an index of their own, which the model
+    // (the parent's) does not hold.
+    "CREATE TABLE lab.split (id integer NOT NULL, v varchar(10), w varchar(10)) \
+     PARTITION BY RANGE (id)",
+    "CREATE TABLE lab.split_1 PARTITION OF lab.split FOR VALUES FROM (0) TO (25)",
+    "CREATE TABLE lab.split_2 PARTITION OF lab.split FOR VALUES FROM (25) TO (100)",
+    "INSERT INTO lab.split SELECT g, 'v' || g, 'w' || g FROM generate_series(1, 50) g",
+    "ALTER TABLE lab.split_2 ADD CONSTRAINT split_2_v CHECK (length(v) < 9)",
+    "CREATE INDEX split_1_lw ON lab.split_1 (lower(w))",
     // An existing directory the server owns, outside its data directory.
     "CREATE TABLESPACE nc_ts LOCATION '/var/lib/postgresql'",
 ];
@@ -3579,6 +3588,37 @@ async fn pg_render_labels_match_the_server(version: &str) {
         })
         .await;
     assert_eq!(p_moved, [Instant]);
+    // Its partitions have only what the parent gave them.
+    let events = load_one(c, &db, "lab", "events").await;
+    assert!(
+        !events.unsupported.contains(&"partition_objects".to_owned()),
+        "{:?}",
+        events.unsupported
+    );
+
+    // A partition's own check is checked, and its own index rebuilt, by a
+    // type change that keeps the rows (review N1).
+    let split = load_one(c, &db, "lab", "split").await;
+    assert_eq!(split.unsupported, ["partition_objects"]);
+    let p_own = w
+        .draft(d, c, &db, "split", |t| {
+            column_mut(t, "v").data_type = "character varying(20)".into();
+            column_mut(t, "w").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(p_own, [Locking, Locking]);
+    // Dropping a column could drop them without a word: refused.
+    let split = load_one(c, &db, "lab", "split").await;
+    let mut draft = split.clone();
+    draft.columns.retain(|k| k.name != "w");
+    let diff = nc_diff::diff_table(Some(&split), &draft, None);
+    let server = ddl_options(c).await.server;
+    let attributes: Vec<String> = PgDialect
+        .validate_design(&draft, &diff, &server)
+        .into_iter()
+        .filter_map(|i| i.params.get("attribute").cloned())
+        .collect();
+    assert_eq!(attributes, ["partition_objects"]);
 
     conn.close().await;
     db.cleanup().await;

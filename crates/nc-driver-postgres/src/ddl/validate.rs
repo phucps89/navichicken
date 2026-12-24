@@ -11,7 +11,7 @@ use super::Out;
 use super::alter::{Alter, is_retyped};
 use super::expr::fits;
 use super::sql::{METHODS, method};
-use super::state::{How, State, Tables, same_table};
+use super::state::{How, Namespaces, State, Tables, same_table};
 use super::types::{is_serial, is_type};
 use crate::model::normalize_pg_type;
 
@@ -19,8 +19,14 @@ use crate::model::normalize_pg_type;
 /// to a parent (a partition), or changes reach other tables (inheritance).
 pub(super) const READ_ONLY_TABLE: [&str; 2] = ["partition_of", "inheritance"];
 /// Table entries a dropped column could take along without a word (an
-/// exclusion constraint, a `NOT VALID` constraint, an invalid index, probed).
-pub(super) const DROP_GUARDED: [&str; 3] = ["exclusion", "not_valid", "invalid_index"];
+/// exclusion constraint, a `NOT VALID` constraint, an invalid index, a
+/// partition's own check or index, probed).
+pub(super) const DROP_GUARDED: [&str; 4] = [
+    "exclusion",
+    "not_valid",
+    "invalid_index",
+    "partition_objects",
+];
 /// Postgres truncates longer names (`NAMEDATALEN - 1` bytes).
 pub(super) const MAX_NAME_BYTES: usize = 63;
 
@@ -40,6 +46,9 @@ pub(super) const MAX_NAME_BYTES: usize = 63;
 ///     `invalid_index` (a change that builds the indexes again, see
 ///     `Checks::rebuilds_indexes`), or any entry for a created table;
 ///   - `include`: a dropped column an index with `INCLUDE` columns may name;
+///   - `partition_objects`: a dropped column on a partitioned table one of
+///     whose partitions has its own check or index (the model holds the
+///     parent's only); a partition's invalid index reads as `invalid_index`;
 ///   - `not_valid`: a foreign key or check added in place of one the diff
 ///     drops by that name on a table with a `NOT VALID` constraint (it would
 ///     be validated, or lost when that fails);
@@ -59,7 +68,8 @@ pub(super) const MAX_NAME_BYTES: usize = 63;
 ///   an element that uses a column the diff drops ([`State::uses`]): the
 ///   server would drop it with the column.
 /// - `ddl.duplicate_name` (`params.kind`, `params.name`): a new key, index or
-///   constraint named like another of the table, of any kind.
+///   constraint named like another of the table in the same namespace
+///   (indexes; constraints).
 /// - `ddl.read_only_element` (`kind = options`): MySQL table options and a
 ///   created table's partitioning.
 pub(crate) fn design_issues(diff: &SchemaDiff) -> Vec<ValidationIssue> {
@@ -98,33 +108,40 @@ pub(super) fn created_table_issues(table: &Table, issues: &mut Vec<ValidationIss
         issues.push(option_issue("partition"));
     }
     name_issue(None, &table.table.name, issues);
-    let mut names: Vec<(&ElementId, &str, &str)> = Vec::new();
+    // Across kinds, by namespace (`Checks::name_issues`); nc-diff checks
+    // within a kind.
+    let mut names: Vec<(&ElementId, &str, &str, Namespaces)> = Vec::new();
     names.extend(
         table
             .primary_key
             .iter()
-            .filter_map(|k| Some((&k.id, "primary_key", k.name.as_deref()?))),
+            .filter_map(|k| Some((&k.id, "primary_key", k.name.as_deref()?, Namespaces::BOTH))),
     );
     names.extend(
         table
             .indexes
             .iter()
-            .map(|i| (&i.id, "index", i.name.as_str())),
+            .map(|i| (&i.id, "index", i.name.as_str(), Namespaces::of_index(i))),
     );
-    names.extend(
-        table
-            .foreign_keys
-            .iter()
-            .map(|f| (&f.id, "foreign_key", f.name.as_str())),
-    );
+    names.extend(table.foreign_keys.iter().map(|f| {
+        (
+            &f.id,
+            "foreign_key",
+            f.name.as_str(),
+            Namespaces::CONSTRAINT,
+        )
+    }));
     names.extend(
         table
             .checks
             .iter()
-            .map(|c| (&c.id, "check", c.name.as_str())),
+            .map(|c| (&c.id, "check", c.name.as_str(), Namespaces::CONSTRAINT)),
     );
-    for (i, (id, kind, name)) in names.iter().enumerate() {
-        if names[..i].iter().any(|(_, k, n)| n == name && k != kind) {
+    for (i, (id, kind, name, space)) in names.iter().enumerate() {
+        let clash = |(_, k, n, s): &(&ElementId, &str, &str, Namespaces)| {
+            n == name && k != kind && s.meets(*space)
+        };
+        if names[..i].iter().any(clash) {
             issues.push(duplicate_issue(id, kind, name));
         }
     }
@@ -243,6 +260,10 @@ impl Checks<'_> {
                 if from.identity.is_none() && to.identity.is_some() {
                     issues.push(attribute_issue(to, None, "identity"));
                 }
+                if !is_retyped(from, to) && is_serial(&to.data_type) {
+                    // `serial` reads as the integer type underneath.
+                    type_issue(to, issues);
+                }
                 if is_retyped(from, to) {
                     let forgotten = from
                         .unsupported
@@ -312,9 +333,12 @@ impl Checks<'_> {
     /// ([`State::uses`]), even one that keeps the stored values.
     fn rebuilds_indexes(&self, change: &TableChange) -> bool {
         let retypes_indexed = match change {
-            TableChange::AlterColumn { from, to, .. } if is_retyped(from, to) => self
-                .state
-                .is_none_or(|s| s.uses(&to.name).iter().any(|u| u.is_index())),
+            // A partition's own index may use it too (not in the model).
+            TableChange::AlterColumn { from, to, .. } if is_retyped(from, to) => {
+                self.state.is_none_or(|s| {
+                    s.has("partition_objects") || s.uses(&to.name).iter().any(|u| u.is_index())
+                })
+            }
             _ => false,
         };
         let mut out = Out::default();
@@ -334,9 +358,12 @@ impl Checks<'_> {
         retypes_indexed || rewrites
     }
 
-    /// A new key, index or constraint named like one the table has, of any
-    /// kind: Postgres keeps constraint names unique per table, and an
-    /// index's name is a relation name. (A failed `ADD CONSTRAINT` outside
+    /// A new key, index or constraint named like another of the table in
+    /// the same namespace (probed): an index (plain, or behind a primary key
+    /// or unique constraint) is a relation and takes a name no other index
+    /// has (42P07); a constraint (primary key, unique, foreign key, check)
+    /// takes a name no other constraint of the table has (42710). A plain
+    /// index and a check may share one. (A failed `ADD CONSTRAINT` outside
     /// the transaction must not be cleaned up by dropping that other one.)
     fn name_issues(&self, change: &TableChange, issues: &mut Vec<ValidationIssue>) {
         let Some(state) = self.state else {
@@ -358,11 +385,20 @@ impl Checks<'_> {
             TableChange::AddCheck { check } => (&check.id, "check", check.name.as_str(), None),
             _ => return,
         };
-        if state
+        let space = match change {
+            TableChange::AddIndex { index } | TableChange::RenameIndex { index, .. } => {
+                Namespaces::of_index(index)
+            }
+            TableChange::AddPrimaryKey { .. } | TableChange::ReplacePrimaryKey { .. } => {
+                Namespaces::BOTH
+            }
+            _ => Namespaces::CONSTRAINT,
+        };
+        let taken = state
             .names()
-            .iter()
-            .any(|n| *n == name && Some(*n) != except)
-        {
+            .into_iter()
+            .any(|(n, s)| n == name && Some(n) != except && s.meets(space));
+        if taken {
             issues.push(duplicate_issue(id, kind, name));
         }
     }

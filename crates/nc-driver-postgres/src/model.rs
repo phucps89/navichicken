@@ -505,7 +505,10 @@ fn is_refused(sqlstate: Option<&str>) -> bool {
 /// schema, a name is the table it resolves to). Oid, schema, name, partition
 /// key, comment, tablespace, is a partition, takes part in inheritance (has
 /// a parent or children, partitions aside), row level security applies to
-/// this user.
+/// this user; for a partitioned table, whether a partition at any depth has
+/// a constraint or index of its own (not inherited from the parent: a
+/// constraint with `conislocal`, an index with no parent index), and whether
+/// any partition's index is invalid.
 const TABLES_SQL: &str = "SELECT c.oid, n.nspname, c.relname, \
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END, \
             pg_catalog.obj_description(c.oid, 'pg_class'), ts.spcname, c.relispartition, \
@@ -513,7 +516,18 @@ const TABLES_SQL: &str = "SELECT c.oid, n.nspname, c.relname, \
                  WHERE h.inhrelid = c.oid)) \
              OR (c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h \
                  WHERE h.inhparent = c.oid)), \
-            pg_catalog.row_security_active(c.oid) \
+            pg_catalog.row_security_active(c.oid), \
+            c.relkind = 'p' AND EXISTS (SELECT 1 FROM pg_catalog.pg_partition_tree(c.oid) pt \
+                 WHERE pt.relid <> c.oid AND ( \
+                     EXISTS (SELECT 1 FROM pg_catalog.pg_constraint pc \
+                         WHERE pc.conrelid = pt.relid AND pc.conislocal) \
+                     OR EXISTS (SELECT 1 FROM pg_catalog.pg_index pi \
+                         WHERE pi.indrelid = pt.relid AND NOT EXISTS ( \
+                             SELECT 1 FROM pg_catalog.pg_inherits h \
+                             WHERE h.inhrelid = pi.indexrelid)))), \
+            c.relkind = 'p' AND EXISTS (SELECT 1 FROM pg_catalog.pg_partition_tree(c.oid) pt \
+                 JOIN pg_catalog.pg_index pi ON pi.indrelid = pt.relid \
+                 WHERE pt.relid <> c.oid AND NOT pi.indisvalid) \
      FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      LEFT JOIN pg_catalog.pg_tablespace ts ON ts.oid = c.reltablespace \
@@ -874,6 +888,14 @@ fn build_table(
     }
     if get::<bool>(row, 7)? {
         unsupported.push("inheritance".to_owned());
+    }
+    // Invisible in the model: a type change on the parent checks or rebuilds
+    // them, a dropped column drops them (probed).
+    if get::<bool>(row, 9)? {
+        unsupported.push("partition_objects".to_owned());
+    }
+    if get::<bool>(row, 10)? {
+        unsupported.push("invalid_index".to_owned());
     }
     let columns = rows
         .columns

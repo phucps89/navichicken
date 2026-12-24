@@ -138,7 +138,9 @@ pub struct DdlStatement {
     /// A change may give several statements, and a Postgres one may have
     /// statements both in and after the transaction. Set by the renderer so
     /// that the apply engine maps the statements that ran back to changes.
-    /// Empty for a statement not rendered from a diff.
+    /// A change no statement names is a no-op (a Postgres `AlterColumn` that
+    /// changes nothing it renders) and counts as applied. Empty for a
+    /// statement not rendered from a diff.
     #[serde(default)]
     pub changes: Vec<u32>,
 }

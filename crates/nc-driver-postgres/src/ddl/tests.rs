@@ -8,6 +8,7 @@ use nc_core::model::{
 };
 use nc_core::{NcError, SqlDialect, TableRef, codes};
 
+use super::alter::is_no_op;
 use super::{design_issues, render};
 use crate::dialect::PgDialect;
 
@@ -1059,38 +1060,56 @@ fn rewrite_and_locking_require_lock() {
     }
 }
 
-#[test]
-fn every_statement_names_its_change() {
-    for diff in [
-        every_change(),
-        diff_of(&partitioned(), partitioned_changes()),
-    ] {
-        let statements = render(&diff).unwrap();
-        for s in &statements {
-            assert_eq!(s.changes.len(), 1, "{}", s.sql);
-        }
-        for i in 0..diff.changes.len() as u32 {
-            assert!(statements.iter().any(|s| s.changes == [i]), "change {i}");
+/// Every change a statement names, in statement order; and every change no
+/// statement names must be a no-op (`is_no_op`), which the apply log may
+/// count as applied.
+fn named_changes(diff: &SchemaDiff) -> Vec<u32> {
+    let statements = render(diff).unwrap();
+    for s in &statements {
+        assert_eq!(s.changes.len(), 1, "{}", s.sql);
+    }
+    let named: Vec<u32> = statements.iter().map(|s| s.changes[0]).collect();
+    for (i, change) in diff.changes.iter().enumerate() {
+        if !named.contains(&(i as u32)) {
+            let no_op = matches!(change, SchemaChange::AlterTable {
+                change: TableChange::AlterColumn { from, to, .. }, ..
+            } if is_no_op(from, to));
+            assert!(no_op, "change {i} renders nothing: {change:?}");
         }
     }
-    // A change's statements in and after the transaction name it alike.
-    let statements = rendered(
-        &base(),
+    named
+}
+
+#[test]
+fn every_statement_names_its_change() {
+    // The transactional statements in change order, then the others: the
+    // retype of `amount` gives TYPE and COMMENT, that of `a` TYPE, SET NOT
+    // NULL and SET DEFAULT; the unique constraint (11) and the VALIDATEs of
+    // the check (12) and the foreign key (13) run after the transaction.
+    assert_eq!(
+        named_changes(&every_change()),
+        [
+            0, 1, 2, 3, 4, 5, 6, 6, 7, 7, 7, 8, 9, 10, 12, 13, 14, 11, 11, 12, 13
+        ]
+    );
+    assert_eq!(
+        named_changes(&diff_of(&partitioned(), partitioned_changes())),
+        [0, 1, 2, 3, 4]
+    );
+    // A no-op renders nothing (here a type spelled otherwise and a new
+    // `unsupported` entry); the change after it keeps its own index.
+    let b = base();
+    let diff = diff_of(
+        &b,
         vec![
+            alter_column(&b, "a", |c| {
+                c.data_type = "int4".into();
+                c.unsupported = vec!["storage".into()];
+            }),
             add_column(col("z", "integer")),
-            TableChange::AddCheck {
-                check: check("ck", "(a > 0)"),
-            },
         ],
     );
-    let changes: Vec<(&[u32], bool)> = statements
-        .iter()
-        .map(|s| (s.changes.as_slice(), s.transactional))
-        .collect();
-    assert_eq!(
-        changes,
-        [(&[0][..], true), (&[1][..], true), (&[1][..], false)]
-    );
+    assert_eq!(named_changes(&diff), [1]);
 }
 
 #[test]

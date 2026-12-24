@@ -370,18 +370,21 @@ fn a_name_another_constraint_or_index_has_is_refused() {
     let mut b = base();
     b.primary_key = Some(pk(&["id"]));
     let duplicate = |name: &str| found(codes::DDL_DUPLICATE_NAME, name);
-    let cases = [
-        (
-            TableChange::AddCheck {
-                check: check("t_v", "(a > 0)"),
-            },
-            "t_v",
-        ),
+    // Constraints share one namespace, indexes (also behind a primary key
+    // or unique constraint) another; a plain index and a check may share a
+    // name (probed).
+    let refused = [
         (
             TableChange::AddForeignKey {
                 fk: fk("t_cv_check", "a", "r", "id"),
             },
             "t_cv_check",
+        ),
+        (
+            TableChange::AddCheck {
+                check: check("t_pkey", "(a > 0)"),
+            },
+            "t_pkey",
         ),
         (
             TableChange::AddIndex {
@@ -390,19 +393,39 @@ fn a_name_another_constraint_or_index_has_is_refused() {
             "t_pkey",
         ),
         (
-            TableChange::RenameIndex {
-                from: "t_v".into(),
-                index: index("t_cv_check", &["v"]),
+            TableChange::AddIndex {
+                index: unique_constraint("t_cv_check", &["a"]),
             },
             "t_cv_check",
         ),
+        (
+            TableChange::AddIndex {
+                index: index("t_v", &["a"]),
+            },
+            "t_v",
+        ),
     ];
-    for (change, name) in cases {
+    for (change, name) in refused {
         assert_eq!(
             issue_attributes(&b, vec![change]),
             [duplicate(name)],
             "{name}"
         );
+    }
+    let accepted = [
+        TableChange::AddCheck {
+            check: check("t_v", "(a > 0)"),
+        },
+        TableChange::AddIndex {
+            index: index("t_cv_check", &["a"]),
+        },
+        TableChange::RenameIndex {
+            from: "t_v".into(),
+            index: index("t_cv_check", &["v"]),
+        },
+    ];
+    for change in accepted {
+        assert_eq!(issue_attributes(&b, vec![change.clone()]), [], "{change:?}");
     }
     // A name the diff frees first, and a primary key replaced under its own.
     let freed = vec![
@@ -423,8 +446,8 @@ fn a_name_another_constraint_or_index_has_is_refused() {
     assert_eq!(issue_attributes(&keyed, vec![replaced]), []);
     // Within a new table.
     let created = Table {
-        indexes: vec![index("dup", &["a"])],
-        checks: vec![check("dup", "(a > 0)")],
+        indexes: vec![index("dup", &["a"]), unique_constraint("dup2", &["v"])],
+        checks: vec![check("dup", "(a > 0)"), check("dup2", "(v <> '')")],
         has_rows: None,
         ..base()
     };
@@ -434,4 +457,52 @@ fn a_name_another_constraint_or_index_has_is_refused() {
     };
     let codes: Vec<String> = design_issues(&diff).into_iter().map(|i| i.code).collect();
     assert_eq!(codes, [codes::DDL_DUPLICATE_NAME]);
+}
+
+/// A partition's own checks and indexes are not in the model
+/// (`partition_objects`): a dropped column could take them along, a type
+/// change checks or rebuilds them, and with an invalid one among them a type
+/// change would make it valid.
+#[test]
+fn partition_objects_guard_drops_and_retypes() {
+    let mut p = partitioned();
+    p.unsupported = vec!["partition_objects".into()];
+    p.columns.push(col("w", "character varying(10)"));
+    let drop = TableChange::DropColumn {
+        column: column(&p, "w"),
+    };
+    assert_eq!(
+        issue_attributes(&p, vec![drop]),
+        [found(codes::DDL_UNSUPPORTED_ATTRIBUTE, "partition_objects")]
+    );
+    // No index of the parent uses `w`, yet the retype is Locking.
+    let retype = alter_column(&p, "w", |c| c.data_type = "character varying(20)".into());
+    assert_eq!(
+        rendered(&p, vec![retype.clone()])[0].impact,
+        Impact::Locking
+    );
+    p.unsupported.push("invalid_index".into());
+    assert_eq!(
+        issue_attributes(&p, vec![retype]),
+        [found(codes::DDL_UNSUPPORTED_ATTRIBUTE, "invalid_index")]
+    );
+    // Without the entry, the same retype keeps the rows.
+    let mut plain = partitioned();
+    plain.columns.push(col("w", "character varying(10)"));
+    let retype = alter_column(&plain, "w", |c| {
+        c.data_type = "character varying(20)".into()
+    });
+    assert_eq!(rendered(&plain, vec![retype])[0].impact, Impact::Instant);
+}
+
+/// `serial` on a column of the same integer type renders nothing, so it is
+/// refused rather than shown as applied.
+#[test]
+fn serial_on_an_existing_column_is_refused() {
+    let b = base();
+    let change = alter_column(&b, "a", |c| c.data_type = "serial".into());
+    assert_eq!(
+        issue_attributes(&b, vec![change]),
+        [found(codes::DDL_INVALID_TYPE, "serial")]
+    );
 }

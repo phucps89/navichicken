@@ -2,7 +2,7 @@
 
 use nc_core::TableRef;
 use nc_core::model::{
-    Column, ElementId, SchemaChange, SchemaDiff, Table, TableChange, TableOption,
+    Column, ElementId, Index, SchemaChange, SchemaDiff, Table, TableChange, TableOption,
 };
 
 use super::expr::mentions;
@@ -95,14 +95,30 @@ impl State {
         uses
     }
 
-    /// Every constraint and index name of the table (constraint names are
-    /// unique per table across kinds, index names per schema).
-    pub(super) fn names(&self) -> Vec<&str> {
+    /// Every index and constraint name of the table, with the namespaces it
+    /// takes.
+    pub(super) fn names(&self) -> Vec<(&str, Namespaces)> {
         let t = &self.table;
-        let mut names: Vec<&str> = t.indexes.iter().map(|i| i.name.as_str()).collect();
-        names.extend(t.primary_key.iter().filter_map(|pk| pk.name.as_deref()));
-        names.extend(t.foreign_keys.iter().map(|fk| fk.name.as_str()));
-        names.extend(t.checks.iter().map(|c| c.name.as_str()));
+        let mut names: Vec<(&str, Namespaces)> = t
+            .indexes
+            .iter()
+            .map(|i| (i.name.as_str(), Namespaces::of_index(i)))
+            .collect();
+        names.extend(
+            t.primary_key
+                .iter()
+                .filter_map(|pk| Some((pk.name.as_deref()?, Namespaces::BOTH))),
+        );
+        names.extend(
+            t.foreign_keys
+                .iter()
+                .map(|fk| (fk.name.as_str(), Namespaces::CONSTRAINT)),
+        );
+        names.extend(
+            t.checks
+                .iter()
+                .map(|c| (c.name.as_str(), Namespaces::CONSTRAINT)),
+        );
         names
     }
 
@@ -201,6 +217,37 @@ impl<'a> Use<'a> {
     /// An index or the primary key's index.
     pub(super) fn is_index(&self) -> bool {
         matches!(self.kind, "index" | "primary_key")
+    }
+}
+
+/// The namespaces a name takes: a relation (an index, schema-wide) and a
+/// constraint of the table. A unique constraint or primary key takes both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Namespaces {
+    relation: bool,
+    constraint: bool,
+}
+
+impl Namespaces {
+    pub(super) const CONSTRAINT: Namespaces = Namespaces {
+        relation: false,
+        constraint: true,
+    };
+    pub(super) const BOTH: Namespaces = Namespaces {
+        relation: true,
+        constraint: true,
+    };
+
+    pub(super) fn of_index(index: &Index) -> Namespaces {
+        Namespaces {
+            relation: true,
+            constraint: index.is_constraint,
+        }
+    }
+
+    /// Whether two names in these namespaces clash when equal.
+    pub(super) fn meets(self, other: Namespaces) -> bool {
+        (self.relation && other.relation) || (self.constraint && other.constraint)
     }
 }
 

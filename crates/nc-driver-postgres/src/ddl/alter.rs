@@ -143,6 +143,9 @@ impl Alter<'_> {
     /// set again after it; then identity, type, nullability, default,
     /// identity kind (`SET GENERATED`, which keeps the sequence) and comment.
     pub(super) fn alter_column(&self, from: &Column, to: &Column, out: &mut Out) {
+        if is_no_op(from, to) {
+            return;
+        }
         let name = &to.name;
         let column = |clause: &str| self.alter(&format!("ALTER COLUMN {} {clause}", ident(name)));
         let statement = |clause: &str, impact, key: &str| {
@@ -258,12 +261,15 @@ impl Alter<'_> {
     /// checked again, an index whose expression or predicate names it is
     /// rebuilt, and so is an index on it when the collation changes or the
     /// table is partitioned. An exclusion constraint (not in the model) or a
-    /// table the diff does not hold may hide any of these.
+    /// table the diff does not hold may hide any of these, and so may a
+    /// partition's own check or index (`partition_objects`, probed).
     pub(super) fn retype_rebuilds(&self, column: &str, collation_changed: bool) -> bool {
         let Some(state) = self.state else {
             return true;
         };
-        if state.has("exclusion") {
+        // Constraints and indexes the model does not hold: an exclusion
+        // constraint, or a partition's own check or index.
+        if state.has("exclusion") || state.has("partition_objects") {
             return true;
         }
         // A plain index is kept as it is, but rebuilt on a partitioned table
@@ -517,6 +523,19 @@ pub(super) enum Constraint<'a> {
     /// To this table.
     ForeignKey(&'a TableRef),
     Check,
+}
+
+/// Whether an `AlterColumn` changes nothing this renderer writes (type,
+/// collation, identity, nullability, default, comment), so it renders no
+/// statement. Any other attribute a draft can change is refused by
+/// `design_issues` (generated expression, `serial`, MySQL attributes), and a
+/// rename or move is a change of its own.
+pub(super) fn is_no_op(from: &Column, to: &Column) -> bool {
+    !is_retyped(from, to)
+        && from.identity == to.identity
+        && from.nullable == to.nullable
+        && from.default == to.default
+        && from.comment == to.comment
 }
 
 pub(super) fn is_retyped(from: &Column, to: &Column) -> bool {
