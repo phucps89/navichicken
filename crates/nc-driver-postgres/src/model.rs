@@ -4,7 +4,8 @@
 //!
 //! The structure is read with five catalog queries for every table at once,
 //! in one `REPEATABLE READ` read-only transaction on one pooled connection,
-//! so the queries see the same catalog. Names and oids are bound parameters.
+//! so the queries see the same catalog, with the output settings pinned
+//! (see [`BEGIN_SQL`]). Names and oids are bound parameters.
 //! Then `has_rows` is asked per table, outside the transaction, so that a
 //! refused query does not end it.
 //!
@@ -33,25 +34,81 @@ use crate::introspect::{QUERY_TIMEOUT, get, meta_error, schema_name};
 
 // ------------------------------------------------------- normalization
 
+/// Words `format_type` (through `quote_ident`) keeps in double quotes: every
+/// keyword that is not unreserved, from `pg_get_keywords()` on 16 (12 lacks
+/// `json_array`, `json_arrayagg`, `json_object`, `json_objectagg`,
+/// `normalize` and `system_user`).
+#[rustfmt::skip]
+const QUOTED_KEYWORDS: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast", "char", "character",
+    "check", "coalesce", "collate", "collation", "column", "concurrently", "constraint", "create",
+    "cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time",
+    "current_timestamp", "current_user", "dec", "decimal", "default", "deferrable", "desc",
+    "distinct", "do", "else", "end", "except", "exists", "extract", "false", "fetch", "float",
+    "for", "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping", "having",
+    "ilike", "in", "initially", "inner", "inout", "int", "integer", "intersect", "interval",
+    "into", "is", "isnull", "join", "json_array", "json_arrayagg", "json_object", "json_objectagg",
+    "lateral", "leading", "least", "left", "like", "limit", "localtime", "localtimestamp",
+    "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null", "nullif",
+    "numeric", "offset", "on", "only", "or", "order", "out", "outer", "overlaps", "overlay",
+    "placing", "position", "precision", "primary", "real", "references", "returning", "right",
+    "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
+    "symmetric", "system_user", "table", "tablesample", "then", "time", "timestamp", "to",
+    "trailing", "treat", "trim", "true", "union", "unique", "user", "using", "values", "varchar",
+    "variadic", "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
+    "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot",
+    "xmlserialize", "xmltable",
+];
+
 /// The canonical spelling of a column type, as `format_type` prints it: lower
 /// case, single spaces, aliases resolved (`int4` is `integer`, `varchar(n)`
 /// is `character varying(n)`, `timestamptz` is `timestamp with time zone`),
-/// implied lengths written out (`char` is `character(1)`). The `serial`
-/// family gives its integer type. Array bounds are dropped, as Postgres does.
-/// A type with a quoted name is kept as written.
+/// implied lengths and scales written out (`char` is `character(1)`,
+/// `numeric(10)` is `numeric(10,0)`), `pg_catalog.` dropped. The `serial`
+/// family gives its integer type. Array bounds and `ARRAY` are `[]`, as
+/// Postgres prints them. A quoted name keeps its quotes only when
+/// `format_type` would (upper case, special characters, a keyword).
+///
+/// Other schema-qualified names are kept as written: `format_type` leaves
+/// out a schema that is on the search path, which only the server knows.
 pub(crate) fn normalize_pg_type(t: &str) -> String {
-    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.contains('"') {
-        return t;
-    }
-    let mut t = t.to_lowercase();
+    let mut t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut arrays = 0;
-    while t.ends_with(']') {
-        let Some(open) = t.rfind('[') else { break };
-        t.truncate(open);
+    loop {
+        if t.ends_with(']') {
+            let Some(open) = t.rfind('[') else { break };
+            t.truncate(open);
+            // `int ARRAY[3]` is one dimension.
+            let len = t.trim_end().len();
+            if len > 6 && t[len - 6..len].eq_ignore_ascii_case(" array") {
+                t.truncate(len - 6);
+            }
+        } else if t.len() > 6 && t[t.len() - 6..].eq_ignore_ascii_case(" array") {
+            t.truncate(t.len() - 6);
+        } else {
+            break;
+        }
         t = t.trim_end().to_owned();
         arrays += 1;
     }
+    let brackets = "[]".repeat(arrays);
+    if t.len() > 11 && t[..11].eq_ignore_ascii_case("pg_catalog.") {
+        t = t[11..].to_owned();
+    }
+    if let Some(name) = t.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+        if plain && !QUOTED_KEYWORDS.contains(&name) {
+            return format!("{name}{brackets}");
+        }
+    }
+    if t.contains('"') {
+        return t + &brackets;
+    }
+    let t = t.to_lowercase();
     let (name, args, rest) = match (t.find('('), t.find(')')) {
         (Some(open), Some(close)) if open < close => (
             t[..open].trim(),
@@ -85,9 +142,13 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
             Some(Ok(p)) if p <= 24 => "real".to_owned(),
             _ => "double precision".to_owned(),
         },
-        "decimal" | "numeric" => with_args("numeric"),
-        "varchar" | "character varying" => with_args("character varying"),
+        "decimal" | "numeric" => match &args {
+            Some(a) if !a.contains(',') => format!("numeric({a},0)"),
+            _ => with_args("numeric"),
+        },
+        "varchar" | "character varying" | "char varying" => with_args("character varying"),
         "char" | "character" => format!("character({})", args.as_deref().unwrap_or("1")),
+        "bpchar" if args.is_some() => with_args("character"),
         "bit" => format!("bit({})", args.as_deref().unwrap_or("1")),
         "varbit" | "bit varying" => with_args("bit varying"),
         "timestamptz" | "timestamp with time zone" => zoned("timestamp", "with time zone"),
@@ -103,25 +164,39 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
             out
         }
     };
-    base + &"[]".repeat(arrays)
+    base + &brackets
 }
 
-/// A default as `pg_get_expr` prints it. A string literal with one cast
-/// (`'x'::text`, `'-5'::integer`, `'a'::"Mood"`) and a plain number are
-/// `Literal`; everything else (`now()`, `nextval('t_id_seq'::regclass)`,
-/// `true`, `E'..'` strings) is `Expression`, verbatim.
+/// A default as `pg_get_expr` prints it, for a column of type `column_type`
+/// (as `format_type` prints it). `Literal` only where writing the bare value
+/// back gives the same default:
+/// * a string literal cast to the column's own type, type modifiers aside
+///   (`'x'::character varying` in `character varying(50)`, `'-5'::integer`,
+///   `'{}'::integer[]`), or to `text` in a `text` / `character varying`
+///   column;
+/// * a plain number in a numeric column (an integer in an integer column).
 ///
-/// The server stores a default coerced to its column's type, so a single cast
-/// on a literal is to that type (or a binary-compatible one: `'y'::character
-/// varying` in a `text` column): writing the bare literal back gives the same
-/// default.
-pub(crate) fn normalize_pg_default(expr: &str) -> ColumnDefault {
+/// Everything else is `Expression`, verbatim: `pg_get_expr` hides implicit
+/// coercions, so a cast to another type (`'ab   '::character(5)` in a `text`
+/// column, which trims; `'..'::timestamp without time zone` in a
+/// `timestamptz` column, read in each inserting session's time zone) is
+/// part of what the default means.
+pub(crate) fn normalize_pg_default(expr: &str, column_type: &str) -> ColumnDefault {
     let expression = || ColumnDefault::Expression {
         sql: expr.to_owned(),
     };
+    let literal = |value: String| ColumnDefault::Literal { value };
+    let column = base_type(column_type);
     if is_number(expr) {
-        return ColumnDefault::Literal {
-            value: expr.to_owned(),
+        let fits = match column.as_str() {
+            "smallint" | "integer" | "bigint" => !expr.contains(['.', 'e', 'E']),
+            "numeric" | "real" | "double precision" => true,
+            _ => false,
+        };
+        return if fits {
+            literal(expr.to_owned())
+        } else {
+            expression()
         };
     }
     let Some(body) = expr.strip_prefix('\'') else {
@@ -141,9 +216,46 @@ pub(crate) fn normalize_pg_default(expr: &str) -> ColumnDefault {
             None => return expression(),
         }
     };
-    match body[end..].strip_prefix("::") {
-        Some(cast) if is_type_name(cast) => ColumnDefault::Literal { value },
-        _ => expression(),
+    let Some(cast) = body[end..].strip_prefix("::") else {
+        return expression();
+    };
+    let cast = base_type(cast);
+    let text_column = matches!(column.as_str(), "text" | "character varying");
+    if cast == column || (cast == "text" && text_column) {
+        literal(value)
+    } else {
+        expression()
+    }
+}
+
+/// A type name without its type modifiers (`numeric(12,2)` is `numeric`,
+/// `timestamp(3) with time zone[]` is `timestamp with time zone[]`), and
+/// with the spellings a cast prints for its column's type (`bpchar` for
+/// `character(n)`, `"bit"` for `bit(n)`) resolved.
+fn base_type(t: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in t.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            _ => out.push(c),
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = out.replace(" [", "[");
+    match out.split_once('[') {
+        Some((name, rest)) => format!("{}[{rest}", cast_alias(name)),
+        None => cast_alias(&out).to_owned(),
+    }
+}
+
+fn cast_alias(name: &str) -> &str {
+    match name {
+        "bpchar" => "character",
+        "\"bit\"" => "bit",
+        _ => name,
     }
 }
 
@@ -161,52 +273,6 @@ fn is_number(s: &str) -> bool {
     };
     let exponent_ok = exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
     mantissa_ok && exponent_ok
-}
-
-/// A type name as `format_type` prints it, alone: one word (a quoted name, a
-/// schema-qualified name) or a known multi-word name, with a type modifier
-/// and array brackets; no operator, second cast or clause such as `COLLATE`.
-fn is_type_name(s: &str) -> bool {
-    const MULTI_WORD: &[&str] = &[
-        "character varying",
-        "double precision",
-        "bit varying",
-        "timestamp with time zone",
-        "timestamp without time zone",
-        "time with time zone",
-        "time without time zone",
-    ];
-    let mut plain = String::new();
-    let (mut quoted, mut depth) = (false, 0);
-    for c in s.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                if quoted {
-                    plain.push('q');
-                }
-            }
-            _ if quoted => {}
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            _ if depth > 0 && (c.is_ascii_digit() || c == ',' || c == ' ') => {}
-            '[' | ']' if depth == 0 => {}
-            _ if depth > 0 || c == ')' => return false,
-            _ => plain.push(c),
-        }
-    }
-    let words: Vec<&str> = plain.split_whitespace().collect();
-    let word = |w: &&str| {
-        w.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.$".contains(c))
-    };
-    !quoted
-        && depth == 0
-        && !words.is_empty()
-        && words.iter().all(word)
-        && (words.len() == 1
-            || words[0] == "interval"
-            || MULTI_WORD.contains(&words.join(" ").as_str()))
 }
 
 /// Constraint attributes the model has no field for, by `pg_constraint` row:
@@ -474,6 +540,16 @@ const INBOUND_SQL: &str = concat!(
 
 // ------------------------------------------------------------- reading
 
+/// Opens the catalog transaction and pins the settings that decide how
+/// constants in defaults and expressions print (dates, times, intervals,
+/// floats), so the model does not depend on the server's or the role's
+/// settings. `SET LOCAL` ends with the transaction, so the pooled connection
+/// goes back unchanged. `search_path` stays as the connection has it: names
+/// are printed as they resolve there, and the apply session uses the same.
+const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+     SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'; \
+     SET LOCAL IntervalStyle = 'postgres'; SET LOCAL extra_float_digits = 3";
+
 /// The normalized model of the tables (plain and partitioned) in `scope`, in
 /// name order or in the order asked for, read on `client` (a connection to
 /// `scope.database`). A name that is no such table is left out. Errors of the
@@ -513,7 +589,7 @@ async fn read(client: &Object, scope: &ModelScope) -> NcResult<Vec<Table>> {
     if scope.tables.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
-    timed(client.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).await?;
+    timed(client.batch_execute(BEGIN_SQL)).await?;
     let tables = read_catalog(client, scope).await?;
     timed(client.batch_execute("COMMIT")).await?;
     let mut out = Vec::with_capacity(tables.len());
@@ -830,12 +906,13 @@ fn build_column(r: &Row) -> NcResult<Column> {
         (get(r, 12)?, "compression"),
         (!get::<bool>(r, 9)?, "collation_schema"),
     ]);
+    let data_type: String = get(r, 2)?;
     Ok(Column {
         id: ElementId::new(),
         name: get(r, 1)?,
-        data_type: get(r, 2)?,
         nullable: !get::<bool>(r, 3)?,
-        default: get::<Option<String>>(r, 4)?.map(|d| normalize_pg_default(&d)),
+        default: get::<Option<String>>(r, 4)?.map(|d| normalize_pg_default(&d, &data_type)),
+        data_type,
         auto_increment: false,
         identity,
         comment: get(r, 10)?,
@@ -919,6 +996,29 @@ mod tests {
             ("jsonb", "jsonb"),
             ("\"MyType\"", "\"MyType\""),
             ("  uuid ", "uuid"),
+            // Fix round 1, each checked with format_type on 12.22 and 16.16.
+            ("numeric(10)", "numeric(10,0)"),
+            ("decimal(10)", "numeric(10,0)"),
+            ("decimal", "numeric"),
+            ("bpchar(5)", "character(5)"),
+            ("char varying(5)", "character varying(5)"),
+            ("int ARRAY", "integer[]"),
+            ("int array[3]", "integer[]"),
+            ("pg_catalog.int4", "integer"),
+            ("pg_catalog.varchar(4)", "character varying(4)"),
+            ("\"lowq\"", "lowq"),
+            ("\"lowq\"[]", "lowq[]"),
+            ("\"char\"", "\"char\""),
+            ("\"Mood\"", "\"Mood\""),
+            ("character varying[]", "character varying[]"),
+            ("numeric(10,2)[]", "numeric(10,2)[]"),
+            ("timestamptz(3)[]", "timestamp(3) with time zone[]"),
+            ("double precision[]", "double precision[]"),
+            ("interval(2)", "interval(2)"),
+            ("interval day to second(2)", "interval day to second(2)"),
+            ("time(2) with time zone", "time(2) with time zone"),
+            // Kept as typed: whether `public` is printed depends on the search path.
+            ("public.mood", "public.mood"),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_pg_type(input), expected, "{input}");
@@ -958,45 +1058,121 @@ mod tests {
     fn pg_normalize_defaults_strip_casts() {
         let lit = |v: &str| ColumnDefault::Literal { value: v.into() };
         let expr = |s: &str| ColumnDefault::Expression { sql: s.into() };
-        assert_eq!(normalize_pg_default("'it''s'::text"), lit("it's"));
-        assert_eq!(normalize_pg_default("'new'::character varying"), lit("new"));
+        assert_eq!(normalize_pg_default("'it''s'::text", "text"), lit("it's"));
         assert_eq!(
-            normalize_pg_default("nextval('t_id_seq'::regclass)"),
+            normalize_pg_default("'new'::character varying", "character varying(20)"),
+            lit("new")
+        );
+        assert_eq!(
+            normalize_pg_default("nextval('t_id_seq'::regclass)", "integer"),
             expr("nextval('t_id_seq'::regclass)")
         );
-        // What the server stores for numbers and other typed constants.
-        assert_eq!(normalize_pg_default("42"), lit("42"));
-        assert_eq!(normalize_pg_default("1.5"), lit("1.5"));
-        assert_eq!(normalize_pg_default("'-5'::integer"), lit("-5"));
-        assert_eq!(
-            normalize_pg_default("'2020-01-01'::date"),
-            lit("2020-01-01")
-        );
-        assert_eq!(normalize_pg_default("'a'::\"Mood\""), lit("a"));
-        assert_eq!(normalize_pg_default("'{}'::integer[]"), lit("{}"));
-        assert_eq!(
-            normalize_pg_default("'1 day'::interval day to second(3)"),
-            lit("1 day")
-        );
-        assert_eq!(normalize_pg_default("'x'::public.\"My Type\"(3)"), lit("x"));
-        // A backslash in a standard string is a plain character.
-        assert_eq!(normalize_pg_default("'a\\b'::text"), lit("a\\b"));
-        for verbatim in [
-            "now()",
-            "CURRENT_TIMESTAMP",
-            "true",
-            "NULL::text",
-            "E'a\\\\b'::text",
-            "('x'::text || 'y'::text)",
-            "'a'::text || 'b'::text",
-            "('5'::smallint)::integer",
-            "'x'",
-            "'x'::text COLLATE \"C\"",
-            "'x'::text IS NULL",
-            "-",
-            "1e",
-        ] {
-            assert_eq!(normalize_pg_default(verbatim), expr(verbatim), "{verbatim}");
+        // (default as pg_get_expr prints it on 12.22 and 16.16, column type,
+        // expected). The casts come from a probe.
+        let cases = [
+            ("'x'::character varying", "character varying(50)", lit("x")),
+            ("'x'::text", "character varying(9)", lit("x")),
+            ("'q'::text", "text", lit("q")),
+            ("'ab'::bpchar", "character(5)", lit("ab")),
+            ("'ab'::text", "character(5)", expr("'ab'::text")),
+            // bpchar → text trims the padding.
+            (
+                "'ab   '::character(5)",
+                "text",
+                expr("'ab   '::character(5)"),
+            ),
+            // Resolved in each inserting session's time zone.
+            (
+                "'2020-01-01 00:00:00'::timestamp without time zone",
+                "timestamp with time zone",
+                expr("'2020-01-01 00:00:00'::timestamp without time zone"),
+            ),
+            (
+                "'2020-01-01 00:00:00'::timestamp without time zone",
+                "timestamp(3) without time zone",
+                lit("2020-01-01 00:00:00"),
+            ),
+            (
+                "'2019-12-31 17:00:00+00'::timestamp with time zone",
+                "timestamp with time zone",
+                lit("2019-12-31 17:00:00+00"),
+            ),
+            ("'2020-01-02'::date", "date", lit("2020-01-02")),
+            ("'2020-01-02'::date", "text", expr("'2020-01-02'::date")),
+            ("'1 day'::interval", "interval", lit("1 day")),
+            (
+                "'1 day 01:02:03.46'::interval day to second(2)",
+                "interval day to second(2)",
+                lit("1 day 01:02:03.46"),
+            ),
+            (
+                "'1 day'::interval",
+                "interval hour",
+                expr("'1 day'::interval"),
+            ),
+            ("'{}'::jsonb", "jsonb", lit("{}")),
+            ("'{}'::json", "jsonb", expr("'{}'::json")),
+            ("'{}'::integer[]", "integer[]", lit("{}")),
+            ("'{}'::integer[]", "bigint[]", expr("'{}'::integer[]")),
+            ("'-5'::integer", "integer", lit("-5")),
+            ("'-1.5'::numeric", "numeric", lit("-1.5")),
+            ("'9999999999'::bigint", "bigint", lit("9999999999")),
+            (
+                "'9999999999'::bigint",
+                "integer",
+                expr("'9999999999'::bigint"),
+            ),
+            ("'a'::\"Mood\"", "\"Mood\"", lit("a")),
+            ("'a'::mood", "mood", lit("a")),
+            ("'101'::\"bit\"", "bit(3)", lit("101")),
+            ("'a\\b'::text", "text", lit("a\\b")),
+            ("NULL::text", "text", expr("NULL::text")),
+            (
+                "NULL::character varying",
+                "character varying",
+                expr("NULL::character varying"),
+            ),
+            ("E'a\\\\b'::text", "text", expr("E'a\\\\b'::text")),
+            (
+                "'x'::text COLLATE \"C\"",
+                "text",
+                expr("'x'::text COLLATE \"C\""),
+            ),
+            (
+                "'a'::text || 'b'::text",
+                "text",
+                expr("'a'::text || 'b'::text"),
+            ),
+            ("'x'", "text", expr("'x'")),
+            // Numbers without a cast.
+            ("0", "numeric(12,2)", lit("0")),
+            ("42", "integer", lit("42")),
+            ("0.1", "double precision", lit("0.1")),
+            ("1.5", "real", lit("1.5")),
+            // An integer column rounds a numeric default.
+            ("1.5", "integer", expr("1.5")),
+            ("5", "text", expr("5")),
+            ("true", "boolean", expr("true")),
+            ("now()", "timestamp with time zone", expr("now()")),
+            (
+                "CURRENT_TIMESTAMP",
+                "timestamp with time zone",
+                expr("CURRENT_TIMESTAMP"),
+            ),
+            (
+                "('5'::smallint)::integer",
+                "integer",
+                expr("('5'::smallint)::integer"),
+            ),
+            ("-", "integer", expr("-")),
+            ("1e", "numeric", expr("1e")),
+        ];
+        for (default, column_type, expected) in cases {
+            assert_eq!(
+                normalize_pg_default(default, column_type),
+                expected,
+                "{default} in {column_type}"
+            );
         }
     }
 

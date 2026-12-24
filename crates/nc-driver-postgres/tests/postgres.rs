@@ -20,10 +20,11 @@ use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
     ExecSink, FilterOp, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
-    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec, SqlFlavor,
-    SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts, TlsConfig, TlsMaterial, TlsMode,
-    Value, build_paged_select, codes, plan_edits,
+    PageRequest, ResolvedSecrets, RowEdit, SchemaIntrospector, SessionOptions, SortSpec,
+    SqlDialect, SqlFlavor, SqlSession, SshAuth, SshConfig, TableKeys, TableRef, Timeouts,
+    TlsConfig, TlsMaterial, TlsMode, Value, build_paged_select, codes, plan_edits,
 };
+use nc_driver_postgres::PgDialect;
 use nc_testkit::containers::{self, TestDb};
 use nc_tunnel::{HostKeyInfo, HostKeyVerifier, Tunnel, TunnelSpec};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
@@ -2668,6 +2669,55 @@ async fn pg_load_model_marks_attributes_an_alter_would_lose(version: &str) {
     conn.close().await;
 }
 
+/// Defaults print the same whatever the server's or role's output settings,
+/// and the pinned settings do not stay on the pooled connection (fix round
+/// 1). Casts to another type than the column's stay expressions.
+async fn pg_load_model_pins_session_settings(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let database = PgDialect.quote_ident(&db.database);
+    for sql in [
+        "CREATE TABLE settings_t (
+            d date DEFAULT '2020-01-02',
+            tz timestamptz DEFAULT '2020-01-01 00:00+07',
+            iv interval DEFAULT '1 day 02:03:04',
+            f float8 DEFAULT 0.1,
+            tpad text DEFAULT 'ab   '::char(5),
+            local_ts timestamptz DEFAULT '2020-01-01 00:00'::timestamp
+        )"
+        .to_owned(),
+        format!("ALTER DATABASE {database} SET DateStyle = 'SQL, DMY'"),
+        format!("ALTER DATABASE {database} SET TimeZone = 'Asia/Ho_Chi_Minh'"),
+        format!("ALTER DATABASE {database} SET IntervalStyle = 'sql_standard'"),
+    ] {
+        run(s.as_mut(), &sql).await;
+    }
+    conn.close().await;
+    // New connections take the database settings.
+    let conn = connect(&db).await;
+    let t = load_one(conn.as_ref(), &db, "public", "settings_t").await;
+    let default = |name: &str| model_column(&t, name).default.clone();
+    let lit = |v: &str| Some(ColumnDefault::Literal { value: v.into() });
+    let expr = |v: &str| Some(ColumnDefault::Expression { sql: v.into() });
+    assert_eq!(default("d"), lit("2020-01-02"));
+    assert_eq!(default("tz"), lit("2019-12-31 17:00:00+00"));
+    assert_eq!(default("iv"), lit("1 day 02:03:04"));
+    assert_eq!(default("f"), lit("0.1"));
+    assert_eq!(default("tpad"), expr("'ab   '::character(5)"));
+    assert_eq!(
+        default("local_ts"),
+        expr("'2020-01-01 00:00:00'::timestamp without time zone")
+    );
+    // The same pooled connection prints with the database settings again.
+    let cols = introspector(conn.as_ref())
+        .list_columns(&tref(&db, Some("public"), "settings_t"))
+        .await
+        .expect("columns");
+    assert_eq!(cols[0].default.as_deref(), Some("'02/01/2020'::date"));
+    conn.close().await;
+}
+
 /// `has_rows` as a less privileged user: unknown when the server refuses the
 /// query or row level security may hide rows; never a false "empty".
 async fn pg_load_model_has_rows_under_limited_privileges(version: &str) {
@@ -2769,4 +2819,5 @@ versions!(
     pg_load_model_marks_unmodelled_constraint_attributes,
     pg_load_model_marks_attributes_an_alter_would_lose,
     pg_load_model_has_rows_under_limited_privileges,
+    pg_load_model_pins_session_settings,
 );
