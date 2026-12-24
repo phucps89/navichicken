@@ -1750,6 +1750,23 @@ fn the_first_changes_render_to_the_first_statements() {
 }
 
 #[test]
+fn every_statement_names_its_changes() {
+    let mut changes: Vec<SchemaChange> =
+        every_change().into_iter().map(|(_, c)| alter(c)).collect();
+    changes.insert(3, in_group(total_wider(), Some(1)));
+    changes.insert(3, in_group(named("add last"), Some(1)));
+    for server in matrix() {
+        let all = try_render(changes.clone(), server.clone(), LockMode::Safe).unwrap();
+        assert!(all.iter().all(|s| !s.changes.is_empty()), "{all:#?}");
+        let named: Vec<u32> = all.iter().flat_map(|s| s.changes.clone()).collect();
+        let every: Vec<u32> = (0..changes.len() as u32).collect();
+        assert_eq!(named, every, "each change once, in order");
+        // The group's one statement names both members.
+        assert_eq!(all[3].changes, [3, 4]);
+    }
+}
+
+#[test]
 fn engines_that_do_not_keep_rows_lose_data() {
     let loses = |engine: &str| {
         let engine = engine.into();

@@ -438,6 +438,8 @@ pub(crate) fn render(diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlSt
     let mut out = Vec::new();
     let mut changes = diff.changes.iter().peekable();
     let mut tables = Tables::of(diff);
+    // The index of the first change the next statement carries out.
+    let mut first = 0u32;
     while let Some(change) = changes.next() {
         let mut ran = vec![change];
         out.push(match change {
@@ -478,6 +480,12 @@ pub(crate) fn render(diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlSt
                 alter_table(table, tables.get(table), *has_rows, &members, opts)?
             }
         });
+        // One statement per change or group: its members are consecutive.
+        let count = u32::try_from(ran.len()).unwrap_or(u32::MAX);
+        if let Some(statement) = out.last_mut() {
+            statement.changes = (first..first.saturating_add(count)).collect();
+        }
+        first = first.saturating_add(count);
         for change in ran {
             tables.apply(change);
         }

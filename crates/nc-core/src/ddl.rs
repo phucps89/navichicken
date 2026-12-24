@@ -133,6 +133,14 @@ pub struct DdlStatement {
     /// Best-effort SQL the executor runs when this statement fails (e.g. drop
     /// the invalid index a failed Postgres concurrent build leaves).
     pub cleanup_on_failure: Option<String>,
+    /// The changes this statement carries out, as indices into the rendered
+    /// `SchemaDiff::changes`: one, or every member of a MySQL change group.
+    /// A change may give several statements, and a Postgres one may have
+    /// statements both in and after the transaction. Set by the renderer so
+    /// that the apply engine maps the statements that ran back to changes.
+    /// Empty for a statement not rendered from a diff.
+    #[serde(default)]
+    pub changes: Vec<u32>,
 }
 
 impl DdlStatement {
@@ -147,6 +155,7 @@ impl DdlStatement {
             transactional: true,
             requires_lock: false,
             cleanup_on_failure: None,
+            changes: Vec::new(),
         }
     }
 
@@ -508,7 +517,7 @@ mod tests {
         assert!(s.transactional);
         assert!(!s.data_loss && !s.requires_lock);
         assert_eq!(s.cleanup_on_failure, None);
-        assert!(s.params.is_empty());
+        assert!(s.params.is_empty() && s.changes.is_empty());
         let s = s
             .data_loss()
             .non_transactional()

@@ -3314,12 +3314,16 @@ const LABEL_FIXTURE: &[&str] = &[
      FROM generate_series(1, 50) g",
     "CREATE INDEX items_v ON lab.items (v)",
     "CREATE INDEX items_lower_e ON lab.items (lower(e))",
-    "CREATE TABLE lab.events (id integer NOT NULL, v varchar(10), a integer) \
+    "CREATE TABLE lab.events (id integer NOT NULL, v varchar(10), a integer, w varchar(10)) \
      PARTITION BY RANGE (id)",
     "CREATE TABLE lab.events_1 PARTITION OF lab.events FOR VALUES FROM (0) TO (25)",
     "CREATE TABLE lab.events_2 PARTITION OF lab.events FOR VALUES FROM (25) TO (100)",
-    "INSERT INTO lab.events SELECT g, 'v' || g, g FROM generate_series(1, 50) g",
+    "INSERT INTO lab.events SELECT g, 'v' || g, g, 'w' || g FROM generate_series(1, 50) g",
     "CREATE INDEX events_v ON lab.events (v)",
+    "CREATE INDEX events_id_w ON lab.events (id) INCLUDE (w)",
+    "CREATE TABLE lab.inc (id integer NOT NULL, w varchar(10))",
+    "INSERT INTO lab.inc SELECT g, 'w' || g FROM generate_series(1, 50) g",
+    "CREATE INDEX inc_id_w ON lab.inc (id) INCLUDE (w)",
     // An existing directory the server owns, outside its data directory.
     "CREATE TABLESPACE nc_ts LOCATION '/var/lib/postgresql'",
 ];
@@ -3489,6 +3493,39 @@ async fn pg_render_labels_match_the_server(version: &str) {
         })
         .await;
     assert_eq!(moved, [Rewrite]);
+    // Stored generated columns: added by a rewrite; a type change has no
+    // USING and keeps the rows when the values fit.
+    let generated = w
+        .draft(d, c, &db, "items", |t| {
+            for (name, data_type, expression) in [
+                ("g", "integer", "(id * 2)"),
+                ("gv", "character varying(10)", "('x'::text || id)"),
+            ] {
+                t.columns.push(Column {
+                    generated: Some(GeneratedColumn {
+                        expression: expression.into(),
+                        stored: true,
+                    }),
+                    ..new_column(name, data_type)
+                });
+            }
+        })
+        .await;
+    assert_eq!(generated, [Rewrite, Rewrite]);
+    let generated_retype = w
+        .draft(d, c, &db, "items", |t| {
+            column_mut(t, "g").data_type = "bigint".into();
+            column_mut(t, "gv").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(generated_retype, [Rewrite, Instant]);
+    // A column an index INCLUDEs: kept on a plain table.
+    let included = w
+        .draft(d, c, &db, "inc", |t| {
+            column_mut(t, "w").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(included, [Instant]);
 
     // A partitioned table: no CONCURRENTLY, no NOT VALID foreign key, and
     // its indexes are rebuilt by a type change that keeps the rows.
@@ -3505,6 +3542,13 @@ async fn pg_render_labels_match_the_server(version: &str) {
         })
         .await;
     assert_eq!(p_relabel, [Locking]);
+    // Rebuilt on a partitioned table (review I1).
+    let p_included = w
+        .draft(d, c, &db, "events", |t| {
+            column_mut(t, "w").data_type = "character varying(20)".into();
+        })
+        .await;
+    assert_eq!(p_included, [Locking]);
     let p_constraints = w
         .draft(d, c, &db, "events", |t| {
             let fk = new_foreign_key("events_a_fk", "a", lab("r"), "id");

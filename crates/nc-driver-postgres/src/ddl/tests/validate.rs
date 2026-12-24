@@ -258,3 +258,180 @@ fn design_issues_refuse_what_would_be_lost() {
         (codes::DDL_VALIDATION_FAILED, "1")
     );
 }
+
+/// An index with `INCLUDE` columns may name any column (the model does not
+/// list them): the server drops it with a dropped column it includes.
+#[test]
+fn a_dropped_column_an_index_includes_is_refused() {
+    let mut b = base();
+    b.indexes.push(Index {
+        unsupported: vec!["include".into()],
+        ..index("t_id_inc", &["id"])
+    });
+    let unsupported = codes::DDL_UNSUPPORTED_ATTRIBUTE;
+    let drop = |name: &str| TableChange::DropColumn {
+        column: column(&b, name),
+    };
+    assert_eq!(
+        issue_attributes(&b, vec![drop("n")]),
+        [found(unsupported, "include")]
+    );
+    // Keyed, or named by a check or an index expression: the same rule.
+    assert_eq!(
+        issue_attributes(&b, vec![drop("id")]),
+        [found(codes::DDL_UNKNOWN_COLUMN, "t_id_inc")]
+    );
+    let mut keyed = base();
+    keyed.foreign_keys.push(fk("t_a_fk", "a", "r", "id"));
+    assert_eq!(
+        issue_attributes(&keyed, vec![drop("a")]),
+        [found(codes::DDL_UNKNOWN_COLUMN, "t_a_fk")]
+    );
+}
+
+/// A table with an invalid index refuses what builds its indexes again,
+/// which makes that index valid (probed), and nothing else.
+#[test]
+fn an_invalid_index_refuses_what_rebuilds_indexes() {
+    let mut b = base();
+    b.unsupported = vec!["invalid_index".into()];
+    let refused = |changes: Vec<TableChange>| {
+        issue_attributes(&b, changes) == [found(codes::DDL_UNSUPPORTED_ATTRIBUTE, "invalid_index")]
+    };
+    let volatile = Column {
+        default: expression("random()"),
+        ..col("x", "double precision")
+    };
+    assert!(refused(vec![add_column(volatile)]));
+    assert!(refused(vec![
+        alter_column(&b, "a", |c| c.data_type = "bigint".into())
+    ]));
+    // Keeps the values, but `v` is indexed.
+    assert!(refused(vec![alter_column(&b, "v", |c| {
+        c.data_type = "character varying(20)".into()
+    })]));
+    assert!(refused(vec![TableChange::SetOption {
+        option: TableOption::Tablespace {
+            tablespace: "fast".into(),
+        },
+    }]));
+    let kept = [
+        add_column(Column {
+            default: literal("0"),
+            ..col("x", "integer")
+        }),
+        alter_column(&b, "n", |c| c.data_type = "numeric(12,2)".into()),
+        alter_column(&b, "a", |c| c.nullable = false),
+        TableChange::AddPrimaryKey { key: pk(&["id"]) },
+        TableChange::AddCheck {
+            check: check("ck", "(a > 0)"),
+        },
+    ];
+    for change in kept {
+        assert_eq!(issue_attributes(&b, vec![change.clone()]), [], "{change:?}");
+    }
+}
+
+/// No rewrite, retype or `SET NOT NULL` validates a `NOT VALID` constraint
+/// (probed); only re-adding one by its name would.
+#[test]
+fn a_not_valid_constraint_refuses_only_its_replacement() {
+    let mut b = base();
+    b.unsupported = vec!["not_valid".into()];
+    let volatile = Column {
+        default: expression("random()"),
+        ..col("x", "double precision")
+    };
+    for change in [
+        add_column(volatile),
+        alter_column(&b, "a", |c| c.data_type = "bigint".into()),
+        alter_column(&b, "a", |c| c.nullable = false),
+    ] {
+        assert_eq!(issue_attributes(&b, vec![change.clone()]), [], "{change:?}");
+    }
+    let readded = vec![
+        TableChange::DropForeignKey {
+            fk: fk("t_fk", "a", "r", "id"),
+        },
+        TableChange::AddForeignKey {
+            fk: fk("t_fk", "a", "r", "id"),
+        },
+    ];
+    assert_eq!(
+        issue_attributes(&b, readded),
+        [found(codes::DDL_UNSUPPORTED_ATTRIBUTE, "not_valid")]
+    );
+}
+
+/// Constraint names are unique per table across kinds: a clash would fail
+/// with 42710, and a cleanup after it must not drop the other one.
+#[test]
+fn a_name_another_constraint_or_index_has_is_refused() {
+    let mut b = base();
+    b.primary_key = Some(pk(&["id"]));
+    let duplicate = |name: &str| found(codes::DDL_DUPLICATE_NAME, name);
+    let cases = [
+        (
+            TableChange::AddCheck {
+                check: check("t_v", "(a > 0)"),
+            },
+            "t_v",
+        ),
+        (
+            TableChange::AddForeignKey {
+                fk: fk("t_cv_check", "a", "r", "id"),
+            },
+            "t_cv_check",
+        ),
+        (
+            TableChange::AddIndex {
+                index: index("t_pkey", &["a"]),
+            },
+            "t_pkey",
+        ),
+        (
+            TableChange::RenameIndex {
+                from: "t_v".into(),
+                index: index("t_cv_check", &["v"]),
+            },
+            "t_cv_check",
+        ),
+    ];
+    for (change, name) in cases {
+        assert_eq!(
+            issue_attributes(&b, vec![change]),
+            [duplicate(name)],
+            "{name}"
+        );
+    }
+    // A name the diff frees first, and a primary key replaced under its own.
+    let freed = vec![
+        TableChange::DropIndex {
+            index: index("t_v", &["v"]),
+        },
+        TableChange::AddCheck {
+            check: check("t_v", "(a > 0)"),
+        },
+    ];
+    assert_eq!(issue_attributes(&b, freed), []);
+    let replaced = TableChange::ReplacePrimaryKey {
+        from: pk(&["id"]),
+        to: pk(&["id", "a"]),
+    };
+    let mut keyed = b.clone();
+    keyed.columns[5].nullable = false;
+    assert_eq!(issue_attributes(&keyed, vec![replaced]), []);
+    // Within a new table.
+    let created = Table {
+        indexes: vec![index("dup", &["a"])],
+        checks: vec![check("dup", "(a > 0)")],
+        has_rows: None,
+        ..base()
+    };
+    let diff = SchemaDiff {
+        changes: vec![SchemaChange::CreateTable { table: created }],
+        tables: vec![],
+    };
+    let codes: Vec<String> = design_issues(&diff).into_iter().map(|i| i.code).collect();
+    assert_eq!(codes, [codes::DDL_DUPLICATE_NAME]);
+}

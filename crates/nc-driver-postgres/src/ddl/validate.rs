@@ -1,15 +1,17 @@
 //! What the renderer refuses, reported per element before it is asked.
 
+use nc_core::ddl::Impact;
 use nc_core::model::{
     Column, ColumnDefault, ColumnPosition, ElementId, Index, PrimaryKey, SchemaChange, SchemaDiff,
     Table, TableChange, TableOption, ValidationIssue,
 };
 use nc_core::{TableRef, codes};
 
-use super::alter::is_retyped;
+use super::Out;
+use super::alter::{Alter, is_retyped};
 use super::expr::fits;
 use super::sql::{METHODS, method};
-use super::state::{State, Tables, same_table};
+use super::state::{How, State, Tables, same_table};
 use super::types::{is_serial, is_type};
 use crate::model::normalize_pg_type;
 
@@ -19,10 +21,6 @@ pub(super) const READ_ONLY_TABLE: [&str; 2] = ["partition_of", "inheritance"];
 /// Table entries a dropped column could take along without a word (an
 /// exclusion constraint, a `NOT VALID` constraint, an invalid index, probed).
 pub(super) const DROP_GUARDED: [&str; 3] = ["exclusion", "not_valid", "invalid_index"];
-/// Table entries a type change could change: an invalid index on the column
-/// would be rebuilt, valid. (A retype keeps an exclusion constraint and a
-/// `NOT VALID` one as they are, probed.)
-pub(super) const RETYPE_GUARDED: [&str; 1] = ["invalid_index"];
 /// Postgres truncates longer names (`NAMEDATALEN - 1` bytes).
 pub(super) const MAX_NAME_BYTES: usize = 63;
 
@@ -39,7 +37,9 @@ pub(super) const MAX_NAME_BYTES: usize = 63;
 ///   - a table whose `unsupported` holds `partition_of` or `inheritance`
 ///     (any change; `params.column` and `params.table` are the table),
 ///     `exclusion`, `not_valid` or `invalid_index` (a dropped column),
-///     `invalid_index` (a retyped column), or any entry for a created table;
+///     `invalid_index` (a change that builds the indexes again, see
+///     `Checks::rebuilds_indexes`), or any entry for a created table;
+///   - `include`: a dropped column an index with `INCLUDE` columns may name;
 ///   - `not_valid`: a foreign key or check added in place of one the diff
 ///     drops by that name on a table with a `NOT VALID` constraint (it would
 ///     be validated, or lost when that fails);
@@ -56,8 +56,10 @@ pub(super) const MAX_NAME_BYTES: usize = 63;
 ///     constraint must be a plain ascending B-tree on columns), and an added
 ///     key's own `unsupported` entries (`params.column` is the element).
 /// - `ddl.unknown_column` (`params.kind`, `params.name`, `params.column`):
-///   a check, or an index expression or predicate, that names a column the
-///   diff drops: the server would drop it with the column.
+///   an element that uses a column the diff drops ([`State::uses`]): the
+///   server would drop it with the column.
+/// - `ddl.duplicate_name` (`params.kind`, `params.name`): a new key, index or
+///   constraint named like another of the table, of any kind.
 /// - `ddl.read_only_element` (`kind = options`): MySQL table options and a
 ///   created table's partitioning.
 pub(crate) fn design_issues(diff: &SchemaDiff) -> Vec<ValidationIssue> {
@@ -96,6 +98,36 @@ pub(super) fn created_table_issues(table: &Table, issues: &mut Vec<ValidationIss
         issues.push(option_issue("partition"));
     }
     name_issue(None, &table.table.name, issues);
+    let mut names: Vec<(&ElementId, &str, &str)> = Vec::new();
+    names.extend(
+        table
+            .primary_key
+            .iter()
+            .filter_map(|k| Some((&k.id, "primary_key", k.name.as_deref()?))),
+    );
+    names.extend(
+        table
+            .indexes
+            .iter()
+            .map(|i| (&i.id, "index", i.name.as_str())),
+    );
+    names.extend(
+        table
+            .foreign_keys
+            .iter()
+            .map(|f| (&f.id, "foreign_key", f.name.as_str())),
+    );
+    names.extend(
+        table
+            .checks
+            .iter()
+            .map(|c| (&c.id, "check", c.name.as_str())),
+    );
+    for (i, (id, kind, name)) in names.iter().enumerate() {
+        if names[..i].iter().any(|(_, k, n)| n == name && k != kind) {
+            issues.push(duplicate_issue(id, kind, name));
+        }
+    }
     for c in &table.columns {
         column_issues(c, issues);
     }
@@ -151,6 +183,16 @@ impl Checks<'_> {
         for entry in READ_ONLY_TABLE.into_iter().filter(|e| self.has(e)) {
             issues.push(table_issue(self.table, entry));
         }
+        if self.has("invalid_index") && self.rebuilds_indexes(change) {
+            issues.push(match change {
+                TableChange::AddColumn { column, .. } => {
+                    attribute_issue(column, None, "invalid_index")
+                }
+                TableChange::AlterColumn { to, .. } => attribute_issue(to, None, "invalid_index"),
+                _ => table_issue(self.table, "invalid_index"),
+            });
+        }
+        self.name_issues(change, issues);
         let guarded = |entries: &[&'static str]| {
             let found: Vec<&str> = entries.iter().copied().filter(|e| self.has(e)).collect();
             found
@@ -209,9 +251,6 @@ impl Checks<'_> {
                     for entry in to.unsupported.iter().chain(forgotten) {
                         issues.push(attribute_issue(to, None, entry));
                     }
-                    for entry in guarded(&RETYPE_GUARDED) {
-                        issues.push(attribute_issue(to, None, entry));
-                    }
                     type_issue(to, issues);
                 }
                 attribute_issues(to, issues);
@@ -266,31 +305,85 @@ impl Checks<'_> {
         }
     }
 
-    /// The checks and index expressions or predicates that name a dropped
-    /// column (the server drops them with it, probed).
+    /// Whether `change` would build the table's indexes again, which makes
+    /// an invalid one valid (probed): a statement labelled `Rewrite` (a
+    /// rewrite rebuilds every index; `SET TABLESPACE`, which does not, is
+    /// refused with them), or a type change of a column an index uses
+    /// ([`State::uses`]), even one that keeps the stored values.
+    fn rebuilds_indexes(&self, change: &TableChange) -> bool {
+        let retypes_indexed = match change {
+            TableChange::AlterColumn { from, to, .. } if is_retyped(from, to) => self
+                .state
+                .is_none_or(|s| s.uses(&to.name).iter().any(|u| u.is_index())),
+            _ => false,
+        };
+        let mut out = Out::default();
+        let mut alter = Alter {
+            table: self.table,
+            state: self.state,
+            rows: true,
+            later: &[],
+            built_later: &mut Vec::new(),
+        };
+        let rewrites = alter.change(change, &mut out).is_ok()
+            && out
+                .now
+                .iter()
+                .chain(&out.later)
+                .any(|s| s.impact == Impact::Rewrite);
+        retypes_indexed || rewrites
+    }
+
+    /// A new key, index or constraint named like one the table has, of any
+    /// kind: Postgres keeps constraint names unique per table, and an
+    /// index's name is a relation name. (A failed `ADD CONSTRAINT` outside
+    /// the transaction must not be cleaned up by dropping that other one.)
+    fn name_issues(&self, change: &TableChange, issues: &mut Vec<ValidationIssue>) {
+        let Some(state) = self.state else {
+            return;
+        };
+        let (id, kind, name, except) = match change {
+            TableChange::AddIndex { index } | TableChange::RenameIndex { index, .. } => {
+                (&index.id, "index", index.name.as_str(), None)
+            }
+            TableChange::AddPrimaryKey { key } => match &key.name {
+                Some(name) => (&key.id, "primary_key", name.as_str(), None),
+                None => return,
+            },
+            TableChange::ReplacePrimaryKey { from, to } => match &to.name {
+                Some(name) => (&to.id, "primary_key", name.as_str(), from.name.as_deref()),
+                None => return,
+            },
+            TableChange::AddForeignKey { fk } => (&fk.id, "foreign_key", fk.name.as_str(), None),
+            TableChange::AddCheck { check } => (&check.id, "check", check.name.as_str(), None),
+            _ => return,
+        };
+        if state
+            .names()
+            .iter()
+            .any(|n| *n == name && Some(*n) != except)
+        {
+            issues.push(duplicate_issue(id, kind, name));
+        }
+    }
+
+    /// The elements that use a dropped column ([`State::uses`]): the server
+    /// drops them with it (probed, an `INCLUDE` column too).
     pub(super) fn dependents(
         &self,
         state: &State,
         column: &str,
         issues: &mut Vec<ValidationIssue>,
     ) {
-        let unknown = |id: &ElementId, kind: &str, name: &str| {
-            let params = [("kind", kind), ("name", name), ("column", column)];
-            issue(Some(id), None, codes::DDL_UNKNOWN_COLUMN, &params)
-        };
-        for check in &state.table.checks {
-            if state.mentioned(column, &check.expression) {
-                issues.push(unknown(&check.id, "check", &check.name));
-            }
-        }
-        for index in &state.table.indexes {
-            let texts = index.parts.iter().filter_map(|p| p.expression.as_deref());
-            if texts
-                .chain(index.predicate.as_deref())
-                .any(|sql| state.mentioned(column, sql))
-            {
-                issues.push(unknown(&index.id, "index", &index.name));
-            }
+        for u in state.uses(column) {
+            issues.push(match u.how {
+                // The model cannot tell whether it names this column.
+                How::MaybeIncluded => key_issue(u.id, column, "include", (u.kind, u.name)),
+                _ => {
+                    let params = [("kind", u.kind), ("name", u.name), ("column", column)];
+                    issue(Some(u.id), None, codes::DDL_UNKNOWN_COLUMN, &params)
+                }
+            });
         }
     }
 }
@@ -489,7 +582,12 @@ pub(super) fn table_issue(table: &TableRef, entry: &str) -> ValidationIssue {
     issue(None, None, codes::DDL_UNSUPPORTED_ATTRIBUTE, &params)
 }
 
-pub(super) fn option_issue(name: &str) -> ValidationIssue {
+pub(super) fn duplicate_issue(id: &ElementId, kind: &str, name: &str) -> ValidationIssue {
+    let params = [("kind", kind), ("name", name)];
+    issue(Some(id), Some("name"), codes::DDL_DUPLICATE_NAME, &params)
+}
+
+fn option_issue(name: &str) -> ValidationIssue {
     let params = [("kind", "options"), ("name", name)];
     issue(None, Some("option"), codes::DDL_READ_ONLY_ELEMENT, &params)
 }

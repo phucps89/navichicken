@@ -1060,6 +1060,92 @@ fn rewrite_and_locking_require_lock() {
 }
 
 #[test]
+fn every_statement_names_its_change() {
+    for diff in [
+        every_change(),
+        diff_of(&partitioned(), partitioned_changes()),
+    ] {
+        let statements = render(&diff).unwrap();
+        for s in &statements {
+            assert_eq!(s.changes.len(), 1, "{}", s.sql);
+        }
+        for i in 0..diff.changes.len() as u32 {
+            assert!(statements.iter().any(|s| s.changes == [i]), "change {i}");
+        }
+    }
+    // A change's statements in and after the transaction name it alike.
+    let statements = rendered(
+        &base(),
+        vec![
+            add_column(col("z", "integer")),
+            TableChange::AddCheck {
+                check: check("ck", "(a > 0)"),
+            },
+        ],
+    );
+    let changes: Vec<(&[u32], bool)> = statements
+        .iter()
+        .map(|s| (s.changes.as_slice(), s.transactional))
+        .collect();
+    assert_eq!(
+        changes,
+        [(&[0][..], true), (&[1][..], true), (&[1][..], false)]
+    );
+}
+
+#[test]
+fn retypes_of_generated_and_included_columns() {
+    // A generated column is computed again: no `USING` (refused there).
+    let mut b = base();
+    b.columns.push(Column {
+        generated: Some(GeneratedColumn {
+            expression: "(id * 2)".into(),
+            stored: true,
+        }),
+        ..col("g", "integer")
+    });
+    b.columns.push(Column {
+        generated: Some(GeneratedColumn {
+            expression: "('x'::text || id)".into(),
+            stored: true,
+        }),
+        ..col("gv", "character varying(10)")
+    });
+    let statements = rendered(
+        &b,
+        vec![
+            alter_column(&b, "g", |c| c.data_type = "bigint".into()),
+            alter_column(&b, "gv", |c| c.data_type = "character varying(20)".into()),
+        ],
+    );
+    assert_eq!(
+        rows(&statements),
+        [
+            row(&t("ALTER COLUMN \"g\" TYPE bigint"), Rewrite, "l"),
+            row(
+                &t("ALTER COLUMN \"gv\" TYPE character varying(20)"),
+                Instant,
+                ""
+            ),
+        ]
+    );
+    // An index with INCLUDE columns may include any column: rebuilt on a
+    // partitioned table (probed), kept on a plain one.
+    for (mut table, impact) in [(base(), Instant), (partitioned(), Locking)] {
+        table.columns.push(col("w", "character varying(10)"));
+        table.indexes = vec![Index {
+            unsupported: vec!["include".into()],
+            ..index("t_id_inc", &["id"])
+        }];
+        table.checks.clear();
+        let change = alter_column(&table, "w", |c| {
+            c.data_type = "character varying(20)".into()
+        });
+        assert_eq!(rendered(&table, vec![change])[0].impact, impact);
+    }
+}
+
+#[test]
 fn render_quotes_weird_identifiers_pg() {
     let mut table = base();
     table.table = TableRef {

@@ -125,6 +125,7 @@ pub(crate) fn render(diff: &SchemaDiff) -> NcResult<Vec<DdlStatement>> {
     let mut tables = Tables::of(diff);
     let mut built_later = Vec::new();
     for (i, change) in diff.changes.iter().enumerate() {
+        let before = (out.now.len(), out.later.len());
         match change {
             SchemaChange::CreateTable { table } => create_table(table, &mut out),
             SchemaChange::DropTable { table } => out.push(
@@ -161,6 +162,11 @@ pub(crate) fn render(diff: &SchemaDiff) -> NcResult<Vec<DdlStatement>> {
                 alter.change(change, &mut out)?;
             }
         }
+        let index = u32::try_from(i).unwrap_or(u32::MAX);
+        let made = out.now[before.0..]
+            .iter_mut()
+            .chain(&mut out.later[before.1..]);
+        made.for_each(|s| s.changes = vec![index]);
         tables.apply(change);
     }
     let mut statements = out.now;

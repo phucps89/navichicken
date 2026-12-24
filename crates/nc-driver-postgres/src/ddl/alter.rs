@@ -11,7 +11,7 @@ use super::sql::{
     column_comment, column_definition, comment, create_index, default_sql, foreign_key_clause,
     ident, primary_key_clause, qualified, sibling, typed, unique_constraint,
 };
-use super::state::{State, same_table};
+use super::state::{How, State, same_table};
 use super::types::{PgType, is_builtin, keeps_values, relabels};
 use super::{Out, refused};
 use crate::model::normalize_pg_type;
@@ -232,10 +232,13 @@ impl Alter<'_> {
                 DdlStatement::new(sql, Impact::Instant, explain::PG_COLUMN_TYPE)
             }
         } else {
-            let sql = self.alter(&format!(
-                "ALTER COLUMN {column} TYPE {} USING {column}::{new}",
-                typed(to)
-            ));
+            // A generated column is computed again; the server refuses
+            // `USING` there (probed).
+            let using = match &to.generated {
+                Some(_) => String::new(),
+                None => format!(" USING {column}::{new}"),
+            };
+            let sql = self.alter(&format!("ALTER COLUMN {column} TYPE {}{using}", typed(to)));
             let s = DdlStatement::new(sql, Impact::Rewrite, explain::PG_COLUMN_TYPE_REWRITE)
                 .requires_lock();
             if keeps_values(&a, &b) {
@@ -263,19 +266,15 @@ impl Alter<'_> {
         if state.has("exclusion") {
             return true;
         }
-        let t = &state.table;
-        let mentioned = |sql: &str| state.mentioned(column, sql);
+        // A plain index is kept as it is, but rebuilt on a partitioned table
+        // or for a changed collation; an INCLUDE column counts as keyed
+        // (probed on a partitioned table).
         let keyed_rebuilt = collation_changed || state.partitioned();
-        t.checks.iter().any(|c| mentioned(&c.expression))
-            || t.indexes.iter().any(|i| {
-                let expressions = i.parts.iter().filter_map(|p| p.expression.as_deref());
-                let keyed = i.parts.iter().any(|p| p.column.as_deref() == Some(column));
-                expressions.chain(i.predicate.as_deref()).any(mentioned) || (keyed && keyed_rebuilt)
-            })
-            || (keyed_rebuilt
-                && t.primary_key
-                    .iter()
-                    .any(|pk| pk.columns.iter().any(|c| c == column)))
+        state.uses(column).iter().any(|u| match u.how {
+            How::Expression => true,
+            How::Key | How::MaybeIncluded => keyed_rebuilt,
+            How::ForeignKey => false,
+        })
     }
 
     pub(super) fn add_primary_key(&self, key: &PrimaryKey, out: &mut Out) {
