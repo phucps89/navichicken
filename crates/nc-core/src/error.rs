@@ -71,7 +71,10 @@ pub mod codes {
     ///   Trying again does not help. `detail` lists them.
     ///
     /// `params.table` is the table being read, on every error (this code or
-    /// another) MySQL's `load_model` hits while reading one table.
+    /// another) MySQL's `load_model` hits while reading one table. Postgres'
+    /// `load_model` reads the catalog of every table at once; it sets
+    /// `params.table` on errors of the per-table steps (building the model,
+    /// `has_rows`), and a failed catalog query has none.
     pub const DB_SERVER_ERROR: &str = "db.server_error";
     /// Placeholder for driver features that are not implemented yet.
     pub const DB_NOT_IMPLEMENTED: &str = "db.not_implemented";

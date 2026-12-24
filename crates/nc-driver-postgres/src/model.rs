@@ -1,0 +1,1056 @@
+//! `load_model`: reads tables from `pg_catalog` into the normalized model the
+//! designer edits, and the normalization that makes equal types and defaults
+//! compare equal.
+//!
+//! The structure is read with five catalog queries for every table at once,
+//! in one `REPEATABLE READ` read-only transaction on one pooled connection,
+//! so the queries see the same catalog. Names and oids are bound parameters.
+//! Then `has_rows` is asked per table, outside the transaction, so that a
+//! refused query does not end it.
+//!
+//! What the model has no field for is named in the element's `unsupported`
+//! list (an element with one is kept or dropped, never changed): every
+//! attribute that a planned `ALTER`, or recreating an index or constraint,
+//! would lose. Attributes that every planned `ALTER` keeps (column statistics
+//! targets and options, table storage parameters, `UNLOGGED`, row level
+//! security, replica identity `FULL`/`NOTHING`, identity sequence options) are
+//! not named.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use deadpool_postgres::Object;
+use nc_core::model::{
+    Check, Column, ColumnDefault, ElementId, FkAction, ForeignKey, GeneratedColumn, IdentityKind,
+    InboundForeignKey, Index, IndexPart, ModelScope, PrimaryKey, SchemaModel, Table, TableOptions,
+};
+use nc_core::{NcError, NcResult, SqlDialect, TableRef, codes};
+use tokio_postgres::Row;
+
+use crate::connect::timeout_error;
+use crate::dialect::PgDialect;
+use crate::introspect::{QUERY_TIMEOUT, get, meta_error, schema_name};
+
+// ------------------------------------------------------- normalization
+
+/// The canonical spelling of a column type, as `format_type` prints it: lower
+/// case, single spaces, aliases resolved (`int4` is `integer`, `varchar(n)`
+/// is `character varying(n)`, `timestamptz` is `timestamp with time zone`),
+/// implied lengths written out (`char` is `character(1)`). The `serial`
+/// family gives its integer type. Array bounds are dropped, as Postgres does.
+/// A type with a quoted name is kept as written.
+pub(crate) fn normalize_pg_type(t: &str) -> String {
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.contains('"') {
+        return t;
+    }
+    let mut t = t.to_lowercase();
+    let mut arrays = 0;
+    while t.ends_with(']') {
+        let Some(open) = t.rfind('[') else { break };
+        t.truncate(open);
+        t = t.trim_end().to_owned();
+        arrays += 1;
+    }
+    let (name, args, rest) = match (t.find('('), t.find(')')) {
+        (Some(open), Some(close)) if open < close => (
+            t[..open].trim(),
+            Some(t[open + 1..close].replace(' ', "")),
+            t[close + 1..].trim(),
+        ),
+        _ => (t.as_str(), None, ""),
+    };
+    let with_args = |base: &str| match &args {
+        Some(a) => format!("{base}({a})"),
+        None => base.to_owned(),
+    };
+    // `timestamp(3) with time zone`: the arguments sit inside the name.
+    let zoned = |base: &str, zone: &str| match &args {
+        Some(a) => format!("{base}({a}) {zone}"),
+        None => format!("{base} {zone}"),
+    };
+    let full = if rest.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} {rest}")
+    };
+    let base = match full.as_str() {
+        "int" | "int4" | "integer" | "serial" | "serial4" => "integer".to_owned(),
+        "int8" | "bigint" | "bigserial" | "serial8" => "bigint".to_owned(),
+        "int2" | "smallint" | "smallserial" | "serial2" => "smallint".to_owned(),
+        "bool" | "boolean" => "boolean".to_owned(),
+        "float4" | "real" => "real".to_owned(),
+        "float8" | "double precision" => "double precision".to_owned(),
+        "float" => match args.as_deref().map(str::parse::<u32>) {
+            Some(Ok(p)) if p <= 24 => "real".to_owned(),
+            _ => "double precision".to_owned(),
+        },
+        "decimal" | "numeric" => with_args("numeric"),
+        "varchar" | "character varying" => with_args("character varying"),
+        "char" | "character" => format!("character({})", args.as_deref().unwrap_or("1")),
+        "bit" => format!("bit({})", args.as_deref().unwrap_or("1")),
+        "varbit" | "bit varying" => with_args("bit varying"),
+        "timestamptz" | "timestamp with time zone" => zoned("timestamp", "with time zone"),
+        "timestamp" | "timestamp without time zone" => zoned("timestamp", "without time zone"),
+        "timetz" | "time with time zone" => zoned("time", "with time zone"),
+        "time" | "time without time zone" => zoned("time", "without time zone"),
+        _ => {
+            let mut out = with_args(name);
+            if !rest.is_empty() {
+                out.push(' ');
+                out.push_str(rest);
+            }
+            out
+        }
+    };
+    base + &"[]".repeat(arrays)
+}
+
+/// A default as `pg_get_expr` prints it. A string literal with one cast
+/// (`'x'::text`, `'-5'::integer`, `'a'::"Mood"`) and a plain number are
+/// `Literal`; everything else (`now()`, `nextval('t_id_seq'::regclass)`,
+/// `true`, `E'..'` strings) is `Expression`, verbatim.
+///
+/// The server stores a default coerced to its column's type, so a single cast
+/// on a literal is to that type (or a binary-compatible one: `'y'::character
+/// varying` in a `text` column): writing the bare literal back gives the same
+/// default.
+pub(crate) fn normalize_pg_default(expr: &str) -> ColumnDefault {
+    let expression = || ColumnDefault::Expression {
+        sql: expr.to_owned(),
+    };
+    if is_number(expr) {
+        return ColumnDefault::Literal {
+            value: expr.to_owned(),
+        };
+    }
+    let Some(body) = expr.strip_prefix('\'') else {
+        return expression();
+    };
+    // The literal ends at the first quote that is not doubled.
+    let mut value = String::new();
+    let mut chars = body.char_indices().peekable();
+    let end = loop {
+        match chars.next() {
+            Some((_, '\'')) if chars.peek().is_some_and(|&(_, c)| c == '\'') => {
+                chars.next();
+                value.push('\'');
+            }
+            Some((i, '\'')) => break i + 1,
+            Some((_, c)) => value.push(c),
+            None => return expression(),
+        }
+    };
+    match body[end..].strip_prefix("::") {
+        Some(cast) if is_type_name(cast) => ColumnDefault::Literal { value },
+        _ => expression(),
+    }
+}
+
+/// `-?digits[.digits][e[+-]digits]`.
+fn is_number(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (mantissa, exponent) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((int, frac)) => digits(int) && digits(frac),
+        None => digits(mantissa),
+    };
+    let exponent_ok = exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
+    mantissa_ok && exponent_ok
+}
+
+/// A type name as `format_type` prints it, alone: one word (a quoted name, a
+/// schema-qualified name) or a known multi-word name, with a type modifier
+/// and array brackets; no operator, second cast or clause such as `COLLATE`.
+fn is_type_name(s: &str) -> bool {
+    const MULTI_WORD: &[&str] = &[
+        "character varying",
+        "double precision",
+        "bit varying",
+        "timestamp with time zone",
+        "timestamp without time zone",
+        "time with time zone",
+        "time without time zone",
+    ];
+    let mut plain = String::new();
+    let (mut quoted, mut depth) = (false, 0);
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                if quoted {
+                    plain.push('q');
+                }
+            }
+            _ if quoted => {}
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 && (c.is_ascii_digit() || c == ',' || c == ' ') => {}
+            '[' | ']' if depth == 0 => {}
+            _ if depth > 0 || c == ')' => return false,
+            _ => plain.push(c),
+        }
+    }
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let word = |w: &&str| {
+        w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.$".contains(c))
+    };
+    !quoted
+        && depth == 0
+        && !words.is_empty()
+        && words.iter().all(word)
+        && (words.len() == 1
+            || words[0] == "interval"
+            || MULTI_WORD.contains(&words.join(" ").as_str()))
+}
+
+/// Constraint attributes the model has no field for, by `pg_constraint` row:
+/// `deferrable` and `initially_deferred` (primary key, unique, foreign key),
+/// `match_full` / `match_partial` (foreign key; `MATCH SIMPLE` is the
+/// default), `no_inherit` (check), `include` (primary key or unique
+/// constraint whose index has `INCLUDE` columns).
+pub(crate) fn constraint_unsupported(
+    contype: char,
+    deferrable: bool,
+    deferred: bool,
+    matchtype: char,
+    noinherit: bool,
+    has_include: bool,
+) -> Vec<String> {
+    let key = matches!(contype, 'p' | 'u');
+    let flags = [
+        (
+            matches!(contype, 'p' | 'u' | 'f') && deferrable,
+            "deferrable",
+        ),
+        (
+            matches!(contype, 'p' | 'u' | 'f') && deferred,
+            "initially_deferred",
+        ),
+        (contype == 'f' && matchtype == 'f', "match_full"),
+        (contype == 'f' && matchtype == 'p', "match_partial"),
+        (contype == 'c' && noinherit, "no_inherit"),
+        (key && has_include, "include"),
+    ];
+    names(&flags)
+}
+
+fn names(flags: &[(bool, &str)]) -> Vec<String> {
+    flags
+        .iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| (*name).to_owned())
+        .collect()
+}
+
+/// What recreating an index (or the index of a primary key or unique
+/// constraint) would lose, since `Index` has no field for it.
+#[derive(Debug, Default, Clone, Copy)]
+struct IndexFlags {
+    /// A part with a non-default operator class, or operator class options.
+    operator_class: bool,
+    /// A part with a collation other than its column's or expression's.
+    collation: bool,
+    /// A part with `NULLS FIRST`/`LAST` other than the direction's default.
+    nulls_order: bool,
+    /// `NULLS NOT DISTINCT` (PG 15+).
+    nulls_not_distinct: bool,
+    /// `WITH (..)`.
+    storage_parameters: bool,
+    tablespace: bool,
+    /// On the index or on its constraint.
+    comment: bool,
+    /// `CLUSTER ON`.
+    clustered: bool,
+    /// `REPLICA IDENTITY USING INDEX`.
+    replica_identity: bool,
+}
+
+impl IndexFlags {
+    fn unsupported(&self) -> Vec<String> {
+        names(&[
+            (self.operator_class, "operator_class"),
+            (self.collation, "collation"),
+            (self.nulls_order, "nulls_order"),
+            (self.nulls_not_distinct, "nulls_not_distinct"),
+            (self.storage_parameters, "storage_parameters"),
+            (self.tablespace, "tablespace"),
+            (self.comment, "comment"),
+            (self.clustered, "clustered"),
+            (self.replica_identity, "replica_identity"),
+        ])
+    }
+}
+
+/// `confdeltype` / `confupdtype`.
+fn fk_action(code: &str) -> Option<FkAction> {
+    Some(match code {
+        "a" => FkAction::NoAction,
+        "r" => FkAction::Restrict,
+        "c" => FkAction::Cascade,
+        "n" => FkAction::SetNull,
+        "d" => FkAction::SetDefault,
+        _ => return None,
+    })
+}
+
+/// Whether the server answered with an error after which the connection is
+/// still usable and the error says nothing about the table's structure: not
+/// a cancel or timeout (57014, 55P03, 25P03), a shutdown (57P*), a lost
+/// connection (08*) or a transaction rollback (40*).
+fn is_refused(sqlstate: Option<&str>) -> bool {
+    match sqlstate {
+        None => false,
+        Some("57014" | "55P03" | "25P03") => false,
+        Some(s) => !["57P", "08", "40"].iter().any(|p| s.starts_with(p)),
+    }
+}
+
+// ------------------------------------------------------- catalog queries
+
+/// Tables (plain and partitioned) of the scope. `$1` is the schema (NULL:
+/// the search path), `$2` the names asked for (NULL: every table; without a
+/// schema, a name is the table it resolves to). Oid, schema, name, partition
+/// key, comment, tablespace, is a partition, takes part in inheritance (has
+/// a parent or children, partitions aside), row level security applies to
+/// this user.
+const TABLES_SQL: &str = "SELECT c.oid, n.nspname, c.relname, \
+            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END, \
+            pg_catalog.obj_description(c.oid, 'pg_class'), ts.spcname, c.relispartition, \
+            (NOT c.relispartition AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h \
+                 WHERE h.inhrelid = c.oid)) \
+             OR (c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h \
+                 WHERE h.inhparent = c.oid)), \
+            pg_catalog.row_security_active(c.oid) \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_catalog.pg_tablespace ts ON ts.oid = c.reltablespace \
+     WHERE c.relkind IN ('r', 'p') \
+       AND ($2::text[] IS NULL OR c.relname = ANY ($2::text[])) \
+       AND (CASE WHEN $1::text IS NOT NULL THEN n.nspname = $1::text \
+                 WHEN $2::text[] IS NULL THEN n.nspname = ANY (pg_catalog.current_schemas(false)) \
+                 ELSE pg_catalog.pg_table_is_visible(c.oid) END) \
+     ORDER BY n.nspname, c.relname";
+
+/// Columns in table order: table, name, type, NOT NULL, default, generation
+/// expression, identity, generated kind, collation when not the type's and
+/// whether its bare name finds it, comment, storage other than the type's,
+/// compression (`{compression}`: PG 14+).
+const COLUMNS_SQL: &str = "SELECT a.attrelid, a.attname, \
+            pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+            CASE WHEN a.attgenerated = '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
+            CASE WHEN a.attgenerated <> '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
+            a.attidentity::text, a.attgenerated::text, \
+            CASE WHEN a.attcollation <> t.typcollation THEN co.collname::text END, \
+            COALESCE(a.attcollation = t.typcollation \
+                     OR pg_catalog.pg_collation_is_visible(a.attcollation), true), \
+            pg_catalog.col_description(a.attrelid, a.attnum), \
+            a.attstorage <> t.typstorage, {compression} \
+     FROM pg_catalog.pg_attribute a \
+     JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+     LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+     LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
+     WHERE a.attrelid = ANY ($1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY a.attrelid, a.attnum";
+
+/// Names of the columns `$key` of table `$rel`, in key order.
+macro_rules! key_columns {
+    ($rel:literal, $key:literal) => {
+        concat!(
+            "ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(",
+            $key,
+            ") WITH ORDINALITY AS k(attnum, ord) \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = ",
+            $rel,
+            " AND a.attnum = k.attnum ORDER BY k.ord)"
+        )
+    };
+}
+
+/// A foreign key Postgres clones onto the same table for each partition of
+/// the table it references: part of its parent, not a key of its own.
+macro_rules! not_a_clone {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint pc \
+             WHERE pc.oid = con.conparentid AND pc.conrelid = con.conrelid)"
+    };
+}
+
+/// Foreign keys, checks and exclusion constraints: table, name, type,
+/// deferrable, deferred, validated, match type, no inherit, delete and update
+/// actions, check expression, referenced schema and table, columns,
+/// referenced columns, has a comment, `ON DELETE SET NULL/DEFAULT (cols)`
+/// (`{set_columns}`: PG 15+).
+const CONSTRAINTS_SQL: &str = concat!(
+    "SELECT con.conrelid, con.conname, con.contype::text, con.condeferrable, con.condeferred, \
+            con.convalidated, con.confmatchtype::text, con.connoinherit, \
+            con.confdeltype::text, con.confupdtype::text, \
+            CASE WHEN con.contype = 'c' THEN pg_catalog.pg_get_expr(con.conbin, con.conrelid) END, \
+            rn.nspname, rc.relname, ",
+    key_columns!("con.conrelid", "con.conkey"),
+    ", ",
+    key_columns!("con.confrelid", "con.confkey"),
+    ", pg_catalog.obj_description(con.oid, 'pg_constraint') IS NOT NULL, {set_columns} \
+     FROM pg_catalog.pg_constraint con \
+     LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
+     LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+     WHERE con.conrelid = ANY ($1::oid[]) AND con.contype IN ('f', 'c', 'x') AND ",
+    not_a_clone!(),
+    " ORDER BY con.conrelid, con.conname"
+);
+
+/// Indexes, with the primary key or unique or exclusion constraint they back:
+/// table, index, name, method, unique, valid, predicate, has `INCLUDE`
+/// columns, has storage parameters, has a tablespace, has a comment (index or
+/// constraint), clustered, replica identity, operator class options,
+/// `NULLS NOT DISTINCT` (`{nulls_not_distinct}`: PG 15+), constraint type,
+/// deferrable, deferred. Some 16.x builds give every attribute a
+/// `pg_attver=` option of their own, which is not an operator class option.
+const INDEXES_SQL: &str = "SELECT i.indrelid, i.indexrelid, ic.relname, am.amname::text, \
+            i.indisunique, i.indisvalid, pg_catalog.pg_get_expr(i.indpred, i.indrelid), \
+            i.indnatts > i.indnkeyatts, ic.reloptions IS NOT NULL, ic.reltablespace <> 0, \
+            pg_catalog.obj_description(i.indexrelid, 'pg_class') IS NOT NULL \
+              OR COALESCE(pg_catalog.obj_description(con.oid, 'pg_constraint') IS NOT NULL, false), \
+            i.indisclustered, i.indisreplident, \
+            EXISTS (SELECT 1 FROM pg_catalog.pg_attribute ia \
+                    CROSS JOIN LATERAL pg_catalog.unnest(ia.attoptions) AS o(opt) \
+                    WHERE ia.attrelid = i.indexrelid AND o.opt NOT LIKE 'pg\\_attver=%'), \
+            {nulls_not_distinct}, con.contype::text, \
+            COALESCE(con.condeferrable, false), COALESCE(con.condeferred, false) \
+     FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+     JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+     LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid \
+          AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x') \
+     WHERE i.indrelid = ANY ($1::oid[]) \
+     ORDER BY i.indrelid, ic.relname";
+
+/// Key parts (not `INCLUDE` columns) of the indexes, in index order: index,
+/// column (NULL for an expression), expression, descending, nulls first,
+/// operator class is the default, collation differs. A column part's
+/// collation differs from its column's; an expression part's when the index
+/// definition prints a `COLLATE` after it (it does so only when the collation
+/// is not the expression's own).
+const INDEX_PARTS_SQL: &str = "SELECT i.indexrelid, a.attname, \
+            CASE WHEN k.attnum = 0 \
+                 THEN pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, false) END, \
+            (i.indoption[k.ord::int - 1] & 1) <> 0, (i.indoption[k.ord::int - 1] & 2) <> 0, \
+            COALESCE(opc.opcdefault, true), \
+            CASE WHEN k.attnum <> 0 THEN i.indcollation[k.ord::int - 1] <> a.attcollation \
+                 ELSE pg_catalog.strpos(pg_catalog.pg_get_indexdef(i.indexrelid), \
+                          pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, false) \
+                          || ' COLLATE ') > 0 \
+                   OR pg_catalog.strpos(pg_catalog.pg_get_indexdef(i.indexrelid), \
+                          pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, false) \
+                          || ') COLLATE ') > 0 END \
+     FROM pg_catalog.pg_index i \
+     CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) \
+          WITH ORDINALITY AS k(attnum, ord) \
+     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+     LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid = i.indclass[k.ord::int - 1] \
+     WHERE i.indrelid = ANY ($1::oid[]) AND k.ord <= i.indnkeyatts \
+     ORDER BY i.indexrelid, k.ord";
+
+/// Foreign keys of other tables to these: referenced table, name, schema and
+/// name of the referencing table, its columns, the referenced columns.
+/// Self-references and the per-partition clones are left out.
+const INBOUND_SQL: &str = concat!(
+    "SELECT con.confrelid, con.conname, n.nspname, c.relname, ",
+    key_columns!("con.conrelid", "con.conkey"),
+    ", ",
+    key_columns!("con.confrelid", "con.confkey"),
+    " FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE con.contype = 'f' AND con.confrelid = ANY ($1::oid[]) \
+       AND con.conrelid <> con.confrelid AND con.conparentid = 0 \
+     ORDER BY con.confrelid, n.nspname, c.relname, con.conname"
+);
+
+// ------------------------------------------------------------- reading
+
+/// The normalized model of the tables (plain and partitioned) in `scope`, in
+/// name order or in the order asked for, read on `client` (a connection to
+/// `scope.database`). A name that is no such table is left out. Errors of the
+/// per-table steps carry `params.table`; the catalog queries cover every
+/// table at once and fail without it.
+pub(crate) async fn load_model(client: Object, scope: &ModelScope) -> NcResult<SchemaModel> {
+    let res = read(&client, scope).await;
+    if res.is_err() {
+        // It may still be in the transaction or running a query.
+        drop(Object::take(client));
+    }
+    Ok(SchemaModel {
+        tables: res?,
+        ..SchemaModel::default()
+    })
+}
+
+/// A query bounded by [`QUERY_TIMEOUT`].
+async fn timed<T>(run: impl Future<Output = Result<T, tokio_postgres::Error>>) -> NcResult<T> {
+    match tokio::time::timeout(QUERY_TIMEOUT, run).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(meta_error(&e)),
+        Err(_) => Err(timeout_error(QUERY_TIMEOUT)),
+    }
+}
+
+/// Rows grouped by the oid in their first column.
+fn by_oid(rows: Vec<Row>) -> NcResult<BTreeMap<u32, Vec<Row>>> {
+    let mut out: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+    for row in rows {
+        out.entry(get(&row, 0)?).or_default().push(row);
+    }
+    Ok(out)
+}
+
+async fn read(client: &Object, scope: &ModelScope) -> NcResult<Vec<Table>> {
+    if scope.tables.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    timed(client.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).await?;
+    let tables = read_catalog(client, scope).await?;
+    timed(client.batch_execute("COMMIT")).await?;
+    let mut out = Vec::with_capacity(tables.len());
+    for (mut table, rls) in tables {
+        // Row level security may hide every row from this user.
+        if !rls {
+            table.has_rows = has_rows(client, &table.table)
+                .await
+                .map_err(|e| e.with_param("table", &table.table.name))?;
+        }
+        out.push(table);
+    }
+    Ok(out)
+}
+
+/// Whether the table (with its partitions or inheritance children, which an
+/// `ALTER TABLE` reaches too) holds a row. `None` means unknown, never empty:
+/// callers must treat it as "may have rows". It is the answer when the server
+/// refuses the query (no `SELECT` privilege, ..). Timeouts and lost
+/// connections are errors.
+async fn has_rows(client: &Object, table: &TableRef) -> NcResult<Option<bool>> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {} LIMIT 1)",
+        PgDialect.qualified(table)
+    );
+    match timed(client.query_one(sql.as_str(), &[])).await {
+        Ok(row) => Ok(Some(get(&row, 0)?)),
+        Err(e) if is_refused(e.params.get("sqlstate").map(String::as_str)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The tables in scope, without `has_rows`, each with whether row level
+/// security applies to it.
+async fn read_catalog(client: &Object, scope: &ModelScope) -> NcResult<Vec<(Table, bool)>> {
+    let query = |sql: String, oids: Vec<u32>| async move {
+        let stmt = timed(client.prepare_cached(&sql)).await?;
+        timed(client.query(&stmt, &[&oids])).await
+    };
+    let version = timed(client.query_one(
+        "SELECT pg_catalog.current_setting('server_version_num')::int",
+        &[],
+    ))
+    .await?;
+    let version: i32 = get(&version, 0)?;
+    let since = |v: i32, sql: &'static str| if version >= v { sql } else { "false" };
+
+    let schema = schema_name(scope.schema.as_deref());
+    let stmt = timed(client.prepare_cached(TABLES_SQL)).await?;
+    let table_rows = timed(client.query(&stmt, &[&schema, &scope.tables])).await?;
+    let oids = table_rows
+        .iter()
+        .map(|r| get(r, 0))
+        .collect::<NcResult<Vec<u32>>>()?;
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = COLUMNS_SQL.replace("{compression}", since(140000, "a.attcompression <> ''"));
+    let constraints = CONSTRAINTS_SQL.replace(
+        "{set_columns}",
+        since(150000, "con.confdelsetcols IS NOT NULL"),
+    );
+    let indexes = INDEXES_SQL.replace(
+        "{nulls_not_distinct}",
+        since(150000, "i.indnullsnotdistinct"),
+    );
+    let mut columns = by_oid(query(columns, oids.clone()).await?)?;
+    let mut constraints = by_oid(query(constraints, oids.clone()).await?)?;
+    let mut indexes = by_oid(query(indexes, oids.clone()).await?)?;
+    let mut parts = by_oid(query(INDEX_PARTS_SQL.to_owned(), oids.clone()).await?)?;
+    let mut inbound = by_oid(query(INBOUND_SQL.to_owned(), oids).await?)?;
+
+    let mut by_name: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let ordered: Vec<Row> = match &scope.tables {
+        // Asked twice, or not a table: left out.
+        Some(names) => {
+            for row in table_rows {
+                by_name.entry(get(&row, 2)?).or_default().push(row);
+            }
+            names
+                .iter()
+                .filter_map(|n| by_name.remove(n))
+                .flatten()
+                .collect()
+        }
+        None => table_rows,
+    };
+    let mut out = Vec::with_capacity(ordered.len());
+    for row in &ordered {
+        let oid: u32 = get(row, 0)?;
+        let take = |m: &mut BTreeMap<u32, Vec<Row>>| m.remove(&oid).unwrap_or_default();
+        let rows = TableRows {
+            columns: take(&mut columns),
+            constraints: take(&mut constraints),
+            indexes: take(&mut indexes),
+            inbound: take(&mut inbound),
+        };
+        let table = build_table(scope, row, rows, &mut parts)
+            .map_err(|e| e.with_param("table", get::<String>(row, 2).unwrap_or_default()))?;
+        out.push(table);
+    }
+    Ok(out)
+}
+
+/// The catalog rows of one table.
+struct TableRows {
+    columns: Vec<Row>,
+    constraints: Vec<Row>,
+    indexes: Vec<Row>,
+    inbound: Vec<Row>,
+}
+
+fn push_once(list: &mut Vec<String>, name: &str) {
+    if !list.iter().any(|n| n == name) {
+        list.push(name.to_owned());
+    }
+}
+
+/// A one-character catalog code (`contype`, `confmatchtype`, ..).
+fn code(row: &Row, i: usize) -> NcResult<char> {
+    Ok(get::<String>(row, i)?.chars().next().unwrap_or(' '))
+}
+
+fn unexpected(what: String) -> NcError {
+    NcError::new(codes::DB_SERVER_ERROR)
+        .with_param("reason", "unexpected_catalog_row")
+        .with_detail(what)
+}
+
+fn build_table(
+    scope: &ModelScope,
+    row: &Row,
+    rows: TableRows,
+    parts: &mut BTreeMap<u32, Vec<Row>>,
+) -> NcResult<(Table, bool)> {
+    let table = TableRef {
+        database: scope.database.clone(),
+        schema: Some(get(row, 1)?),
+        name: get(row, 2)?,
+    };
+    let mut unsupported = Vec::new();
+    if get::<bool>(row, 6)? {
+        unsupported.push("partition_of".to_owned());
+    }
+    if get::<bool>(row, 7)? {
+        unsupported.push("inheritance".to_owned());
+    }
+    let columns = rows
+        .columns
+        .iter()
+        .map(build_column)
+        .collect::<NcResult<Vec<_>>>()?;
+
+    let mut foreign_keys = Vec::new();
+    let mut checks = Vec::new();
+    for r in &rows.constraints {
+        let contype = code(r, 2)?;
+        let name: String = get(r, 1)?;
+        if contype == 'x' {
+            push_once(&mut unsupported, "exclusion");
+            continue;
+        }
+        if !get::<bool>(r, 5)? {
+            push_once(&mut unsupported, "not_valid");
+        }
+        let mut flags = constraint_unsupported(
+            contype,
+            get(r, 3)?,
+            get(r, 4)?,
+            code(r, 6)?,
+            get(r, 7)?,
+            false,
+        );
+        if contype == 'f' && get::<bool>(r, 16)? {
+            flags.push("set_columns".to_owned());
+        }
+        if get::<bool>(r, 15)? {
+            flags.push("comment".to_owned());
+        }
+        if contype == 'c' {
+            checks.push(Check {
+                id: ElementId::new(),
+                name,
+                expression: get::<Option<String>>(r, 10)?.unwrap_or_default(),
+                unsupported: flags,
+            });
+            continue;
+        }
+        let action = |i| {
+            let c: String = get(r, i)?;
+            fk_action(&c).ok_or_else(|| unexpected(format!("foreign key action {c:?}")))
+        };
+        foreign_keys.push(ForeignKey {
+            id: ElementId::new(),
+            name,
+            columns: get(r, 13)?,
+            ref_table: TableRef {
+                database: scope.database.clone(),
+                schema: get(r, 11)?,
+                name: get::<Option<String>>(r, 12)?.unwrap_or_default(),
+            },
+            ref_columns: get(r, 14)?,
+            on_delete: action(8)?,
+            on_update: action(9)?,
+            unsupported: flags,
+        });
+    }
+
+    let mut primary_key = None;
+    let mut indexes = Vec::new();
+    for r in &rows.indexes {
+        let index_oid: u32 = get(r, 1)?;
+        let contype: Option<String> = get(r, 15)?;
+        if contype.as_deref() == Some("x") {
+            continue; // the exclusion constraint, named above
+        }
+        if !get::<bool>(r, 5)? {
+            push_once(&mut unsupported, "invalid_index");
+        }
+        let (index_parts, part_flags) = build_parts(&parts.remove(&index_oid).unwrap_or_default())?;
+        let flags = IndexFlags {
+            storage_parameters: get(r, 8)?,
+            tablespace: get(r, 9)?,
+            comment: get(r, 10)?,
+            clustered: get(r, 11)?,
+            replica_identity: get(r, 12)?,
+            nulls_not_distinct: get(r, 14)?,
+            operator_class: part_flags.operator_class || get::<bool>(r, 13)?,
+            ..part_flags
+        };
+        let include: bool = get(r, 7)?;
+        let name: String = get(r, 2)?;
+        let key = contype.as_deref().and_then(|c| c.chars().next());
+        let mut element_flags = match key {
+            Some(c) => constraint_unsupported(c, get(r, 16)?, get(r, 17)?, ' ', false, include),
+            None => names(&[(include, "include")]),
+        };
+        element_flags.extend(flags.unsupported());
+        if key == Some('p') {
+            primary_key = Some(PrimaryKey {
+                id: ElementId::new(),
+                name: Some(name),
+                columns: index_parts.into_iter().filter_map(|p| p.column).collect(),
+                unsupported: element_flags,
+            });
+            continue;
+        }
+        indexes.push(Index {
+            id: ElementId::new(),
+            name,
+            parts: index_parts,
+            unique: get(r, 4)?,
+            method: Some(get(r, 3)?),
+            is_constraint: key == Some('u'),
+            predicate: get(r, 6)?,
+            unsupported: element_flags,
+        });
+    }
+
+    let referenced_by = rows
+        .inbound
+        .iter()
+        .map(|r| {
+            Ok(InboundForeignKey {
+                name: get(r, 1)?,
+                table: TableRef {
+                    database: scope.database.clone(),
+                    schema: Some(get(r, 2)?),
+                    name: get(r, 3)?,
+                },
+                columns: get(r, 4)?,
+                ref_columns: get(r, 5)?,
+            })
+        })
+        .collect::<NcResult<Vec<_>>>()?;
+
+    let table = Table {
+        id: ElementId::new(),
+        table,
+        columns,
+        primary_key,
+        indexes,
+        foreign_keys,
+        checks,
+        options: TableOptions {
+            comment: get(row, 4)?,
+            tablespace: get(row, 5)?,
+            partition: get(row, 3)?,
+            ..TableOptions::default()
+        },
+        referenced_by,
+        has_rows: None,
+        unsupported,
+    };
+    Ok((table, get(row, 8)?))
+}
+
+fn build_column(r: &Row) -> NcResult<Column> {
+    let identity = match get::<String>(r, 6)?.as_str() {
+        "a" => Some(IdentityKind::Always),
+        "d" => Some(IdentityKind::ByDefault),
+        _ => None,
+    };
+    let generated = match get::<Option<String>>(r, 5)? {
+        Some(expression) => Some(GeneratedColumn {
+            expression,
+            // `v` is PG 18's VIRTUAL.
+            stored: get::<String>(r, 7)? == "s",
+        }),
+        None => None,
+    };
+    let unsupported = names(&[
+        (get(r, 11)?, "storage"),
+        (get(r, 12)?, "compression"),
+        (!get::<bool>(r, 9)?, "collation_schema"),
+    ]);
+    Ok(Column {
+        id: ElementId::new(),
+        name: get(r, 1)?,
+        data_type: get(r, 2)?,
+        nullable: !get::<bool>(r, 3)?,
+        default: get::<Option<String>>(r, 4)?.map(|d| normalize_pg_default(&d)),
+        auto_increment: false,
+        identity,
+        comment: get(r, 10)?,
+        charset: None,
+        collation: get(r, 8)?,
+        generated,
+        on_update: None,
+        unsupported,
+    })
+}
+
+/// The key parts of one index, and the per-part attributes it would lose.
+fn build_parts(rows: &[Row]) -> NcResult<(Vec<IndexPart>, IndexFlags)> {
+    let mut flags = IndexFlags::default();
+    let mut parts = Vec::with_capacity(rows.len());
+    for r in rows {
+        let descending: bool = get(r, 3)?;
+        let nulls_first: bool = get(r, 4)?;
+        // ASC defaults to NULLS LAST, DESC to NULLS FIRST.
+        flags.nulls_order |= descending != nulls_first;
+        flags.operator_class |= !get::<bool>(r, 5)?;
+        flags.collation |= get::<Option<bool>>(r, 6)?.unwrap_or(false);
+        parts.push(IndexPart {
+            column: get(r, 1)?,
+            expression: get(r, 2)?,
+            length: None,
+            descending,
+        });
+    }
+    Ok((parts, flags))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nc_core::model::ColumnDefault;
+
+    #[test]
+    fn pg_normalize_type_aliases() {
+        let cases = [
+            ("int", "integer"),
+            ("INT4", "integer"),
+            ("integer", "integer"),
+            ("int8", "bigint"),
+            ("int2", "smallint"),
+            ("serial", "integer"),
+            ("bigserial", "bigint"),
+            ("smallserial", "smallint"),
+            ("varchar(20)", "character varying(20)"),
+            ("VARCHAR ( 20 )", "character varying(20)"),
+            ("varchar", "character varying"),
+            ("character varying(5)", "character varying(5)"),
+            ("char(3)", "character(3)"),
+            ("char", "character(1)"),
+            ("character", "character(1)"),
+            ("bpchar", "bpchar"),
+            ("bool", "boolean"),
+            ("float8", "double precision"),
+            ("float", "double precision"),
+            ("float(24)", "real"),
+            ("float(25)", "double precision"),
+            ("float4", "real"),
+            ("double  precision", "double precision"),
+            ("timestamptz", "timestamp with time zone"),
+            ("timestamptz(3)", "timestamp(3) with time zone"),
+            ("timestamp", "timestamp without time zone"),
+            ("timestamp(6)", "timestamp(6) without time zone"),
+            ("timestamp(3) with time zone", "timestamp(3) with time zone"),
+            ("timestamp without time zone", "timestamp without time zone"),
+            ("timetz", "time with time zone"),
+            ("time", "time without time zone"),
+            ("time(2)", "time(2) without time zone"),
+            ("decimal", "numeric"),
+            ("decimal(10, 2)", "numeric(10,2)"),
+            ("numeric(10,2)", "numeric(10,2)"),
+            ("varbit(4)", "bit varying(4)"),
+            ("bit", "bit(1)"),
+            ("int[]", "integer[]"),
+            ("varchar(5)[][]", "character varying(5)[][]"),
+            ("int4[3]", "integer[]"),
+            ("Text", "text"),
+            ("jsonb", "jsonb"),
+            ("\"MyType\"", "\"MyType\""),
+            ("  uuid ", "uuid"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_pg_type(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn pg_constraint_unsupported_flags() {
+        assert_eq!(
+            constraint_unsupported('f', true, true, 'f', false, false),
+            ["deferrable", "initially_deferred", "match_full"]
+        );
+        assert_eq!(
+            constraint_unsupported('f', false, false, 'p', false, false),
+            ["match_partial"]
+        );
+        // MATCH SIMPLE is the default.
+        assert_eq!(
+            constraint_unsupported('f', false, false, 's', false, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            constraint_unsupported('p', false, false, ' ', false, true),
+            ["include"]
+        );
+        assert_eq!(
+            constraint_unsupported('u', true, false, ' ', false, true),
+            ["deferrable", "include"]
+        );
+        assert_eq!(
+            constraint_unsupported('c', false, false, ' ', true, false),
+            ["no_inherit"]
+        );
+    }
+
+    #[test]
+    fn pg_normalize_defaults_strip_casts() {
+        let lit = |v: &str| ColumnDefault::Literal { value: v.into() };
+        let expr = |s: &str| ColumnDefault::Expression { sql: s.into() };
+        assert_eq!(normalize_pg_default("'it''s'::text"), lit("it's"));
+        assert_eq!(normalize_pg_default("'new'::character varying"), lit("new"));
+        assert_eq!(
+            normalize_pg_default("nextval('t_id_seq'::regclass)"),
+            expr("nextval('t_id_seq'::regclass)")
+        );
+        // What the server stores for numbers and other typed constants.
+        assert_eq!(normalize_pg_default("42"), lit("42"));
+        assert_eq!(normalize_pg_default("1.5"), lit("1.5"));
+        assert_eq!(normalize_pg_default("'-5'::integer"), lit("-5"));
+        assert_eq!(
+            normalize_pg_default("'2020-01-01'::date"),
+            lit("2020-01-01")
+        );
+        assert_eq!(normalize_pg_default("'a'::\"Mood\""), lit("a"));
+        assert_eq!(normalize_pg_default("'{}'::integer[]"), lit("{}"));
+        assert_eq!(
+            normalize_pg_default("'1 day'::interval day to second(3)"),
+            lit("1 day")
+        );
+        assert_eq!(normalize_pg_default("'x'::public.\"My Type\"(3)"), lit("x"));
+        // A backslash in a standard string is a plain character.
+        assert_eq!(normalize_pg_default("'a\\b'::text"), lit("a\\b"));
+        for verbatim in [
+            "now()",
+            "CURRENT_TIMESTAMP",
+            "true",
+            "NULL::text",
+            "E'a\\\\b'::text",
+            "('x'::text || 'y'::text)",
+            "'a'::text || 'b'::text",
+            "('5'::smallint)::integer",
+            "'x'",
+            "'x'::text COLLATE \"C\"",
+            "'x'::text IS NULL",
+            "-",
+            "1e",
+        ] {
+            assert_eq!(normalize_pg_default(verbatim), expr(verbatim), "{verbatim}");
+        }
+    }
+
+    #[test]
+    fn index_attributes_without_a_field_are_unsupported() {
+        let plain = IndexFlags::default();
+        assert!(plain.unsupported().is_empty());
+        let all = IndexFlags {
+            storage_parameters: true,
+            tablespace: true,
+            comment: true,
+            clustered: true,
+            replica_identity: true,
+            nulls_not_distinct: true,
+            operator_class: true,
+            collation: true,
+            nulls_order: true,
+        };
+        assert_eq!(
+            all.unsupported(),
+            [
+                "operator_class",
+                "collation",
+                "nulls_order",
+                "nulls_not_distinct",
+                "storage_parameters",
+                "tablespace",
+                "comment",
+                "clustered",
+                "replica_identity",
+            ]
+        );
+    }
+
+    #[test]
+    fn fk_actions_map() {
+        assert_eq!(fk_action("a"), Some(FkAction::NoAction));
+        assert_eq!(fk_action("r"), Some(FkAction::Restrict));
+        assert_eq!(fk_action("c"), Some(FkAction::Cascade));
+        assert_eq!(fk_action("n"), Some(FkAction::SetNull));
+        assert_eq!(fk_action("d"), Some(FkAction::SetDefault));
+        assert_eq!(fk_action("?"), None);
+    }
+
+    #[test]
+    fn only_an_answered_query_counts_as_refused() {
+        for sqlstate in ["42501", "42P01", "58P01", "XX001"] {
+            assert!(is_refused(Some(sqlstate)), "{sqlstate}");
+        }
+        for sqlstate in [
+            "57014", "55P03", "57P01", "08006", "25P03", "40001", "40P01",
+        ] {
+            assert!(!is_refused(Some(sqlstate)), "{sqlstate}");
+        }
+        assert!(!is_refused(None));
+    }
+}

@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 
+use nc_core::ddl::ServerVersion;
 use nc_core::{SqlDialect, SqlFlavor, TableRef, Value};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -75,6 +76,11 @@ impl SqlDialect for PgDialect {
             Value::Array(items) => string_literal(&array_text(items)),
             other => string_literal(&input_text(other)),
         }
+    }
+
+    /// See [`crate::model::normalize_pg_type`]; the same on every version.
+    fn normalize_type(&self, data_type: &str, _server: &ServerVersion) -> String {
+        crate::model::normalize_pg_type(data_type)
     }
 
     /// `"schema"."name"`, or just `"name"` without a schema (resolved through

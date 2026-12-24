@@ -6,7 +6,8 @@
 //!   one dedicated server connection per editor session ([`PgSession`]).
 //! * [`PgDialect`]: identifier quoting and literals that do not depend on
 //!   `standard_conforming_strings`.
-//! * [`PgIntrospector`]: catalog lists, keys, DDL and completion data.
+//! * [`PgIntrospector`]: catalog lists, keys, DDL, completion data and the
+//!   normalized table model (`model`).
 //! * [`tls`]: rustls settings per [`TlsMode`].
 //! * [`values`]: text cells → [`nc_core::Value`] by column type.
 //!
@@ -28,6 +29,7 @@
 mod connect;
 mod dialect;
 mod introspect;
+mod model;
 mod session;
 pub mod tls;
 pub mod values;

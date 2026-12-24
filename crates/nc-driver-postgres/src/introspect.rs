@@ -22,6 +22,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nc_core::model::{ModelScope, SchemaModel};
 use nc_core::{
     ColumnInfo, CompletionTable, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
     SchemaIntrospector, SqlDialect, TableKeys, TableRef, Value, codes,
@@ -35,7 +36,7 @@ use crate::dialect::PgDialect;
 
 /// Upper bound for one metadata query (getting a pool connection is bounded
 /// by the connect timeout on top of this).
-const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// At most this many tables (and views) are returned by `completion_schema`.
 const COMPLETION_TABLE_LIMIT: i64 = 5000;
 
@@ -674,11 +675,19 @@ impl SchemaIntrospector for PgIntrospector {
         self.completion_tables(db, schema_name(schema), COMPLETION_TABLE_LIMIT)
             .await
     }
+
+    /// Plain and partitioned tables of `scope.schema` (the search path when
+    /// `None`) in `scope.database`, see [`crate::model`]. A name that is no
+    /// such table is left out; an unknown database is `db.unknown_database`.
+    async fn load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel> {
+        let client = self.pools.client(&scope.database).await?;
+        crate::model::load_model(client, scope).await
+    }
 }
 
 /// Maps a metadata query error by SQLSTATE. Connection-level failures keep
 /// the connect codes (the pool reconnects on the next call).
-fn meta_error(e: &tokio_postgres::Error) -> NcError {
+pub(crate) fn meta_error(e: &tokio_postgres::Error) -> NcError {
     match e.as_db_error() {
         Some(db) => db_error(meta_code(db.code().code()), db),
         None => connect_error(e),
@@ -717,13 +726,16 @@ fn not_found_table(t: &TableRef) -> NcError {
 
 /// The schema an entry point was asked about: an empty name means none
 /// (the search path), like `None`, so it never matches no schema at all.
-fn schema_name(schema: Option<&str>) -> Option<&str> {
+pub(crate) fn schema_name(schema: Option<&str>) -> Option<&str> {
     schema.filter(|s| !s.is_empty())
 }
 
 /// Column `i` of `row`; a type mismatch (a bug in a query here) is a server
 /// error rather than a panic.
-fn get<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a Row, i: usize) -> NcResult<T> {
+pub(crate) fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    i: usize,
+) -> NcResult<T> {
     row.try_get(i).map_err(|e| {
         NcError::new(codes::DB_SERVER_ERROR)
             .with_param("reason", "unexpected_catalog_row")

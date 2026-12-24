@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
+use nc_core::model::{
+    Check, Column, ColumnDefault, FkAction, ForeignKey, GeneratedColumn, IdentityKind,
+    InboundForeignKey, Index, IndexPart, ModelScope, SchemaModel, Table, TableOptions,
+    table_fingerprint,
+};
 use nc_core::{
     AuthConfig, AuthMethod, ColumnFilter, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment, ExecEvent, ExecOptions,
@@ -2110,6 +2115,606 @@ async fn pg_result_columns_report_source_table(version: &str) {
     conn.close().await;
 }
 
+// ---------------------------------------------------------------- load_model
+
+const SHOP: &str = "Cửa hàng";
+const ITEMS: &str = "Order Items";
+const CUSTOMERS: &str = "Khách \"VIP\"";
+
+/// Schema `"Cửa hàng"`: `"Khách ""VIP"""` (one row) ← `"Order Items"` (empty,
+/// a bit of everything) ← `returns`.
+const SHOP_FIXTURE: &[&str] = &[
+    "CREATE SCHEMA \"Cửa hàng\"",
+    "CREATE TABLE \"Cửa hàng\".\"Khách \"\"VIP\"\"\" (id int PRIMARY KEY, email text NOT NULL)",
+    "INSERT INTO \"Cửa hàng\".\"Khách \"\"VIP\"\"\" VALUES (1, 'a@b')",
+    "CREATE TABLE \"Cửa hàng\".\"Order Items\" (
+        id bigint GENERATED ALWAYS AS IDENTITY,
+        \"khách_id\" int NOT NULL,
+        \"Tên\" varchar(50) COLLATE \"C\" NOT NULL DEFAULT 'mới',
+        qty int NOT NULL DEFAULT 1,
+        price numeric(12,2),
+        total numeric GENERATED ALWAYS AS (qty * price) STORED,
+        \"a\"\"b\" text,
+        created timestamptz NOT NULL DEFAULT now(),
+        parent_id bigint,
+        CONSTRAINT \"Order Items_pkey\" PRIMARY KEY (id),
+        CONSTRAINT uq_name UNIQUE (\"Tên\", qty),
+        CONSTRAINT fk_khach FOREIGN KEY (\"khách_id\") REFERENCES \"Cửa hàng\".\"Khách \"\"VIP\"\"\" (id)
+            ON DELETE CASCADE ON UPDATE SET NULL,
+        CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES \"Cửa hàng\".\"Order Items\" (id),
+        CONSTRAINT ck_qty CHECK (qty > 0)
+    )",
+    "CREATE UNIQUE INDEX ix_name_unique ON \"Cửa hàng\".\"Order Items\" (\"Tên\")",
+    "CREATE INDEX ix_partial ON \"Cửa hàng\".\"Order Items\" (qty DESC, lower(\"a\"\"b\")) WHERE qty > 10",
+    "COMMENT ON TABLE \"Cửa hàng\".\"Order Items\" IS 'Đơn hàng'",
+    "COMMENT ON COLUMN \"Cửa hàng\".\"Order Items\".\"Tên\" IS 'tên món'",
+    "CREATE TABLE \"Cửa hàng\".returns (item_id bigint REFERENCES \"Cửa hàng\".\"Order Items\" (id))",
+];
+
+async fn with_shop(db: &TestDb) -> (Box<dyn Connection>, Box<dyn SqlSession>) {
+    let conn = connect(db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in SHOP_FIXTURE {
+        run(s.as_mut(), sql).await;
+    }
+    (conn, s)
+}
+
+async fn try_load(
+    conn: &dyn Connection,
+    db: &TestDb,
+    schema: Option<&str>,
+    tables: Option<&[&str]>,
+) -> NcResult<SchemaModel> {
+    let scope = ModelScope {
+        database: db.database.clone(),
+        schema: schema.map(str::to_owned),
+        tables: tables.map(strings),
+    };
+    introspector(conn).load_model(&scope).await
+}
+
+async fn load(
+    conn: &dyn Connection,
+    db: &TestDb,
+    schema: Option<&str>,
+    tables: Option<&[&str]>,
+) -> SchemaModel {
+    try_load(conn, db, schema, tables)
+        .await
+        .expect("load_model")
+}
+
+/// The one table `name` of `schema`.
+async fn load_one(conn: &dyn Connection, db: &TestDb, schema: &str, name: &str) -> Table {
+    let mut model = load(conn, db, Some(schema), Some(&[name])).await;
+    assert_eq!(model.tables.len(), 1, "{name}");
+    model.tables.remove(0)
+}
+
+fn assert_model_eq(a: &Table, b: &Table) {
+    assert_eq!(table_fingerprint(a), table_fingerprint(b), "{a:#?}\n{b:#?}");
+}
+
+fn model_column<'a>(t: &'a Table, name: &str) -> &'a Column {
+    t.columns
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+fn model_index<'a>(t: &'a Table, name: &str) -> &'a Index {
+    t.indexes
+        .iter()
+        .find(|i| i.name == name)
+        .unwrap_or_else(|| panic!("no index {name}"))
+}
+
+fn model_fk<'a>(t: &'a Table, name: &str) -> &'a ForeignKey {
+    t.foreign_keys
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no foreign key {name}"))
+}
+
+fn model_check<'a>(t: &'a Table, name: &str) -> &'a Check {
+    t.checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no check {name}"))
+}
+
+fn part(column: &str, descending: bool) -> IndexPart {
+    IndexPart {
+        column: Some(column.into()),
+        expression: None,
+        length: None,
+        descending,
+    }
+}
+
+async fn pg_load_model_reads_everything(version: &str) {
+    let db = containers::postgres(version).await;
+    let (conn, _s) = with_shop(&db).await;
+    let t = load_one(conn.as_ref(), &db, SHOP, ITEMS).await;
+    assert_eq!(t.table, tref(&db, Some(SHOP), ITEMS));
+
+    let plain = |name: &str, data_type: &str, nullable: bool| Column {
+        id: model_column(&t, name).id.clone(),
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable,
+        default: None,
+        auto_increment: false,
+        identity: None,
+        comment: None,
+        charset: None,
+        collation: None,
+        generated: None,
+        on_update: None,
+        unsupported: vec![],
+    };
+    assert_eq!(
+        t.columns,
+        [
+            Column {
+                identity: Some(IdentityKind::Always),
+                ..plain("id", "bigint", false)
+            },
+            plain("khách_id", "integer", false),
+            Column {
+                default: Some(ColumnDefault::Literal {
+                    value: "mới".into()
+                }),
+                collation: Some("C".into()),
+                comment: Some("tên món".into()),
+                ..plain("Tên", "character varying(50)", false)
+            },
+            Column {
+                default: Some(ColumnDefault::Literal { value: "1".into() }),
+                ..plain("qty", "integer", false)
+            },
+            plain("price", "numeric(12,2)", true),
+            Column {
+                generated: Some(GeneratedColumn {
+                    expression: "((qty)::numeric * price)".into(),
+                    stored: true,
+                }),
+                ..plain("total", "numeric", true)
+            },
+            plain("a\"b", "text", true),
+            Column {
+                default: Some(ColumnDefault::Expression {
+                    sql: "now()".into()
+                }),
+                ..plain("created", "timestamp with time zone", false)
+            },
+            plain("parent_id", "bigint", true),
+        ]
+    );
+
+    let pk = t.primary_key.clone().expect("primary key");
+    assert_eq!(pk.name.as_deref(), Some("Order Items_pkey"));
+    assert_eq!(pk.columns, ["id"]);
+    assert!(pk.unsupported.is_empty());
+
+    let index = |name: &str, parts: Vec<IndexPart>, unique: bool, is_constraint: bool| Index {
+        id: model_index(&t, name).id.clone(),
+        name: name.into(),
+        parts,
+        unique,
+        method: Some("btree".into()),
+        is_constraint,
+        predicate: None,
+        unsupported: vec![],
+    };
+    let mut indexes = t.indexes.clone();
+    indexes.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        indexes,
+        [
+            index("ix_name_unique", vec![part("Tên", false)], true, false),
+            Index {
+                predicate: Some("(qty > 10)".into()),
+                ..index(
+                    "ix_partial",
+                    vec![
+                        part("qty", true),
+                        IndexPart {
+                            column: None,
+                            expression: Some("lower(\"a\"\"b\")".into()),
+                            length: None,
+                            descending: false,
+                        },
+                    ],
+                    false,
+                    false,
+                )
+            },
+            index(
+                "uq_name",
+                vec![part("Tên", false), part("qty", false)],
+                true,
+                true
+            ),
+        ]
+    );
+
+    assert_eq!(
+        model_fk(&t, "fk_khach"),
+        &ForeignKey {
+            id: model_fk(&t, "fk_khach").id.clone(),
+            name: "fk_khach".into(),
+            columns: strings(&["khách_id"]),
+            ref_table: tref(&db, Some(SHOP), CUSTOMERS),
+            ref_columns: strings(&["id"]),
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::SetNull,
+            unsupported: vec![],
+        }
+    );
+    let parent = model_fk(&t, "fk_parent");
+    assert_eq!(parent.ref_table, tref(&db, Some(SHOP), ITEMS));
+    assert_eq!(
+        (parent.on_delete, parent.on_update),
+        (FkAction::NoAction, FkAction::NoAction)
+    );
+    assert_eq!(t.foreign_keys.len(), 2);
+    assert_eq!(t.checks.len(), 1);
+    assert_eq!(model_check(&t, "ck_qty").expression, "(qty > 0)");
+    assert!(model_check(&t, "ck_qty").unsupported.is_empty());
+
+    assert_eq!(
+        t.options,
+        TableOptions {
+            comment: Some("Đơn hàng".into()),
+            ..TableOptions::default()
+        }
+    );
+    // The self-reference is a foreign key, not an inbound one.
+    assert_eq!(
+        t.referenced_by,
+        [InboundForeignKey {
+            name: "returns_item_id_fkey".into(),
+            table: tref(&db, Some(SHOP), "returns"),
+            columns: strings(&["item_id"]),
+            ref_columns: strings(&["id"]),
+        }]
+    );
+    assert_eq!(t.has_rows, Some(false));
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+
+    // The whole schema, in name order; the customers table has a row.
+    let all = load(conn.as_ref(), &db, Some(SHOP), None).await;
+    let names: Vec<&str> = all.tables.iter().map(|t| t.table.name.as_str()).collect();
+    assert_eq!(names, [CUSTOMERS, ITEMS, "returns"]);
+    let customers = &all.tables[0];
+    assert_eq!(customers.has_rows, Some(true));
+    assert_eq!(customers.referenced_by.len(), 1);
+    assert_eq!(customers.referenced_by[0].name, "fk_khach");
+    assert_model_eq(&all.tables[1], &t);
+
+    // Asked-for order; missing names and names asked twice are left out once.
+    let some = load(
+        conn.as_ref(),
+        &db,
+        Some(SHOP),
+        Some(&["returns", "nope", ITEMS, "returns"]),
+    )
+    .await;
+    let names: Vec<&str> = some.tables.iter().map(|t| t.table.name.as_str()).collect();
+    assert_eq!(names, ["returns", ITEMS]);
+    // Without a schema: the search path, which does not hold the shop.
+    assert!(
+        load(conn.as_ref(), &db, None, Some(&[ITEMS]))
+            .await
+            .tables
+            .is_empty()
+    );
+    let mut scope = ModelScope {
+        database: "nc_no_such_db".into(),
+        schema: None,
+        tables: None,
+    };
+    let e = introspector(conn.as_ref())
+        .load_model(&scope)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DB_UNKNOWN_DATABASE, "{e:?}");
+    scope.database = db.database.clone();
+    scope.tables = Some(vec![]);
+    assert!(
+        introspector(conn.as_ref())
+            .load_model(&scope)
+            .await
+            .unwrap()
+            .tables
+            .is_empty()
+    );
+    conn.close().await;
+}
+
+async fn pg_load_model_partitioned_table_is_read_only_partition(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE ev (id int NOT NULL, at date NOT NULL, PRIMARY KEY (id, at)) \
+         PARTITION BY RANGE (at)",
+        "CREATE TABLE ev_2024 PARTITION OF ev FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+        "INSERT INTO ev VALUES (1, '2024-05-05')",
+        "CREATE TABLE ev_ref (id int, at date, FOREIGN KEY (id, at) REFERENCES ev)",
+        "CREATE TABLE base (a int)",
+        "CREATE TABLE child (b int) INHERITS (base)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let ev = load_one(conn.as_ref(), &db, "public", "ev").await;
+    assert_eq!(ev.options.partition.as_deref(), Some("RANGE (at)"));
+    // The rows live in the partitions.
+    assert_eq!(ev.has_rows, Some(true));
+    assert!(ev.unsupported.is_empty(), "{:?}", ev.unsupported);
+    let pk = ev.primary_key.as_ref().expect("primary key");
+    assert_eq!(pk.columns, ["id", "at"]);
+    assert_eq!(ev.referenced_by.len(), 1, "{:?}", ev.referenced_by);
+    assert_eq!(ev.referenced_by[0].table.name, "ev_ref");
+
+    let part = load_one(conn.as_ref(), &db, "public", "ev_2024").await;
+    assert_eq!(part.unsupported, ["partition_of"]);
+    assert_eq!(part.options.partition, None);
+    assert!(part.referenced_by.is_empty(), "{:?}", part.referenced_by);
+
+    // One foreign key, not one per partition of the referenced table.
+    let ev_ref = load_one(conn.as_ref(), &db, "public", "ev_ref").await;
+    assert_eq!(ev_ref.foreign_keys.len(), 1, "{:?}", ev_ref.foreign_keys);
+    assert_eq!(ev_ref.foreign_keys[0].ref_table.name, "ev");
+    assert_eq!(ev_ref.foreign_keys[0].ref_columns, ["id", "at"]);
+
+    for name in ["base", "child"] {
+        let t = load_one(conn.as_ref(), &db, "public", name).await;
+        assert_eq!(t.unsupported, ["inheritance"], "{name}");
+    }
+    conn.close().await;
+}
+
+async fn pg_load_model_same_fingerprint_on_reload(version: &str) {
+    let db = containers::postgres(version).await;
+    let (conn, mut s) = with_shop(&db).await;
+    let first = load_one(conn.as_ref(), &db, SHOP, ITEMS).await;
+    let again = load_one(conn.as_ref(), &db, SHOP, ITEMS).await;
+    assert_ne!(first.id, again.id, "fresh ids");
+    assert_eq!(table_fingerprint(&first), table_fingerprint(&again));
+    run(
+        s.as_mut(),
+        "INSERT INTO \"Cửa hàng\".\"Order Items\" (\"khách_id\", price) VALUES (1, 2.5)",
+    )
+    .await;
+    let after = load_one(conn.as_ref(), &db, SHOP, ITEMS).await;
+    assert_eq!(after.has_rows, Some(true));
+    assert_model_eq(&first, &after);
+    conn.close().await;
+}
+
+async fn pg_load_model_marks_not_valid_constraint(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE r (id int PRIMARY KEY)",
+        "CREATE TABLE fk_t (rid int)",
+        "INSERT INTO fk_t VALUES (7)",
+        "ALTER TABLE fk_t ADD CONSTRAINT fk FOREIGN KEY (rid) REFERENCES r NOT VALID",
+        "CREATE TABLE ck_t (a int)",
+        "ALTER TABLE ck_t ADD CONSTRAINT ck CHECK (a > 0) NOT VALID",
+        "CREATE TABLE dup (a int)",
+        "INSERT INTO dup VALUES (1), (1)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let fk_t = load_one(conn.as_ref(), &db, "public", "fk_t").await;
+    assert_eq!(fk_t.unsupported, ["not_valid"]);
+    assert_eq!(fk_t.foreign_keys.len(), 1);
+    let ck_t = load_one(conn.as_ref(), &db, "public", "ck_t").await;
+    assert_eq!(ck_t.unsupported, ["not_valid"]);
+    run(s.as_mut(), "ALTER TABLE ck_t VALIDATE CONSTRAINT ck").await;
+    let ck_t = load_one(conn.as_ref(), &db, "public", "ck_t").await;
+    assert!(ck_t.unsupported.is_empty());
+
+    // A failed CREATE INDEX CONCURRENTLY leaves an invalid index behind.
+    let failed = try_run(s.as_mut(), "CREATE UNIQUE INDEX CONCURRENTLY ux ON dup (a)").await;
+    assert!(failed.is_err());
+    let dup = load_one(conn.as_ref(), &db, "public", "dup").await;
+    assert_eq!(dup.unsupported, ["invalid_index"]);
+    assert_eq!(dup.indexes.len(), 1);
+    conn.close().await;
+}
+
+async fn pg_load_model_marks_unmodelled_constraint_attributes(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE TABLE r (a int, b int, PRIMARY KEY (a, b))",
+        "CREATE TABLE c (
+            id int, note text, a int, b int, x int,
+            CONSTRAINT c_pkey PRIMARY KEY (id) INCLUDE (note),
+            CONSTRAINT fk_full FOREIGN KEY (a, b) REFERENCES r MATCH FULL
+                DEFERRABLE INITIALLY DEFERRED,
+            CONSTRAINT fk_plain FOREIGN KEY (a, b) REFERENCES r,
+            CONSTRAINT ck_ni CHECK (x > 0) NO INHERIT,
+            CONSTRAINT ck_plain CHECK (x < 100),
+            CONSTRAINT uq_incl UNIQUE (a) INCLUDE (note),
+            CONSTRAINT uq_def UNIQUE (b) DEFERRABLE,
+            CONSTRAINT uq_plain UNIQUE (x)
+        )",
+        "CREATE TABLE d (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let c = load_one(conn.as_ref(), &db, "public", "c").await;
+    assert_eq!(c.primary_key.as_ref().unwrap().unsupported, ["include"]);
+    assert_eq!(c.primary_key.as_ref().unwrap().columns, ["id"]);
+    assert_eq!(
+        model_fk(&c, "fk_full").unsupported,
+        ["deferrable", "initially_deferred", "match_full"]
+    );
+    assert!(model_fk(&c, "fk_plain").unsupported.is_empty());
+    assert_eq!(model_check(&c, "ck_ni").unsupported, ["no_inherit"]);
+    assert!(model_check(&c, "ck_plain").unsupported.is_empty());
+    assert_eq!(model_index(&c, "uq_incl").unsupported, ["include"]);
+    assert_eq!(model_index(&c, "uq_incl").parts, [part("a", false)]);
+    assert_eq!(model_index(&c, "uq_def").unsupported, ["deferrable"]);
+    assert!(model_index(&c, "uq_plain").unsupported.is_empty());
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    let d = load_one(conn.as_ref(), &db, "public", "d").await;
+    assert_eq!(
+        d.primary_key.unwrap().unsupported,
+        ["deferrable", "initially_deferred"]
+    );
+    conn.close().await;
+}
+
+/// Attributes an `ALTER` (or recreating an index or constraint) would lose
+/// make their element read-only (controller ruling 1).
+async fn pg_load_model_marks_attributes_an_alter_would_lose(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    let modern = version != "12";
+    let mut script = vec![
+        "CREATE TABLE \"Attr\" (id int PRIMARY KEY, a text, b text COLLATE \"C\", c int, \
+         d int, e int, r int, rr int, k int, s text, kept text)",
+        "ALTER TABLE \"Attr\" ALTER COLUMN s SET STORAGE EXTERNAL",
+        // Kept by every planned ALTER: not flagged.
+        "ALTER TABLE \"Attr\" ALTER COLUMN kept SET STATISTICS 500",
+        "ALTER TABLE \"Attr\" ALTER COLUMN kept SET (n_distinct = 10)",
+        "ALTER TABLE \"Attr\" SET (fillfactor = 70)",
+        "CREATE INDEX ix_opclass ON \"Attr\" (a text_pattern_ops)",
+        "CREATE INDEX ix_collate ON \"Attr\" (a COLLATE \"C\")",
+        "CREATE INDEX ix_expr_collate ON \"Attr\" (lower(a) COLLATE \"C\")",
+        // `lower(b)` takes `b`'s collation without a COLLATE clause.
+        "CREATE INDEX ix_expr_inherits ON \"Attr\" (lower(b))",
+        "CREATE INDEX ix_nulls ON \"Attr\" (c NULLS FIRST)",
+        "CREATE INDEX ix_desc ON \"Attr\" (c DESC)",
+        "CREATE INDEX ix_with ON \"Attr\" (d) WITH (fillfactor = 50)",
+        "CREATE INDEX ix_comment ON \"Attr\" (e)",
+        "COMMENT ON INDEX ix_comment IS 'why'",
+        "CREATE INDEX ix_incl ON \"Attr\" (e) INCLUDE (a)",
+        "CREATE UNIQUE INDEX ix_cluster ON \"Attr\" (k)",
+        "ALTER TABLE \"Attr\" CLUSTER ON ix_cluster",
+        "ALTER TABLE \"Attr\" ALTER COLUMN r SET NOT NULL",
+        "CREATE UNIQUE INDEX ix_replica ON \"Attr\" (r)",
+        "ALTER TABLE \"Attr\" REPLICA IDENTITY USING INDEX ix_replica",
+        "ALTER TABLE \"Attr\" ADD CONSTRAINT ck_comment CHECK (c > 0)",
+        "COMMENT ON CONSTRAINT ck_comment ON \"Attr\" IS 'why'",
+        "CREATE TABLE ex (p int, EXCLUDE USING btree (p WITH =))",
+        // A collation its bare name does not find (not on the search path).
+        "CREATE SCHEMA hidden",
+        "CREATE COLLATION hidden.mine (provider = libc, locale = 'C')",
+        "CREATE TABLE coll (a text COLLATE hidden.mine)",
+    ];
+    if modern {
+        script.extend([
+            "ALTER TABLE \"Attr\" ALTER COLUMN a SET COMPRESSION pglz",
+            "CREATE UNIQUE INDEX ix_nnd ON \"Attr\" (rr) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX ix_attr_idk ON \"Attr\" (id, k)",
+            "CREATE TABLE fk_cols (id int, x int, \
+             FOREIGN KEY (id, x) REFERENCES \"Attr\" (id, k) ON DELETE SET NULL (x))",
+        ]);
+    }
+    for sql in &script {
+        run(s.as_mut(), sql).await;
+    }
+    let t = load_one(conn.as_ref(), &db, "public", "Attr").await;
+    let flags = |name: &str| model_column(&t, name).unsupported.clone();
+    assert_eq!(flags("s"), ["storage"]);
+    assert!(flags("kept").is_empty());
+    assert_eq!(flags("b"), Vec::<String>::new());
+    assert_eq!(model_column(&t, "b").collation.as_deref(), Some("C"));
+    if modern {
+        assert_eq!(flags("a"), ["compression"]);
+    } else {
+        assert!(flags("a").is_empty());
+    }
+    let index_flags = |name: &str| model_index(&t, name).unsupported.clone();
+    assert_eq!(index_flags("ix_opclass"), ["operator_class"]);
+    assert_eq!(index_flags("ix_collate"), ["collation"]);
+    assert_eq!(index_flags("ix_expr_collate"), ["collation"]);
+    assert!(index_flags("ix_expr_inherits").is_empty());
+    assert_eq!(index_flags("ix_nulls"), ["nulls_order"]);
+    assert!(index_flags("ix_desc").is_empty());
+    assert_eq!(model_index(&t, "ix_desc").parts, [part("c", true)]);
+    assert_eq!(index_flags("ix_with"), ["storage_parameters"]);
+    assert_eq!(index_flags("ix_comment"), ["comment"]);
+    assert_eq!(index_flags("ix_incl"), ["include"]);
+    assert_eq!(model_index(&t, "ix_incl").parts, [part("e", false)]);
+    assert_eq!(index_flags("ix_cluster"), ["clustered"]);
+    assert_eq!(index_flags("ix_replica"), ["replica_identity"]);
+    assert_eq!(model_check(&t, "ck_comment").unsupported, ["comment"]);
+    assert!(t.primary_key.as_ref().unwrap().unsupported.is_empty());
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+    if modern {
+        assert_eq!(index_flags("ix_nnd"), ["nulls_not_distinct"]);
+        let fk_cols = load_one(conn.as_ref(), &db, "public", "fk_cols").await;
+        assert_eq!(fk_cols.foreign_keys[0].unsupported, ["set_columns"]);
+        assert_eq!(fk_cols.foreign_keys[0].on_delete, FkAction::SetNull);
+    }
+    let coll = load_one(conn.as_ref(), &db, "public", "coll").await;
+    assert_eq!(coll.columns[0].collation.as_deref(), Some("mine"));
+    assert_eq!(coll.columns[0].unsupported, ["collation_schema"]);
+    let ex = load_one(conn.as_ref(), &db, "public", "ex").await;
+    assert_eq!(ex.unsupported, ["exclusion"]);
+    assert!(ex.indexes.is_empty(), "{:?}", ex.indexes);
+    conn.close().await;
+}
+
+/// `has_rows` as a less privileged user: unknown when the server refuses the
+/// query or row level security may hide rows; never a false "empty".
+async fn pg_load_model_has_rows_under_limited_privileges(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    for sql in [
+        "CREATE ROLE nc_reader LOGIN PASSWORD 'nc-reader-pw'",
+        "CREATE TABLE open_t (a int)",
+        "CREATE TABLE secret_t (a int)",
+        "CREATE TABLE rls_t (a int)",
+        "INSERT INTO open_t VALUES (1)",
+        "INSERT INTO secret_t VALUES (1)",
+        "INSERT INTO rls_t VALUES (1)",
+        "ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY none ON rls_t USING (false)",
+        "GRANT SELECT ON open_t, rls_t TO nc_reader",
+    ] {
+        run(s.as_mut(), sql).await;
+    }
+    let mut p = params(&db, TlsMode::Disable);
+    p.config.auth.username = Some("nc_reader".into());
+    p.secrets.db_password = Some(SecretString::from("nc-reader-pw".to_owned()));
+    let reader = try_connect(p).await.expect("connect as reader");
+    let model = load(
+        reader.as_ref(),
+        &db,
+        Some("public"),
+        Some(&["open_t", "secret_t", "rls_t"]),
+    )
+    .await;
+    let rows: Vec<(&str, Option<bool>)> = model
+        .tables
+        .iter()
+        .map(|t| (t.table.name.as_str(), t.has_rows))
+        .collect();
+    assert_eq!(
+        rows,
+        [("open_t", Some(true)), ("secret_t", None), ("rls_t", None)]
+    );
+    // The owner is not subject to the policy.
+    let owner = load_one(conn.as_ref(), &db, "public", "rls_t").await;
+    assert_eq!(owner.has_rows, Some(true));
+    reader.close().await;
+    conn.close().await;
+}
+
 // ---------------------------------------------------------------- matrix
 
 macro_rules! versions {
@@ -2157,4 +2762,11 @@ versions!(
     pg_dialect_statements_roundtrip_weird_identifiers,
     pg_result_columns_report_source_table,
     pg_source_table_follows_other_sessions_ddl,
+    pg_load_model_reads_everything,
+    pg_load_model_partitioned_table_is_read_only_partition,
+    pg_load_model_same_fingerprint_on_reload,
+    pg_load_model_marks_not_valid_constraint,
+    pg_load_model_marks_unmodelled_constraint_attributes,
+    pg_load_model_marks_attributes_an_alter_would_lose,
+    pg_load_model_has_rows_under_limited_privileges,
 );
