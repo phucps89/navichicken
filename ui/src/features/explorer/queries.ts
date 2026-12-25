@@ -13,7 +13,7 @@ export const explorerKeys = {
   objects: (connId: string, scope: ObjectScope_Deserialize) =>
     ["explorer", connId, "objects", scope.database, scope.schema ?? null, scope.kind] as const,
   ddl: (connId: string, obj: ObjectRef_Serialize) =>
-    ["explorer", connId, "ddl", obj.kind, obj.database, obj.schema, obj.name, obj.parent] as const,
+    ["explorer", connId, "ddl", obj.kind, obj.database, obj.schema, obj.name, obj.parent, obj.signature] as const,
 };
 
 /** The query of a connection's database list (also read by the explorer filter). */

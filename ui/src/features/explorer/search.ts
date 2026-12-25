@@ -59,7 +59,7 @@ const objectName = (o: { name: string }) => o.name;
 /** Tables and views share a name space: one entry per name, whichever source had it first. */
 function objectKey(connId: string, o: ObjectRef_Serialize): string {
   const kind = o.kind === "Table" || o.kind === "View" ? "relation" : o.kind;
-  return [connId, o.database, o.schema ?? "", o.parent ?? "", kind, o.name].join("\u0000");
+  return [connId, o.database, o.schema ?? "", o.parent ?? "", kind, o.name, o.signature ?? ""].join("\u0000");
 }
 
 /**
@@ -96,7 +96,7 @@ export function searchCache(client: QueryClient, open: ReadonlySet<string>, need
       for (const name of matching(names, ownName, needle)) hitFor(connId, name).nameMatches = true;
     } else if (level === "schemas" && db !== undefined) {
       for (const schema of matching(data as string[], ownName, needle)) {
-        addObject(connId, { kind: "Schema", database: db, schema, name: schema, parent: null });
+        addObject(connId, { kind: "Schema", database: db, schema, name: schema, parent: null, signature: null });
       }
     } else if (level === "objects") {
       for (const obj of matching(data as ObjectRef_Serialize[], objectName, needle)) addObject(connId, obj);
@@ -107,7 +107,7 @@ export function searchCache(client: QueryClient, open: ReadonlySet<string>, need
     const data = q.state.data;
     if (!meta || !open.has(meta.connId) || !Array.isArray(data)) continue;
     for (const t of matching(data as CompletionTable_Serialize[], objectName, needle)) {
-      addObject(meta.connId, { kind: "Table", database: meta.db, schema: t.schema, name: t.name, parent: null });
+      addObject(meta.connId, { kind: "Table", database: meta.db, schema: t.schema, name: t.name, parent: null, signature: null });
     }
   }
 

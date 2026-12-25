@@ -1183,6 +1183,7 @@ fn oref(db: &TestDb, kind: ObjectKind, name: &str, parent: Option<&str>) -> Obje
         schema: None,
         name: name.to_owned(),
         parent: parent.map(str::to_owned),
+        signature: None,
     }
 }
 

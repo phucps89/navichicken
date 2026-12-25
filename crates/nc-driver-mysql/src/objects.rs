@@ -18,8 +18,9 @@
 
 use std::collections::BTreeMap;
 
-use nc_core::ddl::{CharsetInfo, DdlStatement, Impact, ObjectOp, explain};
-use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, TableRef, codes};
+use nc_core::ddl::{CharsetInfo, DdlStatement, Impact, ObjectHeader, ObjectOp, explain};
+use nc_core::sql::lexer::{Token, TokenKind, tokenize};
+use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
 
 use crate::ddl::word;
 use crate::dialect::MySqlDialect;
@@ -210,6 +211,234 @@ pub(crate) fn charsets(rows: impl IntoIterator<Item = (String, String, bool)>) -
     sets.into_values().collect()
 }
 
+/// The `CREATE ..` header of a view, routine or trigger (see
+/// [`SqlDialect::object_header`]):
+///
+/// `CREATE [OR REPLACE] [ALGORITHM = ..] [DEFINER = user] [SQL SECURITY ..]
+/// VIEW|PROCEDURE|FUNCTION|TRIGGER [IF NOT EXISTS] name`, the name followed
+/// by `(` or `AS` (a view), `(` (a routine), or `BEFORE|AFTER
+/// INSERT|UPDATE|DELETE ON table FOR` (a trigger, which takes its table's
+/// database unless its name has one; two different ones are refused).
+/// `ALGORITHM` and `SQL SECURITY` belong to views only.
+///
+/// A name is one or two parts (`db.name`), each a plain word, a
+/// `` `..` `` identifier or a `".."` one (`ANSI_QUOTES`; without it the
+/// server refuses the statement). The user is `CURRENT_USER[()]` or
+/// `user[@host]`, as written. The session's `sql_mode` is not known here,
+/// so a string or `".."` name with a backslash, which reads differently
+/// under `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, is refused, as are
+/// executable comments (`/*! .. */`, the server runs them) and anything
+/// else this grammar does not cover: `ddl.object_header_unrecognized`.
+pub(crate) fn header(stmt: &str) -> NcResult<ObjectHeader> {
+    read_header(stmt).ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))
+}
+
+/// The statement's tokens the server reads (no whitespace or comments;
+/// executable comments stay and match nothing).
+struct Cursor<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl Cursor<'_> {
+    fn peek(&self) -> Option<Token> {
+        self.tokens.get(self.at).copied()
+    }
+
+    fn bump(&mut self) -> Option<Token> {
+        let t = self.peek()?;
+        self.at += 1;
+        Some(t)
+    }
+
+    /// Whether the next token is one of `words` (keywords, any case) or
+    /// `puncts`.
+    fn next_is(&self, words: &[&str], puncts: &[&str]) -> bool {
+        self.peek().is_some_and(|t| {
+            let text = t.text(self.src);
+            (t.kind == TokenKind::Word && words.iter().any(|w| text.eq_ignore_ascii_case(w)))
+                || (t.kind == TokenKind::Punct && puncts.contains(&text))
+        })
+    }
+
+    /// Consumes the next token when [`Self::next_is`].
+    fn eat_any(&mut self, words: &[&str], puncts: &[&str]) -> bool {
+        let hit = self.next_is(words, puncts);
+        self.at += usize::from(hit);
+        hit
+    }
+
+    fn eat(&mut self, kw: &str) -> bool {
+        self.eat_any(&[kw], &[])
+    }
+
+    /// A one- or two-part name and the byte range it spans.
+    fn name(&mut self) -> Option<(Option<String>, String, (usize, usize))> {
+        let first = self.bump()?;
+        let mut name = quoted_name(self.src, first)?;
+        let mut end = first.end;
+        let mut schema = None;
+        if self.eat_any(&[], &["."]) {
+            let second = self.bump()?;
+            schema = Some(std::mem::replace(&mut name, quoted_name(self.src, second)?));
+            end = second.end;
+        }
+        Some((schema, name, (first.start, end)))
+    }
+
+    /// `CURRENT_USER[()]` or `user[@host]`, as written.
+    fn definer(&mut self) -> Option<String> {
+        let start = self.peek()?.start;
+        if self.eat("current_user") {
+            if self.eat_any(&[], &["("]) && !self.eat_any(&[], &[")"]) {
+                return None;
+            }
+        } else {
+            user_part(self.src, self.bump()?)?;
+            if self.eat_any(&[], &["@"]) {
+                let host = self.bump()?;
+                if host.kind != TokenKind::Number {
+                    user_part(self.src, host)?;
+                }
+            }
+        }
+        let end = self.tokens[self.at - 1].end;
+        Some(self.src[start..end].to_owned())
+    }
+}
+
+/// A name part: a word, `` `..` `` or `".."` (no backslash).
+fn quoted_name(src: &str, t: Token) -> Option<String> {
+    let text = t.text(src);
+    let name = match t.kind {
+        TokenKind::Word => text.to_owned(),
+        TokenKind::QuotedIdent => unquote(text, '`')?,
+        TokenKind::StringLit if text.starts_with('"') && !text.contains('\\') => {
+            unquote(text, '"')?
+        }
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// A user or host: a word, a quoted name or a string without a backslash.
+fn user_part(src: &str, t: Token) -> Option<()> {
+    let text = t.text(src);
+    match t.kind {
+        TokenKind::Word => Some(()),
+        TokenKind::QuotedIdent => unquote(text, '`').map(drop),
+        TokenKind::StringLit if !text.contains('\\') => {
+            let q = text.chars().next()?;
+            unquote(text, q).map(drop)
+        }
+        _ => None,
+    }
+}
+
+/// The content of a terminated `q..q` run, `qq` read as `q`.
+fn unquote(text: &str, q: char) -> Option<String> {
+    let mut chars = text.strip_prefix(q)?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != q {
+            out.push(c);
+        } else if chars.clone().next() == Some(q) {
+            chars.next();
+            out.push(q);
+        } else {
+            return chars.next().is_none().then_some(out);
+        }
+    }
+    None
+}
+
+fn read_header(stmt: &str) -> Option<ObjectHeader> {
+    let mut c = Cursor {
+        src: stmt,
+        tokens: tokenize(stmt, SqlFlavor::MySql)
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+            .collect(),
+        at: 0,
+    };
+    if !c.eat("create") {
+        return None;
+    }
+    let or_replace = c.eat("or");
+    if or_replace && !c.eat("replace") {
+        return None;
+    }
+    let algorithm = c.eat("algorithm");
+    if algorithm
+        && !(c.eat_any(&[], &["="]) && c.eat_any(&["undefined", "merge", "temptable"], &[]))
+    {
+        return None;
+    }
+    let definer = if c.eat("definer") {
+        if !c.eat_any(&[], &["="]) {
+            return None;
+        }
+        Some(c.definer()?)
+    } else {
+        None
+    };
+    let security = c.eat("sql");
+    if security && !(c.eat("security") && c.eat_any(&["definer", "invoker"], &[])) {
+        return None;
+    }
+    let kind = match c
+        .bump()
+        .map(|t| (t.kind, t.text(stmt).to_ascii_lowercase()))
+    {
+        Some((TokenKind::Word, w)) => match w.as_str() {
+            "view" => ObjectKind::View,
+            "procedure" => ObjectKind::Procedure,
+            "function" => ObjectKind::Function,
+            "trigger" => ObjectKind::Trigger,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if (algorithm || security) && kind != ObjectKind::View {
+        return None;
+    }
+    if c.eat("if") && !(c.eat("not") && c.eat("exists")) {
+        return None;
+    }
+    let (mut schema, name, name_span) = c.name()?;
+    let mut table = None;
+    let follows = match kind {
+        ObjectKind::View => c.next_is(&["as"], &["("]),
+        ObjectKind::Trigger => {
+            let timed = c.eat_any(&["before", "after"], &[])
+                && c.eat_any(&["insert", "update", "delete"], &[])
+                && c.eat("on");
+            if !timed {
+                return None;
+            }
+            let (table_schema, t, _) = c.name()?;
+            match (&schema, table_schema) {
+                (Some(a), Some(b)) if *a != b => return None,
+                (None, b) => schema = b,
+                _ => {}
+            }
+            table = Some(t);
+            c.next_is(&["for"], &[])
+        }
+        _ => c.next_is(&[], &["("]),
+    };
+    follows.then_some(ObjectHeader {
+        kind,
+        schema,
+        name,
+        signature: None,
+        definer,
+        or_replace,
+        name_span,
+        table,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +473,7 @@ mod tests {
                 schema: None,
                 name: name.into(),
                 parent: Some("orders".into()),
+                signature: None,
             },
         }
     }
@@ -487,5 +717,188 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn header_of(stmt: &str) -> ObjectHeader {
+        MySqlDialect
+            .object_header(stmt)
+            .unwrap_or_else(|e| panic!("{stmt}: {e:?}"))
+    }
+
+    fn name_text(stmt: &str) -> &str {
+        let (start, end) = header_of(stmt).name_span;
+        &stmt[start..end]
+    }
+
+    #[test]
+    fn header_parses_quoted_and_qualified_names() {
+        let stmt = "CREATE DEFINER=`root`@`%` PROCEDURE `shop`.`do it`()";
+        assert_eq!(
+            header_of(stmt),
+            ObjectHeader {
+                kind: ObjectKind::Procedure,
+                schema: Some("shop".into()),
+                name: "do it".into(),
+                signature: None,
+                definer: Some("`root`@`%`".into()),
+                or_replace: false,
+                name_span: (36, 50),
+                table: None,
+            }
+        );
+        assert_eq!(name_text(stmt), "`shop`.`do it`");
+        // Doubled backticks; double-quoted names (ANSI_QUOTES) with doubled
+        // quotes; names are kept as written.
+        let stmt = "CREATE VIEW \"a\"\"b\" . `c``d` AS SELECT 1";
+        let h = header_of(stmt);
+        assert_eq!(
+            (h.schema.as_deref(), h.name.as_str()),
+            (Some("a\"b"), "c`d")
+        );
+        assert_eq!(name_text(stmt), "\"a\"\"b\" . `c``d`");
+        // Vietnamese names: spans stay on char boundaries.
+        let stmt = "CREATE FUNCTION Cửa_hàng.`Tên hàm`(a INT) RETURNS INT RETURN a";
+        let h = header_of(stmt);
+        assert_eq!(h.kind, ObjectKind::Function);
+        assert_eq!(
+            (h.schema.as_deref(), h.name.as_str()),
+            (Some("Cửa_hàng"), "Tên hàm")
+        );
+        assert_eq!(name_text(stmt), "Cửa_hàng.`Tên hàm`");
+        assert_eq!(h.signature, None);
+        let h = header_of("CREATE PROCEDURE IF NOT EXISTS p$1 () BEGIN END");
+        assert_eq!((h.schema, h.name.as_str()), (None, "p$1"));
+    }
+
+    #[test]
+    fn header_skips_comments_and_or_replace() {
+        let h = header_of("/* x */ CREATE OR REPLACE VIEW v AS SELECT 1");
+        assert!(h.or_replace);
+        assert_eq!((h.kind, h.name.as_str()), (ObjectKind::View, "v"));
+        assert!(!header_of("CREATE VIEW v AS SELECT 1").or_replace);
+        let stmt = "# CREATE VIEW no\n-- CREATE VIEW no\n/* CREATE VIEW no */ CREATE /* x */ OR \
+                    REPLACE ALGORITHM = MERGE DEFINER = CURRENT_USER() SQL SECURITY INVOKER \
+                    VIEW `v` (a) AS SELECT 1";
+        let h = header_of(stmt);
+        assert!(h.or_replace);
+        assert_eq!(h.definer.as_deref(), Some("CURRENT_USER()"));
+        assert_eq!(name_text(stmt), "`v`");
+        // What SHOW CREATE VIEW prints.
+        let h = header_of(
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
+             VIEW `shop`.`v` AS select 1 AS `1`",
+        );
+        assert_eq!(h.definer.as_deref(), Some("`root`@`localhost`"));
+        assert_eq!((h.schema.as_deref(), h.name.as_str()), (Some("shop"), "v"));
+        for (definer, stmt) in [
+            (
+                "'app'@'10.0.%'",
+                "CREATE DEFINER='app'@'10.0.%' FUNCTION f() RETURNS INT RETURN 1",
+            ),
+            (
+                "root@localhost",
+                "CREATE DEFINER = root@localhost PROCEDURE p() BEGIN END",
+            ),
+            (
+                "\"u\"@127.0.0.1",
+                "CREATE DEFINER=\"u\"@127.0.0.1 PROCEDURE p() BEGIN END",
+            ),
+            (
+                "CURRENT_USER",
+                "CREATE DEFINER=CURRENT_USER TRIGGER t AFTER DELETE ON o FOR EACH ROW SET @a = 1",
+            ),
+        ] {
+            assert_eq!(header_of(stmt).definer.as_deref(), Some(definer), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn mysql_header_reads_trigger_table() {
+        let stmt = "CREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `shop`.`orders` \
+                    FOR EACH ROW SET NEW.a = 1";
+        let h = header_of(stmt);
+        assert_eq!(h.kind, ObjectKind::Trigger);
+        assert_eq!(h.name, "trg");
+        assert_eq!(name_text(stmt), "`trg`");
+        assert_eq!(
+            (h.schema.as_deref(), h.table.as_deref()),
+            (Some("shop"), Some("orders"))
+        );
+        let h = header_of("CREATE TRIGGER db.trg AFTER UPDATE ON t FOR EACH ROW SET @a = 1");
+        assert_eq!(
+            (h.schema.as_deref(), h.table.as_deref()),
+            (Some("db"), Some("t"))
+        );
+        let h = header_of("CREATE TRIGGER db.trg AFTER UPDATE ON db.t FOR EACH ROW SET @a = 1");
+        assert_eq!(
+            (h.schema.as_deref(), h.table.as_deref()),
+            (Some("db"), Some("t"))
+        );
+        let h = header_of("CREATE TRIGGER trg AFTER UPDATE ON t FOR EACH ROW SET @a = 1");
+        assert_eq!((h.schema, h.table.as_deref()), (None, Some("t")));
+    }
+
+    #[test]
+    fn header_unrecognized_errors() {
+        let unreadable = [
+            "SELECT 1",
+            "",
+            "# CREATE VIEW v AS SELECT 1",
+            "CREATE TABLE t (a INT)",
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+            // mysqldump's executable comments run their content.
+            "/*!50003 CREATE*/ /*!50020 DEFINER=`root`@`%`*/ /*!50003 PROCEDURE p() BEGIN END */",
+            "CREATE /*!50017 DEFINER=`root`@`%`*/ TRIGGER t AFTER DELETE ON o FOR EACH ROW SET @a = 1",
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN END$$",
+            // A backslash reads differently under NO_BACKSLASH_ESCAPES / ANSI_QUOTES.
+            "CREATE DEFINER='ro\\'ot'@'%' VIEW v AS SELECT 1",
+            "CREATE VIEW \"a\\\" AS SELECT 1",
+            // Loadable and aggregate functions, other names.
+            "CREATE FUNCTION f RETURNS STRING SONAME 'f.so'",
+            "CREATE AGGREGATE FUNCTION f RETURNS INTEGER SONAME 'f.so'",
+            "CREATE VIEW 'v' AS SELECT 1",
+            "CREATE VIEW 1v AS SELECT 1",
+            "CREATE VIEW a.b.c AS SELECT 1",
+            "CREATE VIEW `unterminated AS SELECT 1",
+            "CREATE VIEW `` AS SELECT 1",
+            "CREATE VIEW v",
+            "CREATE VIEW v; DROP TABLE t; AS SELECT 1",
+            "CREATE VIEW AS SELECT 1",
+            "CREATE ALGORITHM MERGE VIEW v AS SELECT 1",
+            "CREATE DEFINER=root@my-host VIEW v AS SELECT 1",
+            "CREATE DEFINER VIEW v AS SELECT 1",
+            "CREATE SQL SECURITY VIEW v AS SELECT 1",
+            "CREATE PROCEDURE p BEGIN END",
+            // The trigger's name and table name different databases.
+            "CREATE TRIGGER a.trg AFTER UPDATE ON b.t FOR EACH ROW SET @a = 1",
+            "CREATE TRIGGER trg AFTER UPDATE ON t SET @a = 1",
+            "CREATE TRIGGER trg ON t FOR EACH ROW SET @a = 1",
+            "CREATE TRIGGER trg AFTER TRUNCATE ON t FOR EACH ROW SET @a = 1",
+        ];
+        for stmt in unreadable {
+            let e = MySqlDialect.object_header(stmt).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_HEADER_UNRECOGNIZED, "{stmt}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn header_parser_never_panics(s in ".*") {
+            let _ = MySqlDialect.object_header(&s);
+        }
+
+        #[test]
+        fn header_roundtrips_quoted_names(schema in ".{1,20}", name in ".{1,20}") {
+            // `quote_ident` replaces NUL.
+            proptest::prop_assume!(!schema.contains('\0') && !name.contains('\0'));
+            let stmt = format!(
+                "CREATE VIEW {}.{} AS SELECT 1",
+                MySqlDialect.quote_ident(&schema),
+                MySqlDialect.quote_ident(&name)
+            );
+            let h = MySqlDialect.object_header(&stmt).unwrap();
+            proptest::prop_assert_eq!(h.schema, Some(schema));
+            proptest::prop_assert_eq!(h.name, name);
+        }
     }
 }

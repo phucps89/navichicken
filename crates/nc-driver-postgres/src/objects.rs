@@ -13,8 +13,9 @@
 //! schema, is `ddl.system_object`. A new name over 63 bytes, which the
 //! server would cut short without an error, is `ddl.name_too_long`.
 
-use nc_core::ddl::{DdlStatement, Impact, ObjectOp, explain};
-use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, TableRef, Value, codes};
+use nc_core::ddl::{DdlStatement, Impact, ObjectHeader, ObjectOp, explain};
+use nc_core::sql::lexer::{Token, TokenKind, tokenize};
+use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, Value, codes};
 
 use crate::dialect::PgDialect;
 
@@ -136,8 +137,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                     .param("table", table)
                 }
                 // shortcut: a materialized view is listed as a view and
-                // `DROP VIEW` refuses it, and an overloaded routine needs
-                // its signature (Task 12); both get the server's error.
+                // `DROP VIEW` refuses it; it gets the server's error.
                 kind => {
                     let (word, key) = match kind {
                         ObjectKind::View => ("VIEW", explain::PG_DROP_VIEW),
@@ -145,7 +145,20 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                         ObjectKind::Procedure => ("PROCEDURE", explain::PG_DROP_PROCEDURE),
                         _ => return Err(not_implemented()),
                     };
-                    statement(format!("DROP {word} {}", in_schema(name)), key).param("name", name)
+                    let mut sql = format!("DROP {word} {}", in_schema(name));
+                    // One overload: its types are rendered from the tokens
+                    // `signature` read (names, numbers, quoted names and
+                    // `. ( ) , [ ]` only), never copied as text.
+                    if let (ObjectKind::Function | ObjectKind::Procedure, Some(sig)) =
+                        (kind, &object.signature)
+                    {
+                        let types = signature(sig).ok_or_else(|| {
+                            NcError::new(codes::APP_INTERNAL)
+                                .with_detail("unreadable routine signature")
+                        })?;
+                        sql.push_str(&format!("({})", types.join(", ")));
+                    }
+                    statement(sql, key).param("name", name)
                 }
             }
         }
@@ -195,6 +208,476 @@ fn not_implemented() -> NcError {
     NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_object_op")
 }
 
+/// The `CREATE ..` header of a view, routine or trigger (see
+/// [`SqlDialect::object_header`]):
+///
+/// - `CREATE [OR REPLACE] [TEMP|TEMPORARY] [RECURSIVE] VIEW name`, followed
+///   by `(`, `AS` or `WITH`;
+/// - `CREATE [OR REPLACE] FUNCTION|PROCEDURE name(args)`, with the
+///   argument list read into [`pg_signature_types`];
+/// - `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER name {BEFORE|AFTER|INSTEAD
+///   OF} events ON table`, the table followed by one of the clauses that may
+///   come next. The trigger takes its table's schema.
+///
+/// A name is one or two parts (`schema.name`), each a plain word (ASCII
+/// letters folded to lower case) or a `".."` identifier. Anything else is
+/// `ddl.object_header_unrecognized`: a materialized view, a
+/// catalog-qualified or `U&".."` name, a name over 63 bytes (the server
+/// would cut it short), an argument it cannot read (`%TYPE`), or a string
+/// with a backslash in the arguments (it reads differently when
+/// `standard_conforming_strings` is off).
+pub(crate) fn header(stmt: &str) -> NcResult<ObjectHeader> {
+    read_header(stmt).ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))
+}
+
+/// The normalized identity types of a routine's argument list, as editor
+/// text or [`ObjectRef::signature`](nc_core::ObjectRef) writes it: one per
+/// argument but `OUT` ones, without argument names, modes (`VARIADIC` is
+/// kept as a prefix) or defaults, each type through
+/// [`normalize_pg_type`](crate::model::normalize_pg_type) without its typmod
+/// and with one `[]` for any array (a routine's identity has neither), and
+/// `bpchar` spelt `character`. Two spellings of one overload give the same
+/// list.
+///
+/// Text it cannot read (unbalanced parentheses, an empty argument, `%TYPE`,
+/// a character no type name has) gives the trimmed text as the only item,
+/// which no readable list equals.
+pub fn pg_signature_types(args: &str) -> Vec<String> {
+    signature(args).unwrap_or_else(|| vec![args.trim().to_owned()])
+}
+
+/// [`pg_signature_types`], `None` for text it cannot read.
+pub(crate) fn signature(args: &str) -> Option<Vec<String>> {
+    let c = Cursor::new(args);
+    signature_of(&c.tokens, args)
+}
+
+/// Words that start a type and so are never an argument name before one
+/// (the server's column-name keywords of the type grammar).
+const TYPE_KEYWORDS: &[&str] = &[
+    "bigint",
+    "bit",
+    "boolean",
+    "char",
+    "character",
+    "dec",
+    "decimal",
+    "float",
+    "int",
+    "integer",
+    "interval",
+    "national",
+    "nchar",
+    "numeric",
+    "real",
+    "setof",
+    "smallint",
+    "time",
+    "timestamp",
+    "varchar",
+];
+const ARG_MODES: &[&str] = &["in", "out", "inout", "variadic"];
+
+/// The statement's tokens the server reads (no whitespace or comments).
+struct Cursor<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(src: &'a str) -> Self {
+        let tokens = tokenize(src, SqlFlavor::Postgres)
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+            .collect();
+        Self { src, tokens, at: 0 }
+    }
+
+    fn peek(&self) -> Option<Token> {
+        self.tokens.get(self.at).copied()
+    }
+
+    fn bump(&mut self) -> Option<Token> {
+        let t = self.peek()?;
+        self.at += 1;
+        Some(t)
+    }
+
+    /// Consumes the next token when it is the keyword `kw` (lower case).
+    fn eat(&mut self, kw: &str) -> bool {
+        let hit = self.peek().is_some_and(|t| is_word(self.src, t, kw));
+        self.at += usize::from(hit);
+        hit
+    }
+
+    fn expect(&mut self, kw: &str) -> Option<()> {
+        self.eat(kw).then_some(())
+    }
+
+    fn next_is(&self, words: &[&str], puncts: &[&str]) -> bool {
+        self.peek().is_some_and(|t| {
+            words.iter().any(|w| is_word(self.src, t, w))
+                || (t.kind == TokenKind::Punct && puncts.contains(&t.text(self.src)))
+        })
+    }
+
+    /// A one- or two-part name: the parts and the byte range they span.
+    fn name(&mut self, max_parts: usize) -> Option<(Option<String>, String, (usize, usize))> {
+        let first = self.peek()?;
+        let mut parts = Vec::new();
+        let mut end;
+        loop {
+            let t = self.bump()?;
+            parts.push(self.ident(t)?);
+            end = t.end;
+            if !self.next_is(&[], &["."]) {
+                break;
+            }
+            self.at += 1;
+        }
+        if parts.len() > max_parts {
+            return None;
+        }
+        let name = parts.pop()?;
+        Some((parts.pop(), name, (first.start, end)))
+    }
+
+    /// One identifier as the server stores it.
+    fn ident(&self, t: Token) -> Option<String> {
+        let text = t.text(self.src);
+        let name = match t.kind {
+            // `U&".."` (a Unicode-escaped name) is not read.
+            TokenKind::Word if self.next_is(&[], &["&"]) && text.eq_ignore_ascii_case("u") => {
+                return None;
+            }
+            TokenKind::Word => text.to_ascii_lowercase(),
+            TokenKind::QuotedIdent => unquote(text)?,
+            _ => return None,
+        };
+        (!name.is_empty() && name.len() <= MAX_NAME_BYTES).then_some(name)
+    }
+}
+
+fn is_word(src: &str, t: Token, kw: &str) -> bool {
+    t.kind == TokenKind::Word && t.text(src).eq_ignore_ascii_case(kw)
+}
+
+fn is_punct(src: &str, t: Token, p: &str) -> bool {
+    t.kind == TokenKind::Punct && t.text(src) == p
+}
+
+/// The content of a terminated `".."` identifier, `""` read as `"`.
+fn unquote(text: &str) -> Option<String> {
+    let mut chars = text.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+        } else if chars.clone().next() == Some('"') {
+            chars.next();
+            out.push('"');
+        } else {
+            return chars.next().is_none().then_some(out);
+        }
+    }
+    None
+}
+
+fn read_header(stmt: &str) -> Option<ObjectHeader> {
+    let mut c = Cursor::new(stmt);
+    c.expect("create")?;
+    let or_replace = c.eat("or");
+    if or_replace {
+        c.expect("replace")?;
+    }
+    let temp = c.eat("temp") || c.eat("temporary");
+    let recursive = c.eat("recursive");
+    let view_only = temp || recursive;
+    let constraint = !view_only && c.eat("constraint");
+    let kind = match c
+        .bump()
+        .map(|t| t.text(stmt).to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("view") if !constraint => ObjectKind::View,
+        Some("function") if !view_only && !constraint => ObjectKind::Function,
+        Some("procedure") if !view_only && !constraint => ObjectKind::Procedure,
+        Some("trigger") if !view_only => ObjectKind::Trigger,
+        _ => return None,
+    };
+    // A trigger's name is never qualified: it lives in its table's schema.
+    let max_parts = if kind == ObjectKind::Trigger { 1 } else { 2 };
+    let (mut schema, name, name_span) = c.name(max_parts)?;
+    let (mut table, mut signature) = (None, None);
+    let follows = match kind {
+        ObjectKind::View => c.next_is(&["as", "with"], &["("]),
+        ObjectKind::Trigger => {
+            if !(c.eat("before") || c.eat("after") || (c.eat("instead") && c.eat("of"))) {
+                return None;
+            }
+            // Events (`INSERT OR UPDATE OF a, b`) up to `ON`, a reserved
+            // word no unquoted column name can be.
+            let mut events = 0;
+            loop {
+                let t = c.bump()?;
+                if is_word(stmt, t, "on") {
+                    if events == 0 {
+                        return None;
+                    }
+                    break;
+                }
+                match t.kind {
+                    TokenKind::Word | TokenKind::QuotedIdent => {}
+                    TokenKind::Punct if is_punct(stmt, t, ",") => {}
+                    _ => return None,
+                }
+                events += 1;
+            }
+            let (table_schema, t, _) = c.name(2)?;
+            schema = table_schema;
+            table = Some(t);
+            const NEXT: &[&str] = &[
+                "from",
+                "not",
+                "deferrable",
+                "initially",
+                "referencing",
+                "for",
+                "when",
+                "execute",
+            ];
+            c.next_is(NEXT, &[])
+        }
+        _ => {
+            if !c.next_is(&[], &["("]) {
+                return None;
+            }
+            let open = c.at + 1;
+            let close = closing_paren(&c.tokens, stmt, open)?;
+            signature = Some(signature_of(&c.tokens[open..close], stmt)?);
+            // Routine options (`RETURNS`, `LANGUAGE`, `AS`, ..) are words.
+            c.tokens
+                .get(close + 1)
+                .is_none_or(|t| matches!(t.kind, TokenKind::Word | TokenKind::Terminator))
+        }
+    };
+    follows.then_some(ObjectHeader {
+        kind,
+        schema,
+        name,
+        signature,
+        definer: None,
+        or_replace,
+        name_span,
+        table,
+    })
+}
+
+/// Index of the `)` that closes the parenthesis opened before `from`.
+fn closing_paren(tokens: &[Token], src: &str, from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(from) {
+        if t.kind == TokenKind::Terminator {
+            return None;
+        }
+        if is_punct(src, *t, "(") {
+            depth += 1;
+        } else if is_punct(src, *t, ")") {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// The identity types of the arguments in `tokens` (an argument list
+/// without its parentheses).
+fn signature_of(tokens: &[Token], src: &str) -> Option<Vec<String>> {
+    let mut args: Vec<&[Token]> = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            TokenKind::Terminator => return None,
+            // A backslash reads differently with `standard_conforming_strings`.
+            TokenKind::StringLit if t.text(src).contains('\\') => return None,
+            TokenKind::Punct => match t.text(src) {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.checked_sub(1)?,
+                "," if depth == 0 => {
+                    args.push(&tokens[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    args.push(&tokens[start..]);
+    let types = args
+        .into_iter()
+        .map(|a| arg_type(a, src))
+        .collect::<Option<Vec<_>>>()?;
+    Some(types.into_iter().flatten().collect())
+}
+
+/// One argument's identity type; `Some(None)` for an `OUT` argument.
+fn arg_type(arg: &[Token], src: &str) -> Option<Option<String>> {
+    let mut a = arg;
+    // `DEFAULT expr` / `= expr` ends the type.
+    let mut depth = 0usize;
+    for (i, t) in a.iter().enumerate() {
+        match t.text(src) {
+            "(" | "[" if t.kind == TokenKind::Punct => depth += 1,
+            ")" | "]" if t.kind == TokenKind::Punct => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (is_word(src, *t, "default") || is_punct(src, *t, "=")) => {
+                if i + 1 == a.len() {
+                    return None;
+                }
+                a = &a[..i];
+                break;
+            }
+            _ => {}
+        }
+    }
+    let word = |t: Option<&Token>| {
+        t.filter(|t| t.kind == TokenKind::Word)
+            .map(|t| t.text(src).to_ascii_lowercase())
+    };
+    let mode_at =
+        |a: &[Token], i: usize| word(a.get(i)).filter(|w| ARG_MODES.contains(&w.as_str()));
+    // `[mode] [name] type` or `name mode type`.
+    let mode = if let Some(m) = mode_at(a, 0) {
+        a = &a[1..];
+        if starts_with_name(a, src) {
+            a = &a[1..];
+        }
+        Some(m)
+    } else if let Some(m) = mode_at(a, 1).filter(|_| is_name_token(a[0], src)) {
+        a = &a[2..];
+        Some(m)
+    } else {
+        if starts_with_name(a, src) {
+            a = &a[1..];
+        }
+        None
+    };
+    let ty = identity_type(&type_text(a, src)?);
+    Some(match mode.as_deref() {
+        Some("out") => None,
+        Some("variadic") => Some(format!("VARIADIC {ty}")),
+        _ => Some(ty),
+    })
+}
+
+/// Whether `t` may be an argument name.
+fn is_name_token(t: Token, src: &str) -> bool {
+    match t.kind {
+        TokenKind::QuotedIdent => true,
+        TokenKind::Word => !TYPE_KEYWORDS.contains(&t.text(src).to_ascii_lowercase().as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `a` is `name type..`: a name followed by a word or quoted name
+/// that starts a type (`double precision` and `t ARRAY` are types).
+fn starts_with_name(a: &[Token], src: &str) -> bool {
+    let [first, second, ..] = a else {
+        return false;
+    };
+    is_name_token(*first, src)
+        && matches!(second.kind, TokenKind::Word | TokenKind::QuotedIdent)
+        && !is_word(src, *second, "array")
+        && !(is_word(src, *first, "double") && is_word(src, *second, "precision"))
+}
+
+/// The type in `a` as text: words lower case, a quoted name the server
+/// would print bare unquoted, single spaces. Only names, numbers and
+/// `. ( ) , [ ]` (commas inside parentheses) may appear.
+fn type_text(a: &[Token], src: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut prev: Option<&str> = None;
+    for t in a {
+        let text = t.text(src);
+        let piece = match t.kind {
+            TokenKind::Word => text.to_ascii_lowercase(),
+            TokenKind::QuotedIdent => {
+                let name = unquote(text).filter(|n| !n.is_empty())?;
+                if crate::model::is_bare_identifier(&name) {
+                    name
+                } else {
+                    text.to_owned()
+                }
+            }
+            TokenKind::Number => text.to_owned(),
+            TokenKind::Punct => {
+                match text {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth = depth.checked_sub(1)?,
+                    "," if depth > 0 => {}
+                    "." => {}
+                    _ => return None,
+                }
+                text.to_owned()
+            }
+            _ => return None,
+        };
+        let glued = prev.is_none_or(|p| matches!(p, "." | "(" | "["))
+            || matches!(text, "." | "(" | ")" | "[" | "]" | ",");
+        if !glued {
+            out.push(' ');
+        }
+        out.push_str(&piece);
+        prev = Some(text);
+    }
+    (depth == 0 && !out.is_empty()).then_some(out)
+}
+
+/// `normalize_pg_type` without the typmod and with at most one `[]`, as a
+/// routine's identity prints a type.
+fn identity_type(t: &str) -> String {
+    let normalized = crate::model::normalize_pg_type(t);
+    let mut out = String::with_capacity(normalized.len());
+    let (mut quoted, mut depth) = (false, 0usize);
+    for c in normalized.chars() {
+        if c == '"' && depth == 0 {
+            quoted = !quoted;
+        } else if !quoted && c == '(' {
+            depth += 1;
+            continue;
+        } else if !quoted && c == ')' {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 0 {
+            out.push(c);
+        }
+    }
+    let mut base = out.as_str();
+    let mut array = false;
+    while let Some(rest) = base.strip_suffix("[]") {
+        base = rest;
+        array = true;
+    }
+    let base = match base.trim_end() {
+        "bpchar" => "character",
+        b => b,
+    };
+    if array {
+        format!("{base}[]")
+    } else {
+        base.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +704,7 @@ mod tests {
                 schema: Some(schema.into()),
                 name: name.into(),
                 parent: parent.map(str::to_owned),
+                signature: None,
             },
         }
     }
@@ -374,6 +858,54 @@ mod tests {
     }
 
     #[test]
+    fn drop_routine_overload_by_signature() {
+        let routine = |kind, signature: &str| ObjectOp::DropObject {
+            object: ObjectRef {
+                signature: Some(signature.into()),
+                ..match object(kind, "s", "f\"x", None) {
+                    ObjectOp::DropObject { object } => object,
+                    _ => unreachable!(),
+                }
+            },
+        };
+        let s = one(&routine(
+            ObjectKind::Function,
+            "a integer, OUT b text, VARIADIC c integer[]",
+        ));
+        assert_eq!(
+            s.sql,
+            "DROP FUNCTION \"s\".\"f\"\"x\"(integer, VARIADIC integer[])"
+        );
+        assert_eq!(s.explain_key, explain::PG_DROP_FUNCTION);
+        let s = one(&routine(
+            ObjectKind::Procedure,
+            "IN a s.\"My \"\"T\"\"\", b timestamp with time zone",
+        ));
+        assert_eq!(
+            s.sql,
+            "DROP PROCEDURE \"s\".\"f\"\"x\"(s.\"My \"\"T\"\"\", timestamp with time zone)"
+        );
+        assert_eq!(
+            one(&routine(ObjectKind::Function, "")).sql,
+            "DROP FUNCTION \"s\".\"f\"\"x\"()"
+        );
+        // A signature that could carry more SQL is refused, never rendered.
+        for bad in [
+            "integer); DROP TABLE t; --",
+            "integer) CASCADE",
+            "integer, text) --",
+            "integer; DROP TABLE t",
+            "U&\"\\0061\"",
+            "a tbl.col%TYPE",
+            "\"unterminated",
+            "$1",
+        ] {
+            let e = render(&routine(ObjectKind::Function, bad)).unwrap_err();
+            assert_eq!(e.code, codes::APP_INTERNAL, "{bad}");
+        }
+    }
+
+    #[test]
     fn rename_table_in_its_schema() {
         let s = one(&ObjectOp::RenameTable {
             table: TableRef {
@@ -463,5 +995,289 @@ mod tests {
             name: "public".into(),
             cascade: false,
         });
+    }
+
+    fn header_of(stmt: &str) -> ObjectHeader {
+        PgDialect
+            .object_header(stmt)
+            .unwrap_or_else(|e| panic!("{stmt}: {e:?}"))
+    }
+
+    fn name_text(stmt: &str) -> &str {
+        let (start, end) = header_of(stmt).name_span;
+        &stmt[start..end]
+    }
+
+    fn types(v: &[&str]) -> Option<Vec<String>> {
+        Some(v.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn header_parses_quoted_and_qualified_names() {
+        let stmt = "CREATE VIEW \"My \"\"S\"\"\".\"vüe\" AS SELECT 1";
+        assert_eq!(
+            header_of(stmt),
+            ObjectHeader {
+                kind: ObjectKind::View,
+                schema: Some("My \"S\"".into()),
+                name: "vüe".into(),
+                signature: None,
+                definer: None,
+                or_replace: false,
+                name_span: (12, 29),
+                table: None,
+            }
+        );
+        assert_eq!(name_text(stmt), "\"My \"\"S\"\"\".\"vüe\"");
+        // Unquoted names fold ASCII letters only, as the server does.
+        let h = header_of("create view Shop . ÀView as select 1");
+        assert_eq!(
+            (h.schema.as_deref(), h.name.as_str()),
+            (Some("shop"), "Àview")
+        );
+        assert_eq!(
+            name_text("create view Shop . ÀView as select 1"),
+            "Shop . ÀView"
+        );
+        // Vietnamese names: spans stay on char boundaries.
+        let stmt = "CREATE FUNCTION \"Việt\".tên_hàm() RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        let h = header_of(stmt);
+        assert_eq!(h.kind, ObjectKind::Function);
+        assert_eq!(
+            (h.schema.as_deref(), h.name.as_str()),
+            (Some("Việt"), "tên_hàm")
+        );
+        assert_eq!(name_text(stmt), "\"Việt\".tên_hàm");
+        assert_eq!(h.signature, types(&[]));
+        // Without a schema.
+        let h = header_of("CREATE VIEW v (a, b) AS SELECT 1, 2");
+        assert_eq!((h.schema, h.name.as_str()), (None, "v"));
+        // 63 bytes fit; the server would cut a longer name short.
+        let fits = "ệ".repeat(21);
+        assert_eq!(
+            header_of(&format!("CREATE VIEW \"{fits}\" AS SELECT 1")).name,
+            fits
+        );
+    }
+
+    #[test]
+    fn header_skips_comments_and_or_replace() {
+        let h = header_of("/* x */ CREATE OR REPLACE VIEW v AS SELECT 1");
+        assert!(h.or_replace);
+        assert_eq!(h.name, "v");
+        assert!(!header_of("CREATE VIEW v AS SELECT 1").or_replace);
+        // Nested block comments and line comments, also between words.
+        let stmt = "/* a /* nested */ CREATE VIEW no */ -- CREATE VIEW no\n\
+                    CREATE /* x */ OR -- y\n REPLACE TEMP RECURSIVE VIEW \"r\" (n) AS SELECT 1";
+        let h = header_of(stmt);
+        assert!(h.or_replace);
+        assert_eq!((h.kind, h.name.as_str()), (ObjectKind::View, "r"));
+        assert_eq!(name_text(stmt), "\"r\"");
+        let h = header_of("CREATE TEMPORARY VIEW v WITH (security_barrier) AS SELECT 1");
+        assert_eq!(h.name, "v");
+        // A dollar-quoted body may hold anything.
+        let h = header_of(
+            "CREATE PROCEDURE p() LANGUAGE sql AS $body$ CREATE VIEW x AS SELECT 1; $body$",
+        );
+        assert_eq!((h.kind, h.name.as_str()), (ObjectKind::Procedure, "p"));
+        assert_eq!(h.signature, types(&[]));
+    }
+
+    #[test]
+    fn pg_header_reads_signature_and_trigger_table() {
+        let h = header_of(
+            "CREATE FUNCTION s.f(a int, OUT b text, VARIADIC c int[]) RETURNS text \
+             LANGUAGE sql AS $$ SELECT 'x' $$",
+        );
+        assert_eq!(h.kind, ObjectKind::Function);
+        assert_eq!((h.schema.as_deref(), h.name.as_str()), (Some("s"), "f"));
+        assert_eq!(h.signature, types(&["integer", "VARIADIC integer[]"]));
+        let h = header_of(
+            "CREATE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()",
+        );
+        assert_eq!(h.kind, ObjectKind::Trigger);
+        assert_eq!(h.name, "trg");
+        assert_eq!(h.schema.as_deref(), Some("s"));
+        assert_eq!(h.table.as_deref(), Some("t"));
+        assert_eq!(h.signature, None);
+
+        // Modes, names, defaults (with commas and parentheses), quoted and
+        // multi-word types.
+        let h = header_of(
+            "CREATE OR REPLACE FUNCTION \"S\".\"F\"(INOUT a text, x character varying(10) \
+             DEFAULT 'y, (z', \"b\" \"My T\"[] = ARRAY[(1), 2], IN c s.\"T\", d OUT int, \
+             double precision, double double precision, e int ARRAY, mytype ARRAY, \
+             timestamp(3) with time zone, \"Mixed\" numeric(10,2)) RETURNS int AS $f$ $f$",
+        );
+        assert!(h.or_replace);
+        assert_eq!((h.schema.as_deref(), h.name.as_str()), (Some("S"), "F"));
+        assert_eq!(
+            h.signature,
+            types(&[
+                "text",
+                "character varying",
+                "\"My T\"[]",
+                "s.\"T\"",
+                "double precision",
+                "double precision",
+                "integer[]",
+                "mytype[]",
+                "timestamp with time zone",
+                "numeric",
+            ])
+        );
+        // Comments inside the argument list.
+        let h = header_of("CREATE PROCEDURE p(/* (, */ a int -- ), x\n, b text) AS $$ $$");
+        assert_eq!(h.signature, types(&["integer", "text"]));
+
+        let stmt = "CREATE OR REPLACE CONSTRAINT TRIGGER \"T g\" AFTER UPDATE OF a, \"on\" \
+                    OR DELETE ON \"S\".\"t2\" DEFERRABLE INITIALLY DEFERRED \
+                    FOR EACH ROW EXECUTE PROCEDURE f()";
+        let h = header_of(stmt);
+        assert!(h.or_replace);
+        assert_eq!(h.name, "T g");
+        assert_eq!(name_text(stmt), "\"T g\"");
+        assert_eq!(
+            (h.schema.as_deref(), h.table.as_deref()),
+            (Some("S"), Some("t2"))
+        );
+        let h = header_of(
+            "CREATE TRIGGER trg INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f()",
+        );
+        assert_eq!((h.schema, h.table.as_deref()), (None, Some("v")));
+    }
+
+    #[test]
+    fn pg_signature_types_normalize() {
+        assert_eq!(
+            pg_signature_types("a integer, b character varying"),
+            pg_signature_types("int4, varchar")
+        );
+        assert_eq!(
+            pg_signature_types("x int DEFAULT 1, OUT y text"),
+            vec!["integer"]
+        );
+        assert!(pg_signature_types("").is_empty());
+        assert!(pg_signature_types("  ").is_empty());
+        // What `pg_get_function_identity_arguments` prints equals the
+        // spellings an editor may use (typmods and array dimensions are not
+        // part of a routine's identity).
+        let cases = [
+            ("IN a integer", "int"),
+            ("INOUT a text, x character varying", "text, varchar(10)"),
+            (
+                "x s.\"My T\", y timestamp with time zone, z numeric[]",
+                "\"s\".\"My T\", timestamptz, numeric(10,2)[][]",
+            ),
+            (
+                "\"Mixed\" integer, double precision",
+                "pg_catalog.int4, float8",
+            ),
+            (
+                "a character, b bit, c \"char\"",
+                "char(5), bit(3), \"char\"",
+            ),
+            ("a character", "bpchar"),
+            ("VARIADIC c integer[]", "VARIADIC int ARRAY"),
+            ("a time without time zone, b real", "time(3), float(24)"),
+        ];
+        for (identity, editor) in cases {
+            assert_eq!(
+                pg_signature_types(identity),
+                pg_signature_types(editor),
+                "{identity} / {editor}"
+            );
+        }
+        assert_eq!(pg_signature_types("IN a integer"), vec!["integer"]);
+        assert_ne!(
+            pg_signature_types("\"MyType\""),
+            pg_signature_types("mytype"),
+            "quoted names keep their case"
+        );
+        // Text it cannot read never matches a readable list.
+        for garbage in ["a tbl.col%TYPE", "integer)", "int,", "a int DEFAULT"] {
+            let t = pg_signature_types(garbage);
+            assert_eq!(t, vec![garbage.trim().to_owned()], "{garbage}");
+        }
+    }
+
+    #[test]
+    fn header_unrecognized_errors() {
+        let unreadable = [
+            "SELECT 1",
+            "",
+            "-- CREATE VIEW v AS SELECT 1",
+            "/* CREATE VIEW v */",
+            "/* unterminated CREATE VIEW v AS SELECT 1",
+            "CREATE TABLE t (a int)",
+            "CREATE MATERIALIZED VIEW m AS SELECT 1",
+            "CREATE TEMP FUNCTION f() RETURNS int AS $$ $$",
+            "CREATE OR VIEW v AS SELECT 1",
+            // Unicode-escaped names are not read.
+            "CREATE VIEW U&\"d\\0061t\" AS SELECT 1",
+            "CREATE VIEW s.U&\"x\" AS SELECT 1",
+            "CREATE FUNCTION u&\"f\"() RETURNS int AS $$ $$",
+            // A catalog-qualified name, an empty or unterminated name.
+            "CREATE VIEW a.b.c AS SELECT 1",
+            "CREATE VIEW \"\" AS SELECT 1",
+            "CREATE VIEW \"v AS SELECT 1",
+            "CREATE VIEW s. AS SELECT 1",
+            "CREATE VIEW 'v' AS SELECT 1",
+            "CREATE VIEW 1v AS SELECT 1",
+            "CREATE VIEW v",
+            "CREATE VIEW v; DROP TABLE t; AS SELECT 1",
+            "CREATE VIEW AS SELECT 1",
+            // Arguments it cannot read with certainty.
+            "CREATE FUNCTION f(a tbl.col%TYPE) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a int DEFAULT 'x\\') RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a int",
+            "CREATE FUNCTION f(a int,) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a int DEFAULT) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a $1) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a int; DROP TABLE t) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a int)) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f RETURNS int AS $$ $$",
+            // Trigger names are not qualified; the table must follow ON.
+            "CREATE TRIGGER s.trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TRIGGER trg BEFORE INSERT ON t",
+            "CREATE TRIGGER trg BEFORE INSERT FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TRIGGER trg ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TRIGGER trg BEFORE ON ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        ];
+        for stmt in unreadable {
+            let e = PgDialect.object_header(stmt).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_HEADER_UNRECOGNIZED, "{stmt}");
+        }
+        // The server would cut a name over 63 bytes short.
+        let long = format!("CREATE VIEW \"{}a\" AS SELECT 1", "ệ".repeat(21));
+        let e = PgDialect.object_header(&long).unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_HEADER_UNRECOGNIZED);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn header_parser_never_panics(s in ".*") {
+            let _ = PgDialect.object_header(&s);
+        }
+
+        #[test]
+        fn header_roundtrips_quoted_names(schema in ".{1,20}", name in ".{1,20}") {
+            // `quote_ident` replaces NUL; the server cuts names over 63 bytes.
+            proptest::prop_assume!(!schema.contains('\0') && !name.contains('\0'));
+            proptest::prop_assume!(schema.len() <= 63 && name.len() <= 63);
+            let stmt = format!(
+                "CREATE VIEW {}.{} AS SELECT 1",
+                PgDialect.quote_ident(&schema),
+                PgDialect.quote_ident(&name)
+            );
+            let h = PgDialect.object_header(&stmt).unwrap();
+            proptest::prop_assert_eq!(h.schema, Some(schema));
+            proptest::prop_assert_eq!(h.name, name);
+        }
+
+        #[test]
+        fn pg_signature_types_never_panics(s in ".*") {
+            let _ = pg_signature_types(&s);
+        }
     }
 }

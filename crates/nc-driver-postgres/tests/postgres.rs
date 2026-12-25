@@ -1153,6 +1153,7 @@ fn oref(kind: ObjectKind, schema: &str, name: &str, parent: Option<&str>) -> Obj
         schema: Some(schema.to_owned()),
         name: name.to_owned(),
         parent: parent.map(str::to_owned),
+        signature: None,
     }
 }
 
@@ -1233,10 +1234,10 @@ async fn pg_list_objects_all_kinds(version: &str) {
         objects(i, db_name, src, View).await,
         named(&[("mv", None), ("v-order", None)])
     );
-    // Overloads share one entry; trigger functions are functions.
+    // One entry per overload; trigger functions are functions.
     assert_eq!(
         objects(i, db_name, src, Function).await,
-        named(&[("f_add", None), ("trg_fn", None)])
+        named(&[("f_add", None), ("f_add", None), ("trg_fn", None)])
     );
     assert_eq!(
         objects(i, db_name, src, Procedure).await,
@@ -1302,6 +1303,199 @@ async fn pg_list_objects_all_kinds(version: &str) {
         .await
         .unwrap_err();
     assert_eq!(err.code, codes::DB_UNKNOWN_DATABASE, "{err:?}");
+    conn.close().await;
+}
+
+async fn pg_list_objects_lists_each_overload(version: &str) {
+    let db = containers::postgres(version).await;
+    let (conn, mut s) = with_fixture(&db).await;
+    for sql in [
+        "CREATE FUNCTION \"nc src\".f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION \"nc src\".f(text) RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "CREATE FUNCTION \"nc src\".f(a s_t.\"Tên\", VARIADIC b int[]) RETURNS int \
+         LANGUAGE sql AS 'SELECT 3'",
+        "CREATE FUNCTION public.g(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION public.g(text) RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "CREATE PROCEDURE \"nc src\".pr(integer) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE \"nc src\".pr(text) LANGUAGE sql AS 'SELECT 2'",
+    ] {
+        if sql.contains("s_t") {
+            run(s.as_mut(), "CREATE SCHEMA s_t").await;
+            run(s.as_mut(), "CREATE TYPE s_t.\"Tên\" AS (x int)").await;
+        }
+        run(s.as_mut(), sql).await;
+    }
+    let i = introspector(conn.as_ref());
+    let list = |kind| {
+        let i = i.clone();
+        let scope = ObjectScope {
+            database: db.database.clone(),
+            schema: Some(SRC.into()),
+            kind,
+        };
+        async move { i.list_objects(&scope).await.expect("list_objects") }
+    };
+    let functions = list(ObjectKind::Function).await;
+    let f: Vec<&ObjectRef> = functions.iter().filter(|o| o.name == "f").collect();
+    let signatures: Vec<Option<&str>> = f.iter().map(|o| o.signature.as_deref()).collect();
+    assert_eq!(
+        signatures,
+        [
+            Some("a s_t.\"Tên\", VARIADIC b integer[]"),
+            Some("integer"),
+            Some("text"),
+        ]
+    );
+    assert!(
+        functions
+            .iter()
+            .all(|o| o.signature.is_some() && o.schema.as_deref() == Some(SRC)),
+        "{functions:?}"
+    );
+    // Each overload's DDL is its own CREATE only.
+    for (o, own, other) in [
+        (f[1], "f(integer)", "f(text)"),
+        (f[2], "f(text)", "f(integer)"),
+        (f[0], "f(a s_t.\"Tên\", VARIADIC b integer[])", "f(integer)"),
+    ] {
+        let ddl = i.object_ddl(o).await.expect("overload ddl");
+        assert_eq!(
+            ddl.matches("CREATE OR REPLACE FUNCTION").count(),
+            1,
+            "{ddl}"
+        );
+        assert!(ddl.contains(own), "{ddl}");
+        assert!(!ddl.contains(other), "{ddl}");
+    }
+    // Other spellings of the same types name the same overload.
+    let spelled = ObjectRef {
+        signature: Some("x int4".into()),
+        ..f[1].clone()
+    };
+    let ddl = i.object_ddl(&spelled).await.expect("int4");
+    assert!(
+        ddl.contains("f(integer)") && !ddl.contains("f(text)"),
+        "{ddl}"
+    );
+    // Without a signature: every overload (Phase 1).
+    let all = i
+        .object_ddl(&ObjectRef {
+            signature: None,
+            ..f[1].clone()
+        })
+        .await
+        .expect("all overloads");
+    assert_eq!(
+        all.matches("CREATE OR REPLACE FUNCTION").count(),
+        3,
+        "{all}"
+    );
+    // A signature that matches nothing, or that is no signature at all.
+    for sig in [
+        "bigint",
+        "nosuchtype",
+        "nosuchschema.t",
+        "integer, integer",
+        "integer); DROP TABLE \"nc src\".\"order\"; --",
+        "a tbl.col%TYPE",
+    ] {
+        let missing = ObjectRef {
+            signature: Some(sig.into()),
+            ..f[1].clone()
+        };
+        let err = i.object_ddl(&missing).await.unwrap_err();
+        assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{sig}: {err:?}");
+        assert_eq!(err.params["name"], "f", "{sig}");
+    }
+    assert_eq!(
+        scalar(s.as_mut(), "SELECT count(*) FROM \"nc src\".\"order\"").await,
+        Value::Int(0)
+    );
+    // A function overload is not a procedure.
+    let err = i
+        .object_ddl(&ObjectRef {
+            kind: ObjectKind::Procedure,
+            ..f[1].clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{err:?}");
+
+    let procedures = list(ObjectKind::Procedure).await;
+    let pr: Vec<&ObjectRef> = procedures.iter().filter(|o| o.name == "pr").collect();
+    assert_eq!(pr.len(), 2, "{procedures:?}");
+    let ddl = i.object_ddl(pr[0]).await.expect("procedure overload");
+    assert_eq!(
+        ddl.matches("CREATE OR REPLACE PROCEDURE").count(),
+        1,
+        "{ddl}"
+    );
+    // PG 14+ prints `IN` for procedure arguments; both read the same.
+    assert_eq!(
+        nc_driver_postgres::pg_signature_types(pr[0].signature.as_deref().unwrap()),
+        ["integer"]
+    );
+
+    // Without a schema the search path resolves the name.
+    let g = ObjectRef {
+        kind: ObjectKind::Function,
+        database: db.database.clone(),
+        schema: None,
+        name: "g".into(),
+        parent: None,
+        signature: Some("text".into()),
+    };
+    let ddl = i.object_ddl(&g).await.expect("search path");
+    assert!(
+        ddl.contains("public.g(text)") && !ddl.contains("g(integer)"),
+        "{ddl}"
+    );
+
+    // Dropping one overload leaves the others.
+    let server = ServerVersion {
+        product: SqlProduct::Postgres,
+        major: version.parse().unwrap(),
+        minor: 0,
+        patch: 0,
+    };
+    let drop = PgDialect
+        .render_object_op(
+            &nc_core::ddl::ObjectOp::DropObject {
+                object: f[1].clone(),
+            },
+            &server,
+        )
+        .expect("render drop");
+    assert_eq!(drop[0].sql, "DROP FUNCTION \"nc src\".\"f\"(integer)");
+    run(s.as_mut(), &drop[0].sql).await;
+    let left: Vec<Option<String>> = list(ObjectKind::Function)
+        .await
+        .into_iter()
+        .filter(|o| o.name == "f")
+        .map(|o| o.signature)
+        .collect();
+    assert_eq!(
+        left,
+        [
+            Some("a s_t.\"Tên\", VARIADIC b integer[]".to_owned()),
+            Some("text".to_owned())
+        ]
+    );
+    let err = i.object_ddl(f[1]).await.unwrap_err();
+    assert_eq!(err.code, codes::OBJECT_NOT_FOUND, "{err:?}");
+    let drop = PgDialect
+        .render_object_op(
+            &nc_core::ddl::ObjectOp::DropObject {
+                object: f[0].clone(),
+            },
+            &server,
+        )
+        .expect("render drop");
+    assert_eq!(
+        drop[0].sql,
+        "DROP FUNCTION \"nc src\".\"f\"(s_t.\"Tên\", VARIADIC integer[])"
+    );
+    run(s.as_mut(), &drop[0].sql).await;
     conn.close().await;
 }
 
@@ -3752,6 +3946,7 @@ versions!(
     pg_session_refreshes_lexer_mode,
     pg_lost_session_reports_connection_lost,
     pg_list_objects_all_kinds,
+    pg_list_objects_lists_each_overload,
     pg_list_columns_and_table_keys,
     pg_table_ddl_reconstruction_recreates_table,
     pg_object_ddl_other_kinds,

@@ -2,7 +2,9 @@
 //! only talks to these traits, so they must stay object-safe.
 
 use crate::config::{ConnectionConfig, DataSourceKind};
-use crate::ddl::{DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion};
+use crate::ddl::{
+    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectHeader, ObjectOp, ServerVersion,
+};
 use crate::document::DocumentConnection;
 use crate::error::{NcError, NcResult, codes};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
@@ -261,6 +263,15 @@ pub trait SqlDialect: Send + Sync {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_object_op"))
     }
 
+    /// The `CREATE ..` header of a view, routine or trigger definition
+    /// (comments before it skipped). Text without a header the dialect can
+    /// read with certainty gives `ddl.object_header_unrecognized`; nothing
+    /// is guessed. Defaults to `db.not_implemented`
+    /// (`params.what = "object_header"`).
+    fn object_header(&self, _stmt: &str) -> NcResult<ObjectHeader> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "object_header"))
+    }
+
     /// Statements the apply session runs before the DDL (lock and statement
     /// timeouts). Defaults to none.
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
@@ -459,6 +470,10 @@ mod tests {
             DdlFailure::Other
         );
         assert!(dialect.ddl_session_setup(&opts).is_empty());
+        let e = dialect
+            .object_header("CREATE VIEW v AS SELECT 1")
+            .unwrap_err();
+        assert_eq!(e.params["what"], "object_header");
         assert_eq!(dialect.normalize_type("  INT(11) ", &server), "INT(11)");
     }
 

@@ -54,7 +54,7 @@ describe("explorer search", () => {
       await act(async () => {
         for (let i = 0; i < 50; i++) {
           client.setQueryData(explorerKeys.objects("c1", { database: "shop", schema: null, kind: "Table" }), [
-            { kind: "Table", database: "shop", schema: null, name: `tbl_${i}`, parent: null },
+            { kind: "Table", database: "shop", schema: null, name: `tbl_${i}`, parent: null, signature: null },
           ]);
         }
         await vi.advanceTimersByTimeAsync(RESCAN_THROTTLE_MS * 2);

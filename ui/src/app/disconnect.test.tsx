@@ -222,7 +222,7 @@ function installIpc() {
         return [];
       case "list_objects": {
         const scope = a.scope as { database: string; schema: string | null; kind: string };
-        return scope.kind === "Table" ? [{ kind: "Table", database: scope.database, schema: null, name: "users", parent: null }] : [];
+        return scope.kind === "Table" ? [{ kind: "Table", database: scope.database, schema: null, name: "users", parent: null, signature: null }] : [];
       }
       case "object_ddl":
         return "CREATE TABLE users (id int)";
@@ -546,8 +546,8 @@ async function openEveryKindOfTab() {
   await openFromTree("cache", "r1");
   await openFromTree("docs", "m1");
   act(() => {
-    openTableTab("c1", { kind: "Table", database: "shop", schema: null, name: "users", parent: null });
-    openDdlTab("c1", { kind: "Table", database: "shop", schema: null, name: "users", parent: null });
+    openTableTab("c1", { kind: "Table", database: "shop", schema: null, name: "users", parent: null, signature: null });
+    openDdlTab("c1", { kind: "Table", database: "shop", schema: null, name: "users", parent: null, signature: null });
     openRedisTab(t, "r1", 0);
     openMongoCollectionTab("m1", { database: "shop", collection: "orders" });
     openMongoQueryTab(t, "m1", { database: "shop", collection: "orders" });
@@ -655,7 +655,7 @@ describe("error boundaries", () => {
     await openFromTree("shop", "c1");
     act(() => {
       openQueryTab(t, "c1", "shop", "select 42");
-      openDdlTab("c1", { kind: "Table", database: "shop", schema: null, name: EXPLODING, parent: null });
+      openDdlTab("c1", { kind: "Table", database: "shop", schema: null, name: EXPLODING, parent: null, signature: null });
     });
     // Only that tab shows the error, with what went wrong.
     const failed = within(activePanel());

@@ -1219,6 +1219,7 @@ impl SchemaIntrospector for FakeIntrospector {
             schema,
             name,
             parent: None,
+            signature: None,
         };
         Ok(match scope.kind {
             ObjectKind::Database => self

@@ -48,7 +48,7 @@ export function useQuickItems(enabled: boolean): QuickItem[] {
       for (const t of q.state.data as CompletionTable_Serialize[]) {
         add({
           connId: meta.connId,
-          obj: { kind: "Table", database: meta.db, schema: t.schema, name: t.name, parent: null },
+          obj: { kind: "Table", database: meta.db, schema: t.schema, name: t.name, parent: null, signature: null },
         });
       }
     }

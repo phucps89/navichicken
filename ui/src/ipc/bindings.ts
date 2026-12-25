@@ -2484,6 +2484,13 @@ export type ObjectRef_Deserialize = {
 	schema?: string | null,
 	name: string,
 	parent?: string | null,
+	/**
+	 *  The overload a Postgres function or procedure names, as
+	 *  `pg_get_function_identity_arguments` prints it (`a integer, text`).
+	 *  `None` for every other object, for MySQL, and to mean every overload
+	 *  of the name.
+	 */
+	signature?: string | null,
 };
 
 /**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
@@ -2493,6 +2500,13 @@ export type ObjectRef_Serialize = {
 	schema: string | null,
 	name: string,
 	parent: string | null,
+	/**
+	 *  The overload a Postgres function or procedure names, as
+	 *  `pg_get_function_identity_arguments` prints it (`a integer, text`).
+	 *  `None` for every other object, for MySQL, and to mean every overload
+	 *  of the name.
+	 */
+	signature: string | null,
 };
 
 /**  Which objects to list: every object of `kind` inside `database` (and `schema`). */

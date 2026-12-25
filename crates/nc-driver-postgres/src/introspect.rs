@@ -113,20 +113,22 @@ const TRIGGERS_SQL: &str = concat!(
     in_schema_scope!(),
     " ORDER BY n.nspname, c.relname, t.tgname"
 );
-/// One row per name: overloads share an entry (and their DDL).
+/// One row per overload, with its identity arguments as the signature.
 const FUNCTIONS_SQL: &str = concat!(
-    "SELECT DISTINCT n.nspname, p.proname, NULL::name \
+    "SELECT n.nspname, p.proname, NULL::name, \
+     pg_catalog.pg_get_function_identity_arguments(p.oid) \
      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
      WHERE p.prokind = 'f' AND ",
     in_schema_scope!(),
-    " ORDER BY n.nspname, p.proname"
+    " ORDER BY n.nspname, p.proname, 4"
 );
 const PROCEDURES_SQL: &str = concat!(
-    "SELECT DISTINCT n.nspname, p.proname, NULL::name \
+    "SELECT n.nspname, p.proname, NULL::name, \
+     pg_catalog.pg_get_function_identity_arguments(p.oid) \
      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
      WHERE p.prokind = 'p' AND ",
     in_schema_scope!(),
-    " ORDER BY n.nspname, p.proname"
+    " ORDER BY n.nspname, p.proname, 4"
 );
 
 /// Columns of a table, view or foreign table, in table order: name, type,
@@ -248,6 +250,11 @@ const DDL_ROUTINE_SQL: &str = "SELECT pg_catalog.pg_get_functiondef(p.oid) \
        AND (CASE WHEN $1::text IS NULL THEN pg_catalog.pg_function_is_visible(p.oid) \
                  ELSE n.nspname = $1::text END) \
      ORDER BY pg_catalog.pg_get_function_identity_arguments(p.oid)";
+/// One overload: `$1` is `"schema"."name"(types)` for the server to resolve
+/// (`to_regprocedure`), `$2` the `prokind`.
+const DDL_OVERLOAD_SQL: &str = "SELECT pg_catalog.pg_get_functiondef(p.oid) \
+     FROM pg_catalog.pg_proc p \
+     WHERE p.oid = pg_catalog.to_regprocedure($1::text) AND p.prokind::text = $2::text";
 /// Triggers named `$2`, on table `$3` (any table when NULL).
 const DDL_TRIGGER_SQL: &str = "SELECT pg_catalog.pg_get_triggerdef(t.oid) \
      FROM pg_catalog.pg_trigger t \
@@ -331,6 +338,8 @@ impl PgIntrospector {
                     schema: Some(get(r, 0)?),
                     name: get(r, 1)?,
                     parent: get(r, 2)?,
+                    // Functions and procedures add their overload's identity.
+                    signature: if r.len() > 3 { get(r, 3)? } else { None },
                 })
             })
             .collect()
@@ -514,7 +523,8 @@ impl SchemaIntrospector for PgIntrospector {
     /// Objects of `scope.kind` in `scope.database`, in `scope.schema` (all
     /// schemas of the search path when `None`). `Table` includes partitioned
     /// and foreign tables, `View` materialized views; functions and
-    /// procedures are listed once per name (overloads share it). Triggers and
+    /// procedures are listed once per overload, with
+    /// `pg_get_function_identity_arguments` as `signature`. Triggers and
     /// indexes carry their table in `parent`. `Schema` lists the schemas of
     /// the database and `Database` every database.
     async fn list_objects(&self, scope: &ObjectScope) -> NcResult<Vec<ObjectRef>> {
@@ -536,6 +546,7 @@ impl SchemaIntrospector for PgIntrospector {
                         schema: None,
                         name,
                         parent: None,
+                        signature: None,
                     })
                     .collect());
             }
@@ -549,6 +560,7 @@ impl SchemaIntrospector for PgIntrospector {
                         schema: None,
                         name,
                         parent: None,
+                        signature: None,
                     })
                     .collect());
             }
@@ -626,7 +638,10 @@ impl SchemaIntrospector for PgIntrospector {
     ///   module docs); a foreign table is `db.not_implemented`.
     /// * `View`: `CREATE OR REPLACE VIEW` / `CREATE MATERIALIZED VIEW` with
     ///   `pg_get_viewdef`.
-    /// * `Function`, `Procedure`: `pg_get_functiondef` of every overload.
+    /// * `Function`, `Procedure`: `pg_get_functiondef` of the overload
+    ///   `obj.signature` names (resolved by the server with
+    ///   `to_regprocedure`; one that matches nothing is
+    ///   `db.object_not_found`), or of every overload without one.
     /// * `Trigger`: `pg_get_triggerdef` (of the trigger on `obj.parent`, or
     ///   on every table when `parent` is `None`).
     /// * `Index`: `pg_get_indexdef`. `Sequence`: `CREATE SEQUENCE` with its
@@ -647,8 +662,38 @@ impl SchemaIntrospector for PgIntrospector {
                 } else {
                     "p"
                 };
-                self.ddl_texts(obj, DDL_ROUTINE_SQL, &[&schema, &obj.name, &kind])
+                let Some(sig) = &obj.signature else {
+                    return self
+                        .ddl_texts(obj, DDL_ROUTINE_SQL, &[&schema, &obj.name, &kind])
+                        .await;
+                };
+                // The server resolves the overload from its quoted name and
+                // identity types, sent as a value; definition text is never
+                // matched.
+                let types = crate::objects::signature(sig).ok_or_else(|| not_found(obj))?;
+                let types: Vec<&str> = types
+                    .iter()
+                    .map(|t| t.strip_prefix("VARIADIC ").unwrap_or(t))
+                    .collect();
+                let target = format!(
+                    "{}({})",
+                    PgDialect.qualified(&TableRef {
+                        database: obj.database.clone(),
+                        schema: schema.map(str::to_owned),
+                        name: obj.name.clone(),
+                    }),
+                    types.join(", ")
+                );
+                self.ddl_texts(obj, DDL_OVERLOAD_SQL, &[&target, &kind])
                     .await
+                    .map_err(|e| {
+                        // A type or schema that does not exist matches nothing.
+                        if e.code == codes::OBJECT_NOT_FOUND {
+                            not_found(obj)
+                        } else {
+                            e
+                        }
+                    })
             }
             ObjectKind::Trigger => {
                 let parent = obj.parent.as_deref();
@@ -746,6 +791,7 @@ fn not_found_table(t: &TableRef) -> NcError {
         schema: t.schema.clone(),
         name: t.name.clone(),
         parent: None,
+        signature: None,
     })
 }
 

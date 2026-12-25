@@ -4,7 +4,7 @@
 
 use crate::driver::ServerInfo;
 use crate::error::{NcError, NcResult, codes};
-use crate::schema::{ObjectRef, TableRef};
+use crate::schema::{ObjectKind, ObjectRef, TableRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -337,6 +337,32 @@ pub enum ObjectOp {
         table: TableRef,
         new_name: String,
     },
+}
+
+/// What the `CREATE ..` header of a view, routine or trigger definition
+/// names (`SqlDialect::object_header`): the object an editor's text
+/// creates or replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectHeader {
+    /// `View`, `Procedure`, `Function` or `Trigger`.
+    pub kind: ObjectKind,
+    /// The schema (MySQL: database) the name is qualified with; a trigger
+    /// without one takes its table's.
+    pub schema: Option<String>,
+    /// Unquoted, as the server stores it (Postgres folds an unquoted name
+    /// to lower case).
+    pub name: String,
+    /// Postgres routines: the normalized identity types
+    /// (`pg_signature_types`). `None` otherwise.
+    pub signature: Option<Vec<String>>,
+    /// MySQL: the `DEFINER` clause's user as written (`` `root`@`%` ``,
+    /// `CURRENT_USER`).
+    pub definer: Option<String>,
+    pub or_replace: bool,
+    /// Byte range of the possibly qualified name in the statement.
+    pub name_span: (usize, usize),
+    /// A trigger's table (unqualified; its schema is in `schema`).
+    pub table: Option<String>,
 }
 
 /// A character set and its collations (MySQL).

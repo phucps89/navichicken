@@ -260,6 +260,8 @@ mod tests {
             listed.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
             ["users"]
         );
+        // Only Postgres routines carry a signature.
+        assert_eq!(listed[0].signature, None);
 
         // A driver error keeps its code and params; the detail is redacted.
         fake.fail_next_metadata(
@@ -291,6 +293,7 @@ mod tests {
                 schema: None,
                 name: "nope".into(),
                 parent: None,
+                signature: None,
             },
         )
         .await
@@ -342,11 +345,20 @@ mod tests {
                 schema: None,
                 name: "users".into(),
                 parent: None,
+                signature: None,
             },
         )
         .await
         .unwrap();
         assert!(text.starts_with("CREATE TABLE"), "{text}");
+        // An object the UI sends without `signature` (a tab saved before
+        // it existed) still reads.
+        let obj: ObjectRef = serde_json::from_value(serde_json::json!({
+            "kind": "Table", "database": "shop", "schema": null, "name": "users", "parent": null
+        }))
+        .unwrap();
+        assert_eq!(obj.signature, None);
+        assert_eq!(ddl(&h.engine, h.conn, &obj).await.unwrap(), text);
         let tables = completion(&h.engine, h.conn, "shop", None).await.unwrap();
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].columns, ["id", "name"]);

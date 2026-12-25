@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion};
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ObjectHeader, ObjectOp, ServerVersion};
 use nc_core::model::{SchemaDiff, Table, ValidationIssue};
 use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
@@ -119,6 +119,11 @@ impl SqlDialect for PgDialect {
         _server: &ServerVersion,
     ) -> NcResult<Vec<DdlStatement>> {
         crate::objects::render(op)
+    }
+
+    /// See [`crate::objects`]: views, functions, procedures and triggers.
+    fn object_header(&self, stmt: &str) -> NcResult<ObjectHeader> {
+        crate::objects::header(stmt)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {

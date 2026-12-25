@@ -97,7 +97,7 @@ function FilteredObjects({ connId, hit, depth }: { connId: string; hit: Database
     a.localeCompare(b),
   );
   const node = (obj: ObjectRef_Serialize, d: number) => (
-    <ObjectNode key={`${obj.kind}/${obj.parent ?? ""}/${obj.name}`} connId={connId} obj={obj} depth={d} onRefresh={refreshOf(obj)} />
+    <ObjectNode key={`${obj.kind}/${obj.parent ?? ""}/${obj.name}/${obj.signature ?? ""}`} connId={connId} obj={obj} depth={d} onRefresh={refreshOf(obj)} />
   );
   return (
     <>
@@ -258,7 +258,7 @@ function DatabaseNode({
 }) {
   const connId = connection.config.id;
   const key = `${connId}/${db}`;
-  const obj: ObjectRef_Serialize = { kind: "Database", database: db, schema: null, name: db, parent: null };
+  const obj: ObjectRef_Serialize = { kind: "Database", database: db, schema: null, name: db, parent: null, signature: null };
   const pg = connection.config.kind === "Postgres";
   const client = useQueryClient();
   return (
@@ -307,7 +307,7 @@ function SchemaNode(props: { connId: string; db: string; schema: string; depth: 
   const { connId, db, schema, depth } = props;
   const client = useQueryClient();
   const key = `${connId}/${db}/${schema}`;
-  const obj: ObjectRef_Serialize = { kind: "Schema", database: db, schema, name: schema, parent: null };
+  const obj: ObjectRef_Serialize = { kind: "Schema", database: db, schema, name: schema, parent: null, signature: null };
   return (
     <Node
       nodeKey={key}
@@ -365,7 +365,7 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
     >
       <Status depth={depth} loading={objects.isPending} error={objects.error ? errorText(objects.error) : null} />
       {objects.data?.map((obj) => (
-        <ObjectNode key={`${obj.parent ?? ""}/${obj.name}`} connId={connId} obj={obj} depth={depth + 1} onRefresh={refresh} />
+        <ObjectNode key={`${obj.parent ?? ""}/${obj.name}/${obj.signature ?? ""}`} connId={connId} obj={obj} depth={depth + 1} onRefresh={refresh} />
       ))}
       {objects.data?.length === 0 ? <Empty depth={depth} /> : null}
     </Node>
@@ -384,9 +384,11 @@ function ObjectNode({
   depth: number;
   onRefresh: () => void;
 }) {
-  const label = obj.parent ? (
+  // A Postgres overload shows its arguments; a trigger or index its table.
+  const detail = typeof obj.signature === "string" ? `(${obj.signature})` : obj.parent;
+  const label = detail ? (
     <>
-      {obj.name} <span className="text-xs text-muted-foreground">{obj.parent}</span>
+      {obj.name} <span className="text-xs text-muted-foreground">{detail}</span>
     </>
   ) : (
     obj.name
@@ -394,7 +396,7 @@ function ObjectNode({
   const open = () => (hasData(obj) ? openTableTab(connId, obj) : openDdlTab(connId, obj));
   return (
     <Node
-      nodeKey={`${connId}/${obj.database}/${obj.schema ?? ""}/${obj.kind}/${obj.parent ?? ""}/${obj.name}`}
+      nodeKey={`${connId}/${obj.database}/${obj.schema ?? ""}/${obj.kind}/${obj.parent ?? ""}/${obj.name}/${obj.signature ?? ""}`}
       depth={depth}
       kind={obj.kind}
       label={label}

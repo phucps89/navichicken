@@ -47,6 +47,7 @@ use nc_core::{
 pub use connect::PgConnection;
 pub use dialect::PgDialect;
 pub use introspect::PgIntrospector;
+pub use objects::pg_signature_types;
 pub use session::PgSession;
 
 /// The PostgreSQL driver.

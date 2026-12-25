@@ -1595,6 +1595,7 @@ async fn drop_and_rename_table(kind: DataSourceKind, v: &str) {
             schema: t.schema.clone(),
             name: t.name.clone(),
             parent: None,
+            signature: None,
         },
     };
     // Other tables' foreign keys reference `parent`: the server refuses,

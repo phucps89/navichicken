@@ -29,6 +29,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 insta.workspace = true
+# The object-header parser's property tests (spec §16, F27).
+proptest.workspace = true
 # `pg_render_create_with_fk_roundtrip` and the other render tests diff a draft (F14).
 nc-diff = { path = "../nc-diff" }
 nc-testkit = { path = "../nc-testkit" }

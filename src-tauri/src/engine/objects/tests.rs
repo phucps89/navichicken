@@ -90,6 +90,7 @@ fn drop_object(kind: ObjectKind, name: &str) -> ObjectOp {
             schema: None,
             name: name.into(),
             parent: None,
+            signature: None,
         },
     }
 }

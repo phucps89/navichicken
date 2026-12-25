@@ -132,6 +132,7 @@ impl MySqlIntrospector {
                 schema: None,
                 name: text(r, 0).unwrap_or_default(),
                 parent: text(r, 1),
+                signature: None,
             })
             .collect())
     }
@@ -191,6 +192,7 @@ impl SchemaIntrospector for MySqlIntrospector {
                     schema: None,
                     name,
                     parent: None,
+                    signature: None,
                 })
                 .collect()),
             ObjectKind::Schema | ObjectKind::Sequence => Ok(Vec::new()),

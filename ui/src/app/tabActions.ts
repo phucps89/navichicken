@@ -43,7 +43,7 @@ export function openTableTab(connId: string, obj: ObjectRef_Serialize): string {
 export function openDdlTab(connId: string, obj: ObjectRef_Serialize): string {
   return useTabs.getState().open({
     kind: "ddl",
-    title: obj.name,
+    title: typeof obj.signature === "string" ? `${obj.name}(${obj.signature})` : obj.name,
     connId,
     database: obj.database,
     object: obj,

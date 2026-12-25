@@ -175,7 +175,7 @@ pub(crate) fn normalize_pg_type(t: &str) -> String {
 /// Whether `format_type` prints the name `name` without quotes: lower-case
 /// ASCII letters, digits and `_`, not starting with a digit, and not a
 /// keyword it quotes (`quote_ident`'s rule; `$` is quoted).
-fn is_bare_identifier(name: &str) -> bool {
+pub(crate) fn is_bare_identifier(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name
             .chars()

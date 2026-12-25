@@ -55,8 +55,11 @@ beforeEach(async () => {
       case "list_schemas":
         return ["public"];
       case "list_objects":
+        if (scope?.kind === "Function") {
+          return ["integer", "text"].map((signature) => ({ kind: "Function", database: scope.database, schema: "public", name: "f", parent: null, signature }));
+        }
         if (scope?.kind !== "Table") return [];
-        return [{ kind: "Table", database: scope.database, schema: scope.schema ?? null, name: "users", parent: null }];
+        return [{ kind: "Table", database: scope.database, schema: scope.schema ?? null, name: "users", parent: null, signature: null }];
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }
@@ -105,6 +108,22 @@ describe("ObjectTree", () => {
     );
     expect(await screen.findByRole("treeitem", { name: "users" })).toBeInTheDocument();
     expect(screen.getByRole("treeitem", { name: t("explorer.kind.Sequence") })).toBeInTheDocument();
+  });
+
+  it("lists each Postgres overload with its arguments and opens its own DDL", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    await user.click(await screen.findByRole("treeitem", { name: "public" }));
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Function") }));
+    const ints = await screen.findByRole("treeitem", { name: "f (integer)" });
+    const texts = screen.getByRole("treeitem", { name: "f (text)" });
+    await user.dblClick(ints);
+    await user.dblClick(texts);
+    expect(useTabs.getState().tabs).toEqual([
+      expect.objectContaining({ kind: "ddl", title: "f(integer)", object: expect.objectContaining({ signature: "integer" }) }),
+      expect.objectContaining({ kind: "ddl", title: "f(text)", object: expect.objectContaining({ signature: "text" }) }),
+    ]);
   });
 
   it("F5 / Ctrl+R refresh the focused node's children, Enter opens a table's data", async () => {

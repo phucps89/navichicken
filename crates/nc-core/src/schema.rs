@@ -34,6 +34,12 @@ pub struct ObjectRef {
     pub schema: Option<String>,
     pub name: String,
     pub parent: Option<String>,
+    /// The overload a Postgres function or procedure names, as
+    /// `pg_get_function_identity_arguments` prints it (`a integer, text`).
+    /// `None` for every other object, for MySQL, and to mean every overload
+    /// of the name.
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 /// Which objects to list: every object of `kind` inside `database` (and `schema`).
@@ -72,4 +78,22 @@ pub struct CompletionTable {
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_ref_signature_defaults_to_none() {
+        let json = r#"{"kind":"Function","database":"shop","schema":"s","name":"f","parent":null}"#;
+        let o: ObjectRef = serde_json::from_str(json).unwrap();
+        assert_eq!(o.signature, None);
+        let with = ObjectRef {
+            signature: Some("a integer".into()),
+            ..o
+        };
+        let back: ObjectRef = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+    }
 }

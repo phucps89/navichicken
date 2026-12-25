@@ -27,6 +27,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 
 [dev-dependencies]
 insta.workspace = true
+# The object-header parser's property tests (spec §16, F27).
+proptest.workspace = true
 nc-diff = { path = "../nc-diff" }
 nc-testkit = { path = "../nc-testkit" }
 nc-tunnel = { path = "../nc-tunnel" }
