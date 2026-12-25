@@ -169,8 +169,8 @@ impl Engine {
     /// `Blocked { code: "ddl.lock_required" }`, nothing runs and no token is
     /// issued (the UI lists those statements from its preview). Otherwise
     /// [`ddl_gate`] and the token rules of [`super::run::gated`]; the token
-    /// is bound to `payload`, every statement's SQL, the lock mode and
-    /// `lexer`. `object` names what a `data_loss` statement may lose data
+    /// is bound to `payload`, every statement in full (SQL and labels), the
+    /// lock mode and `lexer`. `object` names what a `data_loss` statement may lose data
     /// in (the qualified table).
     #[allow(clippy::too_many_arguments)]
     pub async fn gated_ddl<T, F>(
@@ -208,9 +208,8 @@ impl Engine {
             config.read_only,
             object,
         );
-        let sql: Vec<&str> = statements.iter().map(|s| s.sql.as_str()).collect();
         let lexer = (lexer.backslash_escapes, lexer.ansi_quotes);
-        let payload = (payload, sql, lock_mode, lexer);
+        let payload = (payload, statements, lock_mode, lexer);
         gated_with(conn, purpose, &payload, gate, confirm_token, run).await
     }
 
@@ -236,7 +235,9 @@ impl Engine {
     /// A statement that times out or loses its connection (or such a
     /// `COMMIT`) leaves `applied` `None`: its outcome is unknown.
     ///
-    /// Errors (nothing ran): the session cannot be opened, or a setup
+    /// Errors (nothing ran): `ddl.lock_required` when a statement needs the
+    /// lock and `opts.lock_mode` is `Safe` (the gate refuses it first; this
+    /// is defence in depth), the session cannot be opened, or a setup
     /// statement failed.
     pub async fn execute_ddl(
         &self,
@@ -245,6 +246,9 @@ impl Engine {
         statements: &[DdlStatement],
         opts: &DdlOptions,
     ) -> NcResult<DdlApplyReport> {
+        if lock_blocked(statements, opts.lock_mode).is_some() {
+            return Err(NcError::new(codes::DDL_LOCK_REQUIRED));
+        }
         let sql = conn.sql()?;
         let dialect = sql.dialect();
         let session = sql

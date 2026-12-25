@@ -171,6 +171,19 @@ export const commands = {
 	applyEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], only: boolean, confirmToken: string | null, options?: InvokeOptions) => typedError<ApplyOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("apply_edits", { connId, table, edits, only, confirmToken }, options)),
 	getDdlSettings: (options?: InvokeOptions) => typedError<DdlSettings, IpcError_Serialize>(__TAURI_INVOKE("get_ddl_settings", undefined, options)),
 	setDdlSettings: (settings: DdlSettings, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_ddl_settings", { settings }, options)),
+	/** `table` as the server has it, for the designer. */
+	loadTableModel: (connId: ConnectionId, table: TableRef_Deserialize, options?: InvokeOptions) => typedError<TableDesign_Serialize, IpcError_Serialize>(__TAURI_INVOKE("load_table_model", { connId, table }, options)),
+	/** An empty table to design in `database` (and `schema`). */
+	newTableDesign: (connId: ConnectionId, database: string, schema: string | null, options?: InvokeOptions) => typedError<TableDesign_Serialize, IpcError_Serialize>(__TAURI_INVOKE("new_table_design", { connId, database, schema }, options)),
+	/** The statements applying `request` would run, or its issues. */
+	previewTableChanges: (connId: ConnectionId, request: DesignRequest_Deserialize, options?: InvokeOptions) => typedError<TablePreview_Serialize, IpcError_Serialize>(__TAURI_INVOKE("preview_table_changes", { connId, request }, options)),
+	/** Applies the previewed statements of `request` through the safety gate. */
+	applyTableChanges: (connId: ConnectionId, request: DesignRequest_Deserialize, expectedFingerprint: string, previewHash: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("apply_table_changes", { connId, request, expectedFingerprint, previewHash, confirmToken }, options)),
+	/**
+	 * Reads `table` again and carries the draft over to it (`applied`: the
+	 * last apply's log, `null` when unknown).
+	 */
+	reloadTableDesign: (connId: ConnectionId, table: TableRef_Deserialize, original: Table_Deserialize, draft: Table_Deserialize, applied: SchemaChange_Deserialize[] | null, options?: InvokeOptions) => typedError<TableDesignReload_Serialize, IpcError_Serialize>(__TAURI_INVOKE("reload_table_design", { connId, table, original, draft, applied }, options)),
 	/**
 	 * Writes every buffered row of the result (full values, not previews) as
 	 * CSV or JSON to `path`. The summary warns when the result had been cut at
@@ -335,6 +348,56 @@ export type CellChangeInput = {
  */
 export type CellInput = { t: "null" } | { t: "text"; v: string };
 
+/**  Counts shown above a preview. */
+export type ChangeSummary = {
+	statements: number,
+	rewrite: number,
+	locking: number,
+	data_loss: number,
+	requires_lock: number,
+};
+
+/**  A character set with an optional collation. */
+export type CharsetChoice = CharsetChoice_Serialize | CharsetChoice_Deserialize;
+
+/**  A character set with an optional collation. */
+export type CharsetChoice_Deserialize = {
+	charset: string,
+	collation?: string | null,
+};
+
+/**  A character set with an optional collation. */
+export type CharsetChoice_Serialize = {
+	charset: string,
+	collation: string | null,
+};
+
+export type Check = Check_Serialize | Check_Deserialize;
+
+export type Check_Deserialize = {
+	id: ElementId,
+	name: string,
+	expression: string,
+	/**
+	 *  Attributes no renderer can reproduce (MySQL `"not_enforced"`,
+	 *  Postgres `"no_inherit"`): such a check is not changed by the designer
+	 *  (`ddl.read_only_element`), only kept or dropped.
+	 */
+	unsupported?: string[],
+};
+
+export type Check_Serialize = {
+	id: ElementId,
+	name: string,
+	expression: string,
+	/**
+	 *  Attributes no renderer can reproduce (MySQL `"not_enforced"`,
+	 *  Postgres `"no_inherit"`): such a check is not changed by the designer
+	 *  (`ddl.read_only_element`), only kept or dropped.
+	 */
+	unsupported: string[],
+};
+
 /**  One `CLIENT LIST` line. */
 export type ClientEntry = {
 	fields: ([string, string])[],
@@ -346,6 +409,14 @@ export type CollectionInfo = {
 };
 
 export type CollectionKind = "collection" | "view" | "time_series";
+
+export type Column = Column_Serialize | Column_Deserialize;
+
+export type ColumnDefault = 
+/**  A constant, rendered as a literal of the column's type. */
+{ kind: "literal"; value: string } | 
+/**  SQL rendered as written (`CURRENT_TIMESTAMP`, `now()`, ..). */
+{ kind: "expression"; sql: string };
 
 export type ColumnFilterInput = ColumnFilterInput_Serialize | ColumnFilterInput_Deserialize;
 
@@ -427,6 +498,55 @@ export type ColumnMeta_Serialize = {
 	source_column: string | null,
 };
 
+/**  Where a column goes (MySQL only; Postgres always appends). */
+export type ColumnPosition = { kind: "first" } | { kind: "after"; column: string } | { kind: "last" };
+
+export type Column_Deserialize = {
+	id: ElementId,
+	name: string,
+	/**  Normalized by the dialect (`SqlDialect::normalize_type`). */
+	data_type: string,
+	nullable: boolean,
+	default?: ColumnDefault | null,
+	auto_increment: boolean,
+	identity?: IdentityKind | null,
+	comment?: string | null,
+	/**
+	 *  Set only when it differs from the table default. Read-only in the
+	 *  designer, re-emitted by renderers (as are `collation`, `generated`
+	 *  and `on_update`).
+	 */
+	charset?: string | null,
+	collation?: string | null,
+	generated?: GeneratedColumn | null,
+	on_update?: string | null,
+	/**  Attributes no renderer can reproduce (e.g. `"srid"`, `"invisible"`). */
+	unsupported: string[],
+};
+
+export type Column_Serialize = {
+	id: ElementId,
+	name: string,
+	/**  Normalized by the dialect (`SqlDialect::normalize_type`). */
+	data_type: string,
+	nullable: boolean,
+	default: ColumnDefault | null,
+	auto_increment: boolean,
+	identity: IdentityKind | null,
+	comment: string | null,
+	/**
+	 *  Set only when it differs from the table default. Read-only in the
+	 *  designer, re-emitted by renderers (as are `collation`, `generated`
+	 *  and `on_update`).
+	 */
+	charset: string | null,
+	collation: string | null,
+	generated: GeneratedColumn | null,
+	on_update: string | null,
+	/**  Attributes no renderer can reproduce (e.g. `"srid"`, `"invisible"`). */
+	unsupported: string[],
+};
+
 /**  A table and its column names, for editor autocompletion. */
 export type CompletionTable = CompletionTable_Serialize | CompletionTable_Deserialize;
 
@@ -497,6 +617,15 @@ export type ConfirmReasonView =
 { kind: "prod_write" } | 
 /**  A dangerous statement (drop, truncate, delete/update without WHERE). */
 { kind: "dangerous"; reason: DangerReason };
+
+export type ConflictReason = { kind: "removed_on_server" } | { kind: "changed_on_server"; field: string; draft_value: string } | { kind: "name_taken_on_server" } | 
+/**
+ *  A pending swap (or cycle) of names among elements of identical
+ *  definition, with no record of what ran: the server looks the same
+ *  whether it ran or not. The swap stays pending until the user keeps
+ *  it or drops it.
+ */
+{ kind: "swap_may_have_run" };
 
 export type ConflictResolution = "skip" | "overwrite" | "copy";
 
@@ -792,6 +921,85 @@ export type DangerReason = { t: "drop_database"; v: {
 
 export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
 
+/**  What an apply did. */
+export type DdlApplyReport = DdlApplyReport_Serialize | DdlApplyReport_Deserialize;
+
+/**  What an apply did. */
+export type DdlApplyReport_Deserialize = {
+	/**
+	 *  Statements that ran and stay done, counted from the first: a
+	 *  rolled-back Postgres transaction counts as not run.
+	 */
+	executed: number,
+	total: number,
+	/**  The statement that stopped the apply; `None` when all ran. */
+	failure?: DdlFailureView_Deserialize | null,
+	/**  Problems that did not stop it (a failed cleanup). */
+	warnings: IpcError_Deserialize[],
+	/**
+	 *  The diff changes whose statements all ran, in order (from
+	 *  `DdlStatement::changes`). [`Engine::execute_ddl`] leaves it empty
+	 *  for the caller to fill, or `None` when the outcome of a statement is
+	 *  unknown (the connection was lost, or the client timed out, while it
+	 *  ran): the caller then keeps `None`, and the reload takes the no-log
+	 *  merge path.
+	 */
+	applied?: SchemaChange_Deserialize[] | null,
+};
+
+/**  What an apply did. */
+export type DdlApplyReport_Serialize = {
+	/**
+	 *  Statements that ran and stay done, counted from the first: a
+	 *  rolled-back Postgres transaction counts as not run.
+	 */
+	executed: number,
+	total: number,
+	/**  The statement that stopped the apply; `None` when all ran. */
+	failure: DdlFailureView_Serialize | null,
+	/**  Problems that did not stop it (a failed cleanup). */
+	warnings: IpcError_Serialize[],
+	/**
+	 *  The diff changes whose statements all ran, in order (from
+	 *  `DdlStatement::changes`). [`Engine::execute_ddl`] leaves it empty
+	 *  for the caller to fill, or `None` when the outcome of a statement is
+	 *  unknown (the connection was lost, or the client timed out, while it
+	 *  ran): the caller then keeps `None`, and the reload takes the no-log
+	 *  merge path.
+	 */
+	applied: SchemaChange_Serialize[] | null,
+};
+
+export type DdlFailureView = DdlFailureView_Serialize | DdlFailureView_Deserialize;
+
+export type DdlFailureView_Deserialize = {
+	/**  0-based, among the statements. */
+	statement_index: number,
+	/**
+	 *  `ddl.algorithm_unsupported`, `ddl.table_busy`,
+	 *  `ddl.concurrent_index_failed`, or the error as the server gave it.
+	 */
+	error: IpcError_Deserialize,
+	/**  The server refused the online clause: offer "Run again with lock". */
+	retry_with_lock: boolean,
+	/**  The object text to restore (object edits); `None` for tables. */
+	original_ddl?: string | null,
+};
+
+export type DdlFailureView_Serialize = {
+	/**  0-based, among the statements. */
+	statement_index: number,
+	/**
+	 *  `ddl.algorithm_unsupported`, `ddl.table_busy`,
+	 *  `ddl.concurrent_index_failed`, or the error as the server gave it.
+	 */
+	error: IpcError_Serialize,
+	/**  The server refused the online clause: offer "Run again with lock". */
+	retry_with_lock: boolean,
+	/**  The object text to restore (object edits); `None` for tables. */
+	original_ddl: string | null,
+};
+
 /**  The labels of a previewed DDL statement, shown in its confirmation item. */
 export type DdlItemInfo = {
 	impact: Impact,
@@ -804,6 +1012,142 @@ export type DdlItemInfo = {
 export type DdlSettings = {
 	/**  How long a DDL statement waits for a table lock (1–600 s, default 5). */
 	lock_timeout_secs: number,
+};
+
+/**  One statement of a preview, with its labels. */
+export type DdlStatement = DdlStatement_Serialize | DdlStatement_Deserialize;
+
+/**  One statement of a preview, with its labels. */
+export type DdlStatement_Deserialize = {
+	sql: string,
+	impact: Impact,
+	/**
+	 *  Data may be lost (drop, narrowing type change): confirmed in every
+	 *  environment.
+	 */
+	data_loss: boolean,
+	/**  A constant of [`explain`], translated as `ddl.explain.<key>`. */
+	explain_key: string,
+	/**  Parameters of the explanation text. */
+	params: { [key in string]: string },
+	/**
+	 *  Runs inside the apply transaction (Postgres); `false` for statements
+	 *  that cannot (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`).
+	 */
+	transactional: boolean,
+	/**  Refused unless the user picked [`LockMode::AllowLocking`]. */
+	requires_lock: boolean,
+	/**
+	 *  Best-effort SQL the executor runs when this statement fails (e.g. drop
+	 *  the invalid index a failed Postgres concurrent build leaves).
+	 */
+	cleanup_on_failure?: string | null,
+	/**
+	 *  Its lock blocks neither reads nor writes, but it may wait long for
+	 *  it (Postgres `CREATE` / `DROP INDEX CONCURRENTLY` and `VALIDATE
+	 *  CONSTRAINT` wait for every older transaction in the database): the
+	 *  executor runs it with `lock_timeout = 0`, bounded by the query
+	 *  timeout only.
+	 */
+	no_lock_timeout?: boolean,
+	/**
+	 *  The changes this statement carries out, as indices into the rendered
+	 *  `SchemaDiff::changes`: one, or every member of a MySQL change group.
+	 *  A change may give several statements, and a Postgres one may have
+	 *  statements both in and after the transaction. Set by the renderer so
+	 *  that the apply engine maps the statements that ran back to changes.
+	 *  A change no statement names is a no-op (a Postgres `AlterColumn` that
+	 *  changes nothing it renders) and counts as applied. Empty for a
+	 *  statement not rendered from a diff.
+	 */
+	changes?: number[],
+};
+
+/**  One statement of a preview, with its labels. */
+export type DdlStatement_Serialize = {
+	sql: string,
+	impact: Impact,
+	/**
+	 *  Data may be lost (drop, narrowing type change): confirmed in every
+	 *  environment.
+	 */
+	data_loss: boolean,
+	/**  A constant of [`explain`], translated as `ddl.explain.<key>`. */
+	explain_key: string,
+	/**  Parameters of the explanation text. */
+	params: { [key in string]: string },
+	/**
+	 *  Runs inside the apply transaction (Postgres); `false` for statements
+	 *  that cannot (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`).
+	 */
+	transactional: boolean,
+	/**  Refused unless the user picked [`LockMode::AllowLocking`]. */
+	requires_lock: boolean,
+	/**
+	 *  Best-effort SQL the executor runs when this statement fails (e.g. drop
+	 *  the invalid index a failed Postgres concurrent build leaves).
+	 */
+	cleanup_on_failure: string | null,
+	/**
+	 *  Its lock blocks neither reads nor writes, but it may wait long for
+	 *  it (Postgres `CREATE` / `DROP INDEX CONCURRENTLY` and `VALIDATE
+	 *  CONSTRAINT` wait for every older transaction in the database): the
+	 *  executor runs it with `lock_timeout = 0`, bounded by the query
+	 *  timeout only.
+	 */
+	no_lock_timeout: boolean,
+	/**
+	 *  The changes this statement carries out, as indices into the rendered
+	 *  `SchemaDiff::changes`: one, or every member of a MySQL change group.
+	 *  A change may give several statements, and a Postgres one may have
+	 *  statements both in and after the transaction. Set by the renderer so
+	 *  that the apply engine maps the statements that ran back to changes.
+	 *  A change no statement names is a no-op (a Postgres `AlterColumn` that
+	 *  changes nothing it renders) and counts as applied. Empty for a
+	 *  statement not rendered from a diff.
+	 */
+	changes: number[],
+};
+
+/**  What the designer offers on a server. */
+export type DesignCapabilities = {
+	/**  Column order can change (MySQL `FIRST` / `AFTER`). */
+	reorder_columns: boolean,
+	/**  `CHECK` constraints are enforced (MySQL 8.0.16+, MariaDB, Postgres). */
+	checks: boolean,
+	/**  Engine, charset and `AUTO_INCREMENT` options (MySQL, MariaDB). */
+	mysql_table_options: boolean,
+	/**  Tablespace option (Postgres). */
+	tablespace: boolean,
+};
+
+/**  A draft to preview or apply. */
+export type DesignRequest = DesignRequest_Serialize | DesignRequest_Deserialize;
+
+/**  A draft to preview or apply. */
+export type DesignRequest_Deserialize = {
+	table: TableRef_Deserialize,
+	/**
+	 *  The table as the designer loaded it; `None` for a new table, which
+	 *  is created as `draft.table` (the tab's `table` has no name yet).
+	 */
+	original?: Table_Deserialize | null,
+	draft: Table_Deserialize,
+	convert_charset?: CharsetChoice_Deserialize | null,
+	lock_mode: LockMode,
+};
+
+/**  A draft to preview or apply. */
+export type DesignRequest_Serialize = {
+	table: TableRef_Serialize,
+	/**
+	 *  The table as the designer loaded it; `None` for a new table, which
+	 *  is created as `draft.table` (the tab's `table` has no name yet).
+	 */
+	original: Table_Serialize | null,
+	draft: Table_Serialize,
+	convert_charset: CharsetChoice_Serialize | null,
+	lock_mode: LockMode,
 };
 
 /**  A page of documents as grid columns and rows. */
@@ -1137,6 +1481,11 @@ export type EditorTab_Serialize = {
 	kind: EditorTabKind,
 };
 
+/**  Identity of a model element within one design session. */
+export type ElementId = string;
+
+export type ElementKind = "column" | "primary_key" | "index" | "foreign_key" | "check" | "options";
+
 export type Endpoint = ({ Tcp: {
 	host: string,
 	port: number,
@@ -1290,6 +1639,44 @@ export type FindResult = {
 	capped: boolean,
 };
 
+export type FkAction = "no_action" | "restrict" | "cascade" | "set_null" | "set_default";
+
+export type ForeignKey = ForeignKey_Serialize | ForeignKey_Deserialize;
+
+export type ForeignKey_Deserialize = {
+	id: ElementId,
+	name: string,
+	columns: string[],
+	ref_table: TableRef_Deserialize,
+	ref_columns: string[],
+	on_delete: FkAction,
+	on_update: FkAction,
+	/**
+	 *  Attributes no renderer can reproduce (Postgres `"deferrable"`,
+	 *  `"initially_deferred"`, `"match_full"`, `"match_partial"`): such a key
+	 *  is not changed by the designer (`ddl.read_only_element`), only kept or
+	 *  dropped.
+	 */
+	unsupported?: string[],
+};
+
+export type ForeignKey_Serialize = {
+	id: ElementId,
+	name: string,
+	columns: string[],
+	ref_table: TableRef_Serialize,
+	ref_columns: string[],
+	on_delete: FkAction,
+	on_update: FkAction,
+	/**
+	 *  Attributes no renderer can reproduce (Postgres `"deferrable"`,
+	 *  `"initially_deferred"`, `"match_full"`, `"match_partial"`): such a key
+	 *  is not changed by the designer (`ddl.read_only_element`), only kept or
+	 *  dropped.
+	 */
+	unsupported: string[],
+};
+
 /**
  *  How a typed (Redis / MongoDB) operation that went through [`gated`]
  *  ended.
@@ -1331,6 +1718,11 @@ export type GatedOutcome_Serialize<T> =
  *  nothing was executed.
  */
 { kind: "blocked"; code: string };
+
+export type GeneratedColumn = {
+	expression: string,
+	stored: boolean,
+};
 
 export type Group = Group_Serialize | Group_Deserialize;
 
@@ -1410,6 +1802,8 @@ export type HostKeyPrompt = {
 	 */
 	known_key_types: string[],
 };
+
+export type IdentityKind = "always" | "by_default";
 
 /**
  *  What running a statement does to the table while it runs, from the
@@ -1510,6 +1904,33 @@ export type ImportTargetInput =
 /**  Merged into the open profile. */
 { kind: "current" };
 
+/**  A foreign key of another table that references this one. */
+export type InboundForeignKey = InboundForeignKey_Serialize | InboundForeignKey_Deserialize;
+
+/**  A foreign key of another table that references this one. */
+export type InboundForeignKey_Deserialize = {
+	name: string,
+	/**  The referencing table. */
+	table: TableRef_Deserialize,
+	/**  Its columns. */
+	columns: string[],
+	/**  The columns of this table they reference. */
+	ref_columns: string[],
+};
+
+/**  A foreign key of another table that references this one. */
+export type InboundForeignKey_Serialize = {
+	name: string,
+	/**  The referencing table. */
+	table: TableRef_Serialize,
+	/**  Its columns. */
+	columns: string[],
+	/**  The columns of this table they reference. */
+	ref_columns: string[],
+};
+
+export type Index = Index_Serialize | Index_Deserialize;
+
 export type IndexInfo = IndexInfo_Serialize | IndexInfo_Deserialize;
 
 export type IndexInfo_Deserialize = {
@@ -1550,6 +1971,51 @@ export type IndexOptions_Serialize = {
 	sparse: boolean,
 	/**  `expireAfterSeconds` (TTL index). */
 	ttl_secs: number | null,
+};
+
+/**  One key part: a column (with an optional prefix length) or an expression. */
+export type IndexPart = IndexPart_Serialize | IndexPart_Deserialize;
+
+/**  One key part: a column (with an optional prefix length) or an expression. */
+export type IndexPart_Deserialize = {
+	column?: string | null,
+	expression?: string | null,
+	length?: number | null,
+	descending: boolean,
+};
+
+/**  One key part: a column (with an optional prefix length) or an expression. */
+export type IndexPart_Serialize = {
+	column: string | null,
+	expression: string | null,
+	length: number | null,
+	descending: boolean,
+};
+
+export type Index_Deserialize = {
+	id: ElementId,
+	name: string,
+	parts: IndexPart_Deserialize[],
+	unique: boolean,
+	method?: string | null,
+	/**  Backs a `UNIQUE` constraint (Postgres) rather than being a plain index. */
+	is_constraint: boolean,
+	/**  Partial index `WHERE` clause. */
+	predicate?: string | null,
+	unsupported: string[],
+};
+
+export type Index_Serialize = {
+	id: ElementId,
+	name: string,
+	parts: IndexPart_Serialize[],
+	unique: boolean,
+	method: string | null,
+	/**  Backs a `UNIQUE` constraint (Postgres) rather than being a plain index. */
+	is_constraint: boolean,
+	/**  Partial index `WHERE` clause. */
+	predicate: string | null,
+	unsupported: string[],
 };
 
 /**  One `INFO` section. */
@@ -1891,6 +2357,21 @@ export type KvReply = { t: "nil" } | { t: "int"; v: number } | { t: "simple"; v:
 	count: number,
 } };
 
+/**  Whether statements that lock the table may run. */
+export type LockMode = 
+/**  Online forms only; statements with `requires_lock` are refused. */
+"safe" | 
+/**  The user picked "Run with lock". */
+"allow_locking";
+
+/**  A draft edit that collides with a change made on the server meanwhile. */
+export type MergeConflict = {
+	kind: ElementKind,
+	id: ElementId,
+	name: string,
+	reason: ConflictReason,
+};
+
 /**  The value of a key created from the browser. */
 export type NewKeyValue = { t: "string"; v: IpcBytes } | { t: "hash"; v: ([IpcBytes, IpcBytes])[] } | { t: "list"; v: IpcBytes[] } | { t: "set"; v: IpcBytes[] } | 
 /**  Members with their scores as typed. */
@@ -1992,6 +2473,32 @@ export type ParsedUri_Deserialize = {
 export type ParsedUri_Serialize = {
 	config: ConnectionConfig_Serialize,
 	password: string | null,
+};
+
+export type PrimaryKey = PrimaryKey_Serialize | PrimaryKey_Deserialize;
+
+export type PrimaryKey_Deserialize = {
+	id: ElementId,
+	name?: string | null,
+	columns: string[],
+	/**
+	 *  Attributes no renderer can reproduce (Postgres `"include"`,
+	 *  `"deferrable"`, `"initially_deferred"`): such a key is not changed by
+	 *  the designer (`ddl.read_only_element`), only kept or dropped.
+	 */
+	unsupported?: string[],
+};
+
+export type PrimaryKey_Serialize = {
+	id: ElementId,
+	name: string | null,
+	columns: string[],
+	/**
+	 *  Attributes no renderer can reproduce (Postgres `"include"`,
+	 *  `"deferrable"`, `"initially_deferred"`): such a key is not changed by
+	 *  the designer (`ddl.read_only_element`), only kept or dropped.
+	 */
+	unsupported: string[],
 };
 
 export type ProfileId = string;
@@ -2175,6 +2682,34 @@ export type ScanRequest_Serialize = {
 	limit: number,
 };
 
+export type SchemaChange = SchemaChange_Serialize | SchemaChange_Deserialize;
+
+export type SchemaChange_Deserialize = { kind: "create_table"; table: Table_Deserialize } | { kind: "drop_table"; table: TableRef_Deserialize } | { kind: "rename_table"; from: TableRef_Deserialize; to: string } | { kind: "alter_table"; table: TableRef_Deserialize; 
+/**  The altered table's `has_rows`, which some labels depend on. */
+has_rows?: boolean | null; change: TableChange_Deserialize; 
+/**
+ *  Changes of one table that share a group sit next to each other in
+ *  an ordered diff and must take effect together: MySQL renders them
+ *  as one `ALTER TABLE` (an `AUTO_INCREMENT` column must be keyed by
+ *  the end of every statement, error 1075); Postgres may render them
+ *  one by one. Groups are numbered from 1 in order of appearance;
+ *  `None` for a change that stands alone. Set by `nc-diff`.
+ */
+group?: number | null };
+
+export type SchemaChange_Serialize = { kind: "create_table"; table: Table_Serialize } | { kind: "drop_table"; table: TableRef_Serialize } | { kind: "rename_table"; from: TableRef_Serialize; to: string } | { kind: "alter_table"; table: TableRef_Serialize; 
+/**  The altered table's `has_rows`, which some labels depend on. */
+has_rows: boolean | null; change: TableChange_Serialize; 
+/**
+ *  Changes of one table that share a group sit next to each other in
+ *  an ordered diff and must take effect together: MySQL renders them
+ *  as one `ALTER TABLE` (an `AUTO_INCREMENT` column must be keyed by
+ *  the end of every statement, error 1075); Postgres may render them
+ *  one by one. Groups are numbered from 1 in order of appearance;
+ *  `None` for a change that stands alone. Set by `nc-diff`.
+ */
+group: number | null };
+
 /**  Which secrets are stored for a connection. Never the values. */
 export type SecretFlags = {
 	db_password: boolean,
@@ -2223,6 +2758,14 @@ export type SecretsUpdate_Serialize = {
 export type ServerInfo = {
 	product: string,
 	version: string,
+};
+
+/**  The server a statement is rendered for. */
+export type ServerVersion = {
+	product: SqlProduct,
+	major: number,
+	minor: number,
+	patch: number,
 };
 
 export type SessionId = string;
@@ -2290,6 +2833,8 @@ export type SortedResult = {
 	 */
 	generation: number,
 };
+
+export type SqlProduct = "my_sql" | "maria_db" | "postgres";
 
 export type SshAuth = "Password" | { PrivateKeyFile: {
 	path: string,
@@ -2435,10 +2980,117 @@ export type StreamGroup = {
 	last_delivered_id: string,
 };
 
+/**  One table as the designer edits it. */
+export type Table = Table_Serialize | Table_Deserialize;
+
+/**
+ *  One change to an existing table. Each renders to one statement or a
+ *  fixed pair, so every statement keeps its own label and a failure stops
+ *  at a known point.
+ */
+export type TableChange = TableChange_Serialize | TableChange_Deserialize;
+
+/**
+ *  One change to an existing table. Each renders to one statement or a
+ *  fixed pair, so every statement keeps its own label and a failure stops
+ *  at a known point.
+ */
+export type TableChange_Deserialize = { kind: "add_column"; column: Column_Deserialize; position: ColumnPosition } | { kind: "drop_column"; column: Column_Deserialize } | { kind: "rename_column"; from: string; column: Column_Deserialize } | { kind: "alter_column"; from: Column_Deserialize; to: Column_Deserialize; position?: ColumnPosition | null } | { kind: "add_primary_key"; key: PrimaryKey_Deserialize } | { kind: "drop_primary_key"; key: PrimaryKey_Deserialize } | { kind: "replace_primary_key"; from: PrimaryKey_Deserialize; to: PrimaryKey_Deserialize } | { kind: "add_index"; index: Index_Deserialize } | { kind: "drop_index"; index: Index_Deserialize } | { kind: "rename_index"; from: string; index: Index_Deserialize } | { kind: "add_foreign_key"; fk: ForeignKey_Deserialize } | { kind: "drop_foreign_key"; fk: ForeignKey_Deserialize } | { kind: "add_check"; check: Check_Deserialize } | { kind: "drop_check"; check: Check_Deserialize } | { kind: "set_option"; option: TableOption_Deserialize } | 
+/**  MySQL `CONVERT TO CHARACTER SET`: also rewrites `affected_columns`. */
+{ kind: "convert_charset"; charset: string; collation?: string | null; affected_columns: string[] };
+
+/**
+ *  One change to an existing table. Each renders to one statement or a
+ *  fixed pair, so every statement keeps its own label and a failure stops
+ *  at a known point.
+ */
+export type TableChange_Serialize = { kind: "add_column"; column: Column_Serialize; position: ColumnPosition } | { kind: "drop_column"; column: Column_Serialize } | { kind: "rename_column"; from: string; column: Column_Serialize } | { kind: "alter_column"; from: Column_Serialize; to: Column_Serialize; position: ColumnPosition | null } | { kind: "add_primary_key"; key: PrimaryKey_Serialize } | { kind: "drop_primary_key"; key: PrimaryKey_Serialize } | { kind: "replace_primary_key"; from: PrimaryKey_Serialize; to: PrimaryKey_Serialize } | { kind: "add_index"; index: Index_Serialize } | { kind: "drop_index"; index: Index_Serialize } | { kind: "rename_index"; from: string; index: Index_Serialize } | { kind: "add_foreign_key"; fk: ForeignKey_Serialize } | { kind: "drop_foreign_key"; fk: ForeignKey_Serialize } | { kind: "add_check"; check: Check_Serialize } | { kind: "drop_check"; check: Check_Serialize } | { kind: "set_option"; option: TableOption_Serialize } | 
+/**  MySQL `CONVERT TO CHARACTER SET`: also rewrites `affected_columns`. */
+{ kind: "convert_charset"; charset: string; collation: string | null; affected_columns: string[] };
+
+/**  A table as the designer opens it. */
+export type TableDesign = TableDesign_Serialize | TableDesign_Deserialize;
+
+/**
+ *  The designer after a reload: the table read again and the draft
+ *  replayed on it.
+ */
+export type TableDesignReload = TableDesignReload_Serialize | TableDesignReload_Deserialize;
+
+/**
+ *  The designer after a reload: the table read again and the draft
+ *  replayed on it.
+ */
+export type TableDesignReload_Deserialize = {
+	design: TableDesign_Deserialize,
+	draft: Table_Deserialize,
+	conflicts: MergeConflict[],
+};
+
+/**
+ *  The designer after a reload: the table read again and the draft
+ *  replayed on it.
+ */
+export type TableDesignReload_Serialize = {
+	design: TableDesign_Serialize,
+	draft: Table_Serialize,
+	conflicts: MergeConflict[],
+};
+
+/**  A table as the designer opens it. */
+export type TableDesign_Deserialize = {
+	table: Table_Deserialize,
+	/**  `table_fingerprint` of `table`; empty for a new table. */
+	fingerprint: string,
+	server: ServerVersion,
+	capabilities: DesignCapabilities,
+};
+
+/**  A table as the designer opens it. */
+export type TableDesign_Serialize = {
+	table: Table_Serialize,
+	/**  `table_fingerprint` of `table`; empty for a new table. */
+	fingerprint: string,
+	server: ServerVersion,
+	capabilities: DesignCapabilities,
+};
+
 /**  Keys that identify a row: the primary key, and unique keys whose columns are all NOT NULL. */
 export type TableKeys = {
 	primary: string[],
 	unique_not_null: string[][],
+};
+
+export type TableOption = TableOption_Serialize | TableOption_Deserialize;
+
+export type TableOption_Deserialize = { kind: "engine"; engine: string } | { kind: "default_charset"; charset: string; collation?: string | null } | { kind: "comment"; comment?: string | null } | { kind: "auto_increment"; value: number } | { kind: "tablespace"; tablespace: string };
+
+export type TableOption_Serialize = { kind: "engine"; engine: string } | { kind: "default_charset"; charset: string; collation: string | null } | { kind: "comment"; comment: string | null } | { kind: "auto_increment"; value: number } | { kind: "tablespace"; tablespace: string };
+
+export type TableOptions = TableOptions_Serialize | TableOptions_Deserialize;
+
+export type TableOptions_Deserialize = {
+	engine?: string | null,
+	charset?: string | null,
+	collation?: string | null,
+	comment?: string | null,
+	/**  The next `AUTO_INCREMENT` value (not part of the fingerprint). */
+	auto_increment?: number | null,
+	tablespace?: string | null,
+	/**  Partitioning clause, read-only. */
+	partition?: string | null,
+};
+
+export type TableOptions_Serialize = {
+	engine: string | null,
+	charset: string | null,
+	collation: string | null,
+	comment: string | null,
+	/**  The next `AUTO_INCREMENT` value (not part of the fingerprint). */
+	auto_increment: number | null,
+	tablespace: string | null,
+	/**  Partitioning clause, read-only. */
+	partition: string | null,
 };
 
 /**  One page of a table, from `open_table_page`. */
@@ -2486,6 +3138,36 @@ export type TablePage_Serialize = {
 	read_only_reason: string | null,
 };
 
+export type TablePreview = TablePreview_Serialize | TablePreview_Deserialize;
+
+export type TablePreview_Deserialize = {
+	/**  Empty when there are issues. */
+	statements: DdlStatement_Deserialize[],
+	issues: ValidationIssue_Deserialize[],
+	summary: ChangeSummary,
+	/**
+	 *  The fingerprint of the table on the server now; `None` when it does
+	 *  not exist.
+	 */
+	server_fingerprint?: string | null,
+	/**  Binds the apply to these statements, lock mode and table. */
+	preview_hash: string,
+};
+
+export type TablePreview_Serialize = {
+	/**  Empty when there are issues. */
+	statements: DdlStatement_Serialize[],
+	issues: ValidationIssue_Serialize[],
+	summary: ChangeSummary,
+	/**
+	 *  The fingerprint of the table on the server now; `None` when it does
+	 *  not exist.
+	 */
+	server_fingerprint: string | null,
+	/**  Binds the apply to these statements, lock mode and table. */
+	preview_hash: string,
+};
+
 /**  A table (or view) addressed by database, optional schema and name. */
 export type TableRef = TableRef_Serialize | TableRef_Deserialize;
 
@@ -2501,6 +3183,50 @@ export type TableRef_Serialize = {
 	database: string,
 	schema: string | null,
 	name: string,
+};
+
+/**  One table as the designer edits it. */
+export type Table_Deserialize = {
+	id: ElementId,
+	table: TableRef_Deserialize,
+	/**  In table order. */
+	columns: Column_Deserialize[],
+	primary_key?: PrimaryKey_Deserialize | null,
+	indexes: Index_Deserialize[],
+	foreign_keys: ForeignKey_Deserialize[],
+	checks: Check_Deserialize[],
+	options: TableOptions_Deserialize,
+	/**  Foreign keys of other tables that point at this one. */
+	referenced_by: InboundForeignKey_Deserialize[],
+	/**
+	 *  Whether the table holds at least one row; `None` when unknown (a new
+	 *  table, or not read).
+	 */
+	has_rows?: boolean | null,
+	/**  Table attributes no renderer can reproduce. */
+	unsupported: string[],
+};
+
+/**  One table as the designer edits it. */
+export type Table_Serialize = {
+	id: ElementId,
+	table: TableRef_Serialize,
+	/**  In table order. */
+	columns: Column_Serialize[],
+	primary_key: PrimaryKey_Serialize | null,
+	indexes: Index_Serialize[],
+	foreign_keys: ForeignKey_Serialize[],
+	checks: Check_Serialize[],
+	options: TableOptions_Serialize,
+	/**  Foreign keys of other tables that point at this one. */
+	referenced_by: InboundForeignKey_Serialize[],
+	/**
+	 *  Whether the table holds at least one row; `None` when unknown (a new
+	 *  table, or not read).
+	 */
+	has_rows: boolean | null,
+	/**  Table attributes no renderer can reproduce. */
+	unsupported: string[],
 };
 
 /**
@@ -2611,6 +3337,37 @@ export type TlsConfig_Serialize = {
 };
 
 export type TlsMode = "Disable" | "Prefer" | "Require" | "VerifyCa" | "VerifyFull";
+
+/**  A problem in a draft that stops it from being previewed. */
+export type ValidationIssue = ValidationIssue_Serialize | ValidationIssue_Deserialize;
+
+/**  A problem in a draft that stops it from being previewed. */
+export type ValidationIssue_Deserialize = {
+	/**  The element at fault; `None` for the table itself. */
+	element?: ElementId | null,
+	/**
+	 *  `name`, `data_type`, `default`, `columns`, `ref_columns`,
+	 *  `expression` or `option`.
+	 */
+	field?: string | null,
+	/**  An error code from [`crate::codes`] (`ddl.*`). */
+	code: string,
+	params: { [key in string]: string },
+};
+
+/**  A problem in a draft that stops it from being previewed. */
+export type ValidationIssue_Serialize = {
+	/**  The element at fault; `None` for the table itself. */
+	element: ElementId | null,
+	/**
+	 *  `name`, `data_type`, `default`, `columns`, `ref_columns`,
+	 *  `expression` or `option`.
+	 */
+	field: string | null,
+	/**  An error code from [`crate::codes`] (`ddl.*`). */
+	code: string,
+	params: { [key in string]: string },
+};
 
 /**  The window [`ValueRequest`] asked for. */
 export type ValuePage = ValuePage_Serialize | ValuePage_Deserialize;

@@ -4200,6 +4200,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "nc-core",
+ "nc-diff",
  "nc-driver-mongo",
  "nc-driver-mysql",
  "nc-driver-postgres",

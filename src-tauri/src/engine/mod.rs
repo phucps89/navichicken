@@ -8,6 +8,8 @@
 //! * [`redis`]: Redis browsing, gated edits, consoles and server panels.
 //! * [`data`]: table pages, grid edits and result export.
 //! * [`find`]: finding text in buffered results (the grid's find bar).
+//! * [`ddl`]: the DDL gate, lock policy and executor; [`table_design`]: the
+//!   table designer's load, preview, apply and reload.
 //! * `connect`: the connect pipeline shared by open and test, and the
 //!   [`TestReport`] it produces.
 
@@ -20,6 +22,7 @@ pub mod mongo;
 pub mod redis;
 pub mod run;
 pub mod sessions;
+pub mod table_design;
 
 pub use connect::{TestReport, TestStep, TestStepKind};
 pub use data::{
@@ -36,6 +39,7 @@ pub use run::{
     RunMode, RunOutcome, SessionStateView, SortedResult, StatementResultView, StatementResults,
 };
 pub use sessions::{ConnectionStatusView, EditorSession, Engine, OpenConnection, ShutdownDone};
+pub use table_design::{DesignRequest, TableDesign, TableDesignReload, TablePreview};
 
 use crate::ipc::error::IpcError;
 use nc_core::{ConnectionId, DriverRegistry};

@@ -197,7 +197,7 @@ pub(super) async fn editability(
 }
 
 /// The database a session for `table` must use (`None`: server default).
-fn session_database(table: &TableRef) -> Option<String> {
+pub(super) fn session_database(table: &TableRef) -> Option<String> {
     (!table.database.is_empty()).then(|| table.database.clone())
 }
 
@@ -295,7 +295,7 @@ enum ReadEnd {
 impl Engine {
     /// An open SQL connection (`session.connection_not_open`;
     /// `session.wrong_paradigm` with `expected = sql` on another kind).
-    fn sql_conn(&self, conn_id: ConnectionId) -> NcResult<Arc<OpenConnection>> {
+    pub(super) fn sql_conn(&self, conn_id: ConnectionId) -> NcResult<Arc<OpenConnection>> {
         let conn = self.connection(conn_id).ok_or_else(|| {
             NcError::new(codes::SESSION_CONNECTION_NOT_OPEN).with_param("id", conn_id)
         })?;

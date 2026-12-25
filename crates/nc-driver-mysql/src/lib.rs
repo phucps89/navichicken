@@ -59,7 +59,8 @@ pub fn driver() -> Arc<dyn Driver> {
                 | Capabilities::EDIT_DATA
                 | Capabilities::TRANSACTIONS
                 | Capabilities::CANCEL_QUERY
-                | Capabilities::READ_ONLY_GUARD,
+                | Capabilities::READ_ONLY_GUARD
+                | Capabilities::DDL,
         },
     })
 }
@@ -189,8 +190,8 @@ mod tests {
                 | Capabilities::TRANSACTIONS
                 | Capabilities::CANCEL_QUERY
                 | Capabilities::READ_ONLY_GUARD
+                | Capabilities::DDL
         );
-        assert!(!info.capabilities.contains(Capabilities::DDL));
     }
 
     #[test]

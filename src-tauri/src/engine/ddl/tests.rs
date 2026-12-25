@@ -670,3 +670,51 @@ fn apply_report_ipc_shape() {
         })
     );
 }
+
+// ------------------------------------------- token and execution bound
+
+#[tokio::test]
+async fn token_binds_every_statement_label() {
+    let cfg = config(DataSourceKind::MySql, Environment::Prod, false);
+    let (h, conn) = open(mysql_fake(), &cfg).await;
+    let runs = AtomicUsize::new(0);
+    let shown = [alone("ALTER TABLE t ADD COLUMN a int")];
+    let out = gated(&h, &conn, &shown, LockMode::Safe, None, &runs).await;
+    let GatedOutcome::NeedsConfirmation { token, .. } = out else {
+        panic!("{out:?}")
+    };
+    // Same SQL, other labels: the token does not confirm it.
+    let mut other = shown.clone();
+    other[0].changes = vec![1];
+    let out = gated(&h, &conn, &other, LockMode::Safe, Some(token), &runs).await;
+    assert!(
+        matches!(out, GatedOutcome::NeedsConfirmation { .. }),
+        "{out:?}"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn execute_refuses_lock_statements_in_safe_mode() {
+    let (h, conn) = open_mysql(mysql_fake()).await;
+    let statements = [alone("A"), alone("B").requires_lock()];
+    let e = h
+        .engine
+        .execute_ddl(&conn, Some("shop"), &statements, &opts(LockMode::Safe))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_LOCK_REQUIRED);
+    assert!(h.fake.executed().is_empty());
+    assert!(h.fake.sessions_opened().is_empty(), "no session opened");
+    let report = h
+        .engine
+        .execute_ddl(
+            &conn,
+            Some("shop"),
+            &statements,
+            &opts(LockMode::AllowLocking),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.executed, 2);
+}

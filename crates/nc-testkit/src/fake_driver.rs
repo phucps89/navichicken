@@ -31,8 +31,9 @@
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
 //! - DDL hooks: [`FakeDriver::with_model`] / [`FakeDriver::set_model`]
-//!   (what `load_model` returns), [`FakeDriver::with_rendered`] (what
-//!   `render_changes` returns), [`FakeDriver::with_ddl_setup`],
+//!   (what `load_model` returns), [`FakeDriver::with_rendered`] and
+//!   [`FakeDriver::with_rendered_when_rows`] (what `render_changes`
+//!   returns), [`FakeDriver::with_ddl_setup`],
 //!   [`FakeDriver::with_transactional_ddl`], [`FakeDriver::fail_statement`]
 //!   and [`FakeDriver::with_server`]; `ddl_failure` maps the codes
 //!   [`FAKE_ALGORITHM`] and [`FAKE_LOCK_TIMEOUT`].
@@ -45,7 +46,7 @@
 
 use async_trait::async_trait;
 use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement};
-use nc_core::model::{ModelScope, SchemaDiff, SchemaModel, Table};
+use nc_core::model::{ModelScope, SchemaChange, SchemaDiff, SchemaModel, Table};
 use nc_core::{
     Capabilities, ColumnInfo, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, DataSourceKind, Driver, DriverInfo, ExecEvent, ExecOptions, ExecSink,
@@ -118,6 +119,8 @@ struct State {
     models: Vec<Table>,
     /// What `render_changes` returns for a non-empty diff.
     rendered: Vec<DdlStatement>,
+    /// What it returns instead when a change's table may have rows.
+    rendered_when_rows: Option<Vec<DdlStatement>>,
     ddl_setup: Vec<String>,
     /// Sessions and dialects speak Postgres (transactional DDL).
     transactional_ddl: bool,
@@ -426,6 +429,15 @@ impl FakeDriver {
     #[must_use]
     pub fn with_rendered(self, statements: Vec<DdlStatement>) -> Self {
         lock(&self.state).rendered = statements;
+        self
+    }
+
+    /// `render_changes` returns `statements` instead of the
+    /// [`FakeDriver::with_rendered`] ones when an `AlterTable` change's
+    /// `has_rows` is not `Some(false)` (its table may have rows).
+    #[must_use]
+    pub fn with_rendered_when_rows(self, statements: Vec<DdlStatement>) -> Self {
+        lock(&self.state).rendered_when_rows = Some(statements);
         self
     }
 
@@ -1089,7 +1101,14 @@ impl SqlDialect for FakeDialect {
         if diff.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(lock(&self.state).rendered.clone())
+        let st = lock(&self.state);
+        let rows = diff.changes.iter().any(
+            |c| matches!(c, SchemaChange::AlterTable { has_rows, .. } if *has_rows != Some(false)),
+        );
+        Ok(match &st.rendered_when_rows {
+            Some(when_rows) if rows => when_rows.clone(),
+            _ => st.rendered.clone(),
+        })
     }
 
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {

@@ -559,6 +559,38 @@ async fn fake_driver_scripts_ddl_hooks() {
         tables: Vec::new(),
     };
     assert_eq!(dialect.render_changes(&diff, &opts).unwrap(), rendered);
+    // `with_rendered_when_rows`: only for a change whose table may have rows.
+    let when_rows = vec![DdlStatement::new("rows", Impact::Locking, "k")];
+    let rows_driver = FakeDriver::new()
+        .with_rendered(rendered.clone())
+        .with_rendered_when_rows(when_rows.clone());
+    let rows_conn = rows_driver.connect(params()).await.unwrap();
+    let rows_dialect = rows_conn.as_sql().unwrap().dialect();
+    let alter = |has_rows| SchemaDiff {
+        changes: vec![SchemaChange::AlterTable {
+            table: users(),
+            has_rows,
+            change: nc_core::model::TableChange::SetOption {
+                option: nc_core::model::TableOption::Comment { comment: None },
+            },
+            group: None,
+        }],
+        tables: Vec::new(),
+    };
+    assert_eq!(
+        rows_dialect
+            .render_changes(&alter(Some(false)), &opts)
+            .unwrap(),
+        rendered
+    );
+    for has_rows in [Some(true), None] {
+        assert_eq!(
+            rows_dialect
+                .render_changes(&alter(has_rows), &opts)
+                .unwrap(),
+            when_rows
+        );
+    }
     assert_eq!(
         dialect.ddl_session_setup(&opts),
         vec!["SET fake_lock_timeout = 5"]

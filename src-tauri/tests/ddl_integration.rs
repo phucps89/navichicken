@@ -1,0 +1,1115 @@
+//! The table designer against real servers (MySQL 5.7 / 8.0, PostgreSQL 12 /
+//! 16), through the engine methods the commands call: create with foreign
+//! keys (one to a table in another database or schema), renames that keep
+//! the data, the lock policy, lock timeouts, concurrent changes, partial
+//! failures and the applied log, failed concurrent indexes and validations,
+//! defaults that round-trip, and attributes the designer does not model.
+//! Run with `cargo test -p nc-app --features integration --test
+//! ddl_integration -- --test-threads=1` (Docker).
+#![cfg(feature = "integration")]
+
+use nc_app::commands::profile::{self, NewProtectionInput};
+use nc_app::engine::ddl::DdlApplyReport;
+use nc_app::engine::{
+    ConnectionStatus, DesignRequest, Engine, EngineCtx, GatedOutcome, HostKeyPrompt, PromptSink,
+    StatusSink, TableDesign, TablePreview,
+};
+use nc_app::state::AppState;
+use nc_core::ddl::LockMode;
+use nc_core::model::{
+    Check, Column, ColumnDefault, ConflictReason, ElementId, FkAction, ForeignKey, Index,
+    IndexPart, PrimaryKey, SchemaChange, Table, TableChange,
+};
+use nc_core::{
+    AuthConfig, AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment,
+    ExecOptions, ResultBuffer, SecretKind, SessionOptions, SqlSession, TableRef, Timeouts,
+    TlsConfig, TlsMode, Value, codes,
+};
+use nc_diff::diff_table;
+use nc_profile::{AppPaths, ConnectionRepo, ProfileSettingsRepo};
+use nc_secrets::{InMemoryKeyVault, KeyVault};
+use nc_testkit::containers::{self, TestDb};
+use secrecy::SecretString;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use DataSourceKind::{MySql, Postgres};
+
+struct NoUi;
+
+impl PromptSink for NoUi {
+    fn host_key_prompt(&self, _prompt: HostKeyPrompt) {}
+}
+
+impl StatusSink for NoUi {
+    fn connection_status(&self, _event: ConnectionStatus) {}
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    _st: AppState,
+    engine: Engine,
+    ctx: EngineCtx,
+    conn_id: ConnectionId,
+    kind: DataSourceKind,
+    version: String,
+    db: TestDb,
+}
+
+async fn setup(kind: DataSourceKind, version: &str) -> Setup {
+    nc_core::tls::ensure_crypto_provider();
+    let db = match kind {
+        MySql => containers::mysql(version).await,
+        _ => containers::postgres(version).await,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn KeyVault> = Arc::new(InMemoryKeyVault::default());
+    let st = AppState::new(AppPaths::new(dir.path()), Some(vault), Vec::new());
+    let meta = profile::create(&st, "Work", NewProtectionInput::Os).unwrap();
+    profile::open(&st, meta.id, None).unwrap();
+    let engine = Engine::new(Arc::new(NoUi), Arc::new(NoUi));
+    let ctx = engine.context(
+        profile::current(&st).unwrap(),
+        st.registry.clone(),
+        st.rds_ca.clone(),
+    );
+    let cfg = ConnectionConfig {
+        id: ConnectionId::new(),
+        name: "it".into(),
+        kind,
+        group_id: None,
+        environment: Environment::Dev,
+        read_only: false,
+        endpoint: Endpoint::Tcp {
+            host: db.host.clone(),
+            port: db.port,
+        },
+        auth: AuthConfig {
+            username: Some(db.user.clone()),
+            method: AuthMethod::Password,
+        },
+        default_database: Some(db.database.clone()),
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        ssh: None,
+        timeouts: Timeouts::default(),
+        options: Default::default(),
+    };
+    ConnectionRepo::save_with_secrets(
+        &ctx.profile.db,
+        &cfg,
+        &[(
+            SecretKind::DbPassword,
+            Some(SecretString::from(db.password.clone())),
+        )],
+    )
+    .unwrap();
+    engine.open(&ctx, cfg.id).await.expect("open");
+    Setup {
+        _dir: dir,
+        _st: st,
+        engine,
+        ctx,
+        conn_id: cfg.id,
+        kind,
+        version: version.to_owned(),
+        db,
+    }
+}
+
+impl Setup {
+    fn pg(&self) -> bool {
+        self.kind == Postgres
+    }
+
+    fn tref(&self, name: &str) -> TableRef {
+        TableRef {
+            database: self.db.database.clone(),
+            schema: self.pg().then(|| "public".to_owned()),
+            name: name.into(),
+        }
+    }
+
+    /// A session of its own in the test database.
+    async fn session(&self) -> Box<dyn SqlSession> {
+        let conn = self.engine.connection(self.conn_id).unwrap();
+        conn.sql()
+            .unwrap()
+            .open_session(SessionOptions {
+                database: Some(self.db.database.clone()),
+                read_only: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Runs each statement on `session`; the rows of the last one.
+    async fn exec(session: &mut dyn SqlSession, statements: &[&str]) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for sql in statements {
+            let mut buf = ResultBuffer::new(1000, 1 << 22);
+            session
+                .execute(sql, &ExecOptions::default(), &mut buf)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            rows = buf
+                .into_results()
+                .into_iter()
+                .next()
+                .map(|r| r.rows)
+                .unwrap_or_default();
+        }
+        rows
+    }
+
+    /// Runs each statement on a new session; the rows of the last one.
+    async fn sql(&self, statements: &[&str]) -> Vec<Vec<Value>> {
+        let mut session = self.session().await;
+        Self::exec(session.as_mut(), statements).await
+    }
+
+    /// The single text cell of `sql`'s first row (`SHOW CREATE TABLE`'s
+    /// second column).
+    async fn text(&self, sql: &str, column: usize) -> String {
+        match &self.sql(&[sql]).await[0][column] {
+            Value::Text(s) => s.clone(),
+            Value::Bytes(b) => String::from_utf8(b.clone()).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        match &self.sql(&[sql]).await[0][0] {
+            Value::Int(n) => *n,
+            Value::UInt(n) => i64::try_from(*n).unwrap(),
+            Value::Decimal(s) | Value::Text(s) => s.parse().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn load(&self, name: &str) -> TableDesign {
+        self.engine
+            .load_table_model(self.conn_id, &self.tref(name))
+            .await
+            .unwrap()
+    }
+
+    async fn preview(&self, req: &DesignRequest) -> TablePreview {
+        self.engine
+            .preview_table_changes(&self.ctx, self.conn_id, req.clone())
+            .await
+            .unwrap()
+    }
+
+    /// Applies `req` (confirming once when the gate asks).
+    async fn apply(
+        &self,
+        req: &DesignRequest,
+        fingerprint: &str,
+        hash: &str,
+    ) -> nc_core::NcResult<GatedOutcome<DdlApplyReport>> {
+        let run = |token| {
+            self.engine.apply_table_changes(
+                &self.ctx,
+                self.conn_id,
+                req.clone(),
+                fingerprint.to_owned(),
+                hash.to_owned(),
+                token,
+            )
+        };
+        match run(None).await? {
+            GatedOutcome::NeedsConfirmation { token, .. } => run(Some(token)).await,
+            other => Ok(other),
+        }
+    }
+
+    /// Previews and applies `draft` over `design` (`None`: a new table);
+    /// the preview and the report.
+    async fn design(
+        &self,
+        design: Option<&TableDesign>,
+        draft: Table,
+        lock_mode: LockMode,
+    ) -> (TablePreview, DdlApplyReport) {
+        let req = request(design, draft, lock_mode);
+        let preview = self.preview(&req).await;
+        assert!(preview.issues.is_empty(), "{:?}", preview.issues);
+        let fp = design.map_or("", |d| d.fingerprint.as_str());
+        let out = self.apply(&req, fp, &preview.preview_hash).await.unwrap();
+        (preview, done(out))
+    }
+
+    async fn finish(self) {
+        self.engine.close(self.conn_id).await;
+        self.db.cleanup().await;
+    }
+}
+
+fn request(design: Option<&TableDesign>, draft: Table, lock_mode: LockMode) -> DesignRequest {
+    DesignRequest {
+        table: design.map_or_else(|| draft.table.clone(), |d| d.table.table.clone()),
+        original: design.map(|d| d.table.clone()),
+        draft,
+        convert_charset: None,
+        lock_mode,
+    }
+}
+
+fn done(out: GatedOutcome<DdlApplyReport>) -> DdlApplyReport {
+    match out {
+        GatedOutcome::Done { value } => value,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A report in which every statement ran.
+fn all_ran(report: &DdlApplyReport) {
+    assert_eq!(report.failure, None, "{report:?}");
+    assert_eq!(report.executed, report.total);
+}
+
+fn column(name: &str, data_type: &str) -> Column {
+    Column {
+        id: ElementId::new(),
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable: true,
+        default: None,
+        auto_increment: false,
+        identity: None,
+        comment: None,
+        charset: None,
+        collation: None,
+        generated: None,
+        on_update: None,
+        unsupported: vec![],
+    }
+}
+
+fn not_null(name: &str, data_type: &str) -> Column {
+    Column {
+        nullable: false,
+        ..column(name, data_type)
+    }
+}
+
+fn primary_key(columns: &[&str]) -> PrimaryKey {
+    PrimaryKey {
+        id: ElementId::new(),
+        name: None,
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        unsupported: vec![],
+    }
+}
+
+fn index(name: &str, columns: &[&str], unique: bool) -> Index {
+    Index {
+        id: ElementId::new(),
+        name: name.into(),
+        parts: columns
+            .iter()
+            .map(|c| IndexPart {
+                column: Some(c.to_string()),
+                expression: None,
+                length: None,
+                descending: false,
+            })
+            .collect(),
+        unique,
+        method: None,
+        is_constraint: false,
+        predicate: None,
+        unsupported: vec![],
+    }
+}
+
+fn foreign_key(name: &str, column: &str, ref_table: TableRef, ref_column: &str) -> ForeignKey {
+    ForeignKey {
+        id: ElementId::new(),
+        name: name.into(),
+        columns: vec![column.into()],
+        ref_table,
+        ref_columns: vec![ref_column.into()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        unsupported: vec![],
+    }
+}
+
+fn col<'t>(t: &'t Table, name: &str) -> &'t Column {
+    t.columns
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+fn col_mut<'t>(t: &'t mut Table, name: &str) -> &'t mut Column {
+    t.columns.iter_mut().find(|c| c.name == name).unwrap()
+}
+
+fn names(t: &Table) -> Vec<&str> {
+    t.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+fn kinds(changes: &[SchemaChange]) -> Vec<&'static str> {
+    changes
+        .iter()
+        .map(|c| match c {
+            SchemaChange::CreateTable { .. } => "CreateTable",
+            SchemaChange::AlterTable { change, .. } => match change {
+                TableChange::AddColumn { .. } => "AddColumn",
+                TableChange::RenameColumn { .. } => "RenameColumn",
+                TableChange::AlterColumn { .. } => "AlterColumn",
+                TableChange::AddIndex { .. } => "AddIndex",
+                TableChange::AddForeignKey { .. } => "AddForeignKey",
+                TableChange::AddCheck { .. } => "AddCheck",
+                _ => "other",
+            },
+            _ => "other",
+        })
+        .collect()
+}
+
+/// No statement and no issue when the draft is the table as loaded (sent
+/// through JSON, as the UI sends it).
+async fn assert_no_false_diff(s: &Setup, design: &TableDesign) {
+    let json = serde_json::to_string(&design.table).unwrap();
+    let draft: Table = serde_json::from_str(&json).unwrap();
+    assert!(diff_table(Some(&design.table), &draft, None).is_empty());
+    let p = s
+        .preview(&request(Some(design), draft, LockMode::Safe))
+        .await;
+    assert!(
+        p.statements.is_empty() && p.issues.is_empty(),
+        "{:?} {:?}",
+        p.statements,
+        p.issues
+    );
+}
+
+// ------------------------------------------------------------------ tests
+
+/// A new table with two foreign keys, one to a table in another database
+/// (MySQL) or schema (Postgres), which the preview loads for validation.
+async fn design_create_table_with_fk_roundtrip(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let other = if s.pg() {
+        "other".to_owned()
+    } else {
+        format!("{}_other", s.db.database)
+    };
+    s.sql(&[
+        "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY)",
+        &if s.pg() {
+            format!("CREATE SCHEMA {other}")
+        } else {
+            format!("CREATE DATABASE `{other}`")
+        },
+        &if s.pg() {
+            format!("CREATE TABLE {other}.buyers (code VARCHAR(20) NOT NULL PRIMARY KEY)")
+        } else {
+            format!("CREATE TABLE `{other}`.buyers (code VARCHAR(20) NOT NULL PRIMARY KEY)")
+        },
+    ])
+    .await;
+    let buyers = TableRef {
+        database: if s.pg() {
+            s.db.database.clone()
+        } else {
+            other.clone()
+        },
+        schema: s.pg().then(|| other.clone()),
+        name: "buyers".into(),
+    };
+    let new = s
+        .engine
+        .new_table_design(s.conn_id, s.db.database.clone(), s.tref("x").schema)
+        .await
+        .unwrap();
+    assert_eq!(new.fingerprint, "");
+    let mut draft = new.table.clone();
+    draft.table.name = "orders".into();
+    draft.columns = vec![
+        not_null("id", "int"),
+        column("customer_id", "int"),
+        // Not the type of `buyers.code`.
+        column("buyer_code", "int"),
+    ];
+    draft.primary_key = Some(primary_key(&["id"]));
+    draft.indexes = vec![
+        index("ix_customer", &["customer_id"], false),
+        index("ix_buyer", &["buyer_code"], false),
+    ];
+    draft.foreign_keys = vec![
+        foreign_key("fk_customer", "customer_id", s.tref("customers"), "id"),
+        foreign_key("fk_buyer", "buyer_code", buyers.clone(), "code"),
+    ];
+    let p = s
+        .preview(&request(None, draft.clone(), LockMode::Safe))
+        .await;
+    let codes: Vec<&str> = p.issues.iter().map(|i| i.code.as_str()).collect();
+    assert_eq!(codes, [codes::DDL_FK_TYPE_MISMATCH], "{:?}", p.issues);
+    assert!(p.statements.is_empty());
+
+    col_mut(&mut draft, "buyer_code").data_type = "varchar(20)".into();
+    let (p, report) = s.design(None, draft, LockMode::Safe).await;
+    assert_eq!(p.server_fingerprint, None);
+    all_ran(&report);
+    assert_eq!(
+        kinds(report.applied.as_deref().unwrap()),
+        [
+            "CreateTable",
+            "AddIndex",
+            "AddIndex",
+            "AddForeignKey",
+            "AddForeignKey"
+        ]
+    );
+
+    let loaded = s.load("orders").await;
+    assert_eq!(names(&loaded.table), ["id", "customer_id", "buyer_code"]);
+    let mut refs: Vec<(&str, &TableRef)> = loaded
+        .table
+        .foreign_keys
+        .iter()
+        .map(|fk| (fk.name.as_str(), &fk.ref_table))
+        .collect();
+    refs.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        refs,
+        [("fk_buyer", &buyers), ("fk_customer", &s.tref("customers"))]
+    );
+    assert_no_false_diff(&s, &loaded).await;
+    if s.pg() {
+        let n = s
+            .count(
+                "SELECT count(*) FROM pg_constraint \
+                 WHERE contype = 'f' AND conname IN ('fk_customer', 'fk_buyer')",
+            )
+            .await;
+        assert_eq!(n, 2);
+    } else {
+        let ddl = s.text("SHOW CREATE TABLE orders", 1).await;
+        assert!(
+            ddl.contains("FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`)"),
+            "{ddl}"
+        );
+        assert!(
+            ddl.contains(&format!(
+                "FOREIGN KEY (`buyer_code`) REFERENCES `{other}`.`buyers` (`code`)"
+            )),
+            "{ddl}"
+        );
+        s.sql(&["DROP TABLE orders", &format!("DROP DATABASE `{other}`")])
+            .await;
+    }
+    s.finish().await;
+}
+
+async fn design_rename_column_keeps_data(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE people (id INT NOT NULL PRIMARY KEY, full_name VARCHAR(40) NULL)",
+        "INSERT INTO people VALUES (1, 'An'), (2, NULL), (3, 'Bình')",
+    ])
+    .await;
+    let design = s.load("people").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "full_name").name = "display_name".into();
+    let (p, report) = s.design(Some(&design), draft, LockMode::Safe).await;
+    all_ran(&report);
+    assert_eq!(p.statements.len(), 1);
+    let verb = if s.version == "5.7" {
+        "CHANGE COLUMN"
+    } else {
+        "RENAME COLUMN"
+    };
+    assert!(
+        p.statements[0].sql.contains(verb),
+        "{}",
+        p.statements[0].sql
+    );
+    let rows = s
+        .sql(&["SELECT id, display_name FROM people ORDER BY id"])
+        .await;
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Int(1), Value::Text("An".into())],
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), Value::Text("Bình".into())],
+        ]
+    );
+    s.finish().await;
+}
+
+async fn mysql_locking_alter_refused_then_runs_with_lock(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, n INT NULL)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "n").data_type = "bigint".into();
+    let (p, report) = s.design(Some(&design), draft.clone(), LockMode::Safe).await;
+    assert!(p.statements[0].sql.contains("ALGORITHM="), "{p:?}");
+    let failure = report.failure.as_ref().expect("refused");
+    assert_eq!(failure.error.code, codes::DDL_ALGORITHM_UNSUPPORTED);
+    assert!(failure.retry_with_lock);
+    assert_eq!(report.applied, Some(vec![]));
+    assert_eq!(col(&s.load("t").await.table, "n").data_type, "int");
+
+    // "Run again with lock": reload, preview without the online clause.
+    let reload = s
+        .engine
+        .reload_table_design(
+            s.conn_id,
+            &s.tref("t"),
+            design.table.clone(),
+            draft,
+            report.applied,
+        )
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty());
+    let (p, report) = s
+        .design(Some(&reload.design), reload.draft, LockMode::AllowLocking)
+        .await;
+    assert!(!p.statements[0].sql.contains("ALGORITHM="), "{p:?}");
+    all_ran(&report);
+    assert_eq!(col(&s.load("t").await.table, "n").data_type, "bigint");
+    s.finish().await;
+}
+
+async fn pg_rewrite_blocked_by_default_then_runs_with_lock(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, n INTEGER NULL)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "n").data_type = "bigint".into();
+    let req = request(Some(&design), draft.clone(), LockMode::Safe);
+    let p = s.preview(&req).await;
+    assert!(p.statements.iter().any(|st| st.requires_lock), "{p:?}");
+    let out = s
+        .apply(&req, &design.fingerprint, &p.preview_hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        GatedOutcome::Blocked {
+            code: codes::DDL_LOCK_REQUIRED.into()
+        }
+    );
+    assert_eq!(col(&s.load("t").await.table, "n").data_type, "integer");
+    let (_, report) = s.design(Some(&design), draft, LockMode::AllowLocking).await;
+    all_ran(&report);
+    assert_eq!(col(&s.load("t").await.table, "n").data_type, "bigint");
+    s.finish().await;
+}
+
+async fn pg_lock_timeout_reports_table_busy(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE TABLE t (id INT NOT NULL PRIMARY KEY)"])
+        .await;
+    ProfileSettingsRepo::set_ddl_lock_timeout_secs(&s.ctx.profile.db, 1).unwrap();
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft.columns.push(column("note", "text"));
+    let req = request(Some(&design), draft, LockMode::Safe);
+    let p = s.preview(&req).await;
+    // An open reader: its lock lets the reload read the table (and whether
+    // it has rows) but makes the ALTER wait.
+    let mut other = s.session().await;
+    other.begin().await.unwrap();
+    Setup::exec(other.as_mut(), &["LOCK TABLE t IN ACCESS SHARE MODE"]).await;
+    let started = Instant::now();
+    let report = done(
+        s.apply(&req, &design.fingerprint, &p.preview_hash)
+            .await
+            .unwrap(),
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let failure = report.failure.expect("busy");
+    assert_eq!(failure.error.code, codes::DDL_TABLE_BUSY);
+    assert_eq!(failure.error.params["secs"], "1");
+    assert_eq!(report.executed, 0);
+    other.rollback().await.unwrap();
+    assert_eq!(names(&s.load("t").await.table), ["id"]);
+    s.finish().await;
+}
+
+async fn design_concurrent_change_detected_and_draft_merged(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, customer_id INT NULL)"])
+        .await;
+    let design = s.load("orders").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "customer_id").name = "customer".into();
+    let req = request(Some(&design), draft.clone(), LockMode::Safe);
+    let p = s.preview(&req).await;
+    s.sql(&["ALTER TABLE orders ADD COLUMN note VARCHAR(20) NULL"])
+        .await;
+    let e = s
+        .apply(&req, &design.fingerprint, &p.preview_hash)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_FINGERPRINT_MISMATCH);
+    assert_eq!(
+        names(&s.load("orders").await.table),
+        ["id", "customer_id", "note"]
+    );
+
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("orders"), design.table, draft, None)
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
+    let diff = diff_table(Some(&reload.design.table), &reload.draft, None);
+    assert_eq!(kinds(&diff.changes), ["RenameColumn"]);
+    let (_, report) = s
+        .design(Some(&reload.design), reload.draft, LockMode::Safe)
+        .await;
+    all_ran(&report);
+    assert_eq!(
+        names(&s.load("orders").await.table),
+        ["id", "customer", "note"]
+    );
+    s.finish().await;
+}
+
+async fn mysql_partial_failure_reports_executed(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, email VARCHAR(50) NULL)",
+        "INSERT INTO t VALUES (1, 'a@x'), (2, 'a@x')",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft.columns.push(column("x", "int"));
+    draft.indexes.push(index("ux_email", &["email"], true));
+    let (_, report) = s.design(Some(&design), draft.clone(), LockMode::Safe).await;
+    assert_eq!((report.executed, report.total), (1, 2), "{report:?}");
+    assert!(report.failure.is_some());
+    let applied = report.applied.unwrap();
+    assert_eq!(kinds(&applied), ["AddColumn"]);
+
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
+    let p = s
+        .preview(&request(Some(&reload.design), reload.draft, LockMode::Safe))
+        .await;
+    assert_eq!(p.statements.len(), 1, "{:?}", p.statements);
+    assert!(
+        p.statements[0].sql.contains("ux_email"),
+        "{:?}",
+        p.statements
+    );
+    s.finish().await;
+}
+
+async fn mysql_swap_then_failure_is_not_reoffered(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a VARCHAR(50) NULL, b VARCHAR(50) NULL)",
+        "INSERT INTO t VALUES (1, 'x', 'dup'), (2, 'y', 'dup')",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "a").name = "tmp".into();
+    col_mut(&mut draft, "b").name = "a".into();
+    col_mut(&mut draft, "tmp").name = "b".into();
+    // Over the old `b`, which has duplicates.
+    draft.indexes.push(index("ux_a", &["a"], true));
+    let (p, report) = s.design(Some(&design), draft.clone(), LockMode::Safe).await;
+    let failure = report.failure.as_ref().expect("the index fails");
+    assert_eq!(failure.statement_index + 1, report.total, "{p:?}");
+    let applied = report.applied.unwrap();
+    assert_eq!(
+        kinds(&applied),
+        ["RenameColumn", "RenameColumn", "RenameColumn"]
+    );
+
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
+    let p = s
+        .preview(&request(
+            Some(&reload.design),
+            reload.draft.clone(),
+            LockMode::Safe,
+        ))
+        .await;
+    assert_eq!(p.statements.len(), 1, "{:?}", p.statements);
+    assert!(p.statements[0].sql.contains("ux_a"), "{:?}", p.statements);
+
+    s.sql(&["DELETE FROM t WHERE id = 2"]).await;
+    let (_, report) = s
+        .design(Some(&reload.design), reload.draft, LockMode::Safe)
+        .await;
+    all_ran(&report);
+    let rows = s.sql(&["SELECT a, b FROM t"]).await;
+    assert_eq!(
+        rows,
+        [vec![Value::Text("dup".into()), Value::Text("x".into())]]
+    );
+    s.finish().await;
+}
+
+async fn pg_failed_concurrent_index_leaves_no_invalid_index(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, email TEXT NULL)",
+        "INSERT INTO t VALUES (1, 'a@x'), (2, 'a@x')",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft.indexes.push(index("ux_email", &["email"], true));
+    let (p, report) = s.design(Some(&design), draft, LockMode::Safe).await;
+    assert!(p.statements[0].sql.contains("CONCURRENTLY"), "{p:?}");
+    let failure = report.failure.expect("duplicates");
+    assert_eq!(failure.error.code, codes::DDL_CONCURRENT_INDEX_FAILED);
+    assert_eq!(failure.error.params["index"], "ux_email");
+    assert_eq!(
+        s.count("SELECT count(*) FROM pg_index WHERE NOT indisvalid")
+            .await,
+        0
+    );
+    s.finish().await;
+}
+
+async fn pg_failed_validate_leaves_no_constraint(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE parent (id INT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, parent_id INT NULL)",
+        "INSERT INTO t VALUES (1, 99)",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft
+        .foreign_keys
+        .push(foreign_key("fk", "parent_id", s.tref("parent"), "id"));
+    let (p, report) = s.design(Some(&design), draft, LockMode::Safe).await;
+    assert!(
+        p.statements.iter().any(|st| st.sql.contains("NOT VALID"))
+            && p.statements.iter().any(|st| st.sql.contains("VALIDATE")),
+        "{p:?}"
+    );
+    let failure = report.failure.expect("an orphan row");
+    // The server's error, as it gave it.
+    assert_eq!(failure.error.code, codes::DB_SERVER_ERROR, "{failure:?}");
+    assert_eq!(failure.error.params["sqlstate"], "23503");
+    assert_eq!(
+        s.count("SELECT count(*) FROM pg_constraint WHERE conname = 'fk'")
+            .await,
+        0
+    );
+    s.finish().await;
+}
+
+async fn mysql_auto_increment_with_primary_key_order(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE TABLE t (id INT NOT NULL, x INT NULL)"])
+        .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "id").auto_increment = true;
+    draft.primary_key = Some(primary_key(&["id"]));
+    let (_, report) = s.design(Some(&design), draft, LockMode::AllowLocking).await;
+    all_ran(&report);
+    let design = s.load("t").await;
+    assert!(col(&design.table, "id").auto_increment);
+    assert!(design.table.primary_key.is_some());
+
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "id").auto_increment = false;
+    draft.primary_key = None;
+    let (_, report) = s.design(Some(&design), draft, LockMode::AllowLocking).await;
+    all_ran(&report);
+    let design = s.load("t").await;
+    assert!(!col(&design.table, "id").auto_increment);
+    assert_eq!(design.table.primary_key, None);
+    s.finish().await;
+}
+
+async fn design_defaults_roundtrip_without_false_diff(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE TABLE t (id INT NOT NULL PRIMARY KEY)"])
+        .await;
+    if s.pg() {
+        s.sql(&["CREATE SEQUENCE t_seq"]).await;
+    }
+    let lit = |v: &str| Some(ColumnDefault::Literal { value: v.into() });
+    let expr = |v: &str| Some(ColumnDefault::Expression { sql: v.into() });
+    let with = |name: &str, data_type: &str, default| Column {
+        default,
+        ..column(name, data_type)
+    };
+    let mut added = vec![
+        with("quote", "varchar(20)", lit("it's")),
+        with("path", "varchar(20)", lit("C:\\path")),
+        with("empty", "varchar(20)", lit("")),
+    ];
+    if s.pg() {
+        added.push(with("ts", "timestamp(3)", expr("CURRENT_TIMESTAMP(3)")));
+        added.push(with("seq", "bigint", expr("nextval('t_seq'::regclass)")));
+    } else {
+        added.push(with("ts", "datetime(3)", expr("CURRENT_TIMESTAMP(3)")));
+    }
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft.columns.extend(added);
+    // Postgres rewrites the table for a default that may differ per row.
+    let lock = if s.pg() {
+        LockMode::AllowLocking
+    } else {
+        LockMode::Safe
+    };
+    let (p, report) = s.design(Some(&design), draft.clone(), lock).await;
+    all_ran(&report);
+    if !s.pg() {
+        let path = p
+            .statements
+            .iter()
+            .find(|st| st.sql.contains("`path`"))
+            .unwrap();
+        assert!(path.sql.contains("_utf8mb4 X'"), "{}", path.sql);
+    }
+    // Without the log, the draft only merges without a diff when every
+    // default reads back as typed.
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, None)
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
+    let diff = diff_table(Some(&reload.design.table), &reload.draft, None);
+    assert!(diff.is_empty(), "{:?}", diff.changes);
+    assert_no_false_diff(&s, &reload.design).await;
+
+    if s.version == "8.0" {
+        // An expression default (8.0.13+): MySQL refuses to add a column
+        // with a nondeterministic one to a table (error 1674), so in a new
+        // table.
+        let new = s
+            .engine
+            .new_table_design(s.conn_id, s.db.database.clone(), None)
+            .await
+            .unwrap();
+        let mut draft = new.table;
+        draft.table.name = "u".into();
+        draft.columns = vec![
+            not_null("id", "int"),
+            with("uid", "char(36)", expr("(uuid())")),
+        ];
+        draft.primary_key = Some(primary_key(&["id"]));
+        let (_, report) = s.design(None, draft, LockMode::Safe).await;
+        all_ran(&report);
+        let loaded = s.load("u").await;
+        assert_eq!(col(&loaded.table, "uid").default, expr("(uuid())"));
+        assert_no_false_diff(&s, &loaded).await;
+    }
+    s.finish().await;
+}
+
+async fn unrelated_change_preserves_generated_and_partition(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    if s.pg() {
+        s.sql(&[
+            "CREATE TABLE t (id INT NOT NULL, qty INT NULL, \
+             total INT GENERATED ALWAYS AS (qty * 2) STORED, PRIMARY KEY (id)) \
+             PARTITION BY RANGE (id)",
+            "CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (100)",
+        ])
+        .await;
+    } else {
+        s.sql(&["CREATE TABLE t (id INT NOT NULL, qty INT NULL, \
+             total INT GENERATED ALWAYS AS (qty * 2) VIRTUAL, PRIMARY KEY (id)) \
+             PARTITION BY HASH (id) PARTITIONS 2"])
+            .await;
+    }
+    let design = s.load("t").await;
+    assert!(col(&design.table, "total").generated.is_some());
+    assert!(design.table.options.partition.is_some());
+    let mut draft = design.table.clone();
+    col_mut(&mut draft, "qty").comment = Some("how many".into());
+    let (_, report) = s.design(Some(&design), draft, LockMode::Safe).await;
+    all_ran(&report);
+    let after = s.load("t").await;
+    assert_eq!(
+        col(&after.table, "qty").comment.as_deref(),
+        Some("how many")
+    );
+    assert_eq!(
+        col(&after.table, "total").generated,
+        col(&design.table, "total").generated
+    );
+    assert_eq!(
+        after.table.options.partition,
+        design.table.options.partition
+    );
+    s.finish().await;
+}
+
+/// Controller ruling 2: a check typed in a spelling MySQL 8.0 prints
+/// otherwise (`qty > 0` reads back as ``(`qty` > 0)``).
+async fn mysql_respelled_check_after_apply(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, qty INT NULL, email VARCHAR(50) NULL)",
+        "INSERT INTO t VALUES (1, 1, 'a@x'), (2, 2, 'a@x')",
+    ])
+    .await;
+    let check = |name: &str| Check {
+        id: ElementId::new(),
+        name: name.into(),
+        expression: "qty > 0".into(),
+        unsupported: vec![],
+    };
+    // Everything ran: the server's table, nothing pending. (MySQL copies
+    // the rows to add a check: it needs the lock.)
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    draft.checks.push(check("ck_qty"));
+    let (_, report) = s
+        .design(Some(&design), draft.clone(), LockMode::AllowLocking)
+        .await;
+    all_ran(&report);
+    // The documented limit: without the log the respelled check is pending.
+    let no_log = s
+        .engine
+        .reload_table_design(
+            s.conn_id,
+            &s.tref("t"),
+            design.table.clone(),
+            draft.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let reasons: Vec<_> = no_log.conflicts.iter().map(|c| &c.reason).collect();
+    assert_eq!(reasons, [&ConflictReason::NameTakenOnServer]);
+    let diff = diff_table(Some(&no_log.design.table), &no_log.draft, None);
+    assert_eq!(kinds(&diff.changes), ["AddCheck"]);
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, report.applied)
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty());
+    assert_eq!(reload.design.table.checks[0].expression, "(`qty` > 0)");
+    assert_eq!(reload.draft, reload.design.table);
+    assert_no_false_diff(&s, &reload.design).await;
+
+    // A partial apply: the check runs, a second one that a row breaks
+    // fails; the merge replays the applied check on the reloaded table.
+    let design = reload.design;
+    let mut draft = design.table.clone();
+    draft.checks.push(check("ck_qty2"));
+    draft.checks.push(Check {
+        expression: "qty > 1".into(),
+        ..check("ck_bad")
+    });
+    let (p, report) = s
+        .design(Some(&design), draft.clone(), LockMode::AllowLocking)
+        .await;
+    let applied = report.applied.clone().unwrap();
+    assert_eq!(kinds(&applied), ["AddCheck"], "{p:?} {report:?}");
+    let reload = s
+        .engine
+        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .await
+        .unwrap();
+    assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
+    let ck = |t: &Table, name: &str| {
+        t.checks
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.expression.clone())
+    };
+    assert_eq!(
+        ck(&reload.design.table, "ck_qty2").as_deref(),
+        Some("(`qty` > 0)")
+    );
+    // Only the failed check is pending: the respelled one is not
+    // re-offered (the log replays it, and the draft takes the server's
+    // text for a field it did not change since).
+    let diff = diff_table(Some(&reload.design.table), &reload.draft, None);
+    assert_eq!(kinds(&diff.changes), ["AddCheck"], "{:?}", diff.changes);
+    assert_eq!(
+        ck(&reload.draft, "ck_qty2"),
+        ck(&reload.design.table, "ck_qty2")
+    );
+    assert_eq!(ck(&reload.draft, "ck_bad").as_deref(), Some("qty > 1"));
+    s.finish().await;
+}
+
+/// One module per version, one test per function in it.
+macro_rules! versions {
+    ($kind:expr; $($m:ident = $v:literal),+; $tests:tt) => {
+        $(versions!(@one $kind, $m, $v, $tests);)+
+    };
+    (@one $kind:expr, $m:ident, $v:literal, [$($test:ident),+ $(,)?]) => {
+        mod $m {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $test() {
+                    super::$test($kind, $v).await;
+                }
+            )+
+        }
+    };
+}
+
+versions!(
+    nc_core::DataSourceKind::MySql; mysql_5_7 = "5.7", mysql_8_0 = "8.0"; [
+        design_create_table_with_fk_roundtrip,
+        design_rename_column_keeps_data,
+        mysql_locking_alter_refused_then_runs_with_lock,
+        design_concurrent_change_detected_and_draft_merged,
+        mysql_partial_failure_reports_executed,
+        mysql_swap_then_failure_is_not_reoffered,
+        mysql_auto_increment_with_primary_key_order,
+        design_defaults_roundtrip_without_false_diff,
+        unrelated_change_preserves_generated_and_partition,
+    ]
+);
+
+versions!(
+    nc_core::DataSourceKind::Postgres; pg_12 = "12", pg_16 = "16"; [
+        design_create_table_with_fk_roundtrip,
+        design_rename_column_keeps_data,
+        pg_rewrite_blocked_by_default_then_runs_with_lock,
+        pg_lock_timeout_reports_table_busy,
+        design_concurrent_change_detected_and_draft_merged,
+        pg_failed_concurrent_index_leaves_no_invalid_index,
+        pg_failed_validate_leaves_no_constraint,
+        design_defaults_roundtrip_without_false_diff,
+        unrelated_change_preserves_generated_and_partition,
+    ]
+);
+
+versions!(
+    nc_core::DataSourceKind::MySql; mysql_8_0_checks = "8.0"; [mysql_respelled_check_after_apply]
+);
