@@ -321,7 +321,9 @@
       "probe_failed": "The new definition of {{object}} failed its check; the original was not changed.",
       "recreate_failed": "{{object}} was dropped but could not be created again. Its original text is kept so you can restore it.",
       "option_not_offered": "The server does not offer {{value}} as the {{option}}. Pick one from the list.",
-      "system_object": "{{name}} is a system database or schema: the app does not drop or change it, or the objects in it."
+      "system_object": "{{name}} is a system database or schema: the app does not drop or change it, or the objects in it.",
+      "name_too_long": "The name {{name}} is too long: the server keeps at most {{max}} of it (bytes on PostgreSQL, where an accented letter takes 2 or 3; characters on MySQL).",
+      "database_in_use": "The database {{database}} is in use: other sessions are connected to it (open editor tabs, other clients or users), or it is the database this connection works in. Close them, or connect to another database, and try again."
     }
   },
   "env": {
@@ -666,7 +668,7 @@
       "mysql_create_database": "Creates the database {{database}}.",
       "mysql_alter_database": "Sets the default character set of the database {{database}} to {{charset}}. Only tables created later use it; existing tables and columns keep theirs.",
       "mysql_drop_database": "Drops the database {{database}} with every table, view, routine and trigger in it, and all their rows.",
-      "mysql_drop_view": "Drops the view {{name}}. The rows of its tables stay.",
+      "mysql_drop_view": "Drops the view {{name}}. The rows of its tables stay. Other views and stored routines that use it stop working without warning: MySQL does not track them.",
       "mysql_drop_procedure": "Drops the stored procedure {{name}}.",
       "mysql_drop_function": "Drops the stored function {{name}}. Queries and views that call it stop working.",
       "mysql_drop_trigger": "Drops the trigger {{name}}. Writes to its table no longer run it.",

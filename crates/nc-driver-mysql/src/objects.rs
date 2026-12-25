@@ -8,7 +8,10 @@
 //! has already checked it against [`database_options`](crate::introspect)).
 //! Dropping or changing a system database (`mysql`, `information_schema`,
 //! `performance_schema`, `sys`), or an object in one, is
-//! `ddl.system_object`.
+//! `ddl.system_object`. The renderer compares `mysql` and `sys` exactly;
+//! another spelling (`MySQL`) is the system database only on a server that
+//! ignores case, which [`crate::connect`]'s `check_object_op` asks the
+//! server about. A new name over 64 characters is `ddl.name_too_long`.
 //!
 //! `RENAME TABLE` leaves views, triggers and routines that name the table
 //! by text pointing at the old name; its explanation says so.
@@ -27,7 +30,8 @@ pub(crate) const COLLATIONS_SQL: &str = "SELECT CHARACTER_SET_NAME, COLLATION_NA
      WHERE CHARACTER_SET_NAME IS NOT NULL ORDER BY CHARACTER_SET_NAME, COLLATION_NAME";
 pub(crate) const SERVER_CHARSET_SQL: &str = "SELECT @@character_set_server, @@collation_server";
 
-const SYSTEM_DATABASES: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
+/// Longest database or table name, in characters.
+const MAX_NAME_CHARS: usize = 64;
 
 /// The one statement of `op` (see the module docs).
 pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
@@ -40,15 +44,18 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
             charset,
             collation,
             ..
-        } => statement(
-            format!(
-                "CREATE DATABASE {}{}",
-                d.quote_ident(name),
-                charset_clause(charset.as_deref(), collation.as_deref())
-            ),
-            explain::MYSQL_CREATE_DATABASE,
-        )
-        .param("database", name),
+        } => {
+            fits(name)?;
+            statement(
+                format!(
+                    "CREATE DATABASE {}{}",
+                    d.quote_ident(name),
+                    charset_clause(charset.as_deref(), collation.as_deref())
+                ),
+                explain::MYSQL_CREATE_DATABASE,
+            )
+            .param("database", name)
+        }
         ObjectOp::AlterDatabase {
             name,
             charset,
@@ -99,6 +106,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
         }
         ObjectOp::RenameTable { table, new_name } => {
             not_system(&table.database)?;
+            fits(new_name)?;
             let target = TableRef {
                 name: new_name.clone(),
                 ..table.clone()
@@ -133,14 +141,49 @@ fn charset_clause(charset: Option<&str>, collation: Option<&str>) -> String {
     out
 }
 
-/// `ddl.system_object` for a system database (names compared without case,
-/// as `information_schema` is).
+/// `ddl.system_object` for a system database, as the renderer knows it
+/// without asking the server (see the module docs).
 fn not_system(database: &str) -> NcResult<()> {
-    if SYSTEM_DATABASES
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(database))
-    {
-        return Err(NcError::new(codes::DDL_SYSTEM_OBJECT).with_param("name", database));
+    if is_system_database(database, false) {
+        return Err(system(database));
+    }
+    Ok(())
+}
+
+/// Whether `database` is a system database: `information_schema` and
+/// `performance_schema` in any case (the server treats them so), `mysql`
+/// and `sys` in any case only when the server ignores the case of names
+/// (`lower_case_table_names` 1 or 2).
+pub(crate) fn is_system_database(database: &str, ignore_case: bool) -> bool {
+    let any_case = ["information_schema", "performance_schema"];
+    any_case.iter().any(|s| s.eq_ignore_ascii_case(database))
+        || ["mysql", "sys"]
+            .iter()
+            .any(|s| *s == database || (ignore_case && s.eq_ignore_ascii_case(database)))
+}
+
+/// The databases `op` drops, changes or works in.
+pub(crate) fn databases_of(op: &ObjectOp) -> Vec<&str> {
+    match op {
+        ObjectOp::AlterDatabase { name, .. } | ObjectOp::DropDatabase { name } => vec![name],
+        ObjectOp::DropObject { object } => vec![&object.database],
+        ObjectOp::RenameTable { table, .. } => vec![&table.database],
+        ObjectOp::CreateDatabase { .. }
+        | ObjectOp::CreateSchema { .. }
+        | ObjectOp::DropSchema { .. } => Vec::new(),
+    }
+}
+
+pub(crate) fn system(name: &str) -> NcError {
+    NcError::new(codes::DDL_SYSTEM_OBJECT).with_param("name", name)
+}
+
+/// `ddl.name_too_long` for a new name the server would refuse.
+fn fits(name: &str) -> NcResult<()> {
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(NcError::new(codes::DDL_NAME_TOO_LONG)
+            .with_param("name", name)
+            .with_param("max", MAX_NAME_CHARS));
     }
     Ok(())
 }
@@ -332,7 +375,13 @@ mod tests {
 
     #[test]
     fn system_databases_and_schemas_are_refused() {
-        for name in ["mysql", "information_schema", "PERFORMANCE_SCHEMA", "sys"] {
+        for name in [
+            "mysql",
+            "information_schema",
+            "PERFORMANCE_SCHEMA",
+            "Information_Schema",
+            "sys",
+        ] {
             let e = render(&ObjectOp::DropDatabase { name: name.into() }).unwrap_err();
             assert_eq!(e.code, codes::DDL_SYSTEM_OBJECT, "{name}");
             assert_eq!(e.params["name"], name);
@@ -356,10 +405,15 @@ mod tests {
             };
             assert_eq!(code(&rename), codes::DDL_SYSTEM_OBJECT);
         }
-        // Not a system database, only a similar name.
-        one(&ObjectOp::DropDatabase {
-            name: "mysql_app".into(),
-        });
+        // Not a system database, only a similar name; `MySQL` is one only
+        // where the server ignores case (`check_object_op` asks).
+        for name in ["mysql_app", "MySQL", "SYS"] {
+            one(&ObjectOp::DropDatabase { name: name.into() });
+        }
+        assert!(is_system_database("MySQL", true) && is_system_database("Sys", true));
+        assert!(!is_system_database("MySQL", false) && !is_system_database("SYS", false));
+        assert!(is_system_database("INFORMATION_SCHEMA", false));
+        assert!(!is_system_database("shop", true));
         let schema = ObjectOp::CreateSchema {
             database: "shop".into(),
             name: "s".into(),
@@ -371,6 +425,42 @@ mod tests {
             cascade: true,
         };
         assert_eq!(code(&drop_schema), codes::DB_NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn new_names_over_64_characters_are_refused() {
+        // 64 Vietnamese characters (more than 64 bytes) fit; 65 do not.
+        let fits = "ệ".repeat(64);
+        one(&create(&fits, None, None));
+        let long = "ệ".repeat(65);
+        let e = render(&create(&long, None, None)).unwrap_err();
+        assert_eq!(e.code, codes::DDL_NAME_TOO_LONG);
+        assert_eq!(
+            (e.params["name"].as_str(), e.params["max"].as_str()),
+            (long.as_str(), "64")
+        );
+        let rename = |new_name: &str| ObjectOp::RenameTable {
+            table: TableRef {
+                database: "shop".into(),
+                schema: None,
+                name: "a".into(),
+            },
+            new_name: new_name.into(),
+        };
+        one(&rename(&fits));
+        assert_eq!(code(&rename(&long)), codes::DDL_NAME_TOO_LONG);
+    }
+
+    #[test]
+    fn databases_of_names_what_an_op_touches() {
+        assert_eq!(
+            databases_of(&ObjectOp::DropDatabase {
+                name: "MySQL".into()
+            }),
+            ["MySQL"]
+        );
+        assert_eq!(databases_of(&object(ObjectKind::View, "Sys", "v")), ["Sys"]);
+        assert!(databases_of(&create("x", None, None)).is_empty());
     }
 
     #[test]

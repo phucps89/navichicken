@@ -565,6 +565,10 @@ async fn fake_driver_scripts_ddl_hooks() {
         dialect.render_object_op(&op, &opts.server).unwrap(),
         rendered
     );
+    assert!(driver.released().is_empty());
+    sql.check_object_op(&op).await.unwrap();
+    sql.release_for_object_op(&op);
+    assert_eq!(driver.released(), std::slice::from_ref(&op));
     let options = nc_core::ddl::DatabaseOptions::Postgres {
         roles: vec!["app".into()],
         current_user: "app".into(),

@@ -291,6 +291,15 @@ impl Setup {
         Ok(done(out))
     }
 
+    /// Lists the schemas of `database` through the introspector, as the
+    /// explorer does when it is expanded (the metadata pool keeps idle
+    /// connections to it).
+    async fn browse(&self, database: &str) {
+        let conn = self.engine.connection(self.conn_id).unwrap();
+        let introspector = conn.sql().unwrap().introspector();
+        introspector.list_schemas(database).await.unwrap();
+    }
+
     /// Tables named `name` in the test database (and schema).
     async fn tables_named(&self, name: &str) -> i64 {
         let schema = if self.pg() {
@@ -1285,6 +1294,25 @@ async fn mysql_create_alter_drop_database(kind: DataSourceKind, v: &str) {
     };
     all_ran(&s.object_op(drop).await.unwrap());
     assert_eq!(s.count(&databases(ODD_NAME)).await, 0);
+
+    // `MySQL` is not the system database on this server, which keeps the
+    // case of names (`lower_case_table_names = 0`), and 64 Vietnamese
+    // characters (192 bytes) is a name it keeps whole.
+    let longest = "ệ".repeat(64);
+    for name in ["MySQL", longest.as_str()] {
+        all_ran(&s.object_op(create_database(name, |_| {})).await.unwrap());
+        assert_eq!(s.count(&databases(name)).await, 1, "{name}");
+        let drop = ObjectOp::DropDatabase { name: name.into() };
+        all_ran(&s.object_op(drop).await.unwrap());
+        assert_eq!(s.count(&databases(name)).await, 0, "{name}");
+    }
+    assert_eq!(s.count(&databases("mysql")).await, 1);
+    let too_long = "ệ".repeat(65);
+    let e = s
+        .object_op(create_database(&too_long, |_| {}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_NAME_TOO_LONG);
     s.finish().await;
 }
 
@@ -1362,35 +1390,81 @@ async fn pg_create_database_with_owner_and_encoding(kind: DataSourceKind, v: &st
         .unwrap_err();
     assert_eq!(e.code, codes::DDL_SYSTEM_OBJECT);
 
-    // The apply session is connected to the default database: the server
-    // refuses to drop it, and says why.
-    let report = s
-        .object_op(ObjectOp::DropDatabase {
-            name: s.db.database.clone(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(report.executed, 0);
-    let failure = report.failure.expect("refused");
-    let detail = failure.error.detail.clone().unwrap_or_default();
-    assert!(
-        detail.contains("currently open database"),
-        "{:?}",
-        failure.error
-    );
     let databases = |name: &str| {
         format!(
             "SELECT COUNT(*) FROM pg_database WHERE datname = {}",
             s.lit(name)
         )
     };
+    let drop_db = |name: &str| ObjectOp::DropDatabase { name: name.into() };
+    // The apply session is connected to the default database: the server
+    // refuses to drop it, and says why.
+    let report = s.object_op(drop_db(&s.db.database)).await.unwrap();
+    assert_eq!(report.executed, 0);
+    let failure = report.failure.expect("refused");
+    assert_eq!(failure.error.code, codes::DDL_DATABASE_IN_USE);
+    let detail = failure.error.detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("currently open database"),
+        "{:?}",
+        failure.error
+    );
     assert_eq!(s.count(&databases(&s.db.database)).await, 1);
 
-    let drop = ObjectOp::DropDatabase {
-        name: ODD_NAME.into(),
-    };
-    all_ran(&s.object_op(drop).await.unwrap());
+    // Browsing a database keeps an idle metadata pool on it, and browsing a
+    // template too: the app closes its own pools before it drops or copies.
+    s.browse(ODD_NAME).await;
+    s.browse("template1").await;
+    let copy = "nc từ template1";
+    let report = s
+        .object_op(create_database(copy, |a| a[5] = Some("template1".into())))
+        .await
+        .unwrap();
+    all_ran(&report);
+    s.browse(copy).await;
+    all_ran(&s.object_op(drop_db(copy)).await.unwrap());
+    assert_eq!(s.count(&databases(copy)).await, 0);
+
+    // Another session (an editor tab) is left alone: the server's refusal
+    // comes back as `ddl.database_in_use`, and nothing is dropped.
+    let conn = s.engine.connection(s.conn_id).unwrap();
+    let tab = conn
+        .sql()
+        .unwrap()
+        .open_session(SessionOptions {
+            database: Some(ODD_NAME.into()),
+            read_only: false,
+        })
+        .await
+        .unwrap();
+    let report = s.object_op(drop_db(ODD_NAME)).await.unwrap();
+    let failure = report.failure.expect("refused");
+    assert_eq!(failure.error.code, codes::DDL_DATABASE_IN_USE);
+    assert_eq!(failure.error.params["database"], ODD_NAME);
+    let detail = failure.error.detail.clone().unwrap_or_default();
+    assert!(detail.contains("other users"), "{:?}", failure.error);
+    assert_eq!(s.count(&databases(ODD_NAME)).await, 1);
+    drop(tab);
+
+    s.browse(ODD_NAME).await;
+    all_ran(&s.object_op(drop_db(ODD_NAME)).await.unwrap());
     assert_eq!(s.count(&databases(ODD_NAME)).await, 0);
+
+    // 21 three-byte letters (63 bytes) are kept whole; one byte more is
+    // refused rather than cut short.
+    let longest = "ệ".repeat(21);
+    all_ran(
+        &s.object_op(create_database(&longest, |_| {}))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(s.count(&databases(&longest)).await, 1);
+    all_ran(&s.object_op(drop_db(&longest)).await.unwrap());
+    let e = s
+        .object_op(create_database(&format!("{longest}a"), |_| {}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_NAME_TOO_LONG);
     s.sql(&[&format!("DROP ROLE {}", s.q(role))]).await;
     s.finish().await;
 }

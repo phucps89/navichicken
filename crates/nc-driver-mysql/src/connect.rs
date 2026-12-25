@@ -9,7 +9,7 @@ use mysql_async::{
     ClientIdentity, Conn, DriverError, IoError, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts,
     SslOpts,
 };
-use nc_core::ddl::ServerVersion;
+use nc_core::ddl::{ObjectOp, ServerVersion};
 use nc_core::{
     AuthMethod, ConnectParams, Connection, Endpoint, NcError, NcResult, SchemaIntrospector,
     ServerInfo, SessionOptions, SqlConnection, SqlDialect, SqlSession, TlsMaterial, TlsMode, codes,
@@ -387,6 +387,27 @@ impl SqlConnection for MySqlConnection {
 
     async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>> {
         Ok(Box::new(self.open_mysql_session(opts).await?))
+    }
+
+    /// `ddl.system_object` for `MySQL`, `SYS` and other spellings of the
+    /// system databases when the server ignores the case of names
+    /// (`lower_case_table_names` 1 or 2); read only when `op` names one.
+    async fn check_object_op(&self, op: &ObjectOp) -> NcResult<()> {
+        use crate::objects::{databases_of, is_system_database, system};
+        let databases = databases_of(op);
+        let Some(maybe) = databases.iter().find(|d| is_system_database(d, true)) else {
+            return Ok(());
+        };
+        let mut conn = pool_conn(&self.pool, self.connect_timeout).await?;
+        let rows =
+            crate::introspect::query(&mut conn, "SELECT @@lower_case_table_names", vec![]).await?;
+        let ignore_case = rows
+            .first()
+            .is_some_and(|r| crate::introspect::uint(r, 0) != 0);
+        if is_system_database(maybe, ignore_case) {
+            return Err(system(maybe));
+        }
+        Ok(())
     }
 }
 

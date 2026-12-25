@@ -321,7 +321,9 @@
       "probe_failed": "Định nghĩa mới của {{object}} không qua được bước kiểm tra; bản gốc chưa bị thay đổi.",
       "recreate_failed": "{{object}} đã bị xoá nhưng không tạo lại được. Nội dung gốc vẫn được giữ để bạn khôi phục.",
       "option_not_offered": "Server không cung cấp {{value}} cho {{option}}. Hãy chọn một giá trị trong danh sách.",
-      "system_object": "{{name}} là cơ sở dữ liệu hoặc schema hệ thống: ứng dụng không xoá hay thay đổi nó, cũng như các đối tượng bên trong."
+      "system_object": "{{name}} là cơ sở dữ liệu hoặc schema hệ thống: ứng dụng không xoá hay thay đổi nó, cũng như các đối tượng bên trong.",
+      "name_too_long": "Tên {{name}} quá dài: server chỉ giữ tối đa {{max}} (tính theo byte trên PostgreSQL, nơi một chữ có dấu chiếm 2 hoặc 3 byte; tính theo ký tự trên MySQL).",
+      "database_in_use": "Cơ sở dữ liệu {{database}} đang được dùng: có phiên khác đang kết nối tới nó (tab soạn thảo đang mở, ứng dụng hoặc người dùng khác), hoặc đây là cơ sở dữ liệu mà kết nối này đang làm việc. Hãy đóng các phiên đó, hoặc kết nối tới cơ sở dữ liệu khác, rồi thử lại."
     }
   },
   "env": {
@@ -666,7 +668,7 @@
       "mysql_create_database": "Tạo cơ sở dữ liệu {{database}}.",
       "mysql_alter_database": "Đặt bảng mã mặc định của cơ sở dữ liệu {{database}} thành {{charset}}. Chỉ các bảng tạo sau này dùng nó; bảng và cột hiện có giữ nguyên bảng mã của chúng.",
       "mysql_drop_database": "Xoá cơ sở dữ liệu {{database}} cùng mọi bảng, view, routine, trigger bên trong và toàn bộ dữ liệu.",
-      "mysql_drop_view": "Xoá view {{name}}. Dữ liệu trong các bảng của nó vẫn giữ nguyên.",
+      "mysql_drop_view": "Xoá view {{name}}. Dữ liệu trong các bảng của nó vẫn giữ nguyên. Các view và stored routine khác dùng nó sẽ không chạy được nữa mà không có cảnh báo: MySQL không theo dõi chúng.",
       "mysql_drop_procedure": "Xoá stored procedure {{name}}.",
       "mysql_drop_function": "Xoá stored function {{name}}. Truy vấn và view gọi nó sẽ không chạy được nữa.",
       "mysql_drop_trigger": "Xoá trigger {{name}}. Các lệnh ghi vào bảng của nó sẽ không chạy trigger này nữa.",

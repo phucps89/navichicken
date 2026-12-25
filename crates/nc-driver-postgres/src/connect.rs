@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime};
+use nc_core::ddl::ObjectOp;
 use nc_core::{
     AuthMethod, ConnectParams, Connection, Endpoint, NcError, NcResult, SchemaIntrospector,
     ServerInfo, SessionOptions, SqlConnection, SqlDialect, SqlSession, TlsMode, codes,
@@ -427,7 +428,7 @@ impl MetadataPools {
     }
 
     /// Drops (and closes) the kept pool of `database`.
-    fn forget(&self, database: &str) {
+    pub(crate) fn forget(&self, database: &str) {
         let mut st = self.state();
         if let Some(i) = st.pools.iter().position(|(db, _)| db == database)
             && let Some((_, p)) = st.pools.remove(i)
@@ -673,6 +674,22 @@ impl SqlConnection for PgConnection {
 
     async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>> {
         Ok(Box::new(self.open_pg_session(opts).await?))
+    }
+
+    /// Closes the metadata pool of a database to drop, or of the template
+    /// to copy: its idle connections would make the server refuse with
+    /// "being accessed by other users". The server waits up to 5 s for the
+    /// closed connections to go.
+    fn release_for_object_op(&self, op: &ObjectOp) {
+        match op {
+            ObjectOp::DropDatabase { name } => self.pools.forget(name),
+            ObjectOp::CreateDatabase { template, .. } => self.pools.forget(
+                template
+                    .as_deref()
+                    .unwrap_or(crate::objects::DEFAULT_TEMPLATE),
+            ),
+            _ => {}
+        }
     }
 }
 

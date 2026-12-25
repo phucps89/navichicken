@@ -8,9 +8,10 @@
 //! has already checked them against
 //! [`database_options`](crate::introspect). `CREATE` / `DROP DATABASE`
 //! cannot run in a transaction (`non_transactional`). Dropping a system
-//! database (`template0`, `template1`) or schema (`pg_catalog`,
-//! `information_schema`, `pg_toast*`), or an object in such a schema, is
-//! `ddl.system_object`.
+//! database (`template0`, `template1`) or schema (`information_schema` and
+//! every `pg_*` one, which the server reserves), or an object in such a
+//! schema, is `ddl.system_object`. A new name over 63 bytes, which the
+//! server would cut short without an error, is `ddl.name_too_long`.
 
 use nc_core::ddl::{DdlStatement, Impact, ObjectOp, explain};
 use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, TableRef, Value, codes};
@@ -37,6 +38,10 @@ pub(crate) const LOCALES_SQL: &str = "SELECT collcollate::text FROM pg_catalog.p
      ORDER BY 1";
 
 const SYSTEM_DATABASES: [&str; 2] = ["template0", "template1"];
+/// Longest name the server keeps (`NAMEDATALEN - 1`), in bytes.
+const MAX_NAME_BYTES: usize = 63;
+/// The template `CREATE DATABASE` copies when it names none.
+pub(crate) const DEFAULT_TEMPLATE: &str = "template1";
 
 /// The one statement of `op` (see the module docs).
 pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
@@ -53,6 +58,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
             template,
             ..
         } => {
+            fits(name)?;
             let mut sql = format!("CREATE DATABASE {}", q(name));
             if let Some(owner) = owner {
                 sql.push_str(&format!(" OWNER {}", q(owner)));
@@ -83,11 +89,14 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
             .data_loss()
             .param("database", name)
         }
-        ObjectOp::CreateSchema { name, .. } => statement(
-            format!("CREATE SCHEMA {}", q(name)),
-            explain::PG_CREATE_SCHEMA,
-        )
-        .param("schema", name),
+        ObjectOp::CreateSchema { name, .. } => {
+            fits(name)?;
+            statement(
+                format!("CREATE SCHEMA {}", q(name)),
+                explain::PG_CREATE_SCHEMA,
+            )
+            .param("schema", name)
+        }
         ObjectOp::DropSchema { name, cascade, .. } => {
             not_system_schema(Some(name))?;
             let sql = format!("DROP SCHEMA {}", q(name));
@@ -142,6 +151,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
         }
         ObjectOp::RenameTable { table, new_name } => {
             not_system_schema(table.schema.as_deref())?;
+            fits(new_name)?;
             statement(
                 format!(
                     "ALTER TABLE {} RENAME TO {}",
@@ -158,15 +168,23 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
     Ok(vec![s])
 }
 
-/// `ddl.system_object` for `pg_catalog`, `information_schema` and
-/// `pg_toast*`.
+/// `ddl.system_object` for `information_schema` and every `pg_*` schema
+/// (`pg_catalog`, `pg_toast`, `pg_temp_N`, `pg_toast_temp_N`).
 fn not_system_schema(schema: Option<&str>) -> NcResult<()> {
     match schema {
-        Some(s) if s == "pg_catalog" || s == "information_schema" || s.starts_with("pg_toast") => {
-            Err(system(s))
-        }
+        Some(s) if s == "information_schema" || s.starts_with("pg_") => Err(system(s)),
         _ => Ok(()),
     }
+}
+
+/// `ddl.name_too_long` for a new name the server would cut short.
+fn fits(name: &str) -> NcResult<()> {
+    if name.len() > MAX_NAME_BYTES {
+        return Err(NcError::new(codes::DDL_NAME_TOO_LONG)
+            .with_param("name", name)
+            .with_param("max", MAX_NAME_BYTES));
+    }
+    Ok(())
 }
 
 fn system(name: &str) -> NcError {
@@ -371,6 +389,37 @@ mod tests {
             (s.params["from"].as_str(), s.params["table"].as_str()),
             ("a", "b\"c")
         );
+    }
+
+    #[test]
+    fn new_names_over_63_bytes_are_refused() {
+        // 21 three-byte letters are 63 bytes and fit; one more byte does not.
+        let fits = "ệ".repeat(21);
+        assert_eq!(fits.len(), 63);
+        let long = format!("{fits}a");
+        one(&create(&fits, [None; 4]));
+        let e = render(&create(&long, [None; 4])).unwrap_err();
+        assert_eq!(e.code, codes::DDL_NAME_TOO_LONG);
+        assert_eq!(
+            (e.params["name"].as_str(), e.params["max"].as_str()),
+            (long.as_str(), "63")
+        );
+        let schema = |name: &str| ObjectOp::CreateSchema {
+            database: "shop".into(),
+            name: name.into(),
+        };
+        one(&schema(&fits));
+        assert_eq!(code(&schema(&long)), codes::DDL_NAME_TOO_LONG);
+        let rename = |new_name: &str| ObjectOp::RenameTable {
+            table: TableRef {
+                database: "shop".into(),
+                schema: Some("s".into()),
+                name: "a".into(),
+            },
+            new_name: new_name.into(),
+        };
+        one(&rename(&fits));
+        assert_eq!(code(&rename(&long)), codes::DDL_NAME_TOO_LONG);
     }
 
     #[test]

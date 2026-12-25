@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::engine::run::tests::{H, config, harness_with};
+use nc_core::NcError;
 use nc_core::ddl::{CharsetInfo, DdlStatement, Impact, explain};
 use nc_core::{DataSourceKind, Environment, ObjectKind, ObjectRef, SessionOptions, codes};
 use nc_testkit::FakeDriver;
@@ -122,8 +123,11 @@ async fn drop_database_on_prod_needs_typed_name() {
     assert_eq!(items[0].type_name.as_deref(), Some("shop"));
     assert!(items[0].ddl.as_ref().is_some_and(|d| d.data_loss));
     assert!(h.fake.executed().is_empty());
+    // The app's own connections are released only once confirmed.
+    assert!(h.fake.released().is_empty());
 
     let report = done(apply(&h, id, &op, Some(token)).await.unwrap());
+    assert_eq!(h.fake.released(), std::slice::from_ref(&op));
     assert_eq!((report.executed, report.total), (1, 1));
     assert!(
         h.fake
@@ -311,4 +315,34 @@ async fn database_options_come_from_the_introspector() {
     let (h, id) = open(pg("x", false), Environment::Dev, false).await;
     let e = h.engine.database_options(id).await.unwrap_err();
     assert_eq!(e.code, codes::DB_NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn database_in_use_has_its_own_code() {
+    let (h, id) = open(pg("DROP DATABASE \"shop\"", true), Environment::Dev, false).await;
+    let in_use = |detail: &str| {
+        NcError::new(codes::DB_SERVER_ERROR)
+            .with_param("sqlstate", "55006")
+            .with_detail(detail)
+    };
+    let detail = "database \"shop\" is being accessed by other users";
+    h.fake
+        .fail_statement("DROP DATABASE \"shop\"", in_use(detail));
+    let op = drop_database("shop");
+    let (token, _) = needs_confirmation(apply(&h, id, &op, None).await.unwrap());
+    let report = done(apply(&h, id, &op, Some(token)).await.unwrap());
+    let error = &report.failure.as_ref().expect("refused").error;
+    assert_eq!(error.code, codes::DDL_DATABASE_IN_USE);
+    assert_eq!(error.params["database"], "shop");
+    assert_eq!(error.detail.as_deref(), Some(detail));
+    assert_eq!(report.executed, 0);
+
+    // The same SQLSTATE from another operation keeps the server's code.
+    let view = drop_object(ObjectKind::View, "v");
+    let (token, _) = needs_confirmation(apply(&h, id, &view, None).await.unwrap());
+    let report = done(apply(&h, id, &view, Some(token)).await.unwrap());
+    assert_eq!(
+        report.failure.expect("refused").error.code,
+        codes::DB_SERVER_ERROR
+    );
 }

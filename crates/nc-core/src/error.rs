@@ -425,9 +425,17 @@ pub mod codes {
     pub const DDL_OPTION_NOT_OFFERED: &str = "ddl.option_not_offered";
     /// Dropping or changing a system database or schema (MySQL `mysql`,
     /// `information_schema`, `performance_schema`, `sys`; Postgres
-    /// `template0`, `template1`, `pg_catalog`, `information_schema`,
-    /// `pg_toast*`) or an object in one; `params.name`.
+    /// `template0`, `template1`, `information_schema` and every `pg_*`
+    /// schema) or an object in one; `params.name`.
     pub const DDL_SYSTEM_OBJECT: &str = "ddl.system_object";
+    /// A new database, schema or table name longer than the server keeps
+    /// (Postgres 63 bytes, MySQL 64 characters); `params.name`, `params.max`.
+    pub const DDL_NAME_TOO_LONG: &str = "ddl.name_too_long";
+    /// Postgres refused to drop a database, or to copy a template, while
+    /// other sessions are connected to it (editor tabs, other clients), or
+    /// because it is the connection's own database (SQLSTATE 55006; the
+    /// server's text stays in `detail`); `params.database`.
+    pub const DDL_DATABASE_IN_USE: &str = "ddl.database_in_use";
     /// The DDL lock timeout is out of range; `params.min`, `params.max`
     /// (seconds).
     pub const SETTINGS_INVALID_LOCK_TIMEOUT: &str = "settings.invalid_lock_timeout";

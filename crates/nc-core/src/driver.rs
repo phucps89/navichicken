@@ -121,6 +121,17 @@ pub trait SqlConnection: Send + Sync {
     /// Each editor tab gets its own session (keeps current database, session
     /// variables and transaction).
     async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>>;
+    /// Refuses `op` for what only the live server can tell (MySQL: whether
+    /// `MySQL` is the system database `mysql`, by `lower_case_table_names`),
+    /// before it is rendered. Defaults to allowing it.
+    async fn check_object_op(&self, _op: &ObjectOp) -> NcResult<()> {
+        Ok(())
+    }
+    /// Closes the app's own idle connections that would stop `op` (Postgres
+    /// metadata pools on a database to drop or a template to copy). Called
+    /// after the safety gate, right before the statements run; other
+    /// sessions are left alone. Defaults to nothing.
+    fn release_for_object_op(&self, _op: &ObjectOp) {}
 }
 
 /// One server-side session. Only `Send` is required: the app owns each session

@@ -10,12 +10,19 @@
 //! `DROP SCHEMA` / `DROP TABLE` need the name typed back, and a read-only
 //! connection blocks them all. The confirmation token is bound to the
 //! operation (its target), the statements and the lock mode.
+//!
+//! The driver may refuse an operation for what only the live server can
+//! tell (`check_object_op`, before rendering), and closes the app's own idle
+//! connections that would stop it (`release_for_object_op`, once confirmed,
+//! right before it runs). Other sessions are left alone: Postgres then
+//! refuses with SQLSTATE 55006, reported as `ddl.database_in_use`.
 
 use super::ddl::DdlApplyReport;
 use super::run::GatedOutcome;
 use super::{Engine, EngineCtx};
+use crate::ipc::error::IpcError;
 use nc_core::ddl::{DatabaseOptions, LockMode, ObjectOp};
-use nc_core::{ConnectionId, LexerMode, NcResult};
+use nc_core::{ConnectionId, LexerMode, NcResult, codes};
 
 impl Engine {
     /// What the server offers for a new database (the values
@@ -44,6 +51,7 @@ impl Engine {
         let conn = self.sql_conn(conn_id)?;
         let opts = self.ddl_options(ctx, &conn, LockMode::Safe).await?;
         let sql = conn.sql()?;
+        sql.check_object_op(&op).await?;
         if matches!(
             op,
             ObjectOp::CreateDatabase { .. } | ObjectOp::AlterDatabase { .. }
@@ -64,9 +72,40 @@ impl Engine {
             lexer,
             &object,
             confirm_token,
-            self.execute_ddl(&conn, database.as_deref(), &statements, &opts),
+            async {
+                // Confirmed: close the app's own idle connections in the way.
+                sql.release_for_object_op(&op);
+                let mut report = self
+                    .execute_ddl(&conn, database.as_deref(), &statements, &opts)
+                    .await?;
+                if let Some(failure) = &mut report.failure {
+                    in_use(&op, &mut failure.error);
+                }
+                Ok(report)
+            },
         )
         .await
+    }
+}
+
+/// Postgres SQLSTATE `object_in_use`: other sessions are connected to the
+/// database to drop or the template to copy, or it is the connection's own.
+const OBJECT_IN_USE: &str = "55006";
+
+/// Gives that refusal its own code, `ddl.database_in_use {database}`; the
+/// server's text stays in `detail`.
+fn in_use(op: &ObjectOp, error: &mut IpcError) {
+    let database = match op {
+        ObjectOp::DropDatabase { name } => name.as_str(),
+        // Postgres copies `template1` when no template is named.
+        ObjectOp::CreateDatabase { template, .. } => template.as_deref().unwrap_or("template1"),
+        _ => return,
+    };
+    if error.params.get("sqlstate").map(String::as_str) == Some(OBJECT_IN_USE) {
+        error.code = codes::DDL_DATABASE_IN_USE.to_owned();
+        error
+            .params
+            .insert("database".to_owned(), database.to_owned());
     }
 }
 

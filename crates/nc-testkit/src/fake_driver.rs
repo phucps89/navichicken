@@ -132,6 +132,8 @@ struct State {
     server: Option<ServerInfo>,
     /// What `database_options` returns (`db.not_implemented` when `None`).
     database_options: Option<DatabaseOptions>,
+    /// The operations `release_for_object_op` was called with.
+    released: Vec<ObjectOp>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -479,6 +481,11 @@ impl FakeDriver {
         self
     }
 
+    /// The operations `release_for_object_op` was called with, in order.
+    pub fn released(&self) -> Vec<ObjectOp> {
+        lock(&self.state).released.clone()
+    }
+
     /// `database_options` returns `options`.
     #[must_use]
     pub fn with_database_options(self, options: DatabaseOptions) -> Self {
@@ -576,6 +583,10 @@ impl SqlConnection for FakeConnection {
             },
             state: Arc::clone(&self.state),
         })
+    }
+
+    fn release_for_object_op(&self, op: &ObjectOp) {
+        lock(&self.state).released.push(op.clone());
     }
 
     async fn open_session(&self, opts: SessionOptions) -> NcResult<Box<dyn SqlSession>> {
