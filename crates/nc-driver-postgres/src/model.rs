@@ -693,9 +693,16 @@ const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
 /// `scope.database`). A name that is no such table is left out. Errors of the
 /// per-table steps carry `params.table`; the catalog queries cover every
 /// table at once and fail without it.
+///
+/// With `scope.lock_timeout_secs`, every read runs under that
+/// `lock_timeout` (set on the session, reset at the end; after an error the
+/// connection is closed, see [`Held`]): a lock wait past it makes
+/// `has_rows` `None` and a catalog read fail with `ddl.table_busy {secs}`.
 pub(crate) async fn load_model(client: Object, scope: &ModelScope) -> NcResult<SchemaModel> {
     let mut held = Held(Some(client));
-    let tables = read(held.0.as_ref().expect("held until read ends"), scope).await?;
+    let tables = read(held.0.as_ref().expect("held until read ends"), scope)
+        .await
+        .map_err(|e| table_busy(e, scope.lock_timeout_secs))?;
     // Back to the pool only after a complete read.
     drop(held.0.take());
     Ok(SchemaModel {
@@ -741,6 +748,11 @@ async fn read(client: &Object, scope: &ModelScope) -> NcResult<Vec<Table>> {
     if scope.tables.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
+    let bounded = scope.lock_timeout_secs.is_some();
+    if let Some(secs) = scope.lock_timeout_secs {
+        let set = format!("SET lock_timeout = '{secs}s'");
+        timed(client.batch_execute(&set)).await?;
+    }
     timed(client.batch_execute(BEGIN_SQL)).await?;
     let tables = read_catalog(client, scope).await?;
     timed(client.batch_execute("COMMIT")).await?;
@@ -748,11 +760,14 @@ async fn read(client: &Object, scope: &ModelScope) -> NcResult<Vec<Table>> {
     for (mut table, rls) in tables {
         // Row level security may hide every row from this user.
         if !rls {
-            table.has_rows = has_rows(client, &table.table)
+            table.has_rows = has_rows(client, &table.table, bounded)
                 .await
                 .map_err(|e| e.with_param("table", &table.table.name))?;
         }
         out.push(table);
+    }
+    if bounded {
+        timed(client.batch_execute("RESET lock_timeout")).await?;
     }
     Ok(out)
 }
@@ -761,16 +776,42 @@ async fn read(client: &Object, scope: &ModelScope) -> NcResult<Vec<Table>> {
 /// `ALTER TABLE` reaches too) holds a row. `None` means unknown, never empty:
 /// callers must treat it as "may have rows". It is the answer when the server
 /// refuses the query (no `SELECT` privilege, ..). Timeouts and lost
-/// connections are errors.
-async fn has_rows(client: &Object, table: &TableRef) -> NcResult<Option<bool>> {
+/// connections are errors. So is a lock wait, unless the read is `bounded`
+/// by the scope's lock timeout: then the table is busy, and may have rows.
+async fn has_rows(client: &Object, table: &TableRef, bounded: bool) -> NcResult<Option<bool>> {
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM {} LIMIT 1)",
         PgDialect.qualified(table)
     );
     match timed(client.query_one(sql.as_str(), &[])).await {
         Ok(row) => Ok(Some(get(&row, 0)?)),
-        Err(e) if is_refused(e.params.get("sqlstate").map(String::as_str)) => Ok(None),
+        Err(e) if bounded && sqlstate(&e) == Some(LOCK_NOT_AVAILABLE) => Ok(None),
+        Err(e) if is_refused(sqlstate(&e)) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// `lock_not_available`: a lock wait went past `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+fn sqlstate(e: &NcError) -> Option<&str> {
+    e.params.get("sqlstate").map(String::as_str)
+}
+
+/// A read that waited past the scope's lock timeout (`secs`) is
+/// `ddl.table_busy {secs}` (keeping `table` and the server's detail); any
+/// other error is kept.
+fn table_busy(e: NcError, secs: Option<u32>) -> NcError {
+    match secs {
+        Some(secs) if sqlstate(&e) == Some(LOCK_NOT_AVAILABLE) => {
+            let mut busy = NcError::new(codes::DDL_TABLE_BUSY).with_param("secs", secs);
+            if let Some(table) = e.params.get("table") {
+                busy = busy.with_param("table", table);
+            }
+            busy.detail = e.detail;
+            busy
+        }
+        _ => e,
     }
 }
 
@@ -1107,6 +1148,26 @@ fn build_parts(rows: &[Row]) -> NcResult<(Vec<IndexPart>, IndexFlags)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_wait_is_table_busy_only_when_bounded() {
+        let wait = || {
+            NcError::new(codes::DB_SERVER_ERROR)
+                .with_param("sqlstate", "55P03")
+                .with_param("table", "t")
+                .with_detail("lock wait")
+        };
+        let busy = table_busy(wait(), Some(3));
+        assert_eq!(busy.code, codes::DDL_TABLE_BUSY);
+        assert_eq!(busy.params["secs"], "3");
+        assert_eq!(busy.params["table"], "t");
+        assert!(!busy.params.contains_key("statement"));
+        assert_eq!(busy.detail.as_deref(), Some("lock wait"));
+        // Unbounded reads, and other errors, keep theirs.
+        assert_eq!(table_busy(wait(), None).code, codes::DB_SERVER_ERROR);
+        let other = NcError::new(codes::DB_SERVER_ERROR).with_param("sqlstate", "1");
+        assert_eq!(table_busy(other, Some(3)).code, codes::DB_SERVER_ERROR);
+    }
     use nc_core::model::ColumnDefault;
 
     #[test]

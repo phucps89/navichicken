@@ -390,6 +390,7 @@ mod tests {
             database: "shop".into(),
             schema: None,
             tables: None,
+            lock_timeout_secs: None,
         };
         let e = introspector.load_model(&scope).await.unwrap_err();
         assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);

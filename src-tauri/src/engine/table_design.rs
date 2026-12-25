@@ -78,13 +78,14 @@ impl Engine {
     /// `table` as the server has it (`db.object_not_found` when missing).
     pub async fn load_table_model(
         &self,
+        ctx: &EngineCtx,
         conn_id: ConnectionId,
         table: &TableRef,
     ) -> NcResult<TableDesign> {
         let conn = self.sql_conn(conn_id)?;
-        let server = ServerVersion::parse(&conn.server)?;
-        let (fresh, _) = load(&conn, table, &[]).await?;
-        Ok(design(fresh.ok_or_else(not_found)?, server))
+        let opts = self.ddl_options(ctx, &conn, LockMode::Safe).await?;
+        let (fresh, _) = load(&conn, table, &[], opts.lock_timeout_secs).await?;
+        Ok(design(fresh.ok_or_else(not_found)?, opts.server))
     }
 
     /// An empty table in `database` (and `schema`): no columns, the
@@ -103,6 +104,7 @@ impl Engine {
             database: database.clone(),
             schema: schema.clone(),
             tables: Some(Vec::new()),
+            lock_timeout_secs: None,
         };
         let defaults = sql.introspector().load_model(&scope).await?.defaults;
         let mysql = sql.dialect().flavor() == SqlFlavor::MySql;
@@ -247,6 +249,7 @@ impl Engine {
     /// the table is gone.
     pub async fn reload_table_design(
         &self,
+        ctx: &EngineCtx,
         conn_id: ConnectionId,
         table: &TableRef,
         original: Table,
@@ -254,9 +257,10 @@ impl Engine {
         applied: Option<Vec<SchemaChange>>,
     ) -> NcResult<TableDesignReload> {
         let conn = self.sql_conn(conn_id)?;
-        let server = ServerVersion::parse(&conn.server)?;
+        let opts = self.ddl_options(ctx, &conn, LockMode::Safe).await?;
+        let server = opts.server;
         let draft = normalized(draft, conn.sql()?.dialect().as_ref(), &server);
-        let (fresh, _) = load(&conn, table, &[]).await?;
+        let (fresh, _) = load(&conn, table, &[], opts.lock_timeout_secs).await?;
         let fresh = fresh.ok_or_else(not_found)?;
         let mut merged = merge_draft(&original, &draft, &fresh, applied.as_deref());
         // Every change of the draft ran: the server's table is the design,
@@ -322,7 +326,9 @@ fn preview_hash(statements: &[DdlStatement], lock_mode: LockMode, table: &TableR
 ///
 /// shortcut: a Postgres type typed with a schema (`public.mood`) stays as
 /// typed while the server prints it without a schema on the search path, so
-/// it shows as a (no-op) type change; upgrade by asking the server
+/// it shows as a type change that renders `ALTER COLUMN .. TYPE public.mood`,
+/// labelled `Rewrite` and needing the lock (blocked in Safe, or a needless
+/// rewrite); upgrade by asking the server
 /// (`format_type('public.mood'::regtype, NULL)`) when users hit it.
 fn normalized(mut draft: Table, dialect: &dyn SqlDialect, server: &ServerVersion) -> Table {
     for c in &mut draft.columns {
@@ -345,35 +351,33 @@ fn normalized(mut draft: Table, dialect: &dyn SqlDialect, server: &ServerVersion
 }
 
 /// `table` as the server has it now (`None` when it does not exist) and the
-/// tables of `refs` other than it, one `load_model` per database and schema.
+/// tables of `refs` other than it, one `load_model` per database and schema,
+/// each read waiting at most `lock_timeout_secs` for a table lock (a busy
+/// table: `has_rows` `None`, or `ddl.table_busy`).
 async fn load(
     conn: &OpenConnection,
     table: &TableRef,
     refs: &[&TableRef],
+    lock_timeout_secs: u32,
 ) -> NcResult<(Option<Table>, Vec<Table>)> {
-    let mut scopes = vec![ModelScope {
-        database: table.database.clone(),
-        schema: table.schema.clone(),
-        tables: Some(vec![table.name.clone()]),
-    }];
-    for r in refs.iter().filter(|r| **r != table) {
-        let names = match scopes
-            .iter_mut()
-            .find(|s| s.database == r.database && s.schema == r.schema)
+    let mut scopes: Vec<ModelScope> = Vec::new();
+    for r in std::iter::once(table).chain(refs.iter().copied().filter(|r| *r != table)) {
+        let i = match scopes
+            .iter()
+            .position(|s| s.database == r.database && s.schema == r.schema)
         {
-            Some(scope) => scope.tables.get_or_insert_with(Vec::new),
+            Some(i) => i,
             None => {
                 scopes.push(ModelScope {
                     database: r.database.clone(),
                     schema: r.schema.clone(),
                     tables: Some(Vec::new()),
+                    lock_timeout_secs: Some(lock_timeout_secs),
                 });
-                scopes
-                    .last_mut()
-                    .and_then(|s| s.tables.as_mut())
-                    .expect("just pushed")
+                scopes.len() - 1
             }
         };
+        let names = scopes[i].tables.get_or_insert_with(Vec::new);
         if !names.contains(&r.name) {
             names.push(r.name.clone());
         }
@@ -418,7 +422,7 @@ async fn plan(
     let dialect = conn.sql()?.dialect();
     let draft = normalized(request.draft.clone(), dialect.as_ref(), &opts.server);
     let refs: Vec<&TableRef> = draft.foreign_keys.iter().map(|fk| &fk.ref_table).collect();
-    let (fresh, referenced) = load(conn, target(request), &refs).await?;
+    let (fresh, referenced) = load(conn, target(request), &refs, opts.lock_timeout_secs).await?;
     // F04: rows as the server has them now, never as the designer saw them.
     let original = request.original.clone().map(|mut o| {
         o.has_rows = fresh.as_ref().and_then(|f| f.has_rows);

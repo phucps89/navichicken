@@ -191,7 +191,7 @@ impl Setup {
 
     async fn load(&self, name: &str) -> TableDesign {
         self.engine
-            .load_table_model(self.conn_id, &self.tref(name))
+            .load_table_model(&self.ctx, self.conn_id, &self.tref(name))
             .await
             .unwrap()
     }
@@ -568,6 +568,7 @@ async fn mysql_locking_alter_refused_then_runs_with_lock(kind: DataSourceKind, v
     let reload = s
         .engine
         .reload_table_design(
+            &s.ctx,
             s.conn_id,
             &s.tref("t"),
             design.table.clone(),
@@ -616,34 +617,79 @@ async fn pg_rewrite_blocked_by_default_then_runs_with_lock(kind: DataSourceKind,
     s.finish().await;
 }
 
+/// The error a busy table gave: `ddl.table_busy` from the reload (reading the
+/// table) or from the ALTER (the report's failure), whichever waited first.
+fn busy_error(out: nc_core::NcResult<GatedOutcome<DdlApplyReport>>) -> (String, String) {
+    match out {
+        Err(e) => (e.code, e.params.get("secs").cloned().unwrap_or_default()),
+        Ok(GatedOutcome::Done { value }) => {
+            assert_eq!(value.executed, 0, "{value:?}");
+            let e = value.failure.expect("busy").error;
+            (e.code, e.params.get("secs").cloned().unwrap_or_default())
+        }
+        Ok(other) => panic!("{other:?}"),
+    }
+}
+
+/// Applies `req` while `lock` holds the table in another session: the
+/// designer answers `ddl.table_busy` within 10 s and nothing ran.
+async fn assert_busy(s: &Setup, lock: &[&str], unlock: &str, design: &TableDesign) {
+    let mut draft = design.table.clone();
+    draft.columns.push(column("note", "varchar(20)"));
+    let req = request(Some(design), draft, LockMode::Safe);
+    let p = s.preview(&req).await;
+    let mut other = s.session().await;
+    Setup::exec(other.as_mut(), lock).await;
+    let started = Instant::now();
+    let out = s.apply(&req, &design.fingerprint, &p.preview_hash).await;
+    let elapsed = started.elapsed();
+    Setup::exec(other.as_mut(), &[unlock]).await;
+    assert_eq!(
+        busy_error(out),
+        (codes::DDL_TABLE_BUSY.to_owned(), "1".to_owned())
+    );
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(names(&s.load("t").await.table), ["id"]);
+}
+
 async fn pg_lock_timeout_reports_table_busy(kind: DataSourceKind, v: &str) {
     let s = setup(kind, v).await;
-    s.sql(&["CREATE TABLE t (id INT NOT NULL PRIMARY KEY)"])
-        .await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ])
+    .await;
     ProfileSettingsRepo::set_ddl_lock_timeout_secs(&s.ctx.profile.db, 1).unwrap();
     let design = s.load("t").await;
-    let mut draft = design.table.clone();
-    draft.columns.push(column("note", "text"));
-    let req = request(Some(&design), draft, LockMode::Safe);
-    let p = s.preview(&req).await;
-    // An open reader: its lock lets the reload read the table (and whether
-    // it has rows) but makes the ALTER wait.
-    let mut other = s.session().await;
-    other.begin().await.unwrap();
-    Setup::exec(other.as_mut(), &["LOCK TABLE t IN ACCESS SHARE MODE"]).await;
-    let started = Instant::now();
-    let report = done(
-        s.apply(&req, &design.fingerprint, &p.preview_hash)
-            .await
-            .unwrap(),
-    );
-    assert!(started.elapsed() < Duration::from_secs(10));
-    let failure = report.failure.expect("busy");
-    assert_eq!(failure.error.code, codes::DDL_TABLE_BUSY);
-    assert_eq!(failure.error.params["secs"], "1");
-    assert_eq!(report.executed, 0);
-    other.rollback().await.unwrap();
-    assert_eq!(names(&s.load("t").await.table), ["id"]);
+    // An exclusive lock: even reading the table (whether it has rows) waits.
+    assert_busy(
+        &s,
+        &["BEGIN", "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"],
+        "ROLLBACK",
+        &design,
+    )
+    .await;
+    // An open reader: the reload reads the table, the ALTER waits.
+    assert_busy(
+        &s,
+        &["BEGIN", "LOCK TABLE t IN ACCESS SHARE MODE"],
+        "ROLLBACK",
+        &design,
+    )
+    .await;
+    s.finish().await;
+}
+
+async fn mysql_lock_tables_reports_table_busy(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ])
+    .await;
+    ProfileSettingsRepo::set_ddl_lock_timeout_secs(&s.ctx.profile.db, 1).unwrap();
+    let design = s.load("t").await;
+    assert_busy(&s, &["LOCK TABLES t WRITE"], "UNLOCK TABLES", &design).await;
     s.finish().await;
 }
 
@@ -670,7 +716,14 @@ async fn design_concurrent_change_detected_and_draft_merged(kind: DataSourceKind
 
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("orders"), design.table, draft, None)
+        .reload_table_design(
+            &s.ctx,
+            s.conn_id,
+            &s.tref("orders"),
+            design.table,
+            draft,
+            None,
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -706,7 +759,14 @@ async fn mysql_partial_failure_reports_executed(kind: DataSourceKind, v: &str) {
 
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .reload_table_design(
+            &s.ctx,
+            s.conn_id,
+            &s.tref("t"),
+            design.table,
+            draft,
+            Some(applied),
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -747,7 +807,14 @@ async fn mysql_swap_then_failure_is_not_reoffered(kind: DataSourceKind, v: &str)
 
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .reload_table_design(
+            &s.ctx,
+            s.conn_id,
+            &s.tref("t"),
+            design.table,
+            draft,
+            Some(applied),
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -900,7 +967,7 @@ async fn design_defaults_roundtrip_without_false_diff(kind: DataSourceKind, v: &
     // default reads back as typed.
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, None)
+        .reload_table_design(&s.ctx, s.conn_id, &s.tref("t"), design.table, draft, None)
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -1000,6 +1067,7 @@ async fn mysql_respelled_check_after_apply(kind: DataSourceKind, v: &str) {
     let no_log = s
         .engine
         .reload_table_design(
+            &s.ctx,
             s.conn_id,
             &s.tref("t"),
             design.table.clone(),
@@ -1014,7 +1082,14 @@ async fn mysql_respelled_check_after_apply(kind: DataSourceKind, v: &str) {
     assert_eq!(kinds(&diff.changes), ["AddCheck"]);
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, report.applied)
+        .reload_table_design(
+            &s.ctx,
+            s.conn_id,
+            &s.tref("t"),
+            design.table,
+            draft,
+            report.applied,
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty());
@@ -1038,7 +1113,14 @@ async fn mysql_respelled_check_after_apply(kind: DataSourceKind, v: &str) {
     assert_eq!(kinds(&applied), ["AddCheck"], "{p:?} {report:?}");
     let reload = s
         .engine
-        .reload_table_design(s.conn_id, &s.tref("t"), design.table, draft, Some(applied))
+        .reload_table_design(
+            &s.ctx,
+            s.conn_id,
+            &s.tref("t"),
+            design.table,
+            draft,
+            Some(applied),
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -1087,6 +1169,7 @@ versions!(
         design_create_table_with_fk_roundtrip,
         design_rename_column_keeps_data,
         mysql_locking_alter_refused_then_runs_with_lock,
+        mysql_lock_tables_reports_table_busy,
         design_concurrent_change_detected_and_draft_merged,
         mysql_partial_failure_reports_executed,
         mysql_swap_then_failure_is_not_reoffered,

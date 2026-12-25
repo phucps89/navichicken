@@ -522,6 +522,7 @@ mod tests {
             database: "db".into(),
             schema: None,
             tables: None,
+            lock_timeout_secs: None,
         };
         let e = i.load_model(&scope).await.unwrap_err();
         assert_eq!(e.code, codes::DB_SERVER_ERROR);

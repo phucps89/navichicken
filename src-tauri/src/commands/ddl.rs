@@ -48,7 +48,8 @@ pub async fn load_table_model(
     conn_id: ConnectionId,
     table: TableRef,
 ) -> Result<TableDesign, IpcError> {
-    Ok(state.engine.load_table_model(conn_id, &table).await?)
+    let ctx = state.engine_ctx()?;
+    Ok(state.engine.load_table_model(&ctx, conn_id, &table).await?)
 }
 
 /// An empty table to design in `database` (and `schema`).
@@ -114,9 +115,10 @@ pub async fn reload_table_design(
     draft: Table,
     applied: Option<Vec<SchemaChange>>,
 ) -> Result<TableDesignReload, IpcError> {
+    let ctx = state.engine_ctx()?;
     Ok(state
         .engine
-        .reload_table_design(conn_id, &table, original, draft, applied)
+        .reload_table_design(&ctx, conn_id, &table, original, draft, applied)
         .await?)
 }
 

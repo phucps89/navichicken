@@ -62,6 +62,12 @@ pub struct ModelScope {
     pub database: String,
     pub schema: Option<String>,
     pub tables: Option<Vec<String>>,
+    /// How long each read waits for a lock on a table (the designer's DDL
+    /// lock timeout), `None`: as long as the metadata timeout allows. A
+    /// lock wait past it makes `has_rows` `None` ("may have rows"); on a
+    /// structural read it fails with `ddl.table_busy {secs}`.
+    #[serde(default)]
+    pub lock_timeout_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

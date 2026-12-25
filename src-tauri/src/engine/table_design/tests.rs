@@ -327,7 +327,14 @@ async fn reload_merges_and_keeps_rename() {
     h.fake.set_model(reread(&adding(&original, &["note"])));
     let reload = h
         .engine
-        .reload_table_design(cfg.id, &original.table, original.clone(), draft, None)
+        .reload_table_design(
+            &h.ctx,
+            cfg.id,
+            &original.table,
+            original.clone(),
+            draft,
+            None,
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -348,7 +355,14 @@ async fn reload_merges_and_keeps_rename() {
     // A table that is gone.
     let e = h
         .engine
-        .reload_table_design(cfg.id, &tref("gone"), original.clone(), original, None)
+        .reload_table_design(
+            &h.ctx,
+            cfg.id,
+            &tref("gone"),
+            original.clone(),
+            original,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::OBJECT_NOT_FOUND);
@@ -448,7 +462,14 @@ async fn reload_with_applied_log_does_not_reoffer_swap() {
     h.fake.set_model(server);
     let reload = h
         .engine
-        .reload_table_design(cfg.id, &tref("orders"), original, draft, Some(applied))
+        .reload_table_design(
+            &h.ctx,
+            cfg.id,
+            &tref("orders"),
+            original,
+            draft,
+            Some(applied),
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty(), "{:?}", reload.conflicts);
@@ -487,7 +508,14 @@ async fn reload_after_full_apply_adopts_server() {
     h.fake.set_model(server.clone());
     let reload = h
         .engine
-        .reload_table_design(cfg.id, &tref("orders"), original, draft, Some(applied))
+        .reload_table_design(
+            &h.ctx,
+            cfg.id,
+            &tref("orders"),
+            original,
+            draft,
+            Some(applied),
+        )
         .await
         .unwrap();
     assert!(reload.conflicts.is_empty());
@@ -616,7 +644,7 @@ async fn load_normalize_and_errors() {
     .await;
     let design = h
         .engine
-        .load_table_model(cfg.id, &original.table)
+        .load_table_model(&h.ctx, cfg.id, &original.table)
         .await
         .unwrap();
     assert_eq!(design.table, original);
@@ -624,7 +652,7 @@ async fn load_normalize_and_errors() {
     assert!(design.capabilities.checks);
     let e = h
         .engine
-        .load_table_model(cfg.id, &tref("gone"))
+        .load_table_model(&h.ctx, cfg.id, &tref("gone"))
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::OBJECT_NOT_FOUND);

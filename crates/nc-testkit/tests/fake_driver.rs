@@ -521,6 +521,7 @@ async fn fake_driver_scripts_ddl_hooks() {
         database: "shop".into(),
         schema: None,
         tables: Some(vec!["users".into()]),
+        lock_timeout_secs: None,
     };
     let loaded = sql.introspector().load_model(&scope).await.unwrap();
     assert_eq!(loaded.tables, vec![original]);

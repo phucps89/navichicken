@@ -312,7 +312,7 @@
       "preview_stale": "The statements to run no longer match the preview. Nothing was run; preview the changes again.",
       "lock_required": "Some statements lock or rewrite the table. They run only if you choose Run with lock.",
       "algorithm_unsupported": "The server cannot run statement {{statement}} online. You can run it again with a table lock.",
-      "table_busy": "Statement {{statement}} waited more than {{secs}} s for the table, which is in use. Try again later.",
+      "table_busy": "The table is in use: the wait for it went past {{secs}} s. Try again later.",
       "concurrent_index_failed": "Building the index {{index}} failed; the incomplete index was removed.",
       "object_header_unrecognized": "The text must start with a CREATE statement the app can read.",
       "object_kind_mismatch": "The text creates another kind of object ({{found}}) than the one opened ({{expected}}).",

@@ -394,7 +394,9 @@ pub mod codes {
     /// `params.statement` (1-based).
     pub const DDL_ALGORITHM_UNSUPPORTED: &str = "ddl.algorithm_unsupported";
     /// A statement waited longer than the lock timeout for the table;
-    /// `params.statement` (1-based), `params.secs`.
+    /// `params.statement` (1-based), `params.secs`. Reading the table for
+    /// the designer (`ModelScope::lock_timeout_secs`) gives it without
+    /// `statement` (with `table` when known).
     pub const DDL_TABLE_BUSY: &str = "ddl.table_busy";
     /// A Postgres `CREATE INDEX CONCURRENTLY` failed (the invalid index it
     /// left was dropped); `params.index`.

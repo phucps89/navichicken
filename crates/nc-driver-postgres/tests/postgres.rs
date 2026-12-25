@@ -2174,6 +2174,7 @@ async fn try_load(
         database: db.database.clone(),
         schema: schema.map(str::to_owned),
         tables: tables.map(strings),
+        lock_timeout_secs: None,
     };
     introspector(conn).load_model(&scope).await
 }
@@ -2419,6 +2420,7 @@ async fn pg_load_model_reads_everything(version: &str) {
         database: "nc_no_such_db".into(),
         schema: None,
         tables: None,
+        lock_timeout_secs: None,
     };
     let e = introspector(conn.as_ref())
         .load_model(&scope)

@@ -1742,6 +1742,7 @@ async fn load(conn: &dyn Connection, db: &TestDb, tables: Option<&[&str]>) -> Sc
         database: db.database.clone(),
         schema: None,
         tables: tables.map(|t| t.iter().map(|n| (*n).to_owned()).collect()),
+        lock_timeout_secs: None,
     };
     introspector(conn)
         .load_model(&scope)
@@ -2047,6 +2048,7 @@ async fn mysql_load_model_scope(version: &str) {
         database: "nc_no_such_db_4711".into(),
         schema: None,
         tables: None,
+        lock_timeout_secs: None,
     };
     let e = introspector(conn.as_ref())
         .load_model(&scope)
@@ -2426,6 +2428,7 @@ async fn mysql_load_model_with_broken_tables(version: &str) {
         database: db.database.clone(),
         schema: None,
         tables,
+        lock_timeout_secs: None,
     };
     // `SHOW CREATE TABLE` fails for it too: no partial list.
     let i = introspector(conn.as_ref());
@@ -2462,6 +2465,7 @@ async fn mysql_load_model_hidden_columns(version: &str) {
             database: db.database.clone(),
             schema: None,
             tables: Some(vec!["t".into()]),
+            lock_timeout_secs: None,
         };
         let e = introspector(limited.as_ref())
             .load_model(&scope)

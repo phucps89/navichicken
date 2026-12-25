@@ -992,6 +992,11 @@ struct Reader<'a> {
 /// database is `db.unknown_database`. A table whose structure cannot be read
 /// fails the whole call, so that it is never taken for a missing one; the
 /// error names it in `params.table`.
+///
+/// With `scope.lock_timeout_secs`, the reading session's `lock_wait_timeout`
+/// is that (the pool resets the session afterwards): a lock wait past it
+/// makes `has_rows` `None` and any other read fail with `ddl.table_busy
+/// {secs}`.
 pub(crate) async fn load_model(
     conn: Conn,
     server: &ServerVersion,
@@ -1003,14 +1008,39 @@ pub(crate) async fn load_model(
         scope,
         ignore_case: false,
     };
-    reader.prepare().await?;
-    let defaults = reader.defaults().await?;
-    let tables = reader.tables().await?;
+    let busy = |e| table_busy(e, scope.lock_timeout_secs);
+    reader.prepare().await.map_err(busy)?;
+    let defaults = reader.defaults().await.map_err(busy)?;
+    let tables = reader.tables().await.map_err(busy)?;
     Ok(SchemaModel {
         tables,
         defaults,
         ..SchemaModel::default()
     })
+}
+
+/// `ER_LOCK_WAIT_TIMEOUT`: a lock wait went past `lock_wait_timeout`.
+const LOCK_WAIT_TIMEOUT: &str = "1205";
+
+fn lock_wait(e: &NcError) -> bool {
+    e.params.get("server_code").map(String::as_str) == Some(LOCK_WAIT_TIMEOUT)
+}
+
+/// A read that waited past the scope's lock timeout (`secs`) is
+/// `ddl.table_busy {secs}` (keeping `table` and the server's detail); any
+/// other error is kept.
+fn table_busy(e: NcError, secs: Option<u32>) -> NcError {
+    match secs {
+        Some(secs) if lock_wait(&e) => {
+            let mut busy = NcError::new(codes::DDL_TABLE_BUSY).with_param("secs", secs);
+            if let Some(table) = e.params.get("table") {
+                busy = busy.with_param("table", table);
+            }
+            busy.detail = e.detail;
+            busy
+        }
+        _ => e,
+    }
 }
 
 impl Reader<'_> {
@@ -1043,6 +1073,10 @@ impl Reader<'_> {
         if self.mysql_at_least(8, 0, 30) {
             // A generated invisible primary key is part of the table.
             sql.push_str(", show_gipk_in_create_table_and_information_schema = 1");
+        }
+        if let Some(secs) = self.scope.lock_timeout_secs {
+            // Every read waits for a table lock this long at most.
+            sql.push_str(&format!(", lock_wait_timeout = {secs}"));
         }
         self.rows(&sql, vec![]).await?;
         let rows = self.rows("SELECT @@lower_case_table_names", vec![]).await?;
@@ -1416,11 +1450,13 @@ impl Reader<'_> {
     /// callers must treat it as "may have rows". It is the answer when the
     /// server refuses the query (no `SELECT` privilege, a discarded
     /// tablespace, ..), which says nothing against the structure. Timeouts and
-    /// lost connections are errors.
+    /// lost connections are errors. So is a lock wait, unless the scope bounds
+    /// it (`lock_timeout_secs`): then the table is busy, and may have rows.
     async fn has_rows(&mut self, table: &TableRef) -> NcResult<Option<bool>> {
         let sql = format!("SELECT 1 FROM {} LIMIT 1", MySqlDialect.qualified(table));
         match self.rows(&sql, vec![]).await {
             Ok(rows) => Ok(Some(!rows.is_empty())),
+            Err(e) if self.scope.lock_timeout_secs.is_some() && lock_wait(&e) => Ok(None),
             Err(e) if is_refused(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1510,6 +1546,26 @@ fn checks(rows: &[Row], ddl: &TableDdl) -> NcResult<Vec<Check>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_wait_is_table_busy_only_when_bounded() {
+        let wait = || {
+            NcError::new(codes::DB_SERVER_ERROR)
+                .with_param("server_code", "1205")
+                .with_param("table", "t")
+                .with_detail("lock wait")
+        };
+        let busy = table_busy(wait(), Some(3));
+        assert_eq!(busy.code, codes::DDL_TABLE_BUSY);
+        assert_eq!(busy.params["secs"], "3");
+        assert_eq!(busy.params["table"], "t");
+        assert!(!busy.params.contains_key("statement"));
+        assert_eq!(busy.detail.as_deref(), Some("lock wait"));
+        // Unbounded reads, and other errors, keep theirs.
+        assert_eq!(table_busy(wait(), None).code, codes::DB_SERVER_ERROR);
+        let other = NcError::new(codes::DB_SERVER_ERROR).with_param("server_code", "1");
+        assert_eq!(table_busy(other, Some(3)).code, codes::DB_SERVER_ERROR);
+    }
 
     fn lit(v: &str) -> Option<ColumnDefault> {
         Some(ColumnDefault::Literal { value: v.into() })
