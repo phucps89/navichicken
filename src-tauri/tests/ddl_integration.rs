@@ -24,8 +24,8 @@ use nc_core::model::{
 };
 use nc_core::{
     AuthConfig, AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment,
-    ExecOptions, ObjectKind, ObjectRef, ResultBuffer, SecretKind, SessionOptions, SqlSession,
-    TableRef, Timeouts, TlsConfig, TlsMode, Value, codes,
+    ExecOptions, ObjectKind, ObjectRef, PageRequest, ResultBuffer, SecretKind, SessionOptions,
+    SqlSession, TableRef, Timeouts, TlsConfig, TlsMode, Value, codes,
 };
 use nc_diff::diff_table;
 use nc_profile::{AppPaths, ConnectionRepo, ProfileSettingsRepo};
@@ -298,6 +298,43 @@ impl Setup {
         let conn = self.engine.connection(self.conn_id).unwrap();
         let introspector = conn.sql().unwrap().introspector();
         introspector.list_schemas(database).await.unwrap();
+    }
+
+    /// Runs each statement on a new session in `database`.
+    async fn sql_in(&self, database: &str, statements: &[&str]) {
+        let conn = self.engine.connection(self.conn_id).unwrap();
+        let mut session = conn
+            .sql()
+            .unwrap()
+            .open_session(SessionOptions {
+                database: Some(database.to_owned()),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        Self::exec(session.as_mut(), statements).await;
+    }
+
+    /// Reads the first page of `public.<table>` in `database` through the
+    /// engine's table-data path, as the grid does (it keeps an idle data
+    /// session in that database).
+    async fn page(&self, database: &str, table: &str) {
+        let table = TableRef {
+            database: database.to_owned(),
+            schema: Some("public".to_owned()),
+            name: table.to_owned(),
+        };
+        let req = PageRequest {
+            offset: 0,
+            limit: 10,
+            sort: Vec::new(),
+            filters: Vec::new(),
+            raw_where: None,
+        };
+        self.engine
+            .open_table_page(self.conn_id, &table, req)
+            .await
+            .unwrap();
     }
 
     /// Tables named `name` in the test database (and schema).
@@ -1415,6 +1452,12 @@ async fn pg_create_database_with_owner_and_encoding(kind: DataSourceKind, v: &st
     // template too: the app closes its own pools before it drops or copies.
     s.browse(ODD_NAME).await;
     s.browse("template1").await;
+    // Reading a table page keeps the engine's idle data session there too.
+    for db in [ODD_NAME, "template1"] {
+        s.sql_in(db, &["CREATE TABLE nc_page (id int PRIMARY KEY)"])
+            .await;
+        s.page(db, "nc_page").await;
+    }
     let copy = "nc từ template1";
     let report = s
         .object_op(create_database(copy, |a| a[5] = Some("template1".into())))
@@ -1422,6 +1465,7 @@ async fn pg_create_database_with_owner_and_encoding(kind: DataSourceKind, v: &st
         .unwrap();
     all_ran(&report);
     s.browse(copy).await;
+    s.page(copy, "nc_page").await;
     all_ran(&s.object_op(drop_db(copy)).await.unwrap());
     assert_eq!(s.count(&databases(copy)).await, 0);
 
@@ -1447,6 +1491,7 @@ async fn pg_create_database_with_owner_and_encoding(kind: DataSourceKind, v: &st
     drop(tab);
 
     s.browse(ODD_NAME).await;
+    s.page(ODD_NAME, "nc_page").await;
     all_ran(&s.object_op(drop_db(ODD_NAME)).await.unwrap());
     assert_eq!(s.count(&databases(ODD_NAME)).await, 0);
 

@@ -115,6 +115,16 @@ impl Default for DataState {
 }
 
 impl DataState {
+    /// Closes the idle data session in `database`, if there is one (it would
+    /// keep Postgres from dropping or copying that database). Waits for a
+    /// read running on it.
+    pub(super) async fn release(&self, database: &str) {
+        self.sessions
+            .lock()
+            .await
+            .remove(&Some(database.to_owned()));
+    }
+
     fn take_confirm(&self) -> Option<String> {
         self.edit_confirm
             .lock()

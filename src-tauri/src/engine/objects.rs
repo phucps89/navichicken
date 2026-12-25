@@ -14,7 +14,8 @@
 //! The driver may refuse an operation for what only the live server can
 //! tell (`check_object_op`, before rendering), and closes the app's own idle
 //! connections that would stop it (`release_for_object_op`, once confirmed,
-//! right before it runs). Other sessions are left alone: Postgres then
+//! right before it runs); the engine closes its own idle data session in
+//! that database too. Other sessions are left alone: Postgres then
 //! refuses with SQLSTATE 55006, reported as `ddl.database_in_use`.
 
 use super::ddl::DdlApplyReport;
@@ -73,8 +74,13 @@ impl Engine {
             &object,
             confirm_token,
             async {
-                // Confirmed: close the app's own idle connections in the way.
+                // Confirmed: close the app's own idle connections in the way:
+                // the driver's (Postgres metadata pools) and the engine's
+                // data session. Editor sessions are the user's: left alone.
                 sql.release_for_object_op(&op);
+                if let Some(db) = held_database(&op) {
+                    conn.data.release(db).await;
+                }
                 let mut report = self
                     .execute_ddl(&conn, database.as_deref(), &statements, &opts)
                     .await?;
@@ -92,14 +98,23 @@ impl Engine {
 /// database to drop or the template to copy, or it is the connection's own.
 const OBJECT_IN_USE: &str = "55006";
 
+/// The database `op` needs no other session in: the one it drops, or the
+/// template it copies (Postgres copies `template1` when none is named).
+fn held_database(op: &ObjectOp) -> Option<&str> {
+    match op {
+        ObjectOp::DropDatabase { name } => Some(name),
+        ObjectOp::CreateDatabase { template, .. } => {
+            Some(template.as_deref().unwrap_or("template1"))
+        }
+        _ => None,
+    }
+}
+
 /// Gives that refusal its own code, `ddl.database_in_use {database}`; the
 /// server's text stays in `detail`.
 fn in_use(op: &ObjectOp, error: &mut IpcError) {
-    let database = match op {
-        ObjectOp::DropDatabase { name } => name.as_str(),
-        // Postgres copies `template1` when no template is named.
-        ObjectOp::CreateDatabase { template, .. } => template.as_deref().unwrap_or("template1"),
-        _ => return,
+    let Some(database) = held_database(op) else {
+        return;
     };
     if error.params.get("sqlstate").map(String::as_str) == Some(OBJECT_IN_USE) {
         error.code = codes::DDL_DATABASE_IN_USE.to_owned();

@@ -1,10 +1,12 @@
 //! Database, schema and object operations, against `FakeDriver`.
 
 use super::*;
-use crate::engine::run::tests::{H, config, harness_with};
+use crate::engine::run::tests::{H, config, harness_with, user_cols, user_rows, users};
 use nc_core::NcError;
 use nc_core::ddl::{CharsetInfo, DdlStatement, Impact, explain};
-use nc_core::{DataSourceKind, Environment, ObjectKind, ObjectRef, SessionOptions, codes};
+use nc_core::{
+    DataSourceKind, Environment, ObjectKind, ObjectRef, SessionOptions, TableRef, codes,
+};
 use nc_testkit::FakeDriver;
 
 fn mysql_options() -> DatabaseOptions {
@@ -345,4 +347,55 @@ async fn database_in_use_has_its_own_code() {
         report.failure.expect("refused").error.code,
         codes::DB_SERVER_ERROR
     );
+}
+
+#[tokio::test]
+async fn dropping_a_database_releases_its_data_session_once_confirmed() {
+    let other = TableRef {
+        database: "other".into(),
+        ..users()
+    };
+    let fake = mysql("DROP DATABASE `shop`", true)
+        .with_table(users(), user_cols(), user_rows())
+        .with_table(other.clone(), user_cols(), user_rows());
+    let (h, id) = open(fake, Environment::Dev, false).await;
+    let page = || nc_core::PageRequest {
+        offset: 0,
+        limit: 10,
+        sort: Vec::new(),
+        filters: Vec::new(),
+        raw_where: None,
+    };
+    let opened = || h.fake.sessions_opened().len();
+    for t in [users(), other.clone()] {
+        h.engine.open_table_page(id, &t, page()).await.unwrap();
+    }
+    let before = opened();
+    // Kept: reading again opens no session.
+    h.engine
+        .open_table_page(id, &users(), page())
+        .await
+        .unwrap();
+    assert_eq!(opened(), before);
+
+    let op = drop_database("shop");
+    let (token, _) = needs_confirmation(apply(&h, id, &op, None).await.unwrap());
+    // Not confirmed yet: still kept.
+    h.engine
+        .open_table_page(id, &users(), page())
+        .await
+        .unwrap();
+    assert_eq!(opened(), before);
+    done(apply(&h, id, &op, Some(token)).await.unwrap());
+    let after_drop = opened();
+    assert_eq!(after_drop, before + 1, "the DDL session");
+    // `shop`'s data session was closed: the next read opens a new one;
+    // `other`'s is kept.
+    h.engine.open_table_page(id, &other, page()).await.unwrap();
+    assert_eq!(opened(), after_drop);
+    h.engine
+        .open_table_page(id, &users(), page())
+        .await
+        .unwrap();
+    assert_eq!(opened(), after_drop + 1);
 }
