@@ -323,6 +323,7 @@ describe("SqlEditorTab", () => {
           sql_preview: "DROP TABLE users",
           reason: { kind: "dangerous", reason: { t: "drop_table", v: { name: "users" } } },
           type_name: "users",
+          ddl: null,
         },
       ],
     };
@@ -363,7 +364,7 @@ describe("SqlEditorTab", () => {
     outcome = {
       kind: "needs_confirmation",
       token: "tok",
-      items: [{ statement_index: 0, sql_preview: "UPDATE users SET a = 1 WHERE id = 1", reason: { kind: "prod_write" }, type_name: null }],
+      items: [{ statement_index: 0, sql_preview: "UPDATE users SET a = 1 WHERE id = 1", reason: { kind: "prod_write" }, type_name: null, ddl: null }],
     };
     const view = await editor();
     press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
@@ -388,7 +389,7 @@ describe("SqlEditorTab", () => {
     outcome = {
       kind: "needs_confirmation",
       token: "tok",
-      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null }],
+      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null, ddl: null }],
     };
     const view = await editor();
     press(view, { key: "Enter", ctrlKey: true, shiftKey: true });
@@ -418,7 +419,7 @@ describe("SqlEditorTab", () => {
     outcome = {
       kind: "needs_confirmation",
       token: "tok",
-      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null }],
+      items: [{ statement_index: 0, sql_preview: "DELETE FROM users", reason: { kind: "prod_write" }, type_name: null, ddl: null }],
     };
     const user = userEvent.setup();
     renderWithProviders(<SqlEditorTab tab={tab()} active />);

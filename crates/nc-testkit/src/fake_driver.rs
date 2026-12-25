@@ -30,6 +30,12 @@
 //! - [`FakeDriver::fail_next_metadata`] makes the next introspector call fail.
 //! - A session whose connection was dropped fails every call with
 //!   `session.connection_lost` and is no longer in a transaction.
+//! - DDL hooks: [`FakeDriver::with_model`] / [`FakeDriver::set_model`]
+//!   (what `load_model` returns), [`FakeDriver::with_rendered`] (what
+//!   `render_changes` returns), [`FakeDriver::with_ddl_setup`],
+//!   [`FakeDriver::with_transactional_ddl`], [`FakeDriver::fail_statement`]
+//!   and [`FakeDriver::with_server`]; `ddl_failure` maps the codes
+//!   [`FAKE_ALGORITHM`] and [`FAKE_LOCK_TIMEOUT`].
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
 //!   to take a while ([`FakeDriver::slow_connect`]); every attempt's
 //!   [`ConnectParams`] is recorded.
@@ -38,6 +44,8 @@
 //! handle to inject failures and inspect what ran after giving the driver away.
 
 use async_trait::async_trait;
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement};
+use nc_core::model::{ModelScope, SchemaDiff, SchemaModel, Table};
 use nc_core::{
     Capabilities, ColumnInfo, ColumnMeta, CompletionTable, ConnectParams, Connection,
     ConnectionConfig, DataSourceKind, Driver, DriverInfo, ExecEvent, ExecOptions, ExecSink,
@@ -50,6 +58,13 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
+
+/// An error code the fake dialect's `ddl_failure` reads as
+/// [`DdlFailure::AlgorithmUnsupported`].
+pub const FAKE_ALGORITHM: &str = "fake.algorithm";
+/// An error code the fake dialect's `ddl_failure` reads as
+/// [`DdlFailure::LockTimeout`].
+pub const FAKE_LOCK_TIMEOUT: &str = "fake.lock_timeout";
 
 /// A transaction state change seen by the fake, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +114,17 @@ struct State {
     /// `affected` of the next writes, in order (then `write_result`).
     affected_queue: std::collections::VecDeque<u64>,
     inherited: Vec<TableRef>,
+    /// What `load_model` returns (the tables its scope names).
+    models: Vec<Table>,
+    /// What `render_changes` returns for a non-empty diff.
+    rendered: Vec<DdlStatement>,
+    ddl_setup: Vec<String>,
+    /// Sessions and dialects speak Postgres (transactional DDL).
+    transactional_ddl: bool,
+    /// Executing exactly this SQL fails with this error (the SQL is recorded).
+    failing: Vec<(String, NcError)>,
+    /// `server_info`'s product and version.
+    server: Option<ServerInfo>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -379,6 +405,61 @@ impl FakeDriver {
     pub fn sessions_opened(&self) -> Vec<SessionOptions> {
         lock(&self.state).sessions_opened.clone()
     }
+
+    /// `load_model` returns `table` when its scope names it.
+    #[must_use]
+    pub fn with_model(self, table: Table) -> Self {
+        self.set_model(table);
+        self
+    }
+
+    /// Replaces the model of the same table (or adds it), as a change made
+    /// on the server by someone else would.
+    pub fn set_model(&self, table: Table) -> &Self {
+        let mut st = lock(&self.state);
+        st.models.retain(|t| t.table != table.table);
+        st.models.push(table);
+        self
+    }
+
+    /// `render_changes` returns `statements` for any non-empty diff.
+    #[must_use]
+    pub fn with_rendered(self, statements: Vec<DdlStatement>) -> Self {
+        lock(&self.state).rendered = statements;
+        self
+    }
+
+    /// `ddl_session_setup` returns `statements` (default: none).
+    #[must_use]
+    pub fn with_ddl_setup(self, statements: Vec<String>) -> Self {
+        lock(&self.state).ddl_setup = statements;
+        self
+    }
+
+    /// When `on`, connections opened from now on speak the Postgres flavor
+    /// (DDL runs in transactions), whatever the kind.
+    #[must_use]
+    pub fn with_transactional_ddl(self, on: bool) -> Self {
+        lock(&self.state).transactional_ddl = on;
+        self
+    }
+
+    /// Every execute of exactly `sql` fails with `err` (the SQL is recorded).
+    pub fn fail_statement(&self, sql: &str, err: NcError) -> &Self {
+        lock(&self.state).failing.push((sql.to_owned(), err));
+        self
+    }
+
+    /// `server_info` reports `product` and `version` (default `Fake` /
+    /// `1.0.0`, which `ServerVersion::parse` refuses).
+    #[must_use]
+    pub fn with_server(self, product: &str, version: &str) -> Self {
+        lock(&self.state).server = Some(ServerInfo {
+            product: product.to_owned(),
+            version: version.to_owned(),
+        });
+        self
+    }
 }
 
 #[async_trait]
@@ -404,8 +485,13 @@ impl Driver for FakeDriver {
         if let Some(e) = st.fail_next_connect.take() {
             return Err(e);
         }
+        let flavor = if st.transactional_ddl {
+            SqlFlavor::Postgres
+        } else {
+            flavor_of(self.info.kind)
+        };
         Ok(Box::new(FakeConnection {
-            flavor: flavor_of(self.info.kind),
+            flavor,
             state: Arc::clone(&self.state),
             warnings: st.connect_warnings.clone(),
         }))
@@ -429,10 +515,10 @@ impl Connection for FakeConnection {
     }
 
     async fn server_info(&self) -> NcResult<ServerInfo> {
-        Ok(ServerInfo {
+        Ok(lock(&self.state).server.clone().unwrap_or(ServerInfo {
             product: "Fake".into(),
             version: "1.0.0".into(),
-        })
+        }))
     }
 
     async fn close(&self) {
@@ -453,6 +539,7 @@ impl SqlConnection for FakeConnection {
     fn dialect(&self) -> Arc<dyn SqlDialect> {
         Arc::new(FakeDialect {
             flavor: self.flavor,
+            state: Arc::clone(&self.state),
         })
     }
 
@@ -460,6 +547,7 @@ impl SqlConnection for FakeConnection {
         Arc::new(FakeIntrospector {
             dialect: FakeDialect {
                 flavor: self.flavor,
+                state: Arc::clone(&self.state),
             },
             state: Arc::clone(&self.state),
         })
@@ -713,6 +801,9 @@ impl FakeSession {
         if let Some(e) = st.fail_next.take() {
             return Err(e);
         }
+        if let Some((_, e)) = st.failing.iter().find(|(s, _)| s == sql) {
+            return Err(e.clone());
+        }
         Ok(st.slow)
     }
 
@@ -945,9 +1036,10 @@ impl SqlSession for FakeSession {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FakeDialect {
     flavor: SqlFlavor,
+    state: Shared,
 }
 
 impl SqlDialect for FakeDialect {
@@ -990,6 +1082,25 @@ impl SqlDialect for FakeDialect {
         match owner {
             Some(o) => format!("{}.{}", self.quote_ident(o), self.quote_ident(&t.name)),
             None => self.quote_ident(&t.name),
+        }
+    }
+
+    fn render_changes(&self, diff: &SchemaDiff, _opts: &DdlOptions) -> NcResult<Vec<DdlStatement>> {
+        if diff.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(lock(&self.state).rendered.clone())
+    }
+
+    fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
+        lock(&self.state).ddl_setup.clone()
+    }
+
+    fn ddl_failure(&self, e: &NcError) -> DdlFailure {
+        match e.code.as_str() {
+            FAKE_ALGORITHM => DdlFailure::AlgorithmUnsupported,
+            FAKE_LOCK_TIMEOUT => DdlFailure::LockTimeout,
+            _ => DdlFailure::Other,
         }
     }
 }
@@ -1131,6 +1242,27 @@ impl SchemaIntrospector for FakeIntrospector {
             self.dialect.qualified(&t),
             cols.join(",\n")
         ))
+    }
+
+    async fn load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel> {
+        self.injected_failure()?;
+        let tables = lock(&self.state)
+            .models
+            .iter()
+            .filter(|t| {
+                t.table.database == scope.database
+                    && t.table.schema == scope.schema
+                    && scope
+                        .tables
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&t.table.name))
+            })
+            .cloned()
+            .collect();
+        Ok(SchemaModel {
+            tables,
+            ..SchemaModel::default()
+        })
     }
 
     async fn completion_schema(

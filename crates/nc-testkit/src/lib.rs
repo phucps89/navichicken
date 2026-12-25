@@ -7,5 +7,5 @@ mod fake_driver;
 mod fake_kv;
 
 pub use fake_docs::FakeDocs;
-pub use fake_driver::{FakeDriver, TxEvent};
+pub use fake_driver::{FAKE_ALGORITHM, FAKE_LOCK_TIMEOUT, FakeDriver, TxEvent};
 pub use fake_kv::FakeKv;

@@ -158,7 +158,7 @@ describe("KeyHeader", () => {
         ? {
             kind: "needs_confirmation",
             token: "tok-1",
-            items: [{ statement_index: 0, sql_preview: 'UNLINK "\\xff\\xfe:\\x00k"', reason: { kind: "dangerous", reason: { t: "delete_keys", v: { count: 1 } } }, type_name: null }],
+            items: [{ statement_index: 0, sql_preview: 'UNLINK "\\xff\\xfe:\\x00k"', reason: { kind: "dangerous", reason: { t: "delete_keys", v: { count: 1 } } }, type_name: null, ddl: null }],
           }
         : { kind: "done", value: { t: "int", v: 1 } };
     await user.click(button("redis.key.delete"));

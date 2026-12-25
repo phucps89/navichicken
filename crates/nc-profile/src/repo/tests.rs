@@ -487,6 +487,32 @@ fn continue_on_error_defaults_off_and_persists() {
 }
 
 #[test]
+fn lock_timeout_setting_defaults_and_bounds() {
+    let (_d, db) = db();
+    assert_eq!(ProfileSettingsRepo::ddl_lock_timeout_secs(&db).unwrap(), 5);
+    for bad in [0, 601] {
+        let e = ProfileSettingsRepo::set_ddl_lock_timeout_secs(&db, bad).unwrap_err();
+        assert_eq!(e.code, nc_core::codes::SETTINGS_INVALID_LOCK_TIMEOUT);
+        assert_eq!(
+            (e.params["min"].as_str(), e.params["max"].as_str()),
+            ("1", "600")
+        );
+    }
+    assert_eq!(ProfileSettingsRepo::ddl_lock_timeout_secs(&db).unwrap(), 5);
+    ProfileSettingsRepo::set_ddl_lock_timeout_secs(&db, 30).unwrap();
+    assert_eq!(ProfileSettingsRepo::ddl_lock_timeout_secs(&db).unwrap(), 30);
+    for edge in [1, 600] {
+        ProfileSettingsRepo::set_ddl_lock_timeout_secs(&db, edge).unwrap();
+        assert_eq!(
+            ProfileSettingsRepo::ddl_lock_timeout_secs(&db).unwrap(),
+            edge
+        );
+    }
+    let all = ProfileSettingsRepo::all_on(&db.conn()).unwrap();
+    assert_eq!(all["ddl.lock_timeout_secs"], "600");
+}
+
+#[test]
 fn tabs_save_all_replaces_previous() {
     let (_d, db) = db();
     let tab = |id: &str, pos: i32| EditorTab {

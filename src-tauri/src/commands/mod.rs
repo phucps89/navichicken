@@ -6,6 +6,7 @@
 
 pub mod connections;
 pub mod data;
+pub mod ddl;
 pub mod explorer;
 pub mod export;
 pub mod history;

@@ -209,6 +209,7 @@ async fn redis_apply_prod_needs_confirmation_then_applies() {
             sql_preview: op.preview(),
             reason: ConfirmReasonView::ProdWrite,
             type_name: None,
+            ddl: None,
         }]
     );
     assert!(kv.ops().is_empty(), "nothing is sent before confirmation");

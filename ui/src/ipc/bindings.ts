@@ -169,6 +169,8 @@ export const commands = {
 	 * for [`preview_edits`]).
 	 */
 	applyEdits: (connId: ConnectionId, table: TableRef_Deserialize, edits: RowEditInput[], only: boolean, confirmToken: string | null, options?: InvokeOptions) => typedError<ApplyOutcome_Serialize, IpcError_Serialize>(__TAURI_INVOKE("apply_edits", { connId, table, edits, only, confirmToken }, options)),
+	getDdlSettings: (options?: InvokeOptions) => typedError<DdlSettings, IpcError_Serialize>(__TAURI_INVOKE("get_ddl_settings", undefined, options)),
+	setDdlSettings: (settings: DdlSettings, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_ddl_settings", { settings }, options)),
 	/**
 	 * Writes every buffered row of the result (full values, not previews) as
 	 * CSV or JSON to `path`. The summary warns when the result had been cut at
@@ -460,6 +462,11 @@ export type ConfirmItem_Deserialize = {
 	 *  or a Postgres schema), from [`DangerReason::confirm_name`].
 	 */
 	type_name?: string | null,
+	/**
+	 *  The labels of a DDL statement from a preview (`None` for SQL
+	 *  scripts, grid edits, Redis and MongoDB operations).
+	 */
+	ddl?: DdlItemInfo | null,
 };
 
 /**  One statement (or typed operation) the user must confirm. */
@@ -477,6 +484,11 @@ export type ConfirmItem_Serialize = {
 	 *  or a Postgres schema), from [`DangerReason::confirm_name`].
 	 */
 	type_name: string | null,
+	/**
+	 *  The labels of a DDL statement from a preview (`None` for SQL
+	 *  scripts, grid edits, Redis and MongoDB operations).
+	 */
+	ddl: DdlItemInfo | null,
 };
 
 /**  Why a statement needs confirming (IPC form of [`nc_core::ConfirmReason`]). */
@@ -779,6 +791,20 @@ export type DangerReason = { t: "drop_database"; v: {
 } };
 
 export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
+
+/**  The labels of a previewed DDL statement, shown in its confirmation item. */
+export type DdlItemInfo = {
+	impact: Impact,
+	data_loss: boolean,
+	/**  Translated as `ddl.explain.<key>`. */
+	explain_key: string,
+	params: { [key in string]: string },
+};
+
+export type DdlSettings = {
+	/**  How long a DDL statement waits for a table lock (1–600 s, default 5). */
+	lock_timeout_secs: number,
+};
 
 /**  A page of documents as grid columns and rows. */
 export type DocPage = DocPage_Serialize | DocPage_Deserialize;
@@ -1384,6 +1410,20 @@ export type HostKeyPrompt = {
 	 */
 	known_key_types: string[],
 };
+
+/**
+ *  What running a statement does to the table while it runs, from the
+ *  weakest to the strongest (the order `Ord` uses).
+ */
+export type Impact = 
+/**  Metadata only. */
+"instant" | 
+/**  Rebuilt online; reads and writes go on. */
+"in_place" | 
+/**  The table is copied or rewritten. */
+"rewrite" | 
+/**  Writes (or all access) wait while it runs. */
+"locking";
 
 export type ImportItem = ImportItem_Serialize | ImportItem_Deserialize;
 

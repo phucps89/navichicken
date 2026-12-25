@@ -15,6 +15,7 @@ const dropOrders: ConfirmItem_Serialize = {
   sql_preview: "DROP TABLE Orders",
   reason: { kind: "dangerous", reason: { t: "drop_table", v: { name: "Orders" } } },
   type_name: "Orders",
+  ddl: null,
 };
 
 const update: ConfirmItem_Serialize = {
@@ -22,6 +23,7 @@ const update: ConfirmItem_Serialize = {
   sql_preview: "UPDATE users SET name = 'An' WHERE id = 1",
   reason: { kind: "prod_write" },
   type_name: null,
+  ddl: null,
 };
 
 function show(items: ConfirmItem_Serialize[]) {
@@ -67,6 +69,7 @@ describe("ConfirmDialog", () => {
       sql_preview: "DROP DATABASE shop",
       reason: { kind: "dangerous", reason: { t: "drop_database", v: { name: "shop" } } },
       type_name: "shop",
+      ddl: null,
     };
     const { dialog, onConfirm } = show([dropOrders, dropDb]);
     const confirm = within(dialog).getByRole("button", { name: t("safety.confirm.confirm") });
@@ -159,6 +162,7 @@ describe("ConfirmDialog", () => {
         sql_preview: "ALTER TABLE orders DROP COLUMN note",
         reason: { kind: "dangerous", reason },
         type_name: null,
+        ddl: null,
       },
     ]);
     const item = within(dialog).getByText(confirmReasonText(t, { kind: "dangerous", reason }), { exact: false });

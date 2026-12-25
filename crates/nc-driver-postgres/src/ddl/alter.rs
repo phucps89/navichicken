@@ -351,6 +351,7 @@ impl Alter<'_> {
                     explain::PG_ADD_INDEX_CONCURRENTLY,
                 )
                 .non_transactional()
+                .no_lock_timeout()
                 .param("index", name)
                 .cleanup(&cleanup),
             );
@@ -391,6 +392,7 @@ impl Alter<'_> {
                 explain::PG_DROP_INDEX_CONCURRENTLY,
             )
             .non_transactional()
+            .no_lock_timeout()
             .param("name", name)
             .cleanup(format!("DROP INDEX CONCURRENTLY IF EXISTS {target}"))
         } else {
@@ -486,6 +488,7 @@ impl Alter<'_> {
             out.push(named(
                 DdlStatement::new(sql, Impact::InPlace, validate)
                     .non_transactional()
+                    .no_lock_timeout()
                     .cleanup(drop),
             ));
         }

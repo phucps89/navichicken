@@ -44,7 +44,7 @@ function typeIn(name: string, text: string) {
 const tabNow = () => useTabs.getState().tabs[0]!;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MERGE = '[{$match: {status: "paid"}}, {$merge: {into: "paid"}}]';
-const confirmItem = (preview: string) => ({ statement_index: 0, sql_preview: preview, reason: { kind: "prod_write" }, type_name: null });
+const confirmItem = (preview: string) => ({ statement_index: 0, sql_preview: preview, reason: { kind: "prod_write" }, type_name: null, ddl: null });
 
 describe("MongoQueryTab", () => {
   it("MongoQueryTab_find_and_aggregate_modes_run", async () => {

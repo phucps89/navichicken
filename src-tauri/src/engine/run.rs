@@ -39,6 +39,7 @@
 //! the mode re-read from the server), never send a pre-split tail.
 
 use super::data::{Editability, editability};
+use super::ddl::DdlItemInfo;
 use super::sessions::{CANCEL_GRACE, EditorSession, OpenConnection, blocking, ends_session};
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
@@ -134,6 +135,9 @@ pub struct ConfirmItem {
     /// The name the user must type back (Prod: dropping a database, a table
     /// or a Postgres schema), from [`DangerReason::confirm_name`].
     pub type_name: Option<String>,
+    /// The labels of a DDL statement from a preview (`None` for SQL
+    /// scripts, grid edits, Redis and MongoDB operations).
+    pub ddl: Option<DdlItemInfo>,
 }
 
 /// One result of a statement: a result set, a row count, or the error.
@@ -1110,12 +1114,30 @@ where
     if items.is_empty() {
         return Err(NcError::new(codes::APP_INTERNAL).with_detail("gated operation without items"));
     }
+    let gate = gate_kinds(&items, conn.config.environment, conn.config.read_only);
+    gated_with(conn, purpose, payload, gate, confirm_token, run).await
+}
+
+/// [`gated`] with the gate already decided (by [`gate_kinds`], or by
+/// [`super::ddl::ddl_gate`] for DDL): the confirmation and token rules are
+/// [`gated`]'s, and so are the caller duties.
+pub(super) async fn gated_with<T, F>(
+    conn: &OpenConnection,
+    purpose: &str,
+    payload: &impl Serialize,
+    gate: Gate,
+    confirm_token: Option<String>,
+    run: F,
+) -> NcResult<GatedOutcome<T>>
+where
+    F: Future<Output = NcResult<T>>,
+{
     let issued = if confirm_token.is_some() {
         conn.take_op_confirm()
     } else {
         None
     };
-    match gate_kinds(&items, conn.config.environment, conn.config.read_only) {
+    match gate {
         Gate::Allow => {}
         Gate::Blocked { code, .. } => {
             return Ok(GatedOutcome::Blocked {
@@ -1180,6 +1202,7 @@ fn confirm_item(i: usize, decision: &SafetyDecision, text: &str) -> Option<Confi
             ConfirmReason::Dangerous(r) => ConfirmReasonView::Dangerous { reason: r.clone() },
         },
         type_name,
+        ddl: None,
     })
 }
 

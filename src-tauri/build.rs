@@ -75,6 +75,8 @@ const COMMANDS: &[&str] = &[
     "count_rows",
     "preview_edits",
     "apply_edits",
+    "get_ddl_settings",
+    "set_ddl_settings",
     "export_result",
     "copy_rows",
     "list_databases",

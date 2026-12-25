@@ -218,7 +218,7 @@ describe("MongoCollectionTab", () => {
       find: (n) => (n === 0 ? resultView("r1") : resultView("r2", { page: page({ rows: rows().slice(1) }) })),
       write: (n) =>
         n === 0
-          ? { kind: "needs_confirmation", token: "tok", items: [{ statement_index: 0, sql_preview: "db.orders.deleteMany(…)", reason: { kind: "prod_write" }, type_name: null }] }
+          ? { kind: "needs_confirmation", token: "tok", items: [{ statement_index: 0, sql_preview: "db.orders.deleteMany(…)", reason: { kind: "prod_write" }, type_name: null, ddl: null }] }
           : { kind: "done", value: { result: { t: "deleted", v: { count: 1 } }, warnings: [] } },
     });
     const user = userEvent.setup();

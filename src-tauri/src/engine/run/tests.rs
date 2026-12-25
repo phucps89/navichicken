@@ -516,6 +516,7 @@ async fn run_needs_confirmation_on_prod_write_then_runs_with_token() {
             sql_preview: "INSERT INTO t VALUES (1)".into(),
             reason: ConfirmReasonView::ProdWrite,
             type_name: None,
+            ddl: None,
         }]
     );
     assert!(h.fake.executed().is_empty());
@@ -1888,6 +1889,7 @@ async fn gated_prod_write_needs_token_then_runs_once() {
             sql_preview: op.preview(),
             reason: ConfirmReasonView::ProdWrite,
             type_name: None,
+            ddl: None,
         }]
     );
     assert!(kv.ops().is_empty(), "nothing runs before confirmation");

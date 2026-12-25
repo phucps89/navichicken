@@ -13,6 +13,7 @@
 
 mod connect;
 pub mod data;
+pub mod ddl;
 pub mod find;
 pub mod host_keys;
 pub mod mongo;

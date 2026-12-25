@@ -33,6 +33,7 @@ const prodWrite = (preview: string): ConfirmItem_Serialize => ({
   sql_preview: preview,
   reason: { kind: "prod_write" },
   type_name: null,
+  ddl: null,
 });
 
 const flushAll: ConfirmItem_Serialize = {
@@ -40,6 +41,7 @@ const flushAll: ConfirmItem_Serialize = {
   sql_preview: "FLUSHALL",
   reason: { kind: "dangerous", reason: { t: "flush_all", v: { name: "cache-prod" } } },
   type_name: "cache-prod",
+  ddl: null,
 };
 
 type Outcome = GatedOutcome_Serialize<string>;

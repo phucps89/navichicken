@@ -447,6 +447,7 @@ async fn mongo_aggregate_merge_on_prod_needs_confirmation() {
             sql_preview: format!("db.orders.aggregate({})", merge.pipeline),
             reason: ConfirmReasonView::ProdWrite,
             type_name: None,
+            ddl: None,
         }]
     );
     assert!(h.mongo_history().is_empty(), "nothing ran");
@@ -551,6 +552,7 @@ async fn mongo_delete_always_confirms_and_warns_missing() {
                 }
             },
             type_name: None,
+            ddl: None,
         }]
     );
     assert!(docs.writes().is_empty(), "nothing sent before confirmation");

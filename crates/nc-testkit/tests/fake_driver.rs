@@ -473,3 +473,149 @@ async fn limit_offset_count_and_queued_affected() {
     let i = conn.as_sql().unwrap().introspector();
     assert!(i.has_inheritance_children(&users()).await.unwrap());
 }
+
+fn model(has_rows: Option<bool>) -> nc_core::model::Table {
+    nc_core::model::Table {
+        id: nc_core::model::ElementId::new(),
+        table: users(),
+        columns: Vec::new(),
+        primary_key: None,
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        options: Default::default(),
+        referenced_by: Vec::new(),
+        has_rows,
+        unsupported: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn fake_driver_scripts_ddl_hooks() {
+    use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, Impact, LockMode, ServerVersion};
+    use nc_core::model::{ModelScope, SchemaChange, SchemaDiff};
+
+    let rendered = vec![DdlStatement::new(
+        "ALTER TABLE users ADD c int",
+        Impact::Instant,
+        "k",
+    )];
+    let original = model(Some(false));
+    let driver = FakeDriver::new()
+        .with_model(original.clone())
+        .with_rendered(rendered.clone())
+        .with_ddl_setup(vec!["SET fake_lock_timeout = 5".into()])
+        .with_server("MySQL", "8.0.36");
+    let conn = driver.connect(params()).await.unwrap();
+
+    let info = conn.server_info().await.unwrap();
+    assert_eq!(
+        (info.product.as_str(), info.version.as_str()),
+        ("MySQL", "8.0.36")
+    );
+    let server = ServerVersion::parse(&info).unwrap();
+    assert_eq!((server.major, server.minor, server.patch), (8, 0, 36));
+
+    let sql = conn.as_sql().unwrap();
+    let scope = ModelScope {
+        database: "shop".into(),
+        schema: None,
+        tables: Some(vec!["users".into()]),
+    };
+    let loaded = sql.introspector().load_model(&scope).await.unwrap();
+    assert_eq!(loaded.tables, vec![original]);
+    driver.set_model(model(Some(true)));
+    let loaded = sql.introspector().load_model(&scope).await.unwrap();
+    assert_eq!(loaded.tables.len(), 1);
+    assert_eq!(loaded.tables[0].has_rows, Some(true));
+    let other = ModelScope {
+        tables: Some(vec!["orders".into()]),
+        ..scope
+    };
+    assert!(
+        sql.introspector()
+            .load_model(&other)
+            .await
+            .unwrap()
+            .tables
+            .is_empty()
+    );
+
+    let dialect = sql.dialect();
+    let opts = DdlOptions {
+        server,
+        lock_mode: LockMode::Safe,
+        lock_timeout_secs: 5,
+        statement_timeout_secs: None,
+    };
+    assert!(
+        dialect
+            .render_changes(&SchemaDiff::default(), &opts)
+            .unwrap()
+            .is_empty()
+    );
+    let diff = SchemaDiff {
+        changes: vec![SchemaChange::DropTable { table: users() }],
+        tables: Vec::new(),
+    };
+    assert_eq!(dialect.render_changes(&diff, &opts).unwrap(), rendered);
+    assert_eq!(
+        dialect.ddl_session_setup(&opts),
+        vec!["SET fake_lock_timeout = 5"]
+    );
+    assert_eq!(
+        dialect.ddl_failure(&NcError::new(nc_testkit::FAKE_ALGORITHM)),
+        DdlFailure::AlgorithmUnsupported
+    );
+    assert_eq!(
+        dialect.ddl_failure(&NcError::new(nc_testkit::FAKE_LOCK_TIMEOUT)),
+        DdlFailure::LockTimeout
+    );
+    assert_eq!(
+        dialect.ddl_failure(&NcError::new(codes::DB_SERVER_ERROR)),
+        DdlFailure::Other
+    );
+
+    // A failing statement fails every time, and is recorded as sent.
+    driver.fail_statement("ALTER TABLE users ADD c int", NcError::new("fake.boom"));
+    let mut session = sql.open_session(SessionOptions::default()).await.unwrap();
+    let mut buf = ResultBuffer::new(10, 1 << 20);
+    for _ in 0..2 {
+        let e = session
+            .execute(
+                "ALTER TABLE users ADD c int",
+                &ExecOptions::default(),
+                &mut buf,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "fake.boom");
+    }
+    session
+        .execute(
+            "ALTER TABLE users ADD d int",
+            &ExecOptions::default(),
+            &mut buf,
+        )
+        .await
+        .unwrap();
+    assert_eq!(driver.executed().len(), 3);
+
+    // Transactional DDL: the fake speaks Postgres.
+    assert_eq!(session.flavor(), nc_core::SqlFlavor::MySql);
+    let pg = FakeDriver::new().with_transactional_ddl(true);
+    let conn = pg.connect(params()).await.unwrap();
+    let sql = conn.as_sql().unwrap();
+    assert_eq!(sql.dialect().flavor(), nc_core::SqlFlavor::Postgres);
+    let session = sql.open_session(SessionOptions::default()).await.unwrap();
+    assert_eq!(session.flavor(), nc_core::SqlFlavor::Postgres);
+    // The default server is one `ServerVersion::parse` refuses.
+    let info = FakeDriver::new()
+        .connect(params())
+        .await
+        .unwrap()
+        .server_info()
+        .await
+        .unwrap();
+    assert!(ServerVersion::parse(&info).is_err());
+}

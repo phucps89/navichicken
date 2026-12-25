@@ -210,7 +210,7 @@ describe("Console", () => {
         : {
             kind: "needs_confirmation",
             token: "tok",
-            items: [{ statement_index: 0, sql_preview: "FLUSHALL", reason: { kind: "dangerous", reason: { t: "flush_all", v: { name: "cache" } } }, type_name: "cache" }],
+            items: [{ statement_index: 0, sql_preview: "FLUSHALL", reason: { kind: "dangerous", reason: { t: "flush_all", v: { name: "cache" } } }, type_name: "cache", ddl: null }],
           };
     const user = userEvent.setup();
     setup("Prod");
@@ -233,7 +233,7 @@ describe("Console", () => {
     answer = () => ({
       kind: "needs_confirmation",
       token: "tok",
-      items: [{ statement_index: 0, sql_preview: "FLUSHDB", reason: { kind: "dangerous", reason: { t: "flush_db", v: { db: 0 } } }, type_name: null }],
+      items: [{ statement_index: 0, sql_preview: "FLUSHDB", reason: { kind: "dangerous", reason: { t: "flush_db", v: { db: 0 } } }, type_name: null, ddl: null }],
     });
     const user = userEvent.setup();
     setup();

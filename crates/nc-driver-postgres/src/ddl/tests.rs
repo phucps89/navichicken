@@ -1057,7 +1057,20 @@ fn rewrite_and_locking_require_lock() {
             "{}",
             s.sql
         );
+        // Only what blocks no reader or writer waits without lock_timeout.
+        let unblocking =
+            s.sql.contains(" CONCURRENTLY ") || s.sql.contains(" VALIDATE CONSTRAINT ");
+        assert_eq!(s.no_lock_timeout, unblocking, "{}", s.sql);
+        assert!(!(s.no_lock_timeout && s.transactional), "{}", s.sql);
     }
+    assert!(
+        all.iter()
+            .any(|s| s.no_lock_timeout && s.sql.contains("VALIDATE"))
+    );
+    assert!(
+        all.iter()
+            .any(|s| s.no_lock_timeout && s.sql.starts_with("CREATE"))
+    );
 }
 
 /// Every change a statement names, in statement order; and every change no
@@ -1392,6 +1405,7 @@ fn statements_outside_the_transaction_run_after_it() {
         statements.last().unwrap().sql,
         "DROP INDEX CONCURRENTLY \"public\".\"t_v\""
     );
+    assert!(statements.last().unwrap().no_lock_timeout);
 
     // A foreign key to the table's own new unique key waits for it.
     let statements = rendered(

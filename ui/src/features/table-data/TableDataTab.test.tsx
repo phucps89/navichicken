@@ -130,6 +130,7 @@ beforeEach(async () => {
                   sql_preview: "DELETE FROM `shop`.`users` WHERE `id` = 1",
                   reason: { kind: "prod_write" },
                   type_name: null,
+                  ddl: null,
                 },
               ],
             };

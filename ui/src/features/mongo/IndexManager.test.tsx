@@ -54,7 +54,7 @@ describe("IndexManager", () => {
       write: (n, op, token) => {
         if (token === null) {
           const preview = op.t === "drop_index" ? 'db.orders.dropIndex("status_1")' : "db.orders.createIndex({qty: -1})";
-          return { kind: "needs_confirmation", token: `tok${n}`, items: [{ statement_index: 0, sql_preview: preview, reason: { kind: "prod_write" }, type_name: null }] };
+          return { kind: "needs_confirmation", token: `tok${n}`, items: [{ statement_index: 0, sql_preview: preview, reason: { kind: "prod_write" }, type_name: null, ddl: null }] };
         }
         return op.t === "drop_index"
           ? { kind: "done", value: { result: { t: "index_dropped" }, warnings: [] } }
@@ -127,7 +127,7 @@ describe("IndexManager", () => {
     const { calls } = setup({
       write: (_n, op, token) =>
         op.t === "drop_index" && token === null
-          ? { kind: "needs_confirmation", token: "tok", items: [{ statement_index: 0, sql_preview: "db.orders.dropIndex(…)", reason: { kind: "prod_write" }, type_name: null }] }
+          ? { kind: "needs_confirmation", token: "tok", items: [{ statement_index: 0, sql_preview: "db.orders.dropIndex(…)", reason: { kind: "prod_write" }, type_name: null, ddl: null }] }
           : { kind: "done", value: { result: { t: "index_created", v: { name: "qty_1" } }, warnings: [] } },
     });
     const user = userEvent.setup();

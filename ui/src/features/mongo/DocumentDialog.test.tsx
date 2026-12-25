@@ -56,7 +56,7 @@ describe("DocumentDialog", () => {
       documentText: () => DOC1_TEXT,
       write: (n) =>
         n === 0
-          ? needsConfirmation([{ statement_index: 0, sql_preview: "db.orders.replaceOne(…)", reason: { kind: "prod_write" }, type_name: null }])
+          ? needsConfirmation([{ statement_index: 0, sql_preview: "db.orders.replaceOne(…)", reason: { kind: "prod_write" }, type_name: null, ddl: null }])
           : updated,
     });
     await ready(calls);
@@ -175,6 +175,7 @@ describe("DocumentDialog", () => {
                 sql_preview: sqlPreview,
                 reason: { kind: "dangerous", reason: { t: "delete_documents", v: { collection: "orders", count: 2 } } },
                 type_name: null,
+                ddl: null,
               },
             ])
           : { kind: "done", value: { result: { t: "deleted", v: { count: 2 } }, warnings: [] } },

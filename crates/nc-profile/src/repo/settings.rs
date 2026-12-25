@@ -1,11 +1,13 @@
 use super::db_err;
 use crate::ProfileDb;
-use nc_core::NcResult;
+use nc_core::ddl::{DEFAULT_LOCK_TIMEOUT_SECS, LOCK_TIMEOUT_RANGE};
+use nc_core::{NcError, NcResult, codes};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
 const HISTORY_ENABLED: &str = "history_enabled";
 const CONTINUE_ON_ERROR: &str = "run.continue_on_error";
+const DDL_LOCK_TIMEOUT_SECS: &str = "ddl.lock_timeout_secs";
 
 pub struct ProfileSettingsRepo;
 
@@ -27,6 +29,25 @@ impl ProfileSettingsRepo {
 
     pub fn set_continue_on_error(db: &ProfileDb, on: bool) -> NcResult<()> {
         Self::set(db, CONTINUE_ON_ERROR, &on.to_string())
+    }
+
+    /// How long a DDL statement waits for a table lock, in seconds;
+    /// [`DEFAULT_LOCK_TIMEOUT_SECS`] when unset (or unreadable).
+    pub fn ddl_lock_timeout_secs(db: &ProfileDb) -> NcResult<u32> {
+        Ok(Self::get(db, DDL_LOCK_TIMEOUT_SECS)?
+            .and_then(|v| v.parse().ok())
+            .filter(|s| LOCK_TIMEOUT_RANGE.contains(s))
+            .unwrap_or(DEFAULT_LOCK_TIMEOUT_SECS))
+    }
+
+    /// `settings.invalid_lock_timeout` outside [`LOCK_TIMEOUT_RANGE`].
+    pub fn set_ddl_lock_timeout_secs(db: &ProfileDb, secs: u32) -> NcResult<()> {
+        if !LOCK_TIMEOUT_RANGE.contains(&secs) {
+            return Err(NcError::new(codes::SETTINGS_INVALID_LOCK_TIMEOUT)
+                .with_param("min", LOCK_TIMEOUT_RANGE.start())
+                .with_param("max", LOCK_TIMEOUT_RANGE.end()));
+        }
+        Self::set(db, DDL_LOCK_TIMEOUT_SECS, &secs.to_string())
     }
 
     fn get(db: &ProfileDb, key: &str) -> NcResult<Option<String>> {

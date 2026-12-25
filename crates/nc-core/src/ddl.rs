@@ -133,6 +133,13 @@ pub struct DdlStatement {
     /// Best-effort SQL the executor runs when this statement fails (e.g. drop
     /// the invalid index a failed Postgres concurrent build leaves).
     pub cleanup_on_failure: Option<String>,
+    /// Its lock blocks neither reads nor writes, but it may wait long for
+    /// it (Postgres `CREATE` / `DROP INDEX CONCURRENTLY` and `VALIDATE
+    /// CONSTRAINT` wait for every older transaction in the database): the
+    /// executor runs it with `lock_timeout = 0`, bounded by the query
+    /// timeout only.
+    #[serde(default)]
+    pub no_lock_timeout: bool,
     /// The changes this statement carries out, as indices into the rendered
     /// `SchemaDiff::changes`: one, or every member of a MySQL change group.
     /// A change may give several statements, and a Postgres one may have
@@ -157,6 +164,7 @@ impl DdlStatement {
             transactional: true,
             requires_lock: false,
             cleanup_on_failure: None,
+            no_lock_timeout: false,
             changes: Vec::new(),
         }
     }
@@ -182,6 +190,12 @@ impl DdlStatement {
     #[must_use]
     pub fn param(mut self, k: &str, v: impl ToString) -> Self {
         self.params.insert(k.to_owned(), v.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn no_lock_timeout(mut self) -> Self {
+        self.no_lock_timeout = true;
         self
     }
 
@@ -517,16 +531,17 @@ mod tests {
     fn ddl_statement_builder() {
         let s = DdlStatement::new("ALTER TABLE t ADD c int", Impact::Instant, "k");
         assert!(s.transactional);
-        assert!(!s.data_loss && !s.requires_lock);
+        assert!(!s.data_loss && !s.requires_lock && !s.no_lock_timeout);
         assert_eq!(s.cleanup_on_failure, None);
         assert!(s.params.is_empty() && s.changes.is_empty());
         let s = s
             .data_loss()
             .non_transactional()
             .requires_lock()
+            .no_lock_timeout()
             .param("column", "c")
             .cleanup("DROP INDEX IF EXISTS i");
-        assert!(s.data_loss && s.requires_lock && !s.transactional);
+        assert!(s.data_loss && s.requires_lock && !s.transactional && s.no_lock_timeout);
         assert_eq!(s.params["column"], "c");
         assert_eq!(
             s.cleanup_on_failure.as_deref(),
@@ -539,6 +554,17 @@ mod tests {
             (*LOCK_TIMEOUT_RANGE.start(), *LOCK_TIMEOUT_RANGE.end()),
             (1, 600)
         );
+    }
+
+    #[test]
+    fn ddl_statement_reads_without_newer_fields() {
+        let json = serde_json::json!({
+            "sql": "a", "impact": "instant", "data_loss": false, "explain_key": "k",
+            "params": {}, "transactional": true, "requires_lock": false,
+            "cleanup_on_failure": null
+        });
+        let s: DdlStatement = serde_json::from_value(json).unwrap();
+        assert!(!s.no_lock_timeout && s.changes.is_empty());
     }
 
     #[test]

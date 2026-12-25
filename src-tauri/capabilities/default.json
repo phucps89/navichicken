@@ -75,6 +75,8 @@
     "allow-count-rows",
     "allow-preview-edits",
     "allow-apply-edits",
+    "allow-get-ddl-settings",
+    "allow-set-ddl-settings",
     "allow-export-result",
     "allow-copy-rows",
     "allow-list-databases",
