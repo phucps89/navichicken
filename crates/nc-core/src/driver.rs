@@ -2,7 +2,7 @@
 //! only talks to these traits, so they must stay object-safe.
 
 use crate::config::{ConnectionConfig, DataSourceKind};
-use crate::ddl::{DdlFailure, DdlOptions, DdlStatement, ServerVersion};
+use crate::ddl::{DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion};
 use crate::document::DocumentConnection;
 use crate::error::{NcError, NcResult, codes};
 use crate::exec::{ExecOptions, ExecSink, QueryCanceller};
@@ -233,6 +233,23 @@ pub trait SqlDialect: Send + Sync {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_changes"))
     }
 
+    /// The labelled statements of a database, schema or object operation
+    /// on `server` (all `Impact::Instant`). Identifiers go through
+    /// [`SqlDialect::quote_ident`], values through
+    /// [`SqlDialect::render_literal`]; option values must already be
+    /// checked against [`SchemaIntrospector::database_options`]. Dropping a
+    /// system database or schema (or an object in one) gives
+    /// `ddl.system_object`. Defaults to `db.not_implemented`
+    /// (`params.what = "render_object_op"`), as does an operation the
+    /// engine does not have.
+    fn render_object_op(
+        &self,
+        _op: &ObjectOp,
+        _server: &ServerVersion,
+    ) -> NcResult<Vec<DdlStatement>> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_object_op"))
+    }
+
     /// Statements the apply session runs before the DDL (lock and statement
     /// timeouts). Defaults to none.
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
@@ -270,6 +287,12 @@ pub trait SchemaIntrospector: Send + Sync {
     /// ids. Defaults to `db.not_implemented` (`params.what = "load_model"`).
     async fn load_model(&self, _scope: &ModelScope) -> NcResult<SchemaModel> {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "load_model"))
+    }
+    /// What the server offers for a new database (charsets and collations;
+    /// roles, encodings, templates and locales). Defaults to
+    /// `db.not_implemented` (`params.what = "database_options"`).
+    async fn database_options(&self) -> NcResult<DatabaseOptions> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "database_options"))
     }
 }
 
@@ -395,6 +418,8 @@ mod tests {
         let e = introspector.load_model(&scope).await.unwrap_err();
         assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);
         assert_eq!(e.params["what"], "load_model");
+        let e = introspector.database_options().await.unwrap_err();
+        assert_eq!(e.params["what"], "database_options");
 
         let dialect: Arc<dyn SqlDialect> = Arc::new(NoDdl);
         let server = ServerVersion {
@@ -414,6 +439,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);
         assert_eq!(e.params["what"], "render_changes");
+        let op = ObjectOp::DropDatabase { name: "x".into() };
+        let e = dialect.render_object_op(&op, &server).unwrap_err();
+        assert_eq!(e.code, crate::codes::DB_NOT_IMPLEMENTED);
+        assert_eq!(e.params["what"], "render_object_op");
         assert_eq!(
             dialect.ddl_failure(&NcError::new(crate::codes::DB_SERVER_ERROR)),
             DdlFailure::Other

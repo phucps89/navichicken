@@ -38,9 +38,8 @@ use nc_core::ddl::{
 use nc_core::model::{SchemaChange, SchemaDiff, Table, TableChange};
 use nc_core::{NcError, NcResult, SqlDialect, TableRef, codes};
 
-use columns::{
-    Member, Renderer, charset_options, comment_literal, definition, ident, moved_to, word,
-};
+pub(crate) use columns::word;
+use columns::{Member, Renderer, charset_options, comment_literal, definition, ident, moved_to};
 use keys::inline_keys;
 use online::{Clause, Online, RENAME_COLUMN, supports};
 use table::{TableState, Tables};

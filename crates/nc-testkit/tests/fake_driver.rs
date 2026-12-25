@@ -560,6 +560,33 @@ async fn fake_driver_scripts_ddl_hooks() {
         tables: Vec::new(),
     };
     assert_eq!(dialect.render_changes(&diff, &opts).unwrap(), rendered);
+    let op = nc_core::ddl::ObjectOp::DropDatabase { name: "x".into() };
+    assert_eq!(
+        dialect.render_object_op(&op, &opts.server).unwrap(),
+        rendered
+    );
+    let options = nc_core::ddl::DatabaseOptions::Postgres {
+        roles: vec!["app".into()],
+        current_user: "app".into(),
+        encodings: vec!["UTF8".into()],
+        templates: vec!["template0".into()],
+        locales: vec!["C".into()],
+    };
+    let e = sql.introspector().database_options().await.unwrap_err();
+    assert_eq!(e.code, nc_core::codes::DB_NOT_IMPLEMENTED);
+    let with_options = FakeDriver::new().with_database_options(options.clone());
+    let options_conn = with_options.connect(params()).await.unwrap();
+    let options_sql = options_conn.as_sql().unwrap();
+    assert_eq!(
+        options_sql.introspector().database_options().await.unwrap(),
+        options
+    );
+    // Nothing scripted: not implemented.
+    let e = options_sql
+        .dialect()
+        .render_object_op(&op, &opts.server)
+        .unwrap_err();
+    assert_eq!(e.code, nc_core::codes::DB_NOT_IMPLEMENTED);
     // `with_rendered_when_rows`: only for a change whose table may have rows.
     let when_rows = vec![DdlStatement::new("rows", Impact::Locking, "k")];
     let rows_driver = FakeDriver::new()

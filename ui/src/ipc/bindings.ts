@@ -185,6 +185,21 @@ export const commands = {
 	 */
 	reloadTableDesign: (connId: ConnectionId, table: TableRef_Deserialize, original: Table_Deserialize, draft: Table_Deserialize, applied: SchemaChange_Deserialize[] | null, options?: InvokeOptions) => typedError<TableDesignReload_Serialize, IpcError_Serialize>(__TAURI_INVOKE("reload_table_design", { connId, table, original, draft, applied }, options)),
 	/**
+	 * What the server offers for a new database (charsets and collations;
+	 * roles, encodings, templates and locales).
+	 */
+	databaseOptions: (connId: ConnectionId, options?: InvokeOptions) => typedError<DatabaseOptions, IpcError_Serialize>(__TAURI_INVOKE("database_options", { connId }, options)),
+	/** Creates a database (`op` must be `CreateDatabase`). */
+	createDatabase: (connId: ConnectionId, op: ObjectOp_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("create_database", { connId, op, confirmToken }, options)),
+	/** Changes a MySQL database's default charset (tables created later). */
+	alterDatabase: (connId: ConnectionId, name: string, charset: string, collation: string | null, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("alter_database", { connId, name, charset, collation, confirmToken }, options)),
+	dropDatabase: (connId: ConnectionId, name: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("drop_database", { connId, name, confirmToken }, options)),
+	createSchema: (connId: ConnectionId, database: string, name: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("create_schema", { connId, database, name, confirmToken }, options)),
+	dropSchema: (connId: ConnectionId, database: string, name: string, cascade: boolean, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("drop_schema", { connId, database, name, cascade, confirmToken }, options)),
+	/** Drops a table, view, procedure, function or trigger. */
+	dropObject: (connId: ConnectionId, object: ObjectRef_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("drop_object", { connId, object, confirmToken }, options)),
+	renameTable: (connId: ConnectionId, table: TableRef_Deserialize, newName: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("rename_table", { connId, table, newName, confirmToken }, options)),
+	/**
 	 * Writes every buffered row of the result (full values, not previews) as
 	 * CSV or JSON to `path`. The summary warns when the result had been cut at
 	 * the buffer cap.
@@ -370,6 +385,13 @@ export type CharsetChoice_Deserialize = {
 export type CharsetChoice_Serialize = {
 	charset: string,
 	collation: string | null,
+};
+
+/**  A character set and its collations (MySQL). */
+export type CharsetInfo = {
+	name: string,
+	default_collation: string,
+	collations: string[],
 };
 
 export type Check = Check_Serialize | Check_Deserialize;
@@ -920,6 +942,14 @@ export type DangerReason = { t: "drop_database"; v: {
 } };
 
 export type DataSourceKind = "MySql" | "Postgres" | "Redis" | "Mongo";
+
+/**
+ *  What the server offers for a new database: the only values
+ *  [`ObjectOp::CreateDatabase`] and [`ObjectOp::AlterDatabase`] may use.
+ */
+export type DatabaseOptions = { kind: "my_sql"; charsets: CharsetInfo[]; default_charset: string; default_collation: string } | { kind: "postgres"; roles: string[]; current_user: string; encodings: string[]; templates: string[]; 
+/**  `LC_COLLATE` / `LC_CTYPE` values. */
+locales: string[] };
 
 /**  What an apply did. */
 export type DdlApplyReport = DdlApplyReport_Serialize | DdlApplyReport_Deserialize;
@@ -2387,6 +2417,62 @@ export type NewProtectionInput =
 { kind: "passphrase"; passphrase: string };
 
 export type ObjectKind = "Database" | "Schema" | "Table" | "View" | "Procedure" | "Function" | "Trigger" | "Sequence" | "Index";
+
+/**
+ *  A database, schema or object operation outside the table designer
+ *  (rendered by `SqlDialect::render_object_op`). The option values
+ *  (charset, collation, owner, encoding, locale, template) come from the UI:
+ *  the app checks them against [`DatabaseOptions::check`] before rendering.
+ */
+export type ObjectOp = ObjectOp_Serialize | ObjectOp_Deserialize;
+
+/**
+ *  A database, schema or object operation outside the table designer
+ *  (rendered by `SqlDialect::render_object_op`). The option values
+ *  (charset, collation, owner, encoding, locale, template) come from the UI:
+ *  the app checks them against [`DatabaseOptions::check`] before rendering.
+ */
+export type ObjectOp_Deserialize = 
+/**
+ *  MySQL takes `charset` / `collation`; Postgres `owner`, `encoding`,
+ *  `locale` (`LC_COLLATE` and `LC_CTYPE`) and `template`.
+ */
+{ kind: "create_database"; name: string; charset?: string | null; collation?: string | null; owner?: string | null; encoding?: string | null; locale?: string | null; template?: string | null } | 
+/**  MySQL only: the default charset of tables created later. */
+{ kind: "alter_database"; name: string; charset: string; collation?: string | null } | { kind: "drop_database"; name: string } | 
+/**  Postgres only. */
+{ kind: "create_schema"; database: string; name: string } | 
+/**  Postgres only; `cascade` drops everything in it. */
+{ kind: "drop_schema"; database: string; name: string; cascade: boolean } | 
+/**
+ *  A table, view, procedure, function or trigger (a Postgres trigger
+ *  names its table in `parent`).
+ */
+{ kind: "drop_object"; object: ObjectRef_Deserialize } | { kind: "rename_table"; table: TableRef_Deserialize; new_name: string };
+
+/**
+ *  A database, schema or object operation outside the table designer
+ *  (rendered by `SqlDialect::render_object_op`). The option values
+ *  (charset, collation, owner, encoding, locale, template) come from the UI:
+ *  the app checks them against [`DatabaseOptions::check`] before rendering.
+ */
+export type ObjectOp_Serialize = 
+/**
+ *  MySQL takes `charset` / `collation`; Postgres `owner`, `encoding`,
+ *  `locale` (`LC_COLLATE` and `LC_CTYPE`) and `template`.
+ */
+{ kind: "create_database"; name: string; charset: string | null; collation: string | null; owner: string | null; encoding: string | null; locale: string | null; template: string | null } | 
+/**  MySQL only: the default charset of tables created later. */
+{ kind: "alter_database"; name: string; charset: string; collation: string | null } | { kind: "drop_database"; name: string } | 
+/**  Postgres only. */
+{ kind: "create_schema"; database: string; name: string } | 
+/**  Postgres only; `cascade` drops everything in it. */
+{ kind: "drop_schema"; database: string; name: string; cascade: boolean } | 
+/**
+ *  A table, view, procedure, function or trigger (a Postgres trigger
+ *  names its table in `parent`).
+ */
+{ kind: "drop_object"; object: ObjectRef_Serialize } | { kind: "rename_table"; table: TableRef_Serialize; new_name: string };
 
 /**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
 export type ObjectRef = ObjectRef_Serialize | ObjectRef_Deserialize;

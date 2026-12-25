@@ -22,6 +22,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nc_core::ddl::DatabaseOptions;
 use nc_core::model::{ModelScope, SchemaModel};
 use nc_core::{
     ColumnInfo, CompletionTable, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
@@ -682,6 +683,30 @@ impl SchemaIntrospector for PgIntrospector {
     async fn load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel> {
         let client = self.pools.client(&scope.database).await?;
         crate::model::load_model(client, scope).await
+    }
+
+    /// Roles (but `pg_*`), the current user, the server encodings, the
+    /// template databases and the libc locales, read in the profile's
+    /// database.
+    async fn database_options(&self) -> NcResult<DatabaseOptions> {
+        use crate::objects::{
+            CURRENT_USER_SQL, ENCODINGS_SQL, LOCALES_SQL, ROLES_SQL, TEMPLATES_SQL,
+        };
+        let list = async |sql: &str| -> NcResult<Vec<String>> {
+            let rows = self.rows("", sql, &[]).await?;
+            rows.iter().map(|r| get(r, 0)).collect()
+        };
+        Ok(DatabaseOptions::Postgres {
+            roles: list(ROLES_SQL).await?,
+            current_user: list(CURRENT_USER_SQL)
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+            encodings: list(ENCODINGS_SQL).await?,
+            templates: list(TEMPLATES_SQL).await?,
+            locales: list(LOCALES_SQL).await?,
+        })
     }
 }
 

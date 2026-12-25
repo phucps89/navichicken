@@ -9,7 +9,8 @@
 //! * [`data`]: table pages, grid edits and result export.
 //! * [`find`]: finding text in buffered results (the grid's find bar).
 //! * [`ddl`]: the DDL gate, lock policy and executor; [`table_design`]: the
-//!   table designer's load, preview, apply and reload.
+//!   table designer's load, preview, apply and reload; [`objects`]:
+//!   database, schema and object operations.
 //! * `connect`: the connect pipeline shared by open and test, and the
 //!   [`TestReport`] it produces.
 
@@ -19,6 +20,7 @@ pub mod ddl;
 pub mod find;
 pub mod host_keys;
 pub mod mongo;
+pub mod objects;
 pub mod redis;
 pub mod run;
 pub mod sessions;

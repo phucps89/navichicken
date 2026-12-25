@@ -4,7 +4,9 @@
 //! the data, the lock policy, lock timeouts, concurrent changes, partial
 //! failures and the applied log, failed concurrent indexes and validations,
 //! defaults that round-trip, and attributes the designer does not model.
-//! Run with `cargo test -p nc-app --features integration --test
+//! Also database, schema and object operations: create, alter and drop a
+//! database (on throwaway containers only, F23), schemas with `CASCADE`,
+//! renaming and dropping tables. Run with `cargo test -p nc-app --features integration --test
 //! ddl_integration -- --test-threads=1` (Docker).
 #![cfg(feature = "integration")]
 
@@ -15,15 +17,15 @@ use nc_app::engine::{
     StatusSink, TableDesign, TablePreview,
 };
 use nc_app::state::AppState;
-use nc_core::ddl::LockMode;
+use nc_core::ddl::{DatabaseOptions, LockMode, ObjectOp};
 use nc_core::model::{
     Check, Column, ColumnDefault, ConflictReason, ElementId, FkAction, ForeignKey, Index,
     IndexPart, PrimaryKey, SchemaChange, Table, TableChange,
 };
 use nc_core::{
     AuthConfig, AuthMethod, ConnectionConfig, ConnectionId, DataSourceKind, Endpoint, Environment,
-    ExecOptions, ResultBuffer, SecretKind, SessionOptions, SqlSession, TableRef, Timeouts,
-    TlsConfig, TlsMode, Value, codes,
+    ExecOptions, ObjectKind, ObjectRef, ResultBuffer, SecretKind, SessionOptions, SqlSession,
+    TableRef, Timeouts, TlsConfig, TlsMode, Value, codes,
 };
 use nc_diff::diff_table;
 use nc_profile::{AppPaths, ConnectionRepo, ProfileSettingsRepo};
@@ -57,11 +59,25 @@ struct Setup {
 }
 
 async fn setup(kind: DataSourceKind, version: &str) -> Setup {
-    nc_core::tls::ensure_crypto_provider();
     let db = match kind {
         MySql => containers::mysql(version).await,
         _ => containers::postgres(version).await,
     };
+    setup_on(kind, version, db).await
+}
+
+/// [`setup`] on a container of its own, never the shared server of
+/// `NC_TEST_MYSQL_URL`: for tests that create other databases (F23).
+async fn setup_isolated(kind: DataSourceKind, version: &str) -> Setup {
+    let db = match kind {
+        MySql => containers::mysql_container(version).await,
+        _ => containers::postgres(version).await,
+    };
+    setup_on(kind, version, db).await
+}
+
+async fn setup_on(kind: DataSourceKind, version: &str, db: TestDb) -> Setup {
+    nc_core::tls::ensure_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let vault: Arc<dyn KeyVault> = Arc::new(InMemoryKeyVault::default());
     let st = AppState::new(AppPaths::new(dir.path()), Some(vault), Vec::new());
@@ -245,6 +261,50 @@ impl Setup {
     async fn finish(self) {
         self.engine.close(self.conn_id).await;
         self.db.cleanup().await;
+    }
+
+    /// `name` quoted as an identifier of the server.
+    fn q(&self, name: &str) -> String {
+        let conn = self.engine.connection(self.conn_id).unwrap();
+        conn.sql().unwrap().dialect().quote_ident(name)
+    }
+
+    /// `text` as a string literal of the server.
+    fn lit(&self, text: &str) -> String {
+        let conn = self.engine.connection(self.conn_id).unwrap();
+        conn.sql()
+            .unwrap()
+            .dialect()
+            .render_literal(&Value::Text(text.to_owned()))
+    }
+
+    /// Applies `op` (confirming once when the gate asks).
+    async fn object_op(&self, op: ObjectOp) -> nc_core::NcResult<DdlApplyReport> {
+        let run = |token| {
+            self.engine
+                .apply_object_op(&self.ctx, self.conn_id, op.clone(), token)
+        };
+        let out = match run(None).await? {
+            GatedOutcome::NeedsConfirmation { token, .. } => run(Some(token)).await?,
+            other => other,
+        };
+        Ok(done(out))
+    }
+
+    /// Tables named `name` in the test database (and schema).
+    async fn tables_named(&self, name: &str) -> i64 {
+        let schema = if self.pg() {
+            "public"
+        } else {
+            &self.db.database
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM information_schema.tables \
+             WHERE table_schema = {} AND table_name = {}",
+            self.lit(schema),
+            self.lit(name)
+        );
+        self.count(&sql).await
     }
 }
 
@@ -1147,6 +1207,302 @@ async fn mysql_respelled_check_after_apply(kind: DataSourceKind, v: &str) {
     s.finish().await;
 }
 
+/// Names and values with quotes, backticks, semicolons and Vietnamese text.
+const ODD_NAME: &str = "nc q'\"`;Việt";
+
+fn create_database(name: &str, set: impl FnOnce(&mut [Option<String>; 6])) -> ObjectOp {
+    let mut v: [Option<String>; 6] = Default::default();
+    set(&mut v);
+    let [charset, collation, owner, encoding, locale, template] = v;
+    ObjectOp::CreateDatabase {
+        name: name.into(),
+        charset,
+        collation,
+        owner,
+        encoding,
+        locale,
+        template,
+    }
+}
+
+async fn mysql_create_alter_drop_database(kind: DataSourceKind, v: &str) {
+    let s = setup_isolated(kind, v).await;
+    let options = s.engine.database_options(s.conn_id).await.unwrap();
+    let DatabaseOptions::MySql { charsets, .. } = &options else {
+        panic!("{options:?}")
+    };
+    let utf8mb4 = charsets.iter().find(|c| c.name == "utf8mb4").unwrap();
+    assert!(
+        utf8mb4
+            .collations
+            .contains(&"utf8mb4_unicode_ci".to_owned())
+    );
+    assert!(charsets.iter().any(|c| c.name == "latin1"));
+
+    let show = format!("SHOW CREATE DATABASE {}", s.q(ODD_NAME));
+    let report = s
+        .object_op(create_database(ODD_NAME, |a| {
+            a[0] = Some("utf8mb4".into());
+            a[1] = Some("utf8mb4_unicode_ci".into());
+        }))
+        .await
+        .unwrap();
+    all_ran(&report);
+    assert!(s.text(&show, 1).await.contains("utf8mb4_unicode_ci"));
+
+    let alter = ObjectOp::AlterDatabase {
+        name: ODD_NAME.into(),
+        charset: "latin1".into(),
+        collation: None,
+    };
+    all_ran(&s.object_op(alter).await.unwrap());
+    assert!(s.text(&show, 1).await.contains("latin1"));
+
+    // A value the server does not offer never reaches it.
+    let evil = "utf8mb4; DROP DATABASE test; --";
+    let e = s
+        .object_op(create_database("other", |a| a[0] = Some(evil.into())))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_OPTION_NOT_OFFERED);
+    let e = s
+        .object_op(ObjectOp::DropDatabase {
+            name: "mysql".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_SYSTEM_OBJECT);
+
+    let databases = |name: &str| {
+        format!(
+            "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = {}",
+            s.lit(name)
+        )
+    };
+    assert_eq!(s.count(&databases("test")).await, 1);
+    let drop = ObjectOp::DropDatabase {
+        name: ODD_NAME.into(),
+    };
+    all_ran(&s.object_op(drop).await.unwrap());
+    assert_eq!(s.count(&databases(ODD_NAME)).await, 0);
+    s.finish().await;
+}
+
+async fn pg_create_database_with_owner_and_encoding(kind: DataSourceKind, v: &str) {
+    let s = setup_isolated(kind, v).await;
+    let role = "nc owner \"q`;Việt";
+    s.sql(&[&format!("CREATE ROLE {}", s.q(role))]).await;
+    let options = s.engine.database_options(s.conn_id).await.unwrap();
+    let DatabaseOptions::Postgres {
+        roles,
+        current_user,
+        encodings,
+        templates,
+        locales,
+    } = &options
+    else {
+        panic!("{options:?}")
+    };
+    assert!(roles.contains(&role.to_owned()), "{roles:?}");
+    assert!(!roles.iter().any(|r| r.starts_with("pg_")), "{roles:?}");
+    assert_eq!(current_user, "postgres");
+    assert!(encodings.contains(&"UTF8".to_owned()) && encodings.contains(&"LATIN1".to_owned()));
+    assert!(
+        !encodings.contains(&"SJIS".to_owned()),
+        "client-only encoding"
+    );
+    assert!(templates.contains(&"template0".to_owned()));
+    assert!(locales.contains(&"C".to_owned()), "{locales:?}");
+
+    let report = s
+        .object_op(create_database(ODD_NAME, |a| {
+            a[2] = Some(role.into());
+            a[3] = Some("UTF8".into());
+            a[4] = Some("C".into());
+            a[5] = Some("template0".into());
+        }))
+        .await
+        .unwrap();
+    all_ran(&report);
+    let row = s
+        .sql(&[&format!(
+            "SELECT pg_get_userbyid(datdba)::text, pg_encoding_to_char(encoding)::text, \
+             datcollate::text, datctype::text FROM pg_database WHERE datname = {}",
+            s.lit(ODD_NAME)
+        )])
+        .await;
+    let texts: Vec<Value> = ["UTF8", "C", "C"]
+        .iter()
+        .map(|t| Value::Text((*t).into()))
+        .collect();
+    assert_eq!(row[0][0], Value::Text(role.into()));
+    assert_eq!(row[0][1..], texts[..]);
+
+    let e = s
+        .object_op(create_database("other", |a| {
+            a[2] = Some("postgres\"; DROP ROLE x; --".into())
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_OPTION_NOT_OFFERED);
+    let alter = ObjectOp::AlterDatabase {
+        name: ODD_NAME.into(),
+        charset: "UTF8".into(),
+        collation: None,
+    };
+    assert_eq!(
+        s.object_op(alter).await.unwrap_err().code,
+        codes::DB_NOT_IMPLEMENTED
+    );
+    let e = s
+        .object_op(ObjectOp::DropDatabase {
+            name: "template1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_SYSTEM_OBJECT);
+
+    // The apply session is connected to the default database: the server
+    // refuses to drop it, and says why.
+    let report = s
+        .object_op(ObjectOp::DropDatabase {
+            name: s.db.database.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.executed, 0);
+    let failure = report.failure.expect("refused");
+    let detail = failure.error.detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("currently open database"),
+        "{:?}",
+        failure.error
+    );
+    let databases = |name: &str| {
+        format!(
+            "SELECT COUNT(*) FROM pg_database WHERE datname = {}",
+            s.lit(name)
+        )
+    };
+    assert_eq!(s.count(&databases(&s.db.database)).await, 1);
+
+    let drop = ObjectOp::DropDatabase {
+        name: ODD_NAME.into(),
+    };
+    all_ran(&s.object_op(drop).await.unwrap());
+    assert_eq!(s.count(&databases(ODD_NAME)).await, 0);
+    s.sql(&[&format!("DROP ROLE {}", s.q(role))]).await;
+    s.finish().await;
+}
+
+async fn pg_create_and_drop_schema_cascade(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let schema = "s q'\"`;Việt";
+    let op = |cascade: Option<bool>| match cascade {
+        None => ObjectOp::CreateSchema {
+            database: s.db.database.clone(),
+            name: schema.into(),
+        },
+        Some(cascade) => ObjectOp::DropSchema {
+            database: s.db.database.clone(),
+            name: schema.into(),
+            cascade,
+        },
+    };
+    all_ran(&s.object_op(op(None)).await.unwrap());
+    s.sql(&[&format!(
+        "CREATE TABLE {}.t (id int PRIMARY KEY)",
+        s.q(schema)
+    )])
+    .await;
+    let schemas = format!(
+        "SELECT COUNT(*) FROM pg_namespace WHERE nspname = {}",
+        s.lit(schema)
+    );
+    // Without CASCADE the server refuses a schema that holds a table.
+    let report = s.object_op(op(Some(false))).await.unwrap();
+    assert_eq!(report.executed, 0);
+    assert!(report.failure.is_some());
+    assert_eq!(s.count(&schemas).await, 1);
+    all_ran(&s.object_op(op(Some(true))).await.unwrap());
+    assert_eq!(s.count(&schemas).await, 0);
+
+    let system = ObjectOp::DropSchema {
+        database: s.db.database.clone(),
+        name: "pg_catalog".into(),
+        cascade: true,
+    };
+    assert_eq!(
+        s.object_op(system).await.unwrap_err().code,
+        codes::DDL_SYSTEM_OBJECT
+    );
+    s.finish().await;
+}
+
+async fn drop_and_rename_table(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t_old (id INT NOT NULL PRIMARY KEY)",
+        "INSERT INTO t_old VALUES (1), (2)",
+        "CREATE TABLE parent (id INT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE child (id INT NOT NULL PRIMARY KEY, parent_id INT NOT NULL, \
+         CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parent (id))",
+        "CREATE VIEW v AS SELECT id FROM parent",
+    ])
+    .await;
+    let new_name = "t;new`Việt'";
+    let rename = ObjectOp::RenameTable {
+        table: s.tref("t_old"),
+        new_name: new_name.into(),
+    };
+    all_ran(&s.object_op(rename).await.unwrap());
+    assert_eq!(s.tables_named("t_old").await, 0);
+    let renamed = s.tref(new_name);
+    let qualified = if s.pg() {
+        format!("public.{}", s.q(new_name))
+    } else {
+        s.q(new_name)
+    };
+    assert_eq!(
+        s.count(&format!("SELECT COUNT(*) FROM {qualified}")).await,
+        2,
+        "rows kept"
+    );
+
+    let drop = |kind: ObjectKind, t: &TableRef| ObjectOp::DropObject {
+        object: ObjectRef {
+            kind,
+            database: t.database.clone(),
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            parent: None,
+        },
+    };
+    // Other tables' foreign keys reference `parent`: the server refuses,
+    // and nothing is dropped.
+    let report = s
+        .object_op(drop(ObjectKind::Table, &s.tref("parent")))
+        .await
+        .unwrap();
+    assert_eq!(report.executed, 0);
+    assert!(report.failure.is_some(), "{report:?}");
+    assert_eq!(s.tables_named("parent").await, 1);
+
+    all_ran(
+        &s.object_op(drop(ObjectKind::Table, &renamed))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(s.tables_named(new_name).await, 0);
+    all_ran(
+        &s.object_op(drop(ObjectKind::View, &s.tref("v")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(s.tables_named("v").await, 0);
+    s.finish().await;
+}
+
 /// One module per version, one test per function in it.
 macro_rules! versions {
     ($kind:expr; $($m:ident = $v:literal),+; $tests:tt) => {
@@ -1176,6 +1532,8 @@ versions!(
         mysql_auto_increment_with_primary_key_order,
         design_defaults_roundtrip_without_false_diff,
         unrelated_change_preserves_generated_and_partition,
+        mysql_create_alter_drop_database,
+        drop_and_rename_table,
     ]
 );
 
@@ -1190,6 +1548,9 @@ versions!(
         pg_failed_validate_leaves_no_constraint,
         design_defaults_roundtrip_without_false_diff,
         unrelated_change_preserves_generated_and_partition,
+        pg_create_database_with_owner_and_encoding,
+        pg_create_and_drop_schema_cascade,
+        drop_and_rename_table,
     ]
 );
 

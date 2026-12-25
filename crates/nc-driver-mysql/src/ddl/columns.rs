@@ -25,7 +25,7 @@ pub(super) fn ident(name: &str) -> String {
 
 /// A charset, collation or engine: as it is when it is a plain word, quoted
 /// otherwise, for the server to refuse.
-pub(super) fn word(name: &str) -> String {
+pub(crate) fn word(name: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if !name.is_empty() && name.chars().all(plain) {
         name.to_owned()

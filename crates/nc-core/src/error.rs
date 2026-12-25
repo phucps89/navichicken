@@ -419,6 +419,15 @@ pub mod codes {
     /// Recreating the object failed after it was dropped; `params.object`
     /// (its original text is kept for restore).
     pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// A database option the server does not offer (from
+    /// `database_options`); `params.option` (`charset`, `collation`,
+    /// `owner`, `encoding`, `locale` or `template`), `params.value`.
+    pub const DDL_OPTION_NOT_OFFERED: &str = "ddl.option_not_offered";
+    /// Dropping or changing a system database or schema (MySQL `mysql`,
+    /// `information_schema`, `performance_schema`, `sys`; Postgres
+    /// `template0`, `template1`, `pg_catalog`, `information_schema`,
+    /// `pg_toast*`) or an object in one; `params.name`.
+    pub const DDL_SYSTEM_OBJECT: &str = "ddl.system_object";
     /// The DDL lock timeout is out of range; `params.min`, `params.max`
     /// (seconds).
     pub const SETTINGS_INVALID_LOCK_TIMEOUT: &str = "settings.invalid_lock_timeout";

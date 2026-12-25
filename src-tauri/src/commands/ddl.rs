@@ -1,13 +1,16 @@
-//! DDL settings of the open profile (the lock timeout of applies), and the
-//! table designer: thin wrappers over [`crate::engine::table_design`].
+//! DDL settings of the open profile (the lock timeout of applies), the
+//! table designer, and database, schema and object operations: thin
+//! wrappers over [`crate::engine::table_design`] and
+//! [`crate::engine::objects`].
 
 use super::{blocking, profile::current};
 use crate::engine::ddl::DdlApplyReport;
 use crate::engine::{DesignRequest, GatedOutcome, TableDesign, TableDesignReload, TablePreview};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
+use nc_core::ddl::{DatabaseOptions, ObjectOp};
 use nc_core::model::{SchemaChange, Table};
-use nc_core::{ConnectionId, NcResult, TableRef};
+use nc_core::{ConnectionId, NcError, NcResult, ObjectRef, TableRef, codes};
 use nc_profile::ProfileSettingsRepo;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -122,12 +125,148 @@ pub async fn reload_table_design(
         .await?)
 }
 
+/// What the server offers for a new database (charsets and collations;
+/// roles, encodings, templates and locales).
+#[tauri::command]
+pub async fn database_options(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+) -> Result<DatabaseOptions, IpcError> {
+    Ok(state.engine.database_options(conn_id).await?)
+}
+
+async fn apply_object_op(
+    state: &AppState,
+    conn_id: ConnectionId,
+    op: ObjectOp,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let ctx = state.engine_ctx()?;
+    Ok(state
+        .engine
+        .apply_object_op(&ctx, conn_id, op, confirm_token)
+        .await?)
+}
+
+/// `op` when it is a `CreateDatabase`, `app.internal` otherwise.
+fn create_database_op(op: ObjectOp) -> NcResult<ObjectOp> {
+    match op {
+        ObjectOp::CreateDatabase { .. } => Ok(op),
+        _ => {
+            Err(NcError::new(codes::APP_INTERNAL)
+                .with_detail("create_database takes CreateDatabase"))
+        }
+    }
+}
+
+/// Creates a database (`op` must be `CreateDatabase`).
+#[tauri::command]
+pub async fn create_database(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    op: ObjectOp,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    apply_object_op(&state, conn_id, create_database_op(op)?, confirm_token).await
+}
+
+/// Changes a MySQL database's default charset (tables created later).
+#[tauri::command]
+pub async fn alter_database(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    name: String,
+    charset: String,
+    collation: Option<String>,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let op = ObjectOp::AlterDatabase {
+        name,
+        charset,
+        collation,
+    };
+    apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
+#[tauri::command]
+pub async fn drop_database(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    name: String,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    apply_object_op(
+        &state,
+        conn_id,
+        ObjectOp::DropDatabase { name },
+        confirm_token,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn create_schema(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    database: String,
+    name: String,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let op = ObjectOp::CreateSchema { database, name };
+    apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
+#[tauri::command]
+pub async fn drop_schema(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    database: String,
+    name: String,
+    cascade: bool,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let op = ObjectOp::DropSchema {
+        database,
+        name,
+        cascade,
+    };
+    apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
+/// Drops a table, view, procedure, function or trigger.
+#[tauri::command]
+pub async fn drop_object(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    object: ObjectRef,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    apply_object_op(
+        &state,
+        conn_id,
+        ObjectOp::DropObject { object },
+        confirm_token,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_table(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    table: TableRef,
+    new_name: String,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let op = ObjectOp::RenameTable { table, new_name };
+    apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::profile::{self, NewProtectionInput};
     use crate::commands::testutil::state;
-    use nc_core::codes;
 
     #[test]
     fn ddl_settings_command_roundtrip() {
@@ -160,5 +299,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code, codes::SETTINGS_INVALID_LOCK_TIMEOUT);
         assert_eq!(get(&st).unwrap().lock_timeout_secs, 30);
+    }
+
+    #[test]
+    fn create_database_takes_only_create_database() {
+        let create = ObjectOp::CreateDatabase {
+            name: "shop".into(),
+            charset: None,
+            collation: None,
+            owner: None,
+            encoding: None,
+            locale: None,
+            template: None,
+        };
+        assert_eq!(create_database_op(create.clone()).unwrap(), create);
+        let drop = ObjectOp::DropDatabase {
+            name: "shop".into(),
+        };
+        assert_eq!(
+            create_database_op(drop).unwrap_err().code,
+            codes::APP_INTERNAL
+        );
     }
 }

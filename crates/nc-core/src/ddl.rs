@@ -4,6 +4,7 @@
 
 use crate::driver::ServerInfo;
 use crate::error::{NcError, NcResult, codes};
+use crate::schema::{ObjectRef, TableRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -288,6 +289,201 @@ impl DesignCapabilities {
     }
 }
 
+/// A database, schema or object operation outside the table designer
+/// (rendered by `SqlDialect::render_object_op`). The option values
+/// (charset, collation, owner, encoding, locale, template) come from the UI:
+/// the app checks them against [`DatabaseOptions::check`] before rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObjectOp {
+    /// MySQL takes `charset` / `collation`; Postgres `owner`, `encoding`,
+    /// `locale` (`LC_COLLATE` and `LC_CTYPE`) and `template`.
+    CreateDatabase {
+        name: String,
+        charset: Option<String>,
+        collation: Option<String>,
+        owner: Option<String>,
+        encoding: Option<String>,
+        locale: Option<String>,
+        template: Option<String>,
+    },
+    /// MySQL only: the default charset of tables created later.
+    AlterDatabase {
+        name: String,
+        charset: String,
+        collation: Option<String>,
+    },
+    DropDatabase {
+        name: String,
+    },
+    /// Postgres only.
+    CreateSchema {
+        database: String,
+        name: String,
+    },
+    /// Postgres only; `cascade` drops everything in it.
+    DropSchema {
+        database: String,
+        name: String,
+        cascade: bool,
+    },
+    /// A table, view, procedure, function or trigger (a Postgres trigger
+    /// names its table in `parent`).
+    DropObject {
+        object: ObjectRef,
+    },
+    RenameTable {
+        table: TableRef,
+        new_name: String,
+    },
+}
+
+/// A character set and its collations (MySQL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct CharsetInfo {
+    pub name: String,
+    pub default_collation: String,
+    pub collations: Vec<String>,
+}
+
+/// What the server offers for a new database: the only values
+/// [`ObjectOp::CreateDatabase`] and [`ObjectOp::AlterDatabase`] may use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DatabaseOptions {
+    MySql {
+        charsets: Vec<CharsetInfo>,
+        default_charset: String,
+        default_collation: String,
+    },
+    Postgres {
+        roles: Vec<String>,
+        current_user: String,
+        encodings: Vec<String>,
+        templates: Vec<String>,
+        /// `LC_COLLATE` / `LC_CTYPE` values.
+        locales: Vec<String>,
+    },
+}
+
+impl DatabaseOptions {
+    /// Refuses a value of `op` that the server does not offer, compared
+    /// exactly: `ddl.option_not_offered {option, value}`. A MySQL collation
+    /// must belong to the charset given (to any charset without one); an
+    /// option of the other engine (a MySQL owner) is never offered. Other
+    /// operations carry no option and pass, and so does a Postgres
+    /// `AlterDatabase` (the renderer refuses it).
+    pub fn check(&self, op: &ObjectOp) -> NcResult<()> {
+        match (self, op) {
+            (
+                Self::MySql { charsets, .. },
+                ObjectOp::CreateDatabase {
+                    charset,
+                    collation,
+                    owner,
+                    encoding,
+                    locale,
+                    template,
+                    ..
+                },
+            ) => {
+                let others = [
+                    ("owner", owner),
+                    ("encoding", encoding),
+                    ("locale", locale),
+                    ("template", template),
+                ];
+                for (option, value) in others {
+                    if let Some(v) = value {
+                        return Err(not_offered(option, v));
+                    }
+                }
+                mysql_charset(charsets, charset.as_deref(), collation.as_deref())
+            }
+            (
+                Self::MySql { charsets, .. },
+                ObjectOp::AlterDatabase {
+                    charset, collation, ..
+                },
+            ) => mysql_charset(charsets, Some(charset), collation.as_deref()),
+            (
+                Self::Postgres {
+                    roles,
+                    encodings,
+                    templates,
+                    locales,
+                    ..
+                },
+                ObjectOp::CreateDatabase {
+                    charset,
+                    collation,
+                    owner,
+                    encoding,
+                    locale,
+                    template,
+                    ..
+                },
+            ) => {
+                let checks = [
+                    ("charset", charset, &[][..]),
+                    ("collation", collation, &[]),
+                    ("owner", owner, roles.as_slice()),
+                    ("encoding", encoding, encodings),
+                    ("locale", locale, locales),
+                    ("template", template, templates),
+                ];
+                for (option, value, offered) in checks {
+                    if let Some(v) = value
+                        && !offered.contains(v)
+                    {
+                        return Err(not_offered(option, v));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn not_offered(option: &str, value: &str) -> NcError {
+    NcError::new(codes::DDL_OPTION_NOT_OFFERED)
+        .with_param("option", option)
+        .with_param("value", value)
+}
+
+/// `charset` must be offered, and `collation` must belong to it (to any
+/// charset when `charset` is `None`).
+fn mysql_charset(
+    charsets: &[CharsetInfo],
+    charset: Option<&str>,
+    collation: Option<&str>,
+) -> NcResult<()> {
+    let set = match charset {
+        Some(c) => Some(
+            charsets
+                .iter()
+                .find(|s| s.name == c)
+                .ok_or_else(|| not_offered("charset", c))?,
+        ),
+        None => None,
+    };
+    if let Some(c) = collation {
+        let sets: Vec<&CharsetInfo> = match set {
+            Some(set) => vec![set],
+            None => charsets.iter().collect(),
+        };
+        if !sets.iter().any(|s| s.collations.iter().any(|x| x == c)) {
+            return Err(not_offered("collation", c));
+        }
+    }
+    Ok(())
+}
+
 /// Counts shown above a preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -320,7 +516,8 @@ impl ChangeSummary {
 pub mod explain {
     pub const MYSQL_CREATE_TABLE: &str = "mysql_create_table";
     pub const MYSQL_DROP_TABLE: &str = "mysql_drop_table";
-    /// `params.from`, `params.to`.
+    /// `params.from`, `params.table` (the new name). Views, triggers and
+    /// routines name tables by text, so the text says they may break.
     pub const MYSQL_RENAME_TABLE: &str = "mysql_rename_table";
     /// `params.column`, as for every `mysql_*_column_*` and `mysql_column_*` key.
     pub const MYSQL_ADD_COLUMN_INSTANT: &str = "mysql_add_column_instant";
@@ -396,6 +593,18 @@ pub mod explain {
     /// than the one that locks it; `params.columns`, comma-separated.
     pub const MYSQL_LOCKING_WITH_DATA_LOSS: &str = "mysql_locking_with_data_loss";
 
+    // Databases and objects (Task 11).
+    /// `params.database`, as for every `*_database` key.
+    pub const MYSQL_CREATE_DATABASE: &str = "mysql_create_database";
+    /// `params.charset`: the default of tables created later only.
+    pub const MYSQL_ALTER_DATABASE: &str = "mysql_alter_database";
+    pub const MYSQL_DROP_DATABASE: &str = "mysql_drop_database";
+    /// `params.name`, as for the other `mysql_drop_*` keys of this block.
+    pub const MYSQL_DROP_VIEW: &str = "mysql_drop_view";
+    pub const MYSQL_DROP_PROCEDURE: &str = "mysql_drop_procedure";
+    pub const MYSQL_DROP_FUNCTION: &str = "mysql_drop_function";
+    pub const MYSQL_DROP_TRIGGER: &str = "mysql_drop_trigger";
+
     // PostgreSQL (Task 8). Labels and locks as probed on 12 and 16.
     pub const PG_CREATE_TABLE: &str = "pg_create_table";
     pub const PG_DROP_TABLE: &str = "pg_drop_table";
@@ -466,6 +675,21 @@ pub mod explain {
     pub const PG_ADD_CHECK_NOT_VALID: &str = "pg_add_check_not_valid";
     pub const PG_VALIDATE_CHECK: &str = "pg_validate_check";
     pub const PG_DROP_CHECK: &str = "pg_drop_check";
+
+    // Databases, schemas and objects (Task 11).
+    pub const PG_CREATE_DATABASE: &str = "pg_create_database";
+    pub const PG_DROP_DATABASE: &str = "pg_drop_database";
+    /// `params.schema`, as for the `pg_drop_schema*` keys.
+    pub const PG_CREATE_SCHEMA: &str = "pg_create_schema";
+    /// Without `CASCADE`: the server refuses a schema that is not empty.
+    pub const PG_DROP_SCHEMA: &str = "pg_drop_schema";
+    pub const PG_DROP_SCHEMA_CASCADE: &str = "pg_drop_schema_cascade";
+    /// `params.name`, as for the other `pg_drop_*` keys of this block;
+    /// `pg_drop_trigger` also has `params.table`.
+    pub const PG_DROP_VIEW: &str = "pg_drop_view";
+    pub const PG_DROP_FUNCTION: &str = "pg_drop_function";
+    pub const PG_DROP_PROCEDURE: &str = "pg_drop_procedure";
+    pub const PG_DROP_TRIGGER: &str = "pg_drop_trigger";
 }
 
 #[cfg(test)]
@@ -565,6 +789,158 @@ mod tests {
         });
         let s: DdlStatement = serde_json::from_value(json).unwrap();
         assert!(!s.no_lock_timeout && s.changes.is_empty());
+    }
+
+    fn mysql_options() -> DatabaseOptions {
+        DatabaseOptions::MySql {
+            charsets: vec![
+                CharsetInfo {
+                    name: "utf8mb4".into(),
+                    default_collation: "utf8mb4_general_ci".into(),
+                    collations: vec!["utf8mb4_general_ci".into(), "utf8mb4_unicode_ci".into()],
+                },
+                CharsetInfo {
+                    name: "latin1".into(),
+                    default_collation: "latin1_swedish_ci".into(),
+                    collations: vec!["latin1_swedish_ci".into()],
+                },
+            ],
+            default_charset: "utf8mb4".into(),
+            default_collation: "utf8mb4_general_ci".into(),
+        }
+    }
+
+    fn pg_options() -> DatabaseOptions {
+        DatabaseOptions::Postgres {
+            roles: vec!["app".into(), "postgres".into()],
+            current_user: "postgres".into(),
+            encodings: vec!["LATIN1".into(), "UTF8".into()],
+            templates: vec!["template0".into(), "template1".into()],
+            locales: vec!["C".into(), "en_US.utf8".into()],
+        }
+    }
+
+    fn create(f: impl FnOnce(&mut [Option<String>; 6])) -> ObjectOp {
+        let mut v: [Option<String>; 6] = Default::default();
+        f(&mut v);
+        let [charset, collation, owner, encoding, locale, template] = v;
+        ObjectOp::CreateDatabase {
+            name: "shop".into(),
+            charset,
+            collation,
+            owner,
+            encoding,
+            locale,
+            template,
+        }
+    }
+
+    fn refused(options: &DatabaseOptions, op: &ObjectOp) -> (String, String) {
+        let e = options.check(op).unwrap_err();
+        assert_eq!(e.code, codes::DDL_OPTION_NOT_OFFERED);
+        (e.params["option"].clone(), e.params["value"].clone())
+    }
+
+    #[test]
+    fn database_options_check_mysql_values() {
+        let o = mysql_options();
+        let set = |i: usize, v: &str| {
+            let v = v.to_owned();
+            create(move |a| a[i] = Some(v))
+        };
+        o.check(&create(|_| {})).unwrap();
+        o.check(&create(|a| {
+            a[0] = Some("utf8mb4".into());
+            a[1] = Some("utf8mb4_unicode_ci".into());
+        }))
+        .unwrap();
+        // A collation alone belongs to some charset.
+        o.check(&set(1, "latin1_swedish_ci")).unwrap();
+        let evil = "utf8mb4'; DROP DATABASE x; -- `Việt`";
+        assert_eq!(refused(&o, &set(0, evil)), ("charset".into(), evil.into()));
+        assert_eq!(
+            refused(&o, &set(1, "utf8mb4_bin")),
+            ("collation".into(), "utf8mb4_bin".into())
+        );
+        // A collation of another charset than the one given.
+        let mixed = create(|a| {
+            a[0] = Some("latin1".into());
+            a[1] = Some("utf8mb4_unicode_ci".into());
+        });
+        assert_eq!(refused(&o, &mixed).0, "collation");
+        // Charset names compare exactly.
+        assert_eq!(refused(&o, &set(0, "UTF8MB4")).0, "charset");
+        // Postgres options are never offered by MySQL.
+        assert_eq!(refused(&o, &set(2, "app")), ("owner".into(), "app".into()));
+        assert_eq!(refused(&o, &set(5, "template0")).0, "template");
+        let alter = |charset: &str, collation: Option<&str>| ObjectOp::AlterDatabase {
+            name: "shop".into(),
+            charset: charset.into(),
+            collation: collation.map(str::to_owned),
+        };
+        o.check(&alter("latin1", None)).unwrap();
+        o.check(&alter("utf8mb4", Some("utf8mb4_general_ci")))
+            .unwrap();
+        assert_eq!(refused(&o, &alter("koi8r", None)).0, "charset");
+        assert_eq!(
+            refused(&o, &alter("latin1", Some("utf8mb4_general_ci"))).0,
+            "collation"
+        );
+        o.check(&ObjectOp::DropDatabase { name: evil.into() })
+            .unwrap();
+    }
+
+    #[test]
+    fn database_options_check_postgres_values() {
+        let o = pg_options();
+        let set = |i: usize, v: &str| {
+            let v = v.to_owned();
+            create(move |a| a[i] = Some(v))
+        };
+        o.check(&create(|a| {
+            a[2] = Some("app".into());
+            a[3] = Some("UTF8".into());
+            a[4] = Some("en_US.utf8".into());
+            a[5] = Some("template0".into());
+        }))
+        .unwrap();
+        let evil = "app\"; DROP ROLE x; --";
+        assert_eq!(refused(&o, &set(2, evil)), ("owner".into(), evil.into()));
+        assert_eq!(refused(&o, &set(3, "utf8")).0, "encoding");
+        assert_eq!(refused(&o, &set(4, "vi_VN.utf8")).0, "locale");
+        assert_eq!(refused(&o, &set(5, "shop")).0, "template");
+        assert_eq!(refused(&o, &set(0, "utf8mb4")).0, "charset");
+        assert_eq!(refused(&o, &set(1, "C")).0, "collation");
+        // Left to the renderer, which refuses it.
+        let alter = ObjectOp::AlterDatabase {
+            name: "shop".into(),
+            charset: "UTF8".into(),
+            collation: None,
+        };
+        o.check(&alter).unwrap();
+    }
+
+    #[test]
+    fn object_op_and_options_serde() {
+        let op = ObjectOp::DropSchema {
+            database: "shop".into(),
+            name: "s".into(),
+            cascade: true,
+        };
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "drop_schema", "database": "shop", "name": "s", "cascade": true})
+        );
+        assert_eq!(serde_json::from_value::<ObjectOp>(json).unwrap(), op);
+        assert_eq!(
+            serde_json::to_value(pg_options()).unwrap()["kind"],
+            "postgres"
+        );
+        assert_eq!(
+            serde_json::to_value(mysql_options()).unwrap()["kind"],
+            "my_sql"
+        );
     }
 
     #[test]

@@ -319,7 +319,9 @@
       "object_renamed": "The text names {{found}}, but {{expected}} was opened. Objects are not renamed here.",
       "definer_not_allowed": "The DEFINER {{definer}} is not the connected user. Remove the DEFINER clause.",
       "probe_failed": "The new definition of {{object}} failed its check; the original was not changed.",
-      "recreate_failed": "{{object}} was dropped but could not be created again. Its original text is kept so you can restore it."
+      "recreate_failed": "{{object}} was dropped but could not be created again. Its original text is kept so you can restore it.",
+      "option_not_offered": "The server does not offer {{value}} as the {{option}}. Pick one from the list.",
+      "system_object": "{{name}} is a system database or schema: the app does not drop or change it, or the objects in it."
     }
   },
   "env": {
@@ -619,7 +621,7 @@
     "explain": {
       "mysql_create_table": "Creates the table {{table}}.",
       "mysql_drop_table": "Drops the table {{table}} with all its rows.",
-      "mysql_rename_table": "Renames the table {{from}} to {{table}}. Queries that use the old name stop working.",
+      "mysql_rename_table": "Renames the table {{from}} to {{table}}. Queries that use the old name stop working, and so do views, triggers and stored routines that name it: MySQL does not update them.",
       "mysql_add_column_instant": "Adds the column {{column}} by changing metadata only.",
       "mysql_add_column_rewrite": "Adds the column {{column}} by rebuilding the table. Reads and writes go on meanwhile.",
       "mysql_add_column_locking": "Adds the column {{column}}, whose value is computed for every row. Writes wait until the table is rebuilt.",
@@ -661,6 +663,13 @@
       "mysql_add_check": "Adds the check {{check}}. The table is copied to check every row, and writes wait until it is done.",
       "mysql_drop_check": "Drops the check {{check}} by changing metadata only.",
       "mysql_locking_with_data_loss": "Rebuilds the table under a lock: writes wait until it is done. The data in {{columns}} is lost.",
+      "mysql_create_database": "Creates the database {{database}}.",
+      "mysql_alter_database": "Sets the default character set of the database {{database}} to {{charset}}. Only tables created later use it; existing tables and columns keep theirs.",
+      "mysql_drop_database": "Drops the database {{database}} with every table, view, routine and trigger in it, and all their rows.",
+      "mysql_drop_view": "Drops the view {{name}}. The rows of its tables stay.",
+      "mysql_drop_procedure": "Drops the stored procedure {{name}}.",
+      "mysql_drop_function": "Drops the stored function {{name}}. Queries and views that call it stop working.",
+      "mysql_drop_trigger": "Drops the trigger {{name}}. Writes to its table no longer run it.",
       "pg_create_table": "Creates the table {{table}}.",
       "pg_drop_table": "Drops the table {{table}} with all its rows.",
       "pg_rename_table": "Renames the table {{from}} to {{table}}. Queries that use the old name stop working.",
@@ -699,7 +708,16 @@
       "pg_add_check": "Adds the check {{check}}. The table is empty, so this takes only a moment.",
       "pg_add_check_not_valid": "Adds the check {{check}} for new rows only (NOT VALID). Reads and writes wait only for a moment; existing rows are checked after the other changes.",
       "pg_validate_check": "Checks the existing rows against the check {{check}}, after the other changes. Reads and writes go on meanwhile; if a row fails it, the check is removed again.",
-      "pg_drop_check": "Drops the check {{check}}. Reads and writes wait only for a moment."
+      "pg_drop_check": "Drops the check {{check}}. Reads and writes wait only for a moment.",
+      "pg_create_database": "Creates the database {{database}}. This cannot run inside a transaction.",
+      "pg_drop_database": "Drops the database {{database}} with everything in it. This cannot run inside a transaction or be undone.",
+      "pg_create_schema": "Creates the schema {{schema}}.",
+      "pg_drop_schema": "Drops the schema {{schema}}. The server refuses while it still holds any object.",
+      "pg_drop_schema_cascade": "Drops the schema {{schema}} with everything in it (tables and their rows, views, functions), and the objects elsewhere that depend on them.",
+      "pg_drop_view": "Drops the view {{name}}. The rows of its tables stay.",
+      "pg_drop_function": "Drops the function {{name}}.",
+      "pg_drop_procedure": "Drops the procedure {{name}}.",
+      "pg_drop_trigger": "Drops the trigger {{name}} on the table {{table}}."
     }
   },
   "quick_open": {

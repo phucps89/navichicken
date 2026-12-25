@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Pool, Row};
-use nc_core::ddl::ServerVersion;
+use nc_core::ddl::{DatabaseOptions, ServerVersion};
 use nc_core::model::{ModelScope, SchemaModel};
 use nc_core::{
     ColumnInfo, CompletionTable, NcError, NcResult, ObjectKind, ObjectRef, ObjectScope,
@@ -297,6 +297,28 @@ impl SchemaIntrospector for MySqlIntrospector {
             .ok_or_else(|| NcError::new(codes::DB_SERVER_ERROR).with_param("reason", "version"))?;
         let conn = pool_conn(&self.pool, self.connect_timeout).await?;
         crate::model::load_model(conn, server, scope).await
+    }
+
+    /// Every charset with its collations (`information_schema.COLLATIONS`),
+    /// and the server's defaults (`@@character_set_server`,
+    /// `@@collation_server`).
+    async fn database_options(&self) -> NcResult<DatabaseOptions> {
+        use crate::objects::{COLLATIONS_SQL, SERVER_CHARSET_SQL, charsets};
+        let rows = self.rows(COLLATIONS_SQL, vec![]).await?;
+        let charsets = charsets(rows.iter().map(|r| {
+            (
+                text(r, 0).unwrap_or_default(),
+                text(r, 1).unwrap_or_default(),
+                text(r, 2).is_some_and(|d| d.eq_ignore_ascii_case("yes")),
+            )
+        }));
+        let server = self.rows(SERVER_CHARSET_SQL, vec![]).await?;
+        let row = server.first();
+        Ok(DatabaseOptions::MySql {
+            charsets,
+            default_charset: row.and_then(|r| text(r, 0)).unwrap_or_default(),
+            default_collation: row.and_then(|r| text(r, 1)).unwrap_or_default(),
+        })
     }
 }
 

@@ -21,7 +21,7 @@
 
 use std::fmt::Write as _;
 
-use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ServerVersion};
+use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion};
 use nc_core::model::{SchemaDiff, Table, ValidationIssue};
 use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
@@ -111,6 +111,15 @@ impl SqlDialect for MySqlDialect {
 
     fn render_changes(&self, diff: &SchemaDiff, opts: &DdlOptions) -> NcResult<Vec<DdlStatement>> {
         ddl::render(diff, opts)
+    }
+
+    /// See [`crate::objects`]; the same on every version.
+    fn render_object_op(
+        &self,
+        op: &ObjectOp,
+        _server: &ServerVersion,
+    ) -> NcResult<Vec<DdlStatement>> {
+        crate::objects::render(op)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {

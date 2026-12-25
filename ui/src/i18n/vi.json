@@ -319,7 +319,9 @@
       "object_renamed": "Nội dung đặt tên {{found}}, nhưng đối tượng đang mở là {{expected}}. Không đổi tên đối tượng ở đây.",
       "definer_not_allowed": "DEFINER {{definer}} không phải người dùng đang kết nối. Hãy bỏ mệnh đề DEFINER.",
       "probe_failed": "Định nghĩa mới của {{object}} không qua được bước kiểm tra; bản gốc chưa bị thay đổi.",
-      "recreate_failed": "{{object}} đã bị xoá nhưng không tạo lại được. Nội dung gốc vẫn được giữ để bạn khôi phục."
+      "recreate_failed": "{{object}} đã bị xoá nhưng không tạo lại được. Nội dung gốc vẫn được giữ để bạn khôi phục.",
+      "option_not_offered": "Server không cung cấp {{value}} cho {{option}}. Hãy chọn một giá trị trong danh sách.",
+      "system_object": "{{name}} là cơ sở dữ liệu hoặc schema hệ thống: ứng dụng không xoá hay thay đổi nó, cũng như các đối tượng bên trong."
     }
   },
   "env": {
@@ -619,7 +621,7 @@
     "explain": {
       "mysql_create_table": "Tạo bảng {{table}}.",
       "mysql_drop_table": "Xoá bảng {{table}} cùng toàn bộ dữ liệu.",
-      "mysql_rename_table": "Đổi tên bảng {{from}} thành {{table}}. Truy vấn dùng tên cũ sẽ không chạy được nữa.",
+      "mysql_rename_table": "Đổi tên bảng {{from}} thành {{table}}. Truy vấn dùng tên cũ sẽ không chạy được nữa, các view, trigger và stored routine nhắc đến tên đó cũng vậy: MySQL không tự cập nhật chúng.",
       "mysql_add_column_instant": "Thêm cột {{column}}, chỉ đổi metadata.",
       "mysql_add_column_rewrite": "Thêm cột {{column}} bằng cách dựng lại bảng. Trong lúc đó vẫn đọc và ghi được.",
       "mysql_add_column_locking": "Thêm cột {{column}} có giá trị phải tính cho từng dòng. Các lệnh ghi phải chờ đến khi dựng lại bảng xong.",
@@ -661,6 +663,13 @@
       "mysql_add_check": "Thêm ràng buộc kiểm tra {{check}}. Bảng được chép lại để kiểm tra từng dòng, và các lệnh ghi phải chờ đến khi xong.",
       "mysql_drop_check": "Xoá ràng buộc kiểm tra {{check}}, chỉ đổi metadata.",
       "mysql_locking_with_data_loss": "Dựng lại bảng trong khi khoá bảng: các lệnh ghi phải chờ đến khi xong. Dữ liệu trong {{columns}} sẽ bị mất.",
+      "mysql_create_database": "Tạo cơ sở dữ liệu {{database}}.",
+      "mysql_alter_database": "Đặt bảng mã mặc định của cơ sở dữ liệu {{database}} thành {{charset}}. Chỉ các bảng tạo sau này dùng nó; bảng và cột hiện có giữ nguyên bảng mã của chúng.",
+      "mysql_drop_database": "Xoá cơ sở dữ liệu {{database}} cùng mọi bảng, view, routine, trigger bên trong và toàn bộ dữ liệu.",
+      "mysql_drop_view": "Xoá view {{name}}. Dữ liệu trong các bảng của nó vẫn giữ nguyên.",
+      "mysql_drop_procedure": "Xoá stored procedure {{name}}.",
+      "mysql_drop_function": "Xoá stored function {{name}}. Truy vấn và view gọi nó sẽ không chạy được nữa.",
+      "mysql_drop_trigger": "Xoá trigger {{name}}. Các lệnh ghi vào bảng của nó sẽ không chạy trigger này nữa.",
       "pg_create_table": "Tạo bảng {{table}}.",
       "pg_drop_table": "Xoá bảng {{table}} cùng toàn bộ dữ liệu.",
       "pg_rename_table": "Đổi tên bảng {{from}} thành {{table}}. Truy vấn dùng tên cũ sẽ không chạy được nữa.",
@@ -699,7 +708,16 @@
       "pg_add_check": "Thêm check {{check}}. Bảng đang trống nên chỉ mất chốc lát.",
       "pg_add_check_not_valid": "Thêm check {{check}} chỉ cho các dòng mới (NOT VALID). Các lệnh đọc và ghi chỉ chờ trong chốc lát; các dòng hiện có được kiểm tra sau các thay đổi khác.",
       "pg_validate_check": "Kiểm tra các dòng hiện có theo check {{check}}, sau các thay đổi khác. Trong lúc đó vẫn đọc và ghi được; nếu có dòng không thoả, check sẽ bị gỡ lại.",
-      "pg_drop_check": "Xoá check {{check}}. Các lệnh đọc và ghi chỉ chờ trong chốc lát."
+      "pg_drop_check": "Xoá check {{check}}. Các lệnh đọc và ghi chỉ chờ trong chốc lát.",
+      "pg_create_database": "Tạo cơ sở dữ liệu {{database}}. Lệnh này không chạy được trong transaction.",
+      "pg_drop_database": "Xoá cơ sở dữ liệu {{database}} cùng mọi thứ bên trong. Lệnh này không chạy được trong transaction và không thể hoàn tác.",
+      "pg_create_schema": "Tạo schema {{schema}}.",
+      "pg_drop_schema": "Xoá schema {{schema}}. Server từ chối khi schema vẫn còn đối tượng nào.",
+      "pg_drop_schema_cascade": "Xoá schema {{schema}} cùng mọi thứ bên trong (bảng và dữ liệu, view, hàm), và cả các đối tượng ở nơi khác phụ thuộc vào chúng.",
+      "pg_drop_view": "Xoá view {{name}}. Dữ liệu trong các bảng của nó vẫn giữ nguyên.",
+      "pg_drop_function": "Xoá hàm {{name}}.",
+      "pg_drop_procedure": "Xoá procedure {{name}}.",
+      "pg_drop_trigger": "Xoá trigger {{name}} trên bảng {{table}}."
     }
   },
   "quick_open": {

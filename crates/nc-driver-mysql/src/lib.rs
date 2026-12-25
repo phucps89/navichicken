@@ -30,6 +30,7 @@ mod ddl;
 mod dialect;
 mod introspect;
 mod model;
+mod objects;
 mod session;
 pub mod values;
 

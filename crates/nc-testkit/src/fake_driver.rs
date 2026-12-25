@@ -45,7 +45,9 @@
 //! handle to inject failures and inspect what ran after giving the driver away.
 
 use async_trait::async_trait;
-use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement};
+use nc_core::ddl::{
+    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion,
+};
 use nc_core::model::{ModelScope, SchemaChange, SchemaDiff, SchemaModel, Table};
 use nc_core::{
     Capabilities, ColumnInfo, ColumnMeta, CompletionTable, ConnectParams, Connection,
@@ -128,6 +130,8 @@ struct State {
     failing: Vec<(String, NcError)>,
     /// `server_info`'s product and version.
     server: Option<ServerInfo>,
+    /// What `database_options` returns (`db.not_implemented` when `None`).
+    database_options: Option<DatabaseOptions>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -425,7 +429,9 @@ impl FakeDriver {
         self
     }
 
-    /// `render_changes` returns `statements` for any non-empty diff.
+    /// `render_changes` returns `statements` for any non-empty diff, and
+    /// `render_object_op` for any operation (`db.not_implemented` while
+    /// none are set).
     #[must_use]
     pub fn with_rendered(self, statements: Vec<DdlStatement>) -> Self {
         lock(&self.state).rendered = statements;
@@ -470,6 +476,13 @@ impl FakeDriver {
             product: product.to_owned(),
             version: version.to_owned(),
         });
+        self
+    }
+
+    /// `database_options` returns `options`.
+    #[must_use]
+    pub fn with_database_options(self, options: DatabaseOptions) -> Self {
+        lock(&self.state).database_options = Some(options);
         self
     }
 }
@@ -1111,6 +1124,20 @@ impl SqlDialect for FakeDialect {
         })
     }
 
+    fn render_object_op(
+        &self,
+        _op: &ObjectOp,
+        _server: &ServerVersion,
+    ) -> NcResult<Vec<DdlStatement>> {
+        let st = lock(&self.state);
+        if st.rendered.is_empty() {
+            return Err(
+                NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "render_object_op")
+            );
+        }
+        Ok(st.rendered.clone())
+    }
+
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
         lock(&self.state).ddl_setup.clone()
     }
@@ -1261,6 +1288,13 @@ impl SchemaIntrospector for FakeIntrospector {
             self.dialect.qualified(&t),
             cols.join(",\n")
         ))
+    }
+
+    async fn database_options(&self) -> NcResult<DatabaseOptions> {
+        self.injected_failure()?;
+        lock(&self.state).database_options.clone().ok_or_else(|| {
+            NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "database_options")
+        })
     }
 
     async fn load_model(&self, scope: &ModelScope) -> NcResult<SchemaModel> {
