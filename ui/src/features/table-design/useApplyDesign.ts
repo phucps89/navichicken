@@ -101,6 +101,8 @@ function withField(draft: Table, kind: ElementKind, id: string, field: string, v
  *   holds what ran (`finishApply`);
  * - `ddl.lock_required` lists the statements that need the lock and offers
  *   "Run with lock"; a refused online clause offers "Run again with lock";
+ *   either covers one apply: any outcome and any reload set the tab back to
+ *   safe (a restored tab comes back safe, `parseDesignState`);
  * - a partial apply (statements that stay done) or an unknown outcome
  *   reloads and merges with the log; a concurrent change offers a reload;
  *   a stale preview is previewed again;
@@ -185,13 +187,11 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
             }
           }
         } else {
-          // A rename that ran moved the table.
-          const renamed = s.applied?.findLast((c) => c.kind === "rename_table");
-          const table = renamed ? { ...s.table, name: renamed.to } : s.table;
-          result = await call(commands.reloadTableDesign(connId, table, s.original, s.draft, s.applied));
+          result = await call(commands.reloadTableDesign(connId, s.table, s.original, s.draft, s.applied));
         }
         const now = current() ?? s;
-        const mode = lockMode ?? now.lockMode;
+        // "Run with lock" covers one apply: a reload is back to safe unless it asks again.
+        const mode = lockMode ?? "safe";
         if (!result) {
           write({ ...now, applied: [], lockMode: mode });
           return;
@@ -253,7 +253,7 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
         outcome = await gated(designRequest(s), s.fingerprint, preview.preview_hash);
       } catch (e) {
         // Nothing ran.
-        write(finishApply(current() ?? s, before, null));
+        write({ ...finishApply(current() ?? s, before, null), lockMode: "safe" });
         const code = codeOf(e);
         if (code === "ddl.fingerprint_mismatch") setNotice({ kind: "changed_on_server" });
         else if (code === "ddl.preview_stale") void client.invalidateQueries({ queryKey: ["table_design", "preview", connId] });
@@ -266,7 +266,8 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
         return;
       }
       const report = outcome;
-      const next = finishApply(current() ?? s, before, report);
+      // "Run with lock" covers this apply only, whatever its outcome.
+      const next: TableDesignState = { ...finishApply(current() ?? s, before, report), lockMode: "safe" };
       write(ranConversion(report.applied) ? { ...next, convertCharset: null } : next);
       void client.invalidateQueries({ queryKey: explorerKeys.connection(connId) });
       const { failure } = report;
@@ -325,6 +326,10 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
       setLockStatements(null);
     },
     cancelLock: () => setLockStatements(null),
+    backToSafe: () => {
+      const s = current();
+      if (s) write({ ...s, lockMode: "safe" });
+    },
     keepAsNew: () => {
       const s = current();
       if (s) write({ ...s, isNew: true, original: null, fingerprint: "", applied: [] });

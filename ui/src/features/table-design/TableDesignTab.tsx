@@ -89,6 +89,11 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
     !changedOnServer &&
     preview.data?.issues.length === 0;
   const close = () => useTabs.getState().close(tab.id);
+  // Shown on the tab and in the preview while the next apply may lock the table.
+  const lockOn =
+    design.lockMode === "allow_locking" ? (
+      <Banner disabled={applying.busy} text={t("table_design.lock_on")} actions={[[t("table_design.back_to_safe"), applying.backToSafe]]} />
+    ) : null;
 
   // No issue is dropped: whatever has no row in the shown section is listed above it.
   const rows = {
@@ -119,6 +124,7 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
       <div className="grid gap-1 px-2 text-xs empty:hidden">
         {applying.unsaved ? <p className="text-destructive">{t("table_design.unsaved_before_apply")}</p> : null}
         {applying.partial ? <p className="font-medium text-amber-700">{t("table_design.partially_applied", applying.partial)}</p> : null}
+        {lockOn}
         {notice?.kind === "error" ? <p className="text-destructive">{errorText(notice.error)}</p> : null}
         {notice?.kind === "retry_with_lock" ? (
           <Banner
@@ -247,6 +253,7 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
           />
         </TabsContent>
         <TabsContent value="ddl" className="min-h-0 overflow-auto">
+          {lockOn}
           {preview.data ? (
             preview.data.issues.length > 0 ? (
               <p className="p-2 text-sm text-destructive">{t("errors.ddl.validation_failed", { count: preview.data.issues.length })}</p>

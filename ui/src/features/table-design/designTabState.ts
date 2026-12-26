@@ -193,5 +193,7 @@ export function parseDesignState(text: string): TableDesignState | null {
   if (!designState(state)) return null;
   const parsed = state as unknown as TableDesignState;
   // A new table is exactly one without an original.
-  return parsed.isNew === (parsed.original === null) ? parsed : null;
+  if (parsed.isNew !== (parsed.original === null)) return null;
+  // "Run with lock" was consent for one apply, not for the next session.
+  return { ...parsed, lockMode: "safe" };
 }

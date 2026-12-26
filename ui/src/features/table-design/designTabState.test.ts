@@ -31,6 +31,8 @@ describe("designTabState", () => {
       const state = { ...designState, applied };
       expect(parseDesignState(serializeDesignState(state))).toEqual(state);
     }
+    // "Run with lock" covered one apply: a restored tab is safe again.
+    expect(parseDesignState(serializeDesignState({ ...designState, lockMode: "allow_locking" }))!.lockMode).toBe("safe");
     const stored = JSON.parse(serializeDesignState(designState)) as unknown;
     // A state saved before `applied` existed: unknown, not "nothing ran".
     expect(parseDesignState(JSON.stringify(withAt(stored, ["applied"], undefined)))!.applied).toBeNull();

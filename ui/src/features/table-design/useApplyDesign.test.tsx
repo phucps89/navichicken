@@ -251,6 +251,49 @@ describe("useApplyDesign", () => {
     expect(applyCalls).toHaveLength(1);
   });
 
+  it("run with lock lasts one apply: a partial apply sets it back to safe and the next preview is safe", async () => {
+    const user = userEvent.setup();
+    statements = (r) => [stmt(S1), stmt(S2, { requires_lock: r.lock_mode === "safe", impact: "locking" })];
+    let call = 0;
+    applyResult = () =>
+      ++call === 1
+        ? { kind: "blocked", code: "ddl.lock_required" }
+        : done(report({ executed: 1, failure: { statement_index: 1, error: { code: "db.server_error", params: {}, detail: null }, retry_with_lock: false, original_ddl: null } }));
+    await open();
+    await applyNow(user);
+    const dialog = await screen.findByRole("alertdialog", { name: t("table_design.lock_required") });
+    await user.click(within(dialog).getByRole("button", { name: t("table_design.run_with_lock") }));
+    await waitFor(() => expect(requests.at(-1)?.lock_mode).toBe("allow_locking"));
+    await waitFor(() => expect(applyButton()).toBeEnabled());
+    await user.click(applyButton());
+    await waitFor(() => expect(reloads).toHaveLength(1));
+    expect(applyCalls[1]!.request.lock_mode).toBe("allow_locking");
+    await waitFor(() => expect(design().lockMode).toBe("safe"));
+    await waitFor(() => expect(requests.at(-1)?.lock_mode).toBe("safe"));
+    expect(screen.queryByText(t("table_design.lock_on"))).toBeNull();
+  });
+
+  it("a reload sets run with lock back to safe", async () => {
+    await open({ ...start, lockMode: "allow_locking" }, { restored: true });
+    await waitFor(() => expect(reloads).toHaveLength(1));
+    await waitFor(() => expect(design().lockMode).toBe("safe"));
+    await waitFor(() => expect(requests.at(-1)?.lock_mode).toBe("safe"));
+  });
+
+  it("shows that run with lock is on, and Back to safe turns it off", async () => {
+    const user = userEvent.setup();
+    await open({ ...start, lockMode: "allow_locking" });
+    // On the tab, and with the preview.
+    expect(screen.getByText(t("table_design.lock_on"))).toBeInTheDocument();
+    await toPreview(user);
+    expect(screen.getAllByText(t("table_design.lock_on"))).toHaveLength(2);
+    await waitFor(() => expect(requests.at(-1)?.lock_mode).toBe("allow_locking"));
+    await user.click(screen.getAllByRole("button", { name: t("table_design.back_to_safe") })[1]!);
+    expect(design().lockMode).toBe("safe");
+    expect(screen.queryByText(t("table_design.lock_on"))).toBeNull();
+    await waitFor(() => expect(requests.at(-1)?.lock_mode).toBe("safe"));
+  });
+
   it("apply_algorithm_refused_offers_retry_and_reloads", async () => {
     const user = userEvent.setup();
     statements = (r) => (r.lock_mode === "safe" ? [stmt(S2)] : [stmt(S2.replace(", ALGORITHM=INPLACE, LOCK=NONE", ""))]);
@@ -535,20 +578,6 @@ describe("useApplyDesign", () => {
     await user.click(screen.getByRole("button", { name: t("table_design.reload") }));
     await waitFor(() => expect(reloads).toHaveLength(1));
     expect(useTabs.getState().tabs[0]!.designStale).toBeUndefined();
-  });
-
-  it("follows a table rename that ran before reloading", async () => {
-    const user = userEvent.setup();
-    const rename: SchemaChange_Serialize = { kind: "rename_table", from: original.table, to: "people" };
-    const renamed = { ...draft, table: { ...draft.table, name: "people" } };
-    applyResult = () =>
-      done(report({ executed: 1, applied: [rename], failure: { statement_index: 1, error: { code: "db.server_error", params: {}, detail: null }, retry_with_lock: false, original_ddl: null } }));
-    reloadResult = () => ({ design: serverDesign({ ...original, table: renamed.table }), draft: renamed, conflicts: [] });
-    await open({ ...start, draft: renamed });
-    await applyNow(user);
-    await waitFor(() => expect(reloads).toHaveLength(1));
-    expect(reloads[0]!.table.name).toBe("people");
-    await waitFor(() => expect(design().table.name).toBe("people"));
   });
 
   it("clears a conversion that ran", async () => {

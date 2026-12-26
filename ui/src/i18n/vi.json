@@ -239,6 +239,8 @@
     "lock_required_description": "Chúng chỉ chạy khi bạn chọn Chạy có khoá. Sau đó hãy xem lại bản xem trước và áp dụng lần nữa.",
     "run_with_lock": "Chạy có khoá",
     "run_again_with_lock": "Chạy lại có khoá",
+    "lock_on": "Đang bật chạy có khoá: lần áp dụng tới có thể khoá hoặc dựng lại bảng.",
+    "back_to_safe": "Về chế độ an toàn",
     "partially_applied": "{{executed}} trên {{total}} câu lệnh đã chạy trước khi lỗi. Bảng đã được đọc lại, và bản xem trước giờ chỉ còn phần chưa chạy.",
     "changed_on_server": "Bảng đã bị thay đổi trên máy chủ kể từ khi mở.",
     "reload": "Tải lại",

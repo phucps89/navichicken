@@ -239,6 +239,8 @@
     "lock_required_description": "They run only if you choose Run with lock. Then check the preview and apply again.",
     "run_with_lock": "Run with lock",
     "run_again_with_lock": "Run again with lock",
+    "lock_on": "Run with lock is on: the next apply may lock or rewrite the table.",
+    "back_to_safe": "Back to safe",
     "partially_applied": "{{executed}} of {{total}} statements ran before the error. The table was read again, and the preview now shows only what is left.",
     "changed_on_server": "The table was changed on the server since it was opened.",
     "reload": "Reload",
