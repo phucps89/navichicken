@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -9,7 +10,7 @@ import { designState } from "@/features/table-design/designTabState.fixtures";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, DatabaseOptions } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
-import { type SchemaDialog, useSchemaDialogs } from "../schemaActions";
+import { dropDatabase, type SchemaDialog, useSchemaDialogs } from "../schemaActions";
 import { SchemaDialogs } from "./SchemaDialogs";
 
 const t = i18n.getFixedT("en");
@@ -212,6 +213,56 @@ describe("SchemaDialogs", () => {
     expect(tab.design?.table.name).toBe("people");
     expect(tab.title).toBe(t("table_design.tab_title", { name: "people" }));
     expect(tab.designStale).toBe("renamed");
+  });
+
+  it.each([
+    ["MySql", true],
+    ["Postgres", false],
+  ] as const)("the rename dialog of a %s table warns about objects naming it: %s", (kind, warns) => {
+    show({ kind: "rename_table", connection: connection(kind), table: designState.table });
+    expect(screen.queryByText(t("schema_dialogs.mysql_rename_warning")) !== null).toBe(warns);
+  });
+
+  /** Design tabs in two databases / schemas, and an object tab; returns their stale marks after the drop. */
+  function tabsAround(schema: string | null) {
+    const at = (database: string, inSchema: string | null, isNew = false) =>
+      useTabs.getState().open({
+        kind: "table_design",
+        title: "d",
+        connId: "c1",
+        design: { ...designState, isNew, table: { database, schema: inSchema, name: "users" } },
+      });
+    const object = useTabs.getState().open({
+      kind: "object_edit",
+      title: "o",
+      connId: "c1",
+      objectEdit: { mode: "new", edit: { original: null, kind: "View", database: "shop", schema, text: "", original_fingerprint: null } },
+    });
+    const ids = [at("shop", schema), at("shop", schema, true), object, at("crm", schema)];
+    return () => ids.map((id) => useTabs.getState().tabs.find((x) => x.id === id)?.designStale);
+  }
+
+  it("a dropped database marks the tabs inside it", async () => {
+    const marks = tabsAround(null);
+    renderWithProviders(<SchemaDialogs />);
+    await dropDatabase(new QueryClient(), connection("MySql"), "shop");
+    expect(marks()).toEqual(["dropped", "dropped", "dropped", undefined]);
+  });
+
+  it("a dropped schema marks only the tabs inside it", async () => {
+    const marks = tabsAround("sales");
+    const other = useTabs.getState().open({
+      kind: "table_design",
+      title: "p",
+      connId: "c1",
+      design: { ...designState, table: { database: "shop", schema: "public", name: "users" } },
+    });
+    const user = userEvent.setup();
+    show({ kind: "drop_schema", connection: connection("Postgres"), database: "shop", schema: "sales" });
+    await user.click(submit("drop"));
+    await waitFor(() => expect(useSchemaDialogs.getState().dialog).toBeNull());
+    expect(marks()).toEqual(["dropped", "dropped", "dropped", undefined]);
+    expect(useTabs.getState().tabs.find((x) => x.id === other)?.designStale).toBeUndefined();
   });
 
   it("keeps the dialog open and shows why the server refused", async () => {

@@ -66,7 +66,10 @@ export interface Tab {
   design?: TableDesignState;
   /** The draft of an `object_edit` tab; autosaved with it. */
   objectEdit?: ObjectEditState;
-  /** The `table_design` tab's table was dropped or renamed elsewhere. Not stored. */
+  /**
+   * The `table_design` tab's table was dropped or renamed elsewhere, or the
+   * database / schema of it (or of an `object_edit` tab) was dropped. Not stored.
+   */
   designStale?: "dropped" | "renamed";
   /** Restored from autosave and not reloaded from the server yet. */
   restored?: boolean;

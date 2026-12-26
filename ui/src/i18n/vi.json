@@ -1784,6 +1784,7 @@
     "create": "Tạo",
     "save": "Lưu",
     "rename": "Đổi tên",
-    "drop": "Xoá"
+    "drop": "Xoá",
+    "mysql_rename_warning": "View, trigger và routine gọi tên bảng này trong nội dung không được cập nhật và sẽ ngừng hoạt động."
   }
 }

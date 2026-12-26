@@ -73,6 +73,13 @@ beforeEach(async () => {
           os: "macos",
           drivers: ["MySql", "Postgres"].map((kind) => ({ kind, display_name: kind, default_port: 1, paradigm: "sql", capabilities })),
         };
+      case "load_table_model":
+      case "new_table_design": {
+        const { database } = args as { database?: string };
+        const loaded = { table: designState.draft, fingerprint: "f1", capabilities: designState.capabilities };
+        if (cmd === "load_table_model") return loaded;
+        return { ...loaded, table: { ...designState.draft, table: { database, schema: null, name: "" } } };
+      }
       case "drop_object":
       case "drop_database":
         return outcomes.shift() ?? done();
@@ -303,5 +310,51 @@ describe("ObjectTree DDL menus", () => {
     await waitFor(() =>
       expect(useSchemaDialogs.getState().dialog).toMatchObject({ kind: "error", error: { error: { code: "ddl.database_in_use" } } }),
     );
+  });
+
+  it("Design table and New table open the designer on the right table", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await openTables(user);
+    await openMenu("users");
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.design_table") }));
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
+    expect(calls.find((c) => c.cmd === "load_table_model")?.args.table).toEqual({ database: "shop", schema: null, name: "users" });
+    expect(useTabs.getState().tabs[0]).toMatchObject({
+      kind: "table_design",
+      connId: "c1",
+      title: t("table_design.tab_title", { name: "users" }),
+      design: { isNew: false, original: designState.original, draft: designState.draft, fingerprint: "f1", applied: [] },
+    });
+
+    await openMenu(new RegExp(t("explorer.kind.Table")));
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.new_table") }));
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(2));
+    expect(calls.find((c) => c.cmd === "new_table_design")?.args).toMatchObject({ database: "shop", schema: null });
+    expect(useTabs.getState().tabs[1]).toMatchObject({
+      kind: "table_design",
+      title: t("table_design.new_tab_title"),
+      design: { isNew: true, original: null, table: { database: "shop", schema: null, name: "" } },
+    });
+  });
+
+  it("a read-only connection shows the items and the gate blocks them", async () => {
+    outcomes = [{ kind: "blocked", code: "safety.read_only_blocked" }];
+    const view = connection("MySql");
+    const user = userEvent.setup();
+    renderWithProviders(
+      <>
+        <ObjectTree connection={{ ...view, config: { ...view.config, read_only: true } }} depth={1} />
+        <GatedCallHost />
+      </>,
+    );
+    await openTables(user);
+    const id = useTabs.getState().open({ kind: "table_design", title: "d", connId: "c1", design: designState });
+    await openMenu("users");
+    await waitFor(() => expect(item("explorer.menu.drop_table")).toBeInTheDocument());
+    for (const key of ["design_table", "rename_table"]) expect(item(`explorer.menu.${key}`)).toBeInTheDocument();
+    await user.click(item("explorer.menu.drop_table")!);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(t("errors.safety.read_only_blocked"));
+    expect(useTabs.getState().tabs.find((x) => x.id === id)?.designStale).toBeUndefined();
   });
 });

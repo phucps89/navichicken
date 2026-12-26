@@ -84,6 +84,20 @@ export function markDesignTabsStale(connId: string, table: TableRef_Serialize, w
   }
 }
 
+/**
+ * Marks the open tabs inside a dropped database (or its `schema`) as dropped.
+ * Nothing shows the mark on an `object_edit` tab yet (Task 21).
+ */
+function markDroppedInside(connId: string, database: string, schema?: string) {
+  const { tabs, update } = useTabs.getState();
+  for (const tab of tabs) {
+    if (tab.connId !== connId) continue;
+    const at = tab.kind === "table_design" ? tab.design?.table : tab.kind === "object_edit" ? tab.objectEdit?.edit : undefined;
+    if (at?.database !== database || (schema !== undefined && at.schema !== schema)) continue;
+    update(tab.id, { designStale: "dropped" });
+  }
+}
+
 /** Drops a table, view or routine (a Postgres overload by its `signature`). */
 export async function dropObject(client: QueryClient, connection: ConnectionView_Serialize, obj: ObjectRef_Serialize) {
   const connId = connection.config.id;
@@ -98,8 +112,11 @@ export async function dropObject(client: QueryClient, connection: ConnectionView
 }
 
 export async function dropDatabase(client: QueryClient, connection: ConnectionView_Serialize, name: string) {
+  const connId = connection.config.id;
   try {
-    await applyOp(client, connection, (token) => call(commands.dropDatabase(connection.config.id, name, token)));
+    if (await applyOp(client, connection, (token) => call(commands.dropDatabase(connId, name, token)))) {
+      markDroppedInside(connId, name);
+    }
   } catch (e) {
     failed(e);
   }
@@ -123,14 +140,17 @@ export function createSchema(client: QueryClient, connection: ConnectionView_Ser
   return applyOp(client, connection, (token) => call(commands.createSchema(connection.config.id, database, name, token)));
 }
 
-export function dropSchema(
+export async function dropSchema(
   client: QueryClient,
   connection: ConnectionView_Serialize,
   database: string,
   name: string,
   cascade: boolean,
 ) {
-  return applyOp(client, connection, (token) => call(commands.dropSchema(connection.config.id, database, name, cascade, token)));
+  const connId = connection.config.id;
+  const ran = await applyOp(client, connection, (token) => call(commands.dropSchema(connId, database, name, cascade, token)));
+  if (ran) markDroppedInside(connId, database, name);
+  return ran;
 }
 
 export async function renameTable(

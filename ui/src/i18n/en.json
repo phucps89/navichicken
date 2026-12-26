@@ -1784,6 +1784,7 @@
     "create": "Create",
     "save": "Save",
     "rename": "Rename",
-    "drop": "Drop"
+    "drop": "Drop",
+    "mysql_rename_warning": "Views, triggers and routines that name this table in their text are not updated and stop working."
   }
 }
