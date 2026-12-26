@@ -150,7 +150,70 @@
     "summary_data_loss_one": "{{count}} mất dữ liệu",
     "summary_data_loss_other": "{{count}} mất dữ liệu",
     "summary_lock_one": "{{count}} cần khoá bảng",
-    "summary_lock_other": "{{count}} cần khoá bảng"
+    "summary_lock_other": "{{count}} cần khoá bảng",
+    "default_choice": "Mặc định",
+    "remove_element": "Xoá",
+    "move_named_up": "Chuyển {{name}} lên",
+    "remove_named": "Bỏ {{name}}",
+    "read_only_predicate": "Chỉ đọc: index một phần (WHERE {{predicate}}) chỉ giữ nguyên hoặc xoá được.",
+    "checks_unsupported": "Máy chủ này không thực thi ràng buộc CHECK nên không sửa được.",
+    "default_charset_hint": "Chỉ áp dụng cho cột tạo sau này.",
+    "empty_keeps_current": "Để trống thì giữ giá trị hiện tại.",
+    "index": {
+      "add": "Thêm index",
+      "remove": "Xoá index {{name}}",
+      "removed": "Index đã xoá",
+      "unique": "Duy nhất",
+      "constraint": "Ràng buộc unique",
+      "method": "Phương thức",
+      "length": "Tiền tố",
+      "length_of": "Độ dài tiền tố của {{name}}",
+      "descending": "DESC",
+      "descending_of": "Giảm dần {{name}}"
+    },
+    "fk": {
+      "add": "Thêm khoá ngoại",
+      "remove": "Xoá khoá ngoại {{name}}",
+      "removed": "Khoá ngoại đã xoá",
+      "ref_table": "Bảng tham chiếu",
+      "add_ref_column": "Thêm cột tham chiếu",
+      "on_delete": "Khi xoá",
+      "on_update": "Khi sửa",
+      "referenced_by": "Được tham chiếu bởi",
+      "action": {
+        "no_action": "NO ACTION",
+        "restrict": "RESTRICT",
+        "cascade": "CASCADE",
+        "set_null": "SET NULL",
+        "set_default": "SET DEFAULT"
+      }
+    },
+    "check": {
+      "add": "Thêm check",
+      "remove": "Xoá check {{name}}",
+      "removed": "Check đã xoá"
+    },
+    "options": {
+      "engine": "Engine",
+      "charset": "Charset mặc định",
+      "collation": "Collation mặc định",
+      "auto_increment": "AUTO_INCREMENT kế tiếp",
+      "tablespace": "Tablespace",
+      "partition": "Phân vùng (chỉ đọc)"
+    },
+    "convert": {
+      "open": "Chuyển dữ liệu sang charset…",
+      "title": "Chuyển dữ liệu sang charset",
+      "description": "Ghi lại phần chữ đang lưu trong các cột hiện có. Bảng bị khoá ghi, và ký tự mà charset mới không có sẽ mất.",
+      "charset": "Charset",
+      "collation": "Collation",
+      "apply": "Thêm chuyển đổi",
+      "clear": "Bỏ chuyển đổi",
+      "pending": "Dữ liệu sẽ được chuyển sang {{charset}}.",
+      "columns": "Chuyển cả các cột có collation riêng: {{columns}}.",
+      "no_own_columns": "Không cột nào có collation riêng.",
+      "overrides": "Việc chuyển đổi đặt lại charset và collation đã sửa ở đây của: {{columns}}."
+    }
   },
   "object_editor": {
     "tab_title": "Sửa: {{name}}",

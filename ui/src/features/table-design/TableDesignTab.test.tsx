@@ -1,6 +1,6 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,8 @@ const draft = {
     { ...base, id: "c1", name: "id", data_type: "int" },
     { ...base, id: "c2", name: "note", data_type: "text" },
   ],
+  indexes: [],
+  foreign_keys: [],
   checks: [{ id: "k1", name: "ck", expression: "note <> ''", unsupported: [] }],
 };
 const start: TableDesignState = { ...designState, original: draft, draft, convertCharset: null };
@@ -69,6 +71,18 @@ beforeEach(async () => {
       requests.push(request);
       return respond(request);
     }
+    if (cmd === "list_objects") return ["users", "orders"].map((name) => ({ kind: "Table", database: "shop", schema: null, name, parent: null, signature: null }));
+    if (cmd === "list_columns") return ["id", "code"].map((name, i) => ({ name, db_type: "int", nullable: false, default: null, is_primary_key: i === 0, ordinal: i + 1 }));
+    if (cmd === "database_options")
+      return {
+        kind: "my_sql",
+        default_charset: "utf8mb4",
+        default_collation: "utf8mb4_general_ci",
+        charsets: [
+          { name: "utf8mb4", default_collation: "utf8mb4_general_ci", collations: ["utf8mb4_general_ci", "utf8mb4_bin"] },
+          { name: "latin1", default_collation: "latin1_swedish_ci", collations: ["latin1_swedish_ci", "latin1_bin"] },
+        ],
+      };
     return null;
   });
 });
@@ -297,5 +311,202 @@ describe("TableDesignTab", () => {
     await user.type(await screen.findByRole("textbox", { name: "Table name" }), "orders");
     expect(design().draft.table.name).toBe("orders");
     expect(within(screen.getByRole("heading")).getByText(/orders/)).toBeInTheDocument();
+  });
+});
+
+const openSection = async (name: string, state: TableDesignState = start) => {
+  const user = userEvent.setup();
+  await open(state);
+  await user.click(screen.getByRole("tab", { name }));
+  return user;
+};
+const select = (name: string) => screen.getByRole<HTMLSelectElement>("combobox", { name });
+const button = (name: string) => screen.getByRole("button", { name });
+
+describe("designer sub-tabs", () => {
+  it("IndexesPanel_adds_unique_index_on_two_columns", async () => {
+    const user = await openSection("Indexes");
+    await user.click(button("Add index"));
+    await user.type(input("#1: Name"), "ux");
+    await user.click(box("ux: Unique"));
+    await user.selectOptions(select("ux: Add column"), "note");
+    await user.selectOptions(select("ux: Add column"), "id");
+    await user.click(button("ux: Move id up"));
+    await user.type(screen.getByRole("spinbutton", { name: "ux: Prefix length of note" }), "8");
+    await user.click(box("ux: Descending note"));
+    expect(design().draft.indexes).toEqual([
+      expect.objectContaining({
+        name: "ux",
+        unique: true,
+        method: null,
+        parts: [
+          { column: "id", expression: null, length: null, descending: false },
+          { column: "note", expression: null, length: 8, descending: true },
+        ],
+      }),
+    ]);
+    const id = design().draft.indexes[0]!.id;
+    await user.selectOptions(select("ux: Method"), "HASH");
+    await user.type(input("ux: Name"), "2");
+    expect(design().draft.indexes[0]).toMatchObject({ id, method: "HASH", name: "ux2" });
+  });
+
+  it("keeps a read-only index disabled but removable, and restorable", async () => {
+    const index = {
+      id: "i1",
+      name: "ix",
+      parts: [{ column: "note", expression: null, length: null, descending: false }],
+      unique: true,
+      method: "btree",
+      is_constraint: true,
+      predicate: "id > 0",
+      unsupported: [],
+    };
+    const indexes = [index, { ...index, id: "i2", name: "iy", predicate: null, is_constraint: false, unsupported: ["include"] }];
+    const state = { ...start, original: { ...draft, indexes }, draft: { ...draft, indexes } };
+    const user = await openSection("Indexes", state);
+    expect(input("ix: Name")).toBeDisabled();
+    expect(select("ix: Method")).toBeDisabled();
+    expect(screen.getByRole("group", { name: "ix" })).toHaveTextContent("Unique constraint");
+    expect(screen.getByRole("group", { name: "ix" })).toHaveAccessibleDescription(/partial index/i);
+    expect(screen.getByRole("group", { name: "iy" })).toHaveAccessibleDescription(/include/);
+    await user.click(button("Remove index ix"));
+    expect(design().draft.indexes.map((i) => i.id)).toEqual(["i2"]);
+    await user.click(button("Undo remove ix"));
+    expect(design().draft.indexes).toContainEqual(index);
+  });
+
+  it("shows an issue on its row and the rest in the list", async () => {
+    respond = () =>
+      preview([
+        { element: "f1", field: "columns", code: "ddl.fk_needs_index", params: { foreign_key: "fk", columns: "id" } },
+        { element: "gone", field: null, code: "ddl.check_unsupported", params: { version: "5.7.44" } },
+        { element: "k1", field: null, code: "ddl.unsupported_attribute", params: { column: "ck", attribute: "expression" } },
+      ]);
+    const foreign_keys = [
+      { id: "f1", name: "fk", columns: ["id"], ref_table: draft.table, ref_columns: ["id"], on_delete: "no_action" as const, on_update: "no_action" as const, unsupported: [] },
+    ];
+    await openSection("Foreign keys", { ...start, draft: { ...draft, foreign_keys } });
+    expect(await within(screen.getByRole("group", { name: "fk" })).findByText(/needs an index/)).toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Problems" });
+    expect(list).toHaveTextContent("5.7.44");
+    expect(list).toHaveTextContent("cannot reproduce (expression)");
+    expect(list).not.toHaveTextContent("needs an index");
+  });
+
+  it("ForeignKeysPanel_picks_table_and_columns_and_actions", async () => {
+    const user = await openSection("Foreign keys");
+    await user.click(button("Add foreign key"));
+    await user.type(input("#1: Name"), "fk_o");
+    expect(select("fk_o: On delete")).toHaveValue("no_action");
+    await user.selectOptions(select("fk_o: Add column"), "id");
+    await screen.findByRole("option", { name: "orders" });
+    await user.selectOptions(select("fk_o: Referenced table"), "orders");
+    await waitFor(() => expect(within(select("fk_o: Add referenced column")).getByRole("option", { name: "code" })).toBeInTheDocument());
+    await user.selectOptions(select("fk_o: Add referenced column"), "code");
+    await user.selectOptions(select("fk_o: On delete"), "cascade");
+    await user.selectOptions(select("fk_o: On update"), "restrict");
+    expect(design().draft.foreign_keys).toEqual([
+      expect.objectContaining({
+        name: "fk_o",
+        columns: ["id"],
+        ref_table: { database: "shop", schema: null, name: "orders" },
+        ref_columns: ["code"],
+        on_delete: "cascade",
+        on_update: "restrict",
+      }),
+    ]);
+  });
+
+  it("ForeignKeysPanel_lists_inbound_read_only", async () => {
+    await openSection("Foreign keys");
+    const list = screen.getByRole("list", { name: "Referenced by" });
+    expect(list).toHaveTextContent("fk2: users (user_id) → (id)");
+    expect(within(list).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("follows a new table's name into its self-referencing key", async () => {
+    const user = userEvent.setup();
+    const ref = { ...draft.table, name: "node" };
+    const fk = { id: "f1", name: "up", columns: ["id"], ref_table: ref, ref_columns: ["id"], on_delete: "no_action" as const, on_update: "no_action" as const, unsupported: [] };
+    const other = { ...fk, id: "f2", name: "ext", ref_table: { ...ref, name: "nodes" } };
+    const fresh = { ...draft, table: ref, foreign_keys: [fk, other] };
+    const fresh_ = { ...start, isNew: true, original: null, table: ref, draft: fresh };
+    useTabs.setState({ tabs: [{ id: "t1", kind: "table_design", title: "d", connId: "c1", design: fresh_ }], activeId: "t1" });
+    renderWithProviders(<Host />);
+    await screen.findByText(i18n.t("env.prod"));
+    await user.type(screen.getByRole("textbox", { name: "Table name" }), "s2");
+    await user.tab();
+    expect(design().draft.foreign_keys.map((k) => k.ref_table.name)).toEqual(["nodes2", "nodes"]);
+  });
+
+  it("ChecksPanel_disabled_on_mysql_57", async () => {
+    await openSection("Checks", { ...start, capabilities: { ...start.capabilities, checks: false } });
+    expect(screen.getByText("This server does not enforce CHECK constraints, so they cannot be edited.")).toBeInTheDocument();
+    expect(button("Add check")).toBeDisabled();
+    expect(input("ck: Name")).toBeDisabled();
+    expect(input("ck: Expression")).toBeDisabled();
+    expect(button("Remove check ck")).toBeEnabled();
+  });
+
+  it("edits a check through the draft", async () => {
+    const user = await openSection("Checks");
+    await user.type(input("ck: Expression"), " x");
+    await user.click(button("Add check"));
+    await user.type(input("#2: Name"), "c2");
+    expect(design().draft.checks).toEqual([
+      { ...draft.checks[0], expression: "note <> '' x" },
+      expect.objectContaining({ name: "c2", expression: "" }),
+    ]);
+  });
+
+  it("OptionsPanel_default_charset_vs_convert", async () => {
+    respond = (r) => ({
+      ...preview(),
+      statements: r.convert_charset
+        ? ([{ explain_key: "mysql_convert_charset_columns", params: { columns: "note, code" } }] as unknown as TablePreview_Serialize["statements"])
+        : [],
+    });
+    const columns = [draft.columns[0]!, { ...draft.columns[1]!, collation: "utf8mb4_bin" }];
+    const user = await openSection("Options", { ...start, draft: { ...draft, columns } });
+    await screen.findAllByRole("option", { name: "latin1" });
+    expect(select("Default charset")).toHaveAccessibleDescription(/only columns created later/);
+    await user.selectOptions(select("Default charset"), "latin1");
+    expect(design().draft.options).toMatchObject({ charset: "latin1", collation: "latin1_swedish_ci" });
+    expect(within(select("Default collation")).queryByRole("option", { name: "utf8mb4_bin" })).not.toBeInTheDocument();
+    expect(design().convertCharset).toBeNull();
+    const options = design().draft.options;
+
+    await user.click(button("Convert data to charset…"));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("note");
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Charset" }), "utf8mb4");
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Collation" }), "utf8mb4_bin");
+    await user.click(within(dialog).getByRole("button", { name: "Add conversion" }));
+    expect(design().convertCharset).toEqual({ charset: "utf8mb4", collation: "utf8mb4_bin" });
+    expect(design().draft.options).toEqual(options);
+    expect(await within(dialog).findByText(/note, code/)).toBeInTheDocument();
+    // The draft edits a column collation too.
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("note");
+    await user.click(within(dialog).getByRole("button", { name: "Remove conversion" }));
+    expect(design().convertCharset).toBeNull();
+  });
+
+  it("shows PostgreSQL comment, tablespace and a read-only partition", async () => {
+    const ref = { ...draft.table, schema: "public" };
+    const pg = { ...draft, table: ref, options: { ...draft.options, engine: null, partition: "PARTITION BY RANGE (id)" } };
+    const user = await openSection("Options", {
+      ...start,
+      table: ref,
+      original: pg,
+      draft: pg,
+      capabilities: { reorder_columns: false, checks: true, mysql_table_options: false, tablespace: true },
+    });
+    await user.type(input("Comment"), "c");
+    await user.type(input("Tablespace"), "fast");
+    expect(design().draft.options).toMatchObject({ comment: "c", tablespace: "fast" });
+    expect(screen.getByText("PARTITION BY RANGE (id)")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Engine" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Convert data to charset…" })).not.toBeInTheDocument();
   });
 });

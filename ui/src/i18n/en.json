@@ -150,7 +150,70 @@
     "summary_data_loss_one": "{{count}} data loss",
     "summary_data_loss_other": "{{count}} data loss",
     "summary_lock_one": "{{count}} needs a lock",
-    "summary_lock_other": "{{count}} need a lock"
+    "summary_lock_other": "{{count}} need a lock",
+    "default_choice": "Default",
+    "remove_element": "Remove",
+    "move_named_up": "Move {{name}} up",
+    "remove_named": "Remove {{name}}",
+    "read_only_predicate": "Read-only: a partial index (WHERE {{predicate}}) can only be kept or removed.",
+    "checks_unsupported": "This server does not enforce CHECK constraints, so they cannot be edited.",
+    "default_charset_hint": "Affects only columns created later.",
+    "empty_keeps_current": "Leaving this empty keeps the current value.",
+    "index": {
+      "add": "Add index",
+      "remove": "Remove index {{name}}",
+      "removed": "Removed indexes",
+      "unique": "Unique",
+      "constraint": "Unique constraint",
+      "method": "Method",
+      "length": "Prefix",
+      "length_of": "Prefix length of {{name}}",
+      "descending": "DESC",
+      "descending_of": "Descending {{name}}"
+    },
+    "fk": {
+      "add": "Add foreign key",
+      "remove": "Remove foreign key {{name}}",
+      "removed": "Removed foreign keys",
+      "ref_table": "Referenced table",
+      "add_ref_column": "Add referenced column",
+      "on_delete": "On delete",
+      "on_update": "On update",
+      "referenced_by": "Referenced by",
+      "action": {
+        "no_action": "NO ACTION",
+        "restrict": "RESTRICT",
+        "cascade": "CASCADE",
+        "set_null": "SET NULL",
+        "set_default": "SET DEFAULT"
+      }
+    },
+    "check": {
+      "add": "Add check",
+      "remove": "Remove check {{name}}",
+      "removed": "Removed checks"
+    },
+    "options": {
+      "engine": "Engine",
+      "charset": "Default charset",
+      "collation": "Default collation",
+      "auto_increment": "Next AUTO_INCREMENT",
+      "tablespace": "Tablespace",
+      "partition": "Partitioning (read-only)"
+    },
+    "convert": {
+      "open": "Convert data to charset…",
+      "title": "Convert data to charset",
+      "description": "Rewrites the stored text of the existing columns. The table is locked against writes, and characters the new charset lacks are lost.",
+      "charset": "Charset",
+      "collation": "Collation",
+      "apply": "Add conversion",
+      "clear": "Remove conversion",
+      "pending": "Data will be converted to {{charset}}.",
+      "columns": "Also converts the columns that set their own collation: {{columns}}.",
+      "no_own_columns": "No column sets its own collation.",
+      "overrides": "The conversion resets the charset and collation edited here on: {{columns}}."
+    }
   },
   "object_editor": {
     "tab_title": "Edit: {{name}}",

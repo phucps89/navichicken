@@ -18,9 +18,11 @@ import {
   updateColumn,
 } from "./designModel";
 import type { TableDesignState } from "./designTabState";
+import { RemovedList } from "./panelParts";
 
 const HEADERS = ["name", "type", "nullable", "default"] as const;
-const PLACED_FIELDS = ["name", "data_type", "default", ""];
+/** The issue fields with a cell (or the row note) here. */
+export const PLACED_FIELDS = ["name", "data_type", "default", ""];
 
 interface Props {
   design: TableDesignState;
@@ -58,10 +60,6 @@ export function ColumnsGrid({ design, onEdit, onRestore, onDefault, locked, issu
   const reorder = design.capabilities.reorder_columns;
   const pkLocked = draft.primary_key !== null && isReadOnly(draft.primary_key);
   const messages = (list: ValidationIssue[]) => list.map((i) => errorText({ ...i, detail: null })).join(" ");
-
-  // No issue is dropped: whatever has no cell here is listed above the grid.
-  const placed = new Set(draft.columns.flatMap((c) => PLACED_FIELDS.map((field) => `${c.id}:${field}`)));
-  const unplaced = [...issues].filter(([key]) => !placed.has(key)).flatMap(([, list]) => list);
 
   // MySQL refuses to rename a column a CHECK uses; the check text is left as it is.
   const checkRenames = pg
@@ -276,13 +274,6 @@ export function ColumnsGrid({ design, onEdit, onRestore, onDefault, locked, issu
 
   return (
     <div ref={grid} className="flex flex-col gap-2">
-      {unplaced.length > 0 ? (
-        <ul aria-label={t("table_design.issues")} className="text-xs text-destructive">
-          {unplaced.map((issue, i) => (
-            <li key={i}>{messages([issue])}</li>
-          ))}
-        </ul>
-      ) : null}
       {refused ? (
         <p role="alert" className="text-xs text-destructive">
           {t(`table_design.${refused}`)}
@@ -352,25 +343,7 @@ export function ColumnsGrid({ design, onEdit, onRestore, onDefault, locked, issu
           {t("table_design.remove")}
         </Button>
       </div>
-      {removed.length > 0 ? (
-        <ul aria-label={t("table_design.removed_columns")} className="text-xs">
-          {removed.map((r) => (
-            <li key={r.id} className="flex items-center gap-2">
-              <span className="line-through">{r.name}</span>
-              <Button
-                type="button"
-                size="xs"
-                variant="link"
-                disabled={locked}
-                aria-label={t("table_design.undo_remove_named", { name: r.name })}
-                onClick={() => onRestore(r.id)}
-              >
-                {t("table_design.undo_remove")}
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <RemovedList label={t("table_design.removed_columns")} removed={removed} locked={locked} onRestore={(_, id) => onRestore(id)} />
     </div>
   );
 }

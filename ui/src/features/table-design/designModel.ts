@@ -76,6 +76,20 @@ function renames(original: Table, draft: Table): Rename {
   return (name) => map.get(name) ?? name;
 }
 
+/**
+ * After a new table was renamed from `from`, its self-referencing keys follow.
+ * Call with the whole new name, not per keystroke: a half-typed one may be
+ * another table's.
+ */
+export function followTableRename(draft: Table, from: string): Table {
+  const old = { ...draft.table, name: from };
+  if (!from || from === draft.table.name || !draft.foreign_keys.some((fk) => sameTable(fk.ref_table, old))) return draft;
+  return {
+    ...draft,
+    foreign_keys: draft.foreign_keys.map((fk) => (sameTable(fk.ref_table, old) ? { ...fk, ref_table: draft.table } : fk)),
+  };
+}
+
 export function addColumn(draft: Table, afterId?: string): { draft: Table; id: string } {
   const id = newElementId();
   const column: Column = {
