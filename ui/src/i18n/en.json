@@ -204,15 +204,17 @@
     "convert": {
       "open": "Convert data to charset…",
       "title": "Convert data to charset",
-      "description": "Rewrites the stored text of the existing columns. The table is locked against writes, and characters the new charset lacks are lost.",
+      "description": "Rewrites the stored text of all existing character columns and sets the table's default charset and collation. The table is locked against writes, and characters the new charset lacks are lost.",
       "charset": "Charset",
       "collation": "Collation",
       "apply": "Add conversion",
       "clear": "Remove conversion",
       "pending": "Data will be converted to {{charset}}.",
-      "columns": "Also converts the columns that set their own collation: {{columns}}.",
-      "no_own_columns": "No column sets its own collation.",
-      "overrides": "The conversion resets the charset and collation edited here on: {{columns}}."
+      "columns": "Their own collation is reset on: {{columns}}.",
+      "no_own_columns": "No column has a collation of its own to reset.",
+      "overrides": "The conversion resets the charset and collation edited here on: {{columns}}.",
+      "overrides_default": "The conversion overrides the default charset and collation edited here.",
+      "sets_default": "Set by the conversion. Remove the conversion to edit."
     }
   },
   "object_editor": {

@@ -305,6 +305,7 @@ impl SchemaIntrospector for MySqlIntrospector {
     /// and the server's defaults (`@@character_set_server`,
     /// `@@collation_server`).
     async fn database_options(&self) -> NcResult<DatabaseOptions> {
+        use crate::model::normalize_charset;
         use crate::objects::{COLLATIONS_SQL, SERVER_CHARSET_SQL, charsets};
         let rows = self.rows(COLLATIONS_SQL, vec![]).await?;
         let charsets = charsets(rows.iter().map(|r| {
@@ -318,8 +319,8 @@ impl SchemaIntrospector for MySqlIntrospector {
         let row = server.first();
         Ok(DatabaseOptions::MySql {
             charsets,
-            default_charset: row.and_then(|r| text(r, 0)).unwrap_or_default(),
-            default_collation: row.and_then(|r| text(r, 1)).unwrap_or_default(),
+            default_charset: normalize_charset(&row.and_then(|r| text(r, 0)).unwrap_or_default()),
+            default_collation: normalize_charset(&row.and_then(|r| text(r, 1)).unwrap_or_default()),
         })
     }
 

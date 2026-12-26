@@ -1365,6 +1365,20 @@ async fn mysql_create_alter_drop_database(kind: DataSourceKind, v: &str) {
             .contains(&"utf8mb4_unicode_ci".to_owned())
     );
     assert!(charsets.iter().any(|c| c.name == "latin1"));
+    // The model's names on every version, written as the server knows them.
+    let utf8mb3 = charsets.iter().find(|c| c.name == "utf8mb3").unwrap();
+    assert!(utf8mb3.collations.contains(&"utf8mb3_bin".to_owned()));
+    let old = create_database("nc_utf8", |a| {
+        a[0] = Some("utf8mb3".into());
+        a[1] = Some("utf8mb3_bin".into());
+    });
+    all_ran(&s.object_op(old).await.unwrap());
+    let created = s.text("SHOW CREATE DATABASE nc_utf8", 1).await;
+    assert!(created.contains("utf8"), "{created}");
+    let drop = ObjectOp::DropDatabase {
+        name: "nc_utf8".into(),
+    };
+    all_ran(&s.object_op(drop).await.unwrap());
 
     let show = format!("SHOW CREATE DATABASE {}", s.q(ODD_NAME));
     let report = s

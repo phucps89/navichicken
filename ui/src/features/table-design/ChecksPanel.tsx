@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { addCheck, elementMarks, isReadOnly, removeCheck, removedElements, updateCheck } from "./designModel";
 import { ElementCard, type PanelProps, RemovedList } from "./panelParts";
 
@@ -42,8 +43,10 @@ export function ChecksPanel({ design, locked, issues, onEdit, onRestore, id }: P
               aria-invalid={issues.has(`${check.id}:name`)}
               onChange={(e) => onEdit((d) => updateCheck(d, check.id, { name: e.target.value }))}
             />
-            <Input
-              className="h-7 min-w-64 flex-1 font-mono"
+            {/* A textarea: an expression printed over several lines keeps them. */}
+            <Textarea
+              rows={1}
+              className="min-h-7 min-w-64 flex-1 font-mono"
               value={check.expression}
               placeholder={t("table_design.expression")}
               aria-label={field(t("table_design.expression"))}

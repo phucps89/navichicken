@@ -30,9 +30,20 @@ export function ConvertCharsetDialog({
   const errorText = useErrorText();
   const chosen = design.convertCharset;
   const [picked, setPicked] = useState<string | null>(null);
-  const [collation, setCollation] = useState(chosen?.collation ?? "");
+  const options = design.draft.options;
+  const [pickedCollation, setCollation] = useState<string | null>(null);
   // `database_options` may answer after the dialog opened.
   const charset = picked ?? initial;
+  // Until one is picked: the conversion's, else the draft's default of this charset.
+  const collation =
+    pickedCollation ?? (chosen ? (chosen.collation ?? "") : options.charset === charset ? (options.collation ?? "") : "");
+  const was = design.original?.options;
+  const defaultOverridden =
+    was !== undefined &&
+    (was.charset !== options.charset || was.collation !== options.collation) &&
+    (options.charset !== charset || (options.collation ?? "") !== collation);
+  // The preview describes the conversion that is set, not one still being picked.
+  const current = chosen !== null && chosen.charset === charset && (chosen.collation ?? "") === collation;
   const info = charsets.find((c) => c.name === charset);
 
   // CONVERT TO resets these, whatever the draft says about them.
@@ -93,7 +104,12 @@ export function ConvertCharsetDialog({
             {t("table_design.convert.overrides", { columns: overridden.join(", ") })}
           </p>
         ) : null}
-        {chosen ? (
+        {defaultOverridden ? (
+          <p role="alert" className="text-xs text-destructive">
+            {t("table_design.convert.overrides_default")}
+          </p>
+        ) : null}
+        {current ? (
           <div role="status" className="text-xs">
             {preview.updating ? <p>{t("table_design.summary_updating")}</p> : null}
             {preview.error ? <p className="text-destructive">{errorText(preview.error)}</p> : null}

@@ -487,9 +487,44 @@ describe("designer sub-tabs", () => {
     expect(design().draft.options).toEqual(options);
     expect(await within(dialog).findByText(/note, code/)).toBeInTheDocument();
     // The draft edits a column collation too.
-    expect(within(dialog).getByRole("alert")).toHaveTextContent("note");
+    const [columnsWarning, defaultWarning] = within(dialog).getAllByRole("alert");
+    expect(columnsWarning).toHaveTextContent("note");
+    // latin1 was picked as the table default above.
+    expect(defaultWarning).toHaveTextContent("default charset and collation");
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Collation" }), "");
+    expect(within(dialog).queryByText(/note, code/)).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Remove conversion" }));
     expect(design().convertCharset).toBeNull();
+  });
+
+  it("lets a conversion decide the default charset and collation, and says what it overrides", async () => {
+    const was = { ...draft, options: { ...draft.options, charset: "utf8mb4", collation: "utf8mb4_general_ci" } };
+    const edited = { ...was, options: { ...was.options, collation: "utf8mb4_bin" } };
+    const user = await openSection("Options", { ...start, original: was, draft: edited });
+    await screen.findAllByRole("option", { name: "latin1" });
+    await user.click(button("Convert data to charset…"));
+    const dialog = screen.getByRole("dialog");
+    const inDialog = (name: string) => within(dialog).getByRole<HTMLSelectElement>("combobox", { name });
+    expect(inDialog("Charset")).toHaveValue("utf8mb4");
+    expect(inDialog("Collation")).toHaveValue("utf8mb4_bin");
+    // The prefill keeps the edited default.
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    await user.selectOptions(inDialog("Charset"), "latin1");
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("default charset and collation");
+    await user.click(within(dialog).getByRole("button", { name: "Add conversion" }));
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    for (const [name, value] of [
+      ["Default charset", "latin1"],
+      ["Default collation", "latin1_swedish_ci"],
+    ] as const) {
+      expect(select(name)).toBeDisabled();
+      expect(select(name)).toHaveValue(value);
+      expect(select(name)).toHaveAccessibleDescription(/Set by the conversion/);
+    }
+    expect(design().draft.options).toEqual(edited.options);
+    await user.click(button("Remove conversion"));
+    expect(select("Default charset")).toBeEnabled();
+    expect(select("Default collation")).toHaveValue("utf8mb4_bin");
   });
 
   it("shows PostgreSQL comment, tablespace and a read-only partition", async () => {

@@ -116,13 +116,13 @@ impl SqlDialect for MySqlDialect {
         ddl::render(diff, opts)
     }
 
-    /// See [`crate::objects`]; the same on every version.
+    /// See [`crate::objects`]; only charset names differ between versions.
     fn render_object_op(
         &self,
         op: &ObjectOp,
-        _server: &ServerVersion,
+        server: &ServerVersion,
     ) -> NcResult<Vec<DdlStatement>> {
-        crate::objects::render(op)
+        crate::objects::render(op, server)
     }
 
     /// See [`crate::objects`]: views, procedures, functions and triggers.
@@ -135,10 +135,10 @@ impl SqlDialect for MySqlDialect {
         &self,
         edit: &ObjectEdit,
         statements: &[String],
-        _server: &ServerVersion,
+        server: &ServerVersion,
         mode: LexerMode,
     ) -> NcResult<ObjectPlan> {
-        crate::objects::plan(edit, statements, mode)
+        crate::objects::plan(edit, statements, server, mode)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {

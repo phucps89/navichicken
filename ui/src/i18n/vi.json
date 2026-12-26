@@ -204,15 +204,17 @@
     "convert": {
       "open": "Chuyển dữ liệu sang charset…",
       "title": "Chuyển dữ liệu sang charset",
-      "description": "Ghi lại phần chữ đang lưu trong các cột hiện có. Bảng bị khoá ghi, và ký tự mà charset mới không có sẽ mất.",
+      "description": "Ghi lại phần chữ đang lưu trong mọi cột kiểu ký tự hiện có, và đặt charset, collation mặc định của bảng. Bảng bị khoá ghi, và ký tự mà charset mới không có sẽ mất.",
       "charset": "Charset",
       "collation": "Collation",
       "apply": "Thêm chuyển đổi",
       "clear": "Bỏ chuyển đổi",
       "pending": "Dữ liệu sẽ được chuyển sang {{charset}}.",
-      "columns": "Chuyển cả các cột có collation riêng: {{columns}}.",
-      "no_own_columns": "Không cột nào có collation riêng.",
-      "overrides": "Việc chuyển đổi đặt lại charset và collation đã sửa ở đây của: {{columns}}."
+      "columns": "Collation riêng bị đặt lại ở: {{columns}}.",
+      "no_own_columns": "Không cột nào có collation riêng để đặt lại.",
+      "overrides": "Việc chuyển đổi đặt lại charset và collation đã sửa ở đây của: {{columns}}.",
+      "overrides_default": "Việc chuyển đổi ghi đè charset và collation mặc định đã sửa ở đây.",
+      "sets_default": "Do chuyển đổi quyết định. Bỏ chuyển đổi để sửa."
     }
   },
   "object_editor": {

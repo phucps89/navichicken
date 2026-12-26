@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import { useSessions } from "@/features/connections/sessionStore";
 import { commands, type CharsetChoice_Serialize as CharsetChoice, type TableOptions_Serialize as TableOptions } from "@/ipc/bindings";
 import { call, useErrorText } from "@/ipc/client";
@@ -37,7 +38,11 @@ export function OptionsPanel({ design, locked, onEdit, id, connId, enabled, prev
     enabled: enabled && mysql,
   });
   const charsets = database.data?.kind === "my_sql" ? database.data.charsets : [];
-  const charset = charsets.find((c) => c.name === options.charset);
+  // A conversion also sets the table's defaults, over whatever the draft says.
+  const converted = design.convertCharset;
+  const shownCharset = converted?.charset ?? options.charset;
+  const charset = charsets.find((c) => c.name === shownCharset);
+  const shownCollation = converted ? (converted.collation ?? charset?.default_collation ?? null) : options.collation;
   const set = (value: Partial<TableOptions>) => onEdit((d) => setOptions(d, value));
   // "Default" can only be said where nothing is set yet: the server has no statement that unsets these.
   const unset = (value: string | null | undefined) =>
@@ -88,10 +93,10 @@ export function OptionsPanel({ design, locked, onEdit, id, connId, enabled, prev
             t("table_design.options.charset"),
             <NativeSelect
               className="h-7"
-              value={options.charset ?? ""}
-              disabled={locked}
+              value={shownCharset ?? ""}
+              disabled={locked || converted !== null}
               aria-label={t("table_design.options.charset")}
-              aria-describedby={`${id}-charset-hint`}
+              aria-describedby={converted ? `${id}-converted` : `${id}-charset-hint`}
               onChange={(e) => {
                 const next = e.target.value || null;
                 // Back to the original charset is back to its collation: no change left over.
@@ -101,7 +106,7 @@ export function OptionsPanel({ design, locked, onEdit, id, connId, enabled, prev
               }}
             >
               {unset(was?.charset)}
-              {choices([...charsets.map((c) => c.name), was?.charset, options.charset])}
+              {choices([...charsets.map((c) => c.name), was?.charset, shownCharset])}
             </NativeSelect>,
             hint("charset", "default_charset_hint"),
           )}
@@ -109,21 +114,27 @@ export function OptionsPanel({ design, locked, onEdit, id, connId, enabled, prev
             t("table_design.options.collation"),
             <NativeSelect
               className="h-7"
-              value={options.collation ?? ""}
-              disabled={locked || options.charset === null}
+              value={shownCollation ?? ""}
+              disabled={locked || converted !== null || options.charset === null}
               aria-label={t("table_design.options.collation")}
+              aria-describedby={converted ? `${id}-converted` : undefined}
               onChange={(e) => set({ collation: e.target.value || null })}
             >
               {unset(was?.collation)}
-              {choices([...(charset?.collations ?? []), options.collation])}
+              {choices([...(charset?.collations ?? []), shownCollation])}
             </NativeSelect>,
           )}
+          {converted ? (
+            <p id={`${id}-converted`} className="text-xs text-muted-foreground">
+              {t("table_design.convert.sets_default")}
+            </p>
+          ) : null}
         </>
       ) : null}
       {row(
         t("table_design.col.comment"),
-        <Input
-          className="h-7"
+        <Textarea
+          rows={2}
           value={options.comment ?? ""}
           disabled={locked}
           aria-label={t("table_design.col.comment")}

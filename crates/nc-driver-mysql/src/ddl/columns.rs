@@ -36,7 +36,7 @@ pub(crate) fn word(name: &str) -> String {
 
 /// A charset or collation under the name the server knows: the model says
 /// `utf8mb3` for what older ones call `utf8`.
-fn charset_name(name: &str, server: &ServerVersion) -> String {
+pub(crate) fn charset_name(name: &str, server: &ServerVersion) -> String {
     match name.strip_prefix("utf8mb3") {
         Some(rest) if !supports(server, UTF8MB3_NAMES) => word(&format!("utf8{rest}")),
         _ => word(name),

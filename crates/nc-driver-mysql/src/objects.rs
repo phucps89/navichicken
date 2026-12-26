@@ -20,15 +20,17 @@ use std::collections::BTreeMap;
 
 use nc_core::ddl::{
     CharsetInfo, DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    check_plan_statements, check_trailing_statements, explain, splice, unquote_ident,
+    ServerVersion, check_plan_statements, check_trailing_statements, explain, splice,
+    unquote_ident,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{
     LexerMode, NcError, NcResult, ObjectKind, ObjectRef, SqlDialect, SqlFlavor, TableRef, codes,
 };
 
-use crate::ddl::word;
+use crate::ddl::charset_name;
 use crate::dialect::MySqlDialect;
+use crate::model::normalize_charset;
 
 /// Every collation with its charset, for [`charsets`]. MariaDB 10.10+ lists
 /// collations without a charset too (UCA 14.0.0 families): left out.
@@ -40,7 +42,7 @@ pub(crate) const SERVER_CHARSET_SQL: &str = "SELECT @@character_set_server, @@co
 const MAX_NAME_CHARS: usize = 64;
 
 /// The one statement of `op` (see the module docs).
-pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
+pub(crate) fn render(op: &ObjectOp, server: &ServerVersion) -> NcResult<Vec<DdlStatement>> {
     let d = MySqlDialect;
     let statement =
         |sql: String, key: &str| DdlStatement::new(sql, Impact::Instant, key).non_transactional();
@@ -56,7 +58,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                 format!(
                     "CREATE DATABASE {}{}",
                     d.quote_ident(name),
-                    charset_clause(charset.as_deref(), collation.as_deref())
+                    charset_clause(charset.as_deref(), collation.as_deref(), server)
                 ),
                 explain::MYSQL_CREATE_DATABASE,
             )
@@ -72,7 +74,7 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                 format!(
                     "ALTER DATABASE {}{}",
                     d.quote_ident(name),
-                    charset_clause(Some(charset), collation.as_deref())
+                    charset_clause(Some(charset), collation.as_deref(), server)
                 ),
                 explain::MYSQL_ALTER_DATABASE,
             )
@@ -136,13 +138,17 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
 }
 
 /// ` CHARACTER SET c COLLATE l`, each part when given.
-fn charset_clause(charset: Option<&str>, collation: Option<&str>) -> String {
+fn charset_clause(
+    charset: Option<&str>,
+    collation: Option<&str>,
+    server: &ServerVersion,
+) -> String {
     let mut out = String::new();
     if let Some(c) = charset {
-        out.push_str(&format!(" CHARACTER SET {}", word(c)));
+        out.push_str(&format!(" CHARACTER SET {}", charset_name(c, server)));
     }
     if let Some(c) = collation {
-        out.push_str(&format!(" COLLATE {}", word(c)));
+        out.push_str(&format!(" COLLATE {}", charset_name(c, server)));
     }
     out
 }
@@ -199,10 +205,12 @@ fn not_implemented() -> NcError {
 }
 
 /// Groups `(charset, collation, is_default)` rows by charset, in name order.
-/// A charset without a default collation row takes its first.
+/// A charset without a default collation row takes its first. Names are in
+/// the model's form (`utf8mb3`), whatever the server calls them.
 pub(crate) fn charsets(rows: impl IntoIterator<Item = (String, String, bool)>) -> Vec<CharsetInfo> {
     let mut sets: BTreeMap<String, CharsetInfo> = BTreeMap::new();
     for (charset, collation, is_default) in rows {
+        let (charset, collation) = (normalize_charset(&charset), normalize_charset(&collation));
         let set = sets.entry(charset.clone()).or_insert_with(|| CharsetInfo {
             name: charset,
             default_collation: String::new(),
@@ -478,6 +486,7 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
 pub(crate) fn plan(
     edit: &ObjectEdit,
     statements: &[String],
+    server: &ServerVersion,
     mode: LexerMode,
 ) -> NcResult<ObjectPlan> {
     let d = MySqlDialect;
@@ -536,10 +545,10 @@ pub(crate) fn plan(
             // The original's qualified name, whatever the session's database.
             let qualified = splice(create, vec![(h.name_span, in_database(&h.name))]);
             let drop = || {
-                render(&ObjectOp::DropObject {
+                let op = ObjectOp::DropObject {
                     object: original.clone(),
-                })
-                .map(|mut s| s.remove(0).sql)
+                };
+                render(&op, server).map(|mut s| s.remove(0).sql)
             };
             match h.kind {
                 ObjectKind::View => {
@@ -714,9 +723,23 @@ pub(crate) fn grants_allow_any_definer<S: AsRef<str>>(lines: impl IntoIterator<I
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nc_core::ddl::{DatabaseOptions, SqlProduct};
+
+    fn server(major: u16, minor: u16, patch: u16) -> ServerVersion {
+        ServerVersion {
+            product: SqlProduct::MySql,
+            major,
+            minor,
+            patch,
+        }
+    }
 
     fn one(op: &ObjectOp) -> DdlStatement {
-        let mut s = render(op).unwrap();
+        one_on(op, &server(8, 0, 36))
+    }
+
+    fn one_on(op: &ObjectOp, server: &ServerVersion) -> DdlStatement {
+        let mut s = render(op, server).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
         let s = s.remove(0);
         assert_eq!(s.impact, Impact::Instant);
@@ -750,7 +773,7 @@ mod tests {
     }
 
     fn code(op: &ObjectOp) -> String {
-        render(op).unwrap_err().code
+        render(op, &server(8, 0, 36)).unwrap_err().code
     }
 
     #[test]
@@ -883,7 +906,11 @@ mod tests {
             "Information_Schema",
             "sys",
         ] {
-            let e = render(&ObjectOp::DropDatabase { name: name.into() }).unwrap_err();
+            let e = render(
+                &ObjectOp::DropDatabase { name: name.into() },
+                &server(8, 0, 36),
+            )
+            .unwrap_err();
             assert_eq!(e.code, codes::DDL_SYSTEM_OBJECT, "{name}");
             assert_eq!(e.params["name"], name);
             let alter = ObjectOp::AlterDatabase {
@@ -934,7 +961,7 @@ mod tests {
         let fits = "ệ".repeat(64);
         one(&create(&fits, None, None));
         let long = "ệ".repeat(65);
-        let e = render(&create(&long, None, None)).unwrap_err();
+        let e = render(&create(&long, None, None), &server(8, 0, 36)).unwrap_err();
         assert_eq!(e.code, codes::DDL_NAME_TOO_LONG);
         assert_eq!(
             (e.params["name"].as_str(), e.params["max"].as_str()),
@@ -987,6 +1014,39 @@ mod tests {
                     collations: vec!["utf8mb4_0900_ai_ci".into(), "utf8mb4_unicode_ci".into()],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn utf8_is_offered_as_utf8mb3_and_written_as_the_server_knows_it() {
+        let row = |c: &str, l: &str| (c.to_owned(), l.to_owned(), true);
+        let charsets = charsets([row("utf8", "utf8_general_ci")]);
+        assert_eq!(charsets[0].name, "utf8mb3");
+        assert_eq!(charsets[0].default_collation, "utf8mb3_general_ci");
+        assert_eq!(charsets[0].collations, ["utf8mb3_general_ci"]);
+        let options = DatabaseOptions::MySql {
+            charsets,
+            default_charset: "utf8mb3".into(),
+            default_collation: "utf8mb3_general_ci".into(),
+        };
+        let op = create("x", Some("utf8mb3"), Some("utf8mb3_general_ci"));
+        options.check(&op).unwrap();
+        assert_eq!(
+            one_on(&op, &server(5, 7, 44)).sql,
+            "CREATE DATABASE `x` CHARACTER SET utf8 COLLATE utf8_general_ci"
+        );
+        assert_eq!(
+            one(&op).sql,
+            "CREATE DATABASE `x` CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci"
+        );
+        let alter = ObjectOp::AlterDatabase {
+            name: "x".into(),
+            charset: "utf8mb3".into(),
+            collation: None,
+        };
+        assert_eq!(
+            one_on(&alter, &server(8, 0, 29)).sql,
+            "ALTER DATABASE `x` CHARACTER SET utf8"
         );
     }
 
@@ -1187,7 +1247,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.text)
                 .collect();
-        plan(&edit(original, text), &statements, mode)
+        plan(&edit(original, text), &statements, &server(8, 0, 36), mode)
     }
 
     fn plan_of(original: Option<ObjectRef>, text: &str) -> NcResult<ObjectPlan> {
@@ -1228,6 +1288,7 @@ mod tests {
         let p = plan(
             &edit(Some(view.clone()), &stmt),
             std::slice::from_ref(&stmt),
+            &server(8, 0, 36),
             DEFAULT_MODE,
         )
         .unwrap();
@@ -1539,6 +1600,7 @@ mod tests {
         let e = plan(
             &edit(None, &stmt),
             std::slice::from_ref(&stmt),
+            &server(8, 0, 36),
             DEFAULT_MODE,
         )
         .unwrap_err();

@@ -146,7 +146,7 @@ pub(crate) fn type_tokens(t: &str) -> Vec<String> {
 /// `utf8` in a character set or collation name is `utf8mb3`, as 8.0.30+
 /// reports it. Servers before 8.0.30 know the collations by the old name
 /// only.
-fn normalize_charset(name: &str) -> String {
+pub(crate) fn normalize_charset(name: &str) -> String {
     match name.strip_prefix("utf8") {
         Some(rest) if rest.is_empty() || rest.starts_with('_') => format!("utf8mb3{rest}"),
         _ => name.to_owned(),
