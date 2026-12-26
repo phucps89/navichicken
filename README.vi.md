@@ -4,7 +4,7 @@
 
 Navichicken là một ứng dụng desktop quản lý database nhanh và an toàn cho **MySQL**, **PostgreSQL** (kể cả AWS RDS), **Redis** và **MongoDB**, viết bằng **Rust** và **Tauri 2**. App chạy trên macOS, Windows và Linux. Mục tiêu là dùng hằng ngày với nhiều database cùng lúc, và chia sẻ profile kết nối cho đồng nghiệp mà không bao giờ để lộ mật khẩu. Bí mật chỉ nằm ở backend Rust, database profile trên máy được mã hoá, và kết nối production có các lớp bảo vệ chống thao tác phá hoại nhầm.
 
-> Trạng thái: Phase 1 (nền móng, MySQL + PostgreSQL) và Phase 2 (Redis + MongoDB) đã làm xong trên nhánh `feat/phase-2`. Phiên bản 0.1.0; tag `v0.2.0` chỉ được tạo khi [checklist nghiệm thu Phase 2](docs/acceptance/phase-2.md) đạt trên cả ba nền tảng.
+> Trạng thái: Phase 1 (nền móng, MySQL + PostgreSQL) và Phase 2 (Redis + MongoDB) đã làm xong trên nhánh `feat/phase-2`; Phase 3a (quản lý cấu trúc) đã làm xong trên nhánh `feat/phase-3a`, [checklist nghiệm thu](docs/acceptance/phase-3a.md) chưa chạy. Phiên bản 0.1.0; tag `v0.2.0` chỉ được tạo khi [checklist nghiệm thu Phase 2](docs/acceptance/phase-2.md) đạt trên cả ba nền tảng.
 
 ## Tính năng (Phase 1)
 
@@ -33,6 +33,12 @@ Navichicken là một ứng dụng desktop quản lý database nhanh và an toà
   - Không có shell JavaScript (không có mongosh): mọi thao tác đi qua các editor JSON có cấu trúc, nhờ vậy lệnh ghi luôn phân loại được.
 - **Cùng quy tắc an toàn** như SQL: kết nối chỉ đọc được cưỡng chế ở app và một lần nữa trong driver (lệnh ghi Redis, lệnh ghi Mongo và `$out` / `$merge`), Prod hỏi trước mọi lệnh ghi, `FLUSHDB` / `FLUSHALL` luôn hỏi, `FLUSHALL` trên Prod bắt gõ lại tên kết nối.
 - Mật khẩu dán trong URI `redis://`, `rediss://`, `mongodb://` hay `mongodb+srv://` được đưa vào kho bí mật đã mã hoá, giống mật khẩu SQL; dòng console có bí mật (`AUTH`, `CONFIG SET requirepass`, …) được che trong lịch sử.
+
+## Tính năng (Phase 3a)
+
+- **Trình thiết kế bảng** (MySQL, PostgreSQL): cột, khoá chính, index, khoá ngoại, check và tuỳ chọn bảng, cho cả bảng mới và bảng có sẵn. Mọi câu lệnh đều được xem trước kèm mức độ ảnh hưởng (tức thì, tại chỗ, ghi lại bảng, khoá bảng) và cờ mất dữ liệu trước khi chạy.
+- **View, routine, trigger:** editor có template cho đối tượng mới và sửa đối tượng có sẵn.
+- **Database và schema:** tạo, xoá, đổi charset mặc định của database MySQL, đổi tên và xoá bảng từ explorer.
 
 ## Ảnh demo
 
@@ -113,6 +119,29 @@ Duyệt database / schema cùng table, view, routine, trigger, sequence, index. 
 - Mở bảng thì phân trang phía server (`LIMIT` / `OFFSET`), có sort và filter. Filter hỗ trợ so sánh, `LIKE`, `IS NULL`, và `IN` / `NOT IN` với danh sách phân tách bằng dấu phẩy (đặt trong dấu nháy nếu giá trị có dấu phẩy).
 - Chỉ sửa được khi dòng đến từ một bảng có khoá chính hoặc unique key không null (nếu không, grid chỉ đọc và nói rõ lý do). Sửa ô (cột ngày giờ có picker), thêm hoặc xoá dòng; thay đổi nằm ở trạng thái chờ và được tô sáng. Xem lại ở **SQL preview**, rồi **Apply**: tất cả chạy trong một transaction, mỗi `UPDATE` / `DELETE` theo khoá và phải ảnh hưởng đúng 1 dòng, sai thì rollback toàn bộ.
 - Copy ô, dòng, hoặc dòng dạng `INSERT`. Export kết quả ra **CSV** hoặc **JSON**.
+
+### Thiết kế bảng
+
+Mở từ cây explorer: **Thiết kế bảng** trên một bảng, hoặc **Tạo bảng** trên database (MySQL), schema (PostgreSQL) hay nhóm **Bảng**. Sửa ở các tab con rồi bấm **Xem trước & áp dụng**: **Xem trước DDL** liệt kê các câu theo đúng thứ tự sẽ chạy. Chỉ những câu đó được chạy; nếu chúng không còn khớp với bản đã xem thì không chạy gì và bạn xem trước lại. **Mở trong trình soạn thảo** chép chúng sang tab query. Đổi tên được gửi là đổi tên, không bao giờ là xoá rồi tạo lại.
+
+- **Nhãn mức độ:** *Tức thì*, *Tại chỗ (trực tuyến)*, *Ghi lại toàn bộ bảng*, *Khoá bảng*, cộng cờ đỏ *Có thể mất dữ liệu*. Đây là dự đoán theo engine và phiên bản server.
+- **Mặc định bị chặn.** Trên PostgreSQL, câu ghi lại hoặc khoá bảng không chạy, ở mọi môi trường, cho tới khi bạn chọn **Chạy có khoá**. Trên MySQL, `ALTER TABLE` yêu cầu server chạy online (`ALGORITHM=INSTANT`, hoặc `INPLACE, LOCK=NONE`), nên server từ chối thay vì khoá; khi đó app đưa ra **Chạy lại có khoá**. Thêm khoá ngoại vào bảng MySQL đã có dữ liệu cần **Chạy có khoá** ngay từ đầu. Đã chọn thì lựa chọn giữ nguyên cho bản nháp đó tới khi apply thành công.
+- **Chờ khoá** tối đa 5 s (**Cài đặt → Thời gian chờ khoá DDL**, 1 đến 600 s), quá thì báo bảng đang bận.
+- **Chạy dở.** MySQL commit từng câu: dừng ở câu lỗi đầu tiên, đọc lại bảng và phần xem trước chỉ còn những gì chưa chạy. PostgreSQL chạy trong một transaction và rollback khi lỗi; `CREATE INDEX CONCURRENTLY` và bước validate ràng buộc chạy sau đó, nên nếu chúng lỗi thì các thay đổi trước vẫn giữ (index dở dang hoặc ràng buộc chưa validate bị gỡ). Mất kết nối và không rõ kết quả thì phải reload trước khi apply tiếp.
+- **Thay đổi đồng thời.** Nếu bảng đã đổi trên server từ lúc mở, không chạy gì. **Tải lại** đọc lại và đặt các thay đổi đang soạn lên trên (đổi tên chưa chạy vẫn là đổi tên); phần không ghép được sẽ được liệt kê để bạn quyết định.
+- **Bản nháp** tự lưu mỗi 3 giây và khôi phục khi mở lại app. Đóng tab thì bỏ bản nháp.
+- **Xác nhận:** mọi câu DDL trên Prod; lệnh xoá và câu có thể mất dữ liệu ở mọi môi trường; trên Prod, xoá bảng, database hay schema phải gõ lại tên. Kết nối chỉ đọc không chạy DDL nào.
+- **Giới hạn:** chỉ sửa bảng đang mở (đổi cột đang được khoá ngoại của bảng khác trỏ tới bị từ chối); PostgreSQL không đổi được thứ tự cột; cột generated, partition và thuộc tính app không tái tạo được thì chỉ đọc hoặc thay đổi bị từ chối.
+
+### View, routine, trigger
+
+Chọn **Tạo mới…** trên nhóm View, Thủ tục, Hàm hay Trigger (mở template), **Sửa** trên đối tượng, **Xoá…** để xoá. **Áp dụng** luôn xem trước các câu lệnh. Không cần `DELIMITER`. Ở chế độ sửa không đổi tên được đối tượng. Nếu đối tượng đã đổi trên server từ lúc mở, không chạy gì; **Tải lại** thay văn bản của bạn bằng bản trên server (có hỏi trước).
+
+- **View MySQL** dùng `CREATE OR REPLACE`. **Routine và trigger MySQL** không có replace nên bị xoá rồi tạo lại: quyền GRANT trên routine bị mất, và lời gọi hay lệnh ghi trong khoảng đó không thấy đối tượng.
+  - Routine được tạo thử dưới tên tạm (rồi xoá); thử lỗi thì bản thật không bị đụng.
+  - `DEFINER` giữ nguyên như đã viết. Nếu user của bạn không được phép đặt nó thì không xoá gì.
+  - Nếu định nghĩa mới lỗi sau khi đã xoá, app chạy lại định nghĩa gốc. Nếu không chạy lại được, hoặc không rõ kết quả, tab giữ định nghĩa gốc, cả qua lần khởi động lại, tới khi bạn bỏ nó, và **Áp dụng** bị tắt trong lúc đó. Đóng tab này sẽ được hỏi trước.
+- **PostgreSQL** dùng `CREATE OR REPLACE` khi được (trigger từ bản 14, không thì xoá và tạo trong một transaction). Hàm overload được liệt kê riêng, kèm tham số. Đổi tham số sẽ xoá overload cũ và tạo cái mới. Không sửa được thân `BEGIN ATOMIC`.
 
 ### Redis
 
@@ -209,6 +238,7 @@ pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (CI
 
 - Integration test khởi chạy container (MySQL 5.7 và 8.0, PostgreSQL 12 và 16, Redis 7.2 và 6.2, một Redis Cluster ba node, MongoDB 7.0 và 5.0, một OpenSSH server, một image MySQL 5.7 có TLS). Build trước các image chỉ dùng cho test bằng `scripts/build-test-images.sh`. Bộ test Redis và MongoDB chạy với `-- --test-threads=1`.
 - Các spec E2E (`ui/e2e`) kiểm tra profile, query và sửa dữ liệu SQL, Redis (sửa hash, console, chặn lệnh ghi khi chỉ đọc) và MongoDB (insert, aggregate, sửa document). Trỏ chúng tới các server dùng một lần qua `NC_E2E_MYSQL_URI`, `NC_E2E_POSTGRES_URI`, `NC_E2E_REDIS_URI` và `NC_E2E_MONGO_URI` (xem `ui/e2e/env.ts`).
+- Spec designer (`ui/e2e/designer.e2e.ts`) tạo bảng có khoá ngoại và đổi tên cột trên MySQL và PostgreSQL. Integration test của app (`cargo test -p nc-app --features integration -- --test-threads=1`) gồm cả bộ DDL.
 - Muốn chạy integration test MySQL trên một server có sẵn, đặt `NC_TEST_MYSQL_URL` (ví dụ `mysql://user:pass@127.0.0.1:3306`) chỉ trong shell của bạn. Không commit biến này.
 
 ### Kết quả
@@ -252,13 +282,15 @@ Các dòng integration MySQL, PostgreSQL, TLS, SSH và coverage là số liệu 
 - Plan Phase 1: [docs/superpowers/plans/2026-12-12-navichicken-phase-1.md](docs/superpowers/plans/2026-12-12-navichicken-phase-1.md)
 - Plan Phase 2: [docs/superpowers/plans/2026-12-13-navichicken-phase-2.md](docs/superpowers/plans/2026-12-13-navichicken-phase-2.md)
 - Hướng dẫn cài đặt: [docs/INSTALL.md](docs/INSTALL.md)
-- Checklist nghiệm thu: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md)
+- Thiết kế và plan Phase 3a: [thiết kế](docs/superpowers/specs/2026-12-15-navichicken-phase-3a-design.md), [plan](docs/superpowers/plans/2026-12-15-navichicken-phase-3a.md)
+- Checklist nghiệm thu: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md), [Phase 3a](docs/acceptance/phase-3a.md)
 
 ## Lộ trình
 
 - **Phase 1** (đã xong): nền móng, MySQL và PostgreSQL.
 - **Phase 2** (đã xong trên nhánh này, chờ nghiệm thu): Redis và MongoDB (duyệt key, console, xem document, editor find / aggregate).
-- **Phase 3:** thiết kế bảng, editor DDL, import / export dữ liệu (CSV, JSON, SQL, xlsx), dump SQL và chạy file lớn, quản lý user và quyền.
+- **Phase 3a** (đã làm xong, chờ nghiệm thu): thiết kế bảng, editor view / routine / trigger, quản lý database và schema.
+- **Phase 3b:** import / export dữ liệu (CSV, JSON, SQL, xlsx), dump SQL và chạy file lớn; user và quyền để sau.
 - **Phase 4:** compare schema, sinh script đồng bộ.
 - **Phase 5:** clone database và chuyển dữ liệu (cùng engine trước, khác engine ở 5b).
 - **Để sau:** đăng nhập RDS bằng IAM, SSH jump host, Redis Sentinel, shell MongoDB (chỉ khi vẫn phân loại được lệnh ghi), compare dữ liệu, sơ đồ ER, thêm datasource, tự cập nhật.

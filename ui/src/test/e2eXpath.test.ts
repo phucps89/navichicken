@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buttonXpath, lit, pageWide, textXpath } from "./e2eXpath";
+import { buttonXpath, designerCellXpath, lit, pageWide, textXpath } from "./e2eXpath";
 
 const TEXTS = ["Save", "Don't save", `Say "hi"`, `It's "quoted"`];
 
@@ -39,6 +39,22 @@ describe("e2e XPath builders", () => {
       });
     });
   }
+
+  it("designerCellXpath_builds_row_field_xpath", () => {
+    const panel = document.createElement("div");
+    panel.innerHTML = `<table><tbody>
+      <tr><td><input aria-label="#1: Name"></td><td><input aria-label="#1: Default"></td></tr>
+      <tr><td><input aria-label="c: Name"></td><td><select aria-label="c: Identity"></select></td>
+        <td><button aria-label="c: Remove default"></button><input aria-label="c: Default"></td></tr>
+    </tbody></table>`;
+    document.body.append(panel);
+    const found = (row: number, field: string) => evaluate(designerCellXpath(row, field), panel).map((e) => e.outerHTML);
+    expect(found(0, "Name")).toEqual(['<input aria-label="#1: Name">']);
+    expect(found(1, "Identity")).toEqual(['<select aria-label="c: Identity"></select>']);
+    expect(found(1, "Default")).toEqual(['<input aria-label="c: Default">']);
+    expect(found(2, "Name")).toEqual([]);
+    panel.remove();
+  });
 
   it("pageWide never yields a triple slash", () => {
     expect(pageWide(buttonXpath("x")).startsWith("//button")).toBe(true);

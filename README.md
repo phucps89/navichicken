@@ -4,7 +4,7 @@ English | [Tiếng Việt](README.vi.md)
 
 Navichicken is a fast, safe desktop database client for **MySQL**, **PostgreSQL** (including AWS RDS), **Redis** and **MongoDB**, built with **Rust** and **Tauri 2**. It runs on macOS, Windows and Linux. It is made for daily work with several databases at once, and for sharing connection profiles with teammates without ever exposing a password. Secrets stay in the Rust backend, the local profile database is encrypted, and production connections have guard rails against destructive mistakes.
 
-> Status: Phase 1 (MySQL + PostgreSQL foundation) and Phase 2 (Redis + MongoDB) are implemented on branch `feat/phase-2`. Version 0.1.0; `v0.2.0` is tagged once the [Phase 2 acceptance checklist](docs/acceptance/phase-2.md) passes on all three platforms.
+> Status: Phase 1 (MySQL + PostgreSQL foundation) and Phase 2 (Redis + MongoDB) are implemented on branch `feat/phase-2`; Phase 3a (schema management) is implemented on `feat/phase-3a`, with its [acceptance checklist](docs/acceptance/phase-3a.md) still to run. Version 0.1.0; `v0.2.0` is tagged once the [Phase 2 acceptance checklist](docs/acceptance/phase-2.md) passes on all three platforms.
 
 ## Features (Phase 1)
 
@@ -33,6 +33,12 @@ Navichicken is a fast, safe desktop database client for **MySQL**, **PostgreSQL*
   - No JavaScript shell (no mongosh): every operation goes through structured JSON editors, so writes can always be classified.
 - **Same safety rules** as SQL: read-only connections are enforced in the app and again in the driver (Redis write commands, Mongo writes and `$out` / `$merge`), Prod asks before every write, `FLUSHDB` / `FLUSHALL` always ask, `FLUSHALL` on Prod asks for the connection name.
 - Passwords pasted inside `redis://`, `rediss://`, `mongodb://` or `mongodb+srv://` URIs go to the encrypted secret store, like SQL passwords; console lines with secrets (`AUTH`, `CONFIG SET requirepass`, …) are masked in history.
+
+## Features (Phase 3a)
+
+- **Table designer** (MySQL, PostgreSQL): columns, primary key, indexes, foreign keys, checks and table options, for new and existing tables. Every statement is previewed with its impact (instant, in place, rewrites, locks) and a data-loss flag before anything runs.
+- **Views, routines and triggers:** an editor with templates for new objects, and editing of existing ones.
+- **Databases and schemas:** create and drop, change a MySQL database's character set, rename and drop tables from the explorer.
 
 ## Screenshot
 
@@ -113,6 +119,29 @@ Browse databases / schemas and their tables, views, routines, triggers, sequence
 - Opening a table pages on the server (`LIMIT` / `OFFSET`), with sort and filters. Filters support comparison operators, `LIKE`, `IS NULL`, and `IN` / `NOT IN` with a comma-separated list (quote values that contain commas).
 - Editing is available when the rows come from a single table with a primary key or non-null unique key (otherwise the grid is read-only and says why). Edit cells (date/time columns have pickers), add or delete rows; changes stay pending and highlighted. Review them in the **SQL preview**, then **Apply**: everything runs in one transaction, each `UPDATE` / `DELETE` is keyed and must affect exactly one row, otherwise all is rolled back.
 - Copy a cell, a row, or rows as `INSERT`. Export a result to **CSV** or **JSON**.
+
+### Table designer
+
+Open it from the tree: **Design table** on a table, or **New table** on a database (MySQL), a schema (PostgreSQL) or a **Tables** group. Edit in the sub-tabs, then **Preview & apply**: the **DDL preview** lists the statements in the order they run. Only those statements run; if they no longer match what was previewed, nothing runs and you preview again. **Open in editor** copies them to a query tab. A rename is sent as a rename, never as drop and create.
+
+- **Impact labels:** *Instant*, *In place (online)*, *Rewrites the table*, *Locks the table*, plus a red *May lose data*. They are predictions from the engine and server version.
+- **What is blocked by default.** On PostgreSQL a statement that rewrites or locks the table is not run, in any environment, until you choose **Run with lock**. On MySQL `ALTER TABLE` asks the server to run online (`ALGORITHM=INSTANT`, or `INPLACE, LOCK=NONE`), so the server refuses instead of locking; you are then offered **Run again with lock**. Adding a foreign key to a MySQL table that has rows needs **Run with lock** up front. Once chosen, the choice stays on for that draft until an apply succeeds.
+- **Lock waits** give up after 5 s (**Settings → DDL lock timeout**, 1 to 600 s) and report that the table is busy.
+- **Partial apply.** MySQL commits each statement: the run stops at the first error, the table is read again and the preview shows only what is left. PostgreSQL runs the statements in one transaction and rolls it back on error; `CREATE INDEX CONCURRENTLY` and constraint validation run after it, so their failure leaves the earlier changes applied (the half-built index or unvalidated constraint is removed). If the connection is lost and the outcome is unknown, reload before applying again.
+- **Concurrent change.** If the table changed on the server since you opened it, nothing runs. **Reload** reads it again and puts your pending changes on top (a pending rename stays a rename); what cannot be merged is listed for you to decide.
+- **Drafts** are autosaved every 3 seconds and restored after a restart. Closing the tab discards its draft.
+- **Confirmations:** every DDL statement on Prod; drops and data-loss statements in every environment; on Prod, dropping a table, database or schema asks you to type its name. Read-only connections run no DDL.
+- **Limits:** only the open table is edited (changing a column that another table's foreign key references is refused); PostgreSQL cannot reorder columns; generated columns, partitioning and attributes the designer cannot reproduce are read-only, or the change is refused.
+
+### Views, routines, triggers
+
+Use **New…** on a Views, Procedures, Functions or Triggers group (a template opens), **Edit** on an object, **Drop** to remove one. **Apply** first previews the statements. No `DELIMITER` is needed. In edit mode the object cannot be renamed. If the object changed on the server since you opened it, nothing runs; **Reload** replaces your text with the server's (it asks first).
+
+- **MySQL views** use `CREATE OR REPLACE`. **MySQL routines and triggers** have no replace, so they are dropped and created again: privileges granted on the routine are lost, and calls or writes in between do not see it.
+  - A routine is first created under a temporary name (then dropped); if that fails, the original is not touched.
+  - The `DEFINER` is kept as written. If your user may not set it, nothing is dropped.
+  - If the new definition fails after the drop, the app runs the original definition again. If it cannot, or the outcome is unknown, the tab keeps the original definition, across restarts, until you dismiss it, and **Apply** stays off meanwhile. Closing such a tab asks first.
+- **PostgreSQL** uses `CREATE OR REPLACE` where it can (triggers from version 14, else drop and create in one transaction). Overloaded functions are listed separately, with their arguments. Changing the arguments drops the old overload and creates a new one. `BEGIN ATOMIC` bodies cannot be edited.
 
 ### Redis
 
@@ -209,6 +238,7 @@ pnpm -C ui e2e                                  # WebdriverIO + tauri-driver (Li
 
 - Integration tests start containers (MySQL 5.7 and 8.0, PostgreSQL 12 and 16, Redis 7.2 and 6.2, a three-node Redis Cluster, MongoDB 7.0 and 5.0, an OpenSSH server, a MySQL 5.7 TLS image). Build the test-only images first with `scripts/build-test-images.sh`. The Redis and MongoDB suites are run with `-- --test-threads=1`.
 - The E2E specs (`ui/e2e`) cover profiles, SQL query and edit, Redis (hash edit, console, read-only block) and MongoDB (insert, aggregate, edit). Point them at throwaway servers with `NC_E2E_MYSQL_URI`, `NC_E2E_POSTGRES_URI`, `NC_E2E_REDIS_URI` and `NC_E2E_MONGO_URI` (see `ui/e2e/env.ts`).
+- The designer spec (`ui/e2e/designer.e2e.ts`) creates a table with a foreign key and renames a column on MySQL and PostgreSQL. The app's own integration tests (`cargo test -p nc-app --features integration -- --test-threads=1`) include the DDL suite.
 - To run the MySQL integration tests against an existing server instead, set `NC_TEST_MYSQL_URL` (for example `mysql://user:pass@127.0.0.1:3306`) in your shell only. Never commit it.
 
 ### Results
@@ -251,14 +281,16 @@ The MySQL, PostgreSQL, TLS, SSH and coverage rows are the latest *recorded* numb
 - Design spec (Vietnamese): [docs/superpowers/specs/2026-12-12-navichicken-design.md](docs/superpowers/specs/2026-12-12-navichicken-design.md)
 - Phase 1 plan: [docs/superpowers/plans/2026-12-12-navichicken-phase-1.md](docs/superpowers/plans/2026-12-12-navichicken-phase-1.md)
 - Phase 2 plan: [docs/superpowers/plans/2026-12-13-navichicken-phase-2.md](docs/superpowers/plans/2026-12-13-navichicken-phase-2.md)
+- Phase 3a design (Vietnamese) and plan: [design](docs/superpowers/specs/2026-12-15-navichicken-phase-3a-design.md), [plan](docs/superpowers/plans/2026-12-15-navichicken-phase-3a.md)
 - Install guide: [docs/INSTALL.md](docs/INSTALL.md)
-- Acceptance checklists: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md)
+- Acceptance checklists: [Phase 1](docs/acceptance/phase-1.md), [Phase 2](docs/acceptance/phase-2.md), [Phase 3a](docs/acceptance/phase-3a.md)
 
 ## Roadmap
 
 - **Phase 1** (done): foundation, MySQL and PostgreSQL.
 - **Phase 2** (done on this branch, acceptance pending): Redis and MongoDB (key browser, console, document views, find / aggregate editors).
-- **Phase 3:** table designer, DDL editors, data import / export (CSV, JSON, SQL, xlsx), SQL dump and large file execution, users and privileges.
+- **Phase 3a** (implemented, acceptance pending): table designer, view / routine / trigger editors, database and schema management.
+- **Phase 3b:** data import / export (CSV, JSON, SQL, xlsx), SQL dump and large file execution; users and privileges later.
 - **Phase 4:** schema compare with a generated sync script.
 - **Phase 5:** clone database and data transfer (same engine first, cross-engine as 5b).
 - **Later:** RDS IAM login, SSH jump host, Redis Sentinel, a MongoDB shell (only if writes can still be classified), data compare, ER diagrams, more datasources, auto-update.

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { $, $$, browser } from "@wdio/globals";
 import { type ChainablePromiseElement, Key } from "webdriverio";
 import { ACTIVE_TAB_PANEL_XPATH } from "../src/test/e2eSelectors.ts";
-import { buttonXpath, lit, pageWide, textXpath } from "../src/test/e2eXpath.ts";
+import { buttonXpath, designerCellXpath, lit, pageWide, textXpath } from "../src/test/e2eXpath.ts";
 import type { TestDb } from "./env.ts";
 
 type Element = ChainablePromiseElement;
@@ -285,6 +285,20 @@ export function objectNode(connection: string, label: string, prefix = false): E
     `//*[@role='group'][@aria-label=${lit(t("explorer.objects_of", { name: connection }))}]` +
       `//*[@role='treeitem'][./span[${match}]]`,
   );
+}
+
+/** The control of `field` (the column header text) in row `row` (from 0) of the designer in the active tab. */
+export function designerInput(row: number, field: string): Element {
+  return activePanel().$(designerCellXpath(row, field));
+}
+
+/** Opens the designer of a table shown in the tree ("Design table") and waits for its column grid. */
+export async function openDesigner(connection: string, table: string): Promise<void> {
+  await openContextMenu(objectNode(connection, table));
+  await chooseMenuItem(t("explorer.menu.design_table"));
+  // The heading names the table with its database or schema.
+  await activePanel().$(`.//h2[contains(., ${lit(`.${table}`)})]`).waitForDisplayed();
+  await designerInput(0, t("table_design.col.name")).waitForDisplayed({ timeoutMsg: `the designer of ${table} did not open` });
 }
 
 /** The alert dialog in front (confirmations and "Not run" notices are alert dialogs). */

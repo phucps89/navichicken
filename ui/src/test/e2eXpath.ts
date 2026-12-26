@@ -25,3 +25,16 @@ export function buttonXpath(text: string): string {
 export function textXpath(text: string): string {
   return `.//*[normalize-space()=${lit(text)}]`;
 }
+
+/**
+ * The control of `field` (its column header text) in row `row` (from 0) of the
+ * table designer's column grid, relative to a scope. Its accessible name is
+ * "<column>: <field>".
+ */
+export function designerCellXpath(row: number, field: string): string {
+  const suffix = lit(`: ${field}`);
+  return (
+    `.//table/tbody/tr[${row + 1}]//*[self::input or self::select]` +
+    `[substring(@aria-label, string-length(@aria-label) - string-length(${suffix}) + 1) = ${suffix}]`
+  );
+}

@@ -61,7 +61,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-test-images.sh
-      - run: cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo
+      - run: cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo --exclude nc-app
+      # The app's integration tests (the DDL suite starts its own containers):
+      # one test at a time.
+      - run: cargo test -p nc-app --features integration -- --test-threads=1
       # Every Redis / MongoDB test starts its own containers: one test at a
       # time, as in the README and the recorded runs.
       - run: cargo test -p nc-driver-redis --features integration -- --test-threads=1
