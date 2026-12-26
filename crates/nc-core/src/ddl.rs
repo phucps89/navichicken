@@ -487,15 +487,14 @@ impl ObjectPlan {
 /// statement that [`crate::sql::split_object_statements_checked`] (in the
 /// flavor's default lexer mode) does not read as exactly one statement
 /// with balanced blocks: with multi-statements on, the server would run
-/// the rest as part of it, unseen by the gate. When the edit's `text` has
-/// `DELIMITER` lines, the user drew the boundaries, so one span is enough.
-pub fn check_plan_statements(plan: &ObjectPlan, text: &str, flavor: SqlFlavor) -> NcResult<()> {
-    use crate::sql::lexer::{LexerMode, TokenKind, tokenize};
-    let delimited = tokenize(text, flavor).any(|t| t.kind == TokenKind::DelimiterDirective);
+/// the rest as part of it, unseen by the gate. Pieces the user cut with
+/// `DELIMITER` lines get the same check.
+pub fn check_plan_statements(plan: &ObjectPlan, flavor: SqlFlavor) -> NcResult<()> {
+    use crate::sql::lexer::LexerMode;
     let one = |sql: &str| {
         let c =
             crate::sql::split_object_statements_checked(sql, flavor, LexerMode::for_flavor(flavor));
-        c.spans.len() == 1 && (c.balanced || delimited)
+        c.spans.len() == 1 && c.balanced
     };
     let all_one = plan.steps.iter().all(|step| match step {
         ObjectStep::Run { statement, .. } => one(&statement.sql),

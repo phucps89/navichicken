@@ -1333,46 +1333,40 @@ async fn mysql_table_keys_pk_and_unique_not_null(version: &str) {
     db.cleanup().await;
 }
 
-/// Task 13 fix round 1 (review C1): a trigger whose body uses a column
-/// named `end` round-trips through SHOW CREATE TRIGGER and the object
-/// splitter as one statement, and its edit plan recreates it.
-async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
+/// Creates `create` (a trigger `trigger` on `table`), checks that its SHOW
+/// CREATE TRIGGER text splits into one balanced statement, edits it by
+/// replacing `from` with `to`, runs the edit plan, and returns the session
+/// for the caller's checks.
+async fn edit_trigger_roundtrip(
+    db: &TestDb,
+    conn: &dyn Connection,
+    s: &mut dyn SqlSession,
+    trigger: &str,
+    table: &str,
+    create: &str,
+    (from, to): (&str, &str),
+) {
     use nc_core::ddl::{ObjectEdit, ObjectStep};
     use nc_core::sql::split_object_statements_checked;
-    let db = containers::mysql(version).await;
-    let conn = connect(&db).await;
-    let mut s = default_session(conn.as_ref()).await;
-    run(
-        s.as_mut(),
-        "CREATE TABLE ranges_t (id INT, start INT, end INT, x INT)",
-    )
-    .await;
-    run(
-        s.as_mut(),
-        "CREATE TRIGGER trg_end BEFORE INSERT ON ranges_t FOR EACH ROW BEGIN\n  \
-           SET NEW.end = NEW.start + 1;\n  \
-           IF NEW.end > 5 THEN SET NEW.x = CASE WHEN NEW.end > 9 THEN 2 ELSE NEW.end END; END IF;\n\
-         END",
-    )
-    .await;
-    let i = introspector(conn.as_ref());
-    let trigger = oref(&db, ObjectKind::Trigger, "trg_end", Some("ranges_t"));
-    let ddl = i.object_ddl(&trigger).await.expect("trigger ddl");
+    run(s, create).await;
+    let i = introspector(conn);
+    let obj = oref(db, ObjectKind::Trigger, trigger, Some(table));
+    let ddl = i.object_ddl(&obj).await.expect("trigger ddl");
     let mode = LexerMode::for_flavor(SqlFlavor::MySql);
     let c = split_object_statements_checked(&format!("{ddl};\nSELECT 1;"), SqlFlavor::MySql, mode);
     assert!(c.balanced, "{ddl}");
     let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(texts, [ddl.as_str(), "SELECT 1"]);
 
-    // Edit the body and run the plan's statements.
-    let text = ddl.replacen("NEW.start + 1", "NEW.start + 2", 1);
+    let text = ddl.replacen(from, to, 1);
+    assert_ne!(text, ddl);
     let statements: Vec<String> = split_object_statements_checked(&text, SqlFlavor::MySql, mode)
         .spans
         .into_iter()
         .map(|s| s.text)
         .collect();
     let edit = ObjectEdit {
-        original: Some(trigger.clone()),
+        original: Some(obj.clone()),
         kind: ObjectKind::Trigger,
         database: db.database.clone(),
         schema: None,
@@ -1388,20 +1382,61 @@ async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
                 assert!(i.definer_allowed(definer).await.unwrap(), "{definer}");
             }
             ObjectStep::Run { statement, .. } => {
-                run(s.as_mut(), &statement.sql).await;
+                run(s, &statement.sql).await;
             }
             ObjectStep::Probe { .. } => panic!("no probe for a trigger"),
         }
     }
+    assert!(i.object_ddl(&obj).await.unwrap().contains(to));
+}
+
+/// Task 13 fix rounds 1 and 2: triggers whose bodies use a column named
+/// `end` (review C1) and a quoted nested label (re-review) round-trip
+/// through SHOW CREATE TRIGGER and the object splitter as one statement,
+/// and their edit plans recreate them.
+async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE ranges_t (id INT, start INT, end INT, x INT)",
+    )
+    .await;
+    edit_trigger_roundtrip(
+        &db,
+        conn.as_ref(),
+        s.as_mut(),
+        "trg_end",
+        "ranges_t",
+        "CREATE TRIGGER trg_end BEFORE INSERT ON ranges_t FOR EACH ROW BEGIN\n  \
+           SET NEW.end = NEW.start + 1;\n  \
+           IF NEW.end > 5 THEN SET NEW.x = CASE WHEN NEW.end > 9 THEN 2 ELSE NEW.end END; END IF;\n\
+         END",
+        ("NEW.start + 1", "NEW.start + 2"),
+    )
+    .await;
     run(s.as_mut(), "INSERT INTO ranges_t (id, start) VALUES (1, 8)").await;
     let got = run(s.as_mut(), "SELECT end, x FROM ranges_t WHERE id = 1").await;
     assert_eq!(got.rows(), vec![vec![Value::Int(10), Value::Int(2)]]);
-    assert!(
-        i.object_ddl(&trigger)
-            .await
-            .unwrap()
-            .contains("NEW.start + 2")
-    );
+
+    run(s.as_mut(), "CREATE TABLE labels_t (id INT, x INT, y INT)").await;
+    edit_trigger_roundtrip(
+        &db,
+        conn.as_ref(),
+        s.as_mut(),
+        "trg_label",
+        "labels_t",
+        "CREATE TRIGGER trg_label BEFORE INSERT ON labels_t FOR EACH ROW BEGIN \
+           `l1`: BEGIN SET NEW.x = 1; END `l1`; \
+           `l 2`: LOOP SET NEW.y = 7; LEAVE `l 2`; END LOOP `l 2`; \
+         END",
+        ("SET NEW.x = 1", "SET NEW.x = 3"),
+    )
+    .await;
+    run(s.as_mut(), "INSERT INTO labels_t (id) VALUES (1)").await;
+    let got = run(s.as_mut(), "SELECT x, y FROM labels_t WHERE id = 1").await;
+    assert_eq!(got.rows(), vec![vec![Value::Int(3), Value::Int(7)]]);
 }
 
 async fn mysql_object_ddl_table_and_view(version: &str) {

@@ -820,7 +820,7 @@ pub(crate) fn plan(
         steps.push(run(sql.clone(), explain::PG_OBJECT_STATEMENT, false));
     }
     let plan = ObjectPlan::new(steps);
-    check_plan_statements(&plan, &edit.text, SqlFlavor::Postgres)?;
+    check_plan_statements(&plan, SqlFlavor::Postgres)?;
     Ok(plan)
 }
 

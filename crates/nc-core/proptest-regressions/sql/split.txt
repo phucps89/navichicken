@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc dbec82b1b42286f7e8d04036c4dbc012e8f924d15ed4b4e12d61368ccb23d385 # shrinks to s = "DELIMITER $$\n"
 cc eb123c373e71241d32ecb294b86c171c1d9b0d19df50a6bd309ddf7587c3bc12 # shrinks to tape = [0, 30, 0, 56, 0, 97, 8, 11, 3, 0, 163, 0, 0, 0, 0, 0, 0, 69, 65, 0, 134]
+cc 80b7684c13e6b32e8f7bf2f07bfb1f3bc87aa726224e656a6b688dd766d90630 # shrinks to tape = [0, 22, 0, 0, 145], ansi = false
+cc 04c6aa1eb2ca8ed717653032631c33539c7fa956c9975cea896c78bc10ca0e7c # shrinks to tape = [0, 3, 145, 101, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ansi = false

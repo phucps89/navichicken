@@ -144,10 +144,13 @@ pub fn split_object_statements_checked(
         .iter()
         .any(|t| t.kind == TokenKind::DelimiterDirective)
     {
-        return ObjectStatements {
-            spans,
-            balanced: true,
-        };
+        // The user drew the boundaries; each piece must still be one
+        // balanced statement.
+        let balanced = spans.iter().all(|s| {
+            let c = split_object_statements_checked(&s.text, flavor, mode);
+            c.balanced && c.spans.len() == 1
+        });
+        return ObjectStatements { spans, balanced };
     }
     // Without `DELIMITER`, statements end at each `;`, so consecutive
     // spans are separated by one.
@@ -162,7 +165,7 @@ pub fn split_object_statements_checked(
     while i < spans.len() {
         let mut j = i;
         if let Some(rest) = compound_header(tokens_of(&spans[i]), script) {
-            // The header ends at a name or `)`: the body may start next.
+            // `rest` starts with the body's first statement.
             let mut blocks = Blocks {
                 at_start: true,
                 ..Blocks::default()
@@ -186,6 +189,9 @@ pub fn split_object_statements_checked(
                 blocks.statement_end();
             }
         }
+        // No statement starts with END: one that does is the tail of a
+        // body cut short, whatever misread cut it.
+        balanced &= !is_word(tokens_of(&spans[i]).first(), script, "end");
         let (first, last) = (&spans[i], &spans[j]);
         out.push(StatementSpan {
             start: first.start,
@@ -240,6 +246,7 @@ fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
     if !(routine || is(at, "trigger") || is(at, "event")) {
         return None;
     }
+    let kind = tokens[at].text(src).to_ascii_lowercase();
     at += 1;
     if is(at, "if") && is(at + 1, "not") && is(at + 2, "exists") {
         at += 3;
@@ -263,7 +270,121 @@ fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
             }
         }
     }
+    let at = body_start(tokens, at, &kind, src);
     Some(tokens.get(at..).unwrap_or(&[]))
+}
+
+/// Where the body starts after a header that ends at `at` (after the name,
+/// and a routine's parameters):
+///
+/// - function: `RETURNS type` (a word, `(..)`, `UNSIGNED`, `CHARSET x`,
+///   `COLLATE x`, ..), then the characteristics;
+/// - procedure: the characteristics (`COMMENT '..'`, `LANGUAGE SQL`, `[NOT]
+///   DETERMINISTIC`, `CONTAINS SQL`, `NO SQL`, `READS SQL DATA`, `MODIFIES
+///   SQL DATA`, `SQL SECURITY DEFINER|INVOKER`);
+/// - trigger: `BEFORE|AFTER event ON table FOR EACH ROW [FOLLOWS|PRECEDES
+///   name]`;
+/// - event: after the first `DO`.
+///
+/// A header this misreads still cannot cut a body unnoticed: the cut
+/// leaves a statement starting with `END` (see
+/// [`split_object_statements_checked`]).
+fn body_start(tokens: &[Token], mut at: usize, kind: &str, src: &str) -> usize {
+    let is = |at: usize, kw: &str| is_word(tokens.get(at), src, kw);
+    let is_any = |at: usize, kws: &[&str]| kws.iter().any(|k| is(at, k));
+    let skip_parens = |mut at: usize| {
+        if !is_punct(tokens.get(at), src, "(") {
+            return at;
+        }
+        let mut depth = 0usize;
+        while let Some(t) = tokens.get(at) {
+            at += 1;
+            match (t.kind, t.text(src)) {
+                (TokenKind::Punct, "(") => depth += 1,
+                (TokenKind::Punct, ")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        at
+    };
+    match kind {
+        "trigger" => {
+            // BEFORE|AFTER event ON table
+            at += 3;
+            at += if is_punct(tokens.get(at + 1), src, ".") {
+                3
+            } else {
+                1
+            };
+            if is(at, "for") && is(at + 1, "each") && is(at + 2, "row") {
+                at += 3;
+            }
+            if is_any(at, &["follows", "precedes"]) {
+                at += 2;
+            }
+            at
+        }
+        "event" => (at..tokens.len())
+            .find(|&i| is(i, "do"))
+            .map_or(tokens.len(), |i| i + 1),
+        _ => {
+            if kind == "function" && is(at, "returns") {
+                at = skip_parens(at + 2);
+                loop {
+                    if is_any(at, &["charset", "collate", "srid"]) {
+                        at += 2;
+                    } else if is_any(at, &["character", "char"]) && is(at + 1, "set") {
+                        at += 3;
+                    } else if is_any(
+                        at,
+                        &[
+                            "unsigned",
+                            "signed",
+                            "zerofill",
+                            "binary",
+                            "ascii",
+                            "unicode",
+                            "byte",
+                            "precision",
+                            "varying",
+                            "varchar",
+                            "varbinary",
+                            "char",
+                            "character",
+                        ],
+                    ) {
+                        at = skip_parens(at + 1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            loop {
+                // Each characteristic and how many tokens it takes.
+                let n = if is_any(at, &["comment", "language"])
+                    || (is(at, "not") && is(at + 1, "deterministic"))
+                    || (is_any(at, &["contains", "no"]) && is(at + 1, "sql"))
+                {
+                    2
+                } else if is(at, "deterministic") {
+                    1
+                } else if (is_any(at, &["reads", "modifies"]) && is(at + 1, "sql"))
+                    || (is(at, "sql") && is(at + 1, "security"))
+                {
+                    3
+                } else {
+                    break;
+                };
+                at += n;
+            }
+            at
+        }
+    }
 }
 
 /// A statement block of a MySQL compound statement.
@@ -288,7 +409,8 @@ struct Blocks {
     case_expressions: usize,
 }
 
-/// Words after which an expression or a name, not a statement, follows.
+/// Words after which an expression or a name follows, never the end of a
+/// value.
 const EXPRESSION_WORDS: &[&str] = &[
     "all", "and", "between", "by", "case", "default", "distinct", "div", "elseif", "escape",
     "follows", "having", "if", "interval", "is", "like", "mod", "not", "on", "or", "precedes",
@@ -324,12 +446,17 @@ impl Blocks {
             let in_body = !self.stack.is_empty();
             let start = std::mem::replace(&mut self.at_start, false) || handler_body == Some(k);
             let top = self.stack.last().copied();
+            if t.kind == TokenKind::ExecutableComment {
+                // The server runs its text, which the reader cannot see.
+                return false;
+            }
+            let label = match (t.kind, w.as_deref()) {
+                (TokenKind::Word, Some(w)) => !BLOCK_WORDS.contains(&w),
+                (TokenKind::QuotedIdent, _) => true,
+                _ => false,
+            };
             match w.as_deref() {
-                Some(w)
-                    if start
-                        && is_punct(tokens.get(k + 1), src, ":")
-                        && !BLOCK_WORDS.contains(&w) =>
-                {
+                _ if start && label && is_punct(tokens.get(k + 1), src, ":") => {
                     // A label: the statement starts after its `:`.
                     self.at_start = true;
                     k += 2;
@@ -368,9 +495,7 @@ impl Blocks {
                 }
                 Some("case") if start => self.stack.push(Block::Case),
                 Some("case") => self.case_expressions += 1,
-                Some("if") if start && !if_exists_clause(&tokens[k + 1..], src) => {
-                    self.stack.push(Block::If)
-                }
+                Some("if") if start => self.stack.push(Block::If),
                 Some("while") if start => self.stack.push(Block::While),
                 Some("for") if start && in_body => self.stack.push(Block::For),
                 Some(w @ ("begin" | "loop" | "repeat")) if start => {
@@ -387,20 +512,13 @@ impl Blocks {
                 _ => {}
             }
             let top = self.stack.last().copied();
-            self.at_start = match (t.kind, w.as_deref()) {
-                (TokenKind::Word, Some("then" | "else")) => {
-                    self.case_expressions == 0
-                        && (top.is_none() || matches!(top, Some(Block::If | Block::Case)))
+            // Only the positions above start a statement.
+            self.at_start = match w.as_deref() {
+                Some("then" | "else") => {
+                    self.case_expressions == 0 && matches!(top, Some(Block::If | Block::Case))
                 }
-                (TokenKind::Word, Some("do")) => {
-                    top.is_none() || matches!(top, Some(Block::While | Block::For))
-                }
-                // Inside a block only the positions above start a statement.
-                _ if top.is_some() => false,
-                (TokenKind::Word, Some(w)) => !EXPRESSION_WORDS.contains(&w),
-                (TokenKind::Punct, _) => matches!(t.text(src), ")" | ":"),
-                (TokenKind::Other, _) => false,
-                _ => true,
+                Some("do") => matches!(top, Some(Block::While | Block::For)),
+                _ => false,
             };
             k += 1;
         }
@@ -457,14 +575,6 @@ fn handler_start(tokens: &[Token], k: usize, src: &str) -> Option<usize> {
         }
         i += 1;
     }
-}
-
-/// Whether the tokens after an `IF` are the `[NOT] EXISTS name` of a
-/// `DROP .. IF EXISTS` / `CREATE .. IF NOT EXISTS`, not the condition of an
-/// IF statement (`IF [NOT] EXISTS (SELECT ..) THEN`).
-fn if_exists_clause(after: &[Token], src: &str) -> bool {
-    let exists = usize::from(is_word(after.first(), src, "not"));
-    is_word(after.get(exists), src, "exists") && !is_punct(after.get(exists + 1), src, "(")
 }
 
 /// The lexer's whitespace (ASCII only, like the servers').
@@ -1003,7 +1113,8 @@ mod tests {
             assert!(!c.balanced, "{script}");
         }
         assert!(checked("CREATE PROCEDURE p() BEGIN SELECT 1; END; SELECT 2").balanced);
-        assert!(checked("SELECT 1; END; END IF").balanced);
+        // A statement starting with END is the tail of a cut body.
+        assert!(!checked("SELECT 1; END; END IF").balanced);
         // Before the broken routine, statements still split.
         assert_eq!(
             object_texts("SELECT 0; CREATE PROCEDURE p() BEGIN END IF; SELECT 2;"),
@@ -1050,6 +1161,111 @@ mod tests {
         assert_eq!(c.spans.len(), 2);
         assert_eq!(c.spans[0].text, trigger);
         assert!(c.balanced);
+    }
+
+    /// Re-review fix round 2: quoted labels (backticks; `".."` under
+    /// ANSI_QUOTES) count like plain ones, also with a comment before the
+    /// colon, and an executable comment in a body is refused.
+    #[test]
+    fn split_object_quoted_labels_and_executable_comments() {
+        const ANSI: LexerMode = LexerMode {
+            backslash_escapes: true,
+            ansi_quotes: true,
+        };
+        for (body, mode) in [
+            // What SHOW CREATE TRIGGER returned in the re-review (8.0).
+            (
+                "BEGIN `l1`: BEGIN SET @z = 1; END `l1`; SET NEW.x = 2; END",
+                MYSQL,
+            ),
+            (
+                "BEGIN \"l1\": BEGIN SET @z = 1; END \"l1\"; SET NEW.x = 2; END",
+                ANSI,
+            ),
+            (
+                "BEGIN `l1` /* c */ : LOOP LEAVE `l1`; END LOOP `l1`; SET NEW.x = 2; END",
+                MYSQL,
+            ),
+            (
+                "BEGIN `w`: WHILE 1 DO SET @a = 1; END WHILE `w`; `r`: REPEAT SET @a = 2; UNTIL 1 END REPEAT `r`; END",
+                MYSQL,
+            ),
+            ("`outer`: BEGIN BEGIN END; END `outer`", MYSQL),
+        ] {
+            let create = format!("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {body}");
+            let c = split_object_statements_checked(
+                &format!("{create};\nSELECT 9;"),
+                SqlFlavor::MySql,
+                mode,
+            );
+            let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, [create.as_str(), "SELECT 9"], "{body}");
+            assert!(c.balanced, "{body}");
+        }
+        for body in [
+            "BEGIN /*!50000 SET @a = 1; */ BEGIN SELECT 1; END; SET NEW.x = 2; END",
+            "BEGIN SET @a = 1 /*!50000 ; END */; SET NEW.x = 2; END",
+        ] {
+            let c = checked(&format!(
+                "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {body};\nSELECT 9;"
+            ));
+            assert!(!c.balanced, "{body}");
+        }
+    }
+
+    /// Re-review Minor 2: before the first block only the body's first
+    /// token starts a statement, a statement starting with `END` (the tail
+    /// of a cut body) is reported, and DELIMITER pieces must balance too.
+    #[test]
+    fn split_object_reports_merges_outside_a_block() {
+        let c = checked("CREATE PROCEDURE p() SELECT 1 AS begin;\nDROP TABLE t;\nEND");
+        let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "CREATE PROCEDURE p() SELECT 1 AS begin",
+                "DROP TABLE t",
+                "END"
+            ]
+        );
+        assert!(!c.balanced);
+        let c = checked("CREATE PROCEDURE p() SET @begin = 1, @x = IF(1, 2, 3); SELECT 2");
+        assert_eq!(c.spans.len(), 2);
+        assert!(c.balanced);
+        for script in [
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END IF; END$$\nDELIMITER ;",
+            "DELIMITER $$\nCREATE PROCEDURE p() SELECT 1 AS begin; DROP TABLE t$$\nDELIMITER ;",
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN /*!50000 SELECT 1; */ END$$\nDELIMITER ;",
+        ] {
+            assert!(!checked(script).balanced, "{script}");
+        }
+        assert!(
+            checked("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;")
+                .balanced
+        );
+    }
+
+    /// Header shapes the body-start reader skips.
+    #[test]
+    fn split_object_reads_routine_trigger_and_event_headers() {
+        for header in [
+            "CREATE FUNCTION f(begin INT, end INT) RETURNS INT UNSIGNED ZEROFILL DETERMINISTIC",
+            "CREATE FUNCTION f() RETURNS VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT DETERMINISTIC READS SQL DATA SQL SECURITY INVOKER COMMENT 'BEGIN' LANGUAGE SQL",
+            "CREATE FUNCTION f() RETURNS DOUBLE PRECISION NO SQL",
+            "CREATE FUNCTION f() RETURNS NATIONAL VARCHAR(5) CHARSET utf8mb4",
+            "CREATE FUNCTION f() RETURNS DECIMAL(10, 2) MODIFIES SQL DATA",
+            "CREATE FUNCTION f() RETURNS POINT SRID 4326 CONTAINS SQL",
+            "CREATE PROCEDURE p(IN begin INT, OUT `end` INT) COMMENT 'x' NOT DETERMINISTIC",
+            "CREATE TRIGGER trg AFTER UPDATE ON shop.t FOR EACH ROW FOLLOWS `begin`",
+            "CREATE TRIGGER trg BEFORE DELETE ON t FOR EACH ROW PRECEDES other",
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY STARTS CURRENT_TIMESTAMP + INTERVAL 1 HOUR ON COMPLETION NOT PRESERVE ENABLE COMMENT 'DO' DO",
+        ] {
+            let create = format!("{header} BEGIN SET @a = 1; SET @b = 2; END");
+            let c = checked(&format!("{create};\nSELECT 9;"));
+            let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, [create.as_str(), "SELECT 9"], "{header}");
+            assert!(c.balanced, "{header}");
+        }
     }
 
     #[test]
@@ -1160,11 +1376,13 @@ mod tests {
         prop::sample::select(v)
     }
 
-    /// A routine body built from a small grammar, choices read from `tape`:
-    /// nested blocks, CASE expressions and statements, labels, handlers,
-    /// names `begin` / `end` / `x.if` / .., and strings and comments with
-    /// `END;` in them.
-    fn grammar_body(tape: &[u8]) -> String {
+    /// A routine, trigger or event CREATE built from a small grammar,
+    /// choices read from `tape`: nested and empty blocks, CASE expressions
+    /// and statements, plain and quoted labels (`".."` when `ansi`) on
+    /// BEGIN / LOOP / WHILE / REPEAT, handlers, names `begin` / `end` /
+    /// `x.if` / .., strings and comments with `END;` in them, and now and
+    /// then an executable comment.
+    fn grammar_create(tape: &[u8], ansi: bool) -> String {
         struct Tape<'a>(&'a [u8], usize);
         impl Tape<'_> {
             fn pick(&mut self, n: usize) -> usize {
@@ -1202,59 +1420,112 @@ mod tests {
                 _ => format!("{} + {}", expr(t, depth + 1), expr(t, depth + 1)),
             }
         }
-        fn stmts(t: &mut Tape, depth: u32) -> String {
+        fn stmts(t: &mut Tape, depth: u32, ansi: bool) -> String {
             (0..=t.pick(2))
-                .map(|_| format!("{};\n", stmt(t, depth)))
+                .map(|_| format!("{};\n", stmt(t, depth, ansi)))
                 .collect()
         }
-        fn stmt(t: &mut Tape, depth: u32) -> String {
-            let choices = if depth > 3 { 4 } else { 13 };
+        /// A label: plain, backticked, or `".."` (ANSI_QUOTES only).
+        fn label(t: &mut Tape, depth: u32, ansi: bool) -> String {
+            match t.pick(if ansi { 3 } else { 2 }) {
+                0 => format!("l{depth}"),
+                1 => format!("`l {depth}`"),
+                _ => format!("\"l{depth}\""),
+            }
+        }
+        fn stmt(t: &mut Tape, depth: u32, ansi: bool) -> String {
+            let choices = if depth > 3 { 4 } else { 16 };
+            let d = depth + 1;
             match t.pick(choices) {
                 0 => format!("SET NEW.end = {}", expr(t, 0)),
                 1 => format!(
-                    "SELECT start, end, {} INTO a, b, c FROM ranges -- END;\n",
+                    "SELECT start, end -- END;\n, {} INTO a, b, c FROM ranges",
                     expr(t, 0)
                 ),
                 2 => format!("UPDATE t2 SET end = {}, begin = 1", expr(t, 0)),
                 3 => "DROP TEMPORARY TABLE IF EXISTS tmp".to_owned(),
-                4 => format!("BEGIN\n{}END", stmts(t, depth + 1)),
-                5 => format!("lbl{depth}: BEGIN\n{}END lbl{depth}", stmts(t, depth + 1)),
+                4 => format!("BEGIN\n{}END", stmts(t, d, ansi)),
+                5 => {
+                    let l = label(t, depth, ansi);
+                    format!("{l}: BEGIN\n{}END {l}", stmts(t, d, ansi))
+                }
                 6 => format!(
                     "IF {} THEN\n{}ELSEIF {} THEN\n{}ELSE\n{}END IF",
                     expr(t, 0),
-                    stmts(t, depth + 1),
+                    stmts(t, d, ansi),
                     expr(t, 0),
-                    stmts(t, depth + 1),
-                    stmts(t, depth + 1)
+                    stmts(t, d, ansi),
+                    stmts(t, d, ansi)
                 ),
                 7 => format!(
                     "CASE {} WHEN 1 THEN\n{}ELSE\n{}END CASE",
                     expr(t, 0),
-                    stmts(t, depth + 1),
-                    stmts(t, depth + 1)
+                    stmts(t, d, ansi),
+                    stmts(t, d, ansi)
                 ),
-                8 => format!(
-                    "l{depth}: LOOP\n{}LEAVE l{depth};\nEND LOOP l{depth}",
-                    stmts(t, depth + 1)
-                ),
+                8 => {
+                    let l = label(t, depth, ansi);
+                    format!("{l}: LOOP\n{}LEAVE {l};\nEND LOOP {l}", stmts(t, d, ansi))
+                }
                 9 => format!(
                     "REPEAT\n{}UNTIL {} END REPEAT",
-                    stmts(t, depth + 1),
+                    stmts(t, d, ansi),
                     expr(t, 0)
                 ),
-                10 => format!("WHILE {} DO\n{}END WHILE", expr(t, 0), stmts(t, depth + 1)),
+                10 => format!("WHILE {} DO\n{}END WHILE", expr(t, 0), stmts(t, d, ansi)),
                 11 => format!(
                     "DECLARE CONTINUE HANDLER FOR SQLSTATE '23000', NOT FOUND {}",
-                    stmt(t, depth + 1)
+                    stmt(t, d, ansi)
                 ),
-                _ => format!(
+                12 => format!(
                     "IF NOT EXISTS (SELECT end FROM r) THEN\n{}END IF",
-                    stmts(t, depth + 1)
+                    stmts(t, d, ansi)
                 ),
+                13 => "BEGIN END".to_owned(),
+                14 => {
+                    let l = label(t, depth, ansi);
+                    format!(
+                        "{l}: WHILE {} DO\n{}END WHILE {l}",
+                        expr(t, 0),
+                        stmts(t, d, ansi)
+                    )
+                }
+                _ => {
+                    let l = label(t, depth, ansi);
+                    format!(
+                        "{l} /* : */ : REPEAT\n{}UNTIL {} END REPEAT {l}",
+                        stmts(t, d, ansi),
+                        expr(t, 0)
+                    )
+                }
             }
         }
         let mut t = Tape(tape, 0);
-        format!("BEGIN\n{}END", stmts(&mut t, 0))
+        const HEADERS: &[&str] = &[
+            "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW",
+            "CREATE PROCEDURE `shop`.`p`(IN begin INT, OUT end INT) SQL SECURITY INVOKER",
+            "CREATE FUNCTION f(a INT) RETURNS VARCHAR(5) CHARSET utf8mb4 DETERMINISTIC",
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO",
+        ];
+        let header = HEADERS[t.pick(HEADERS.len())];
+        let body = match t.pick(4) {
+            0 => format!("BEGIN\n{}END", stmts(&mut t, 0, ansi)),
+            1 => "BEGIN END".to_owned(),
+            2 => {
+                let l = label(&mut t, 9, ansi);
+                format!("{l}: BEGIN\n{}END {l}", stmts(&mut t, 0, ansi))
+            }
+            _ => stmt(&mut t, 0, ansi),
+        };
+        // An executable comment somewhere in the body.
+        let body = match t.pick(8) {
+            0 if body.contains("BEGIN\n") => {
+                body.replacen("BEGIN\n", "BEGIN\n/*!50000 SELECT 1; */\n", 1)
+            }
+            0 => format!("/*!50000 SELECT 1; */ {body}"),
+            _ => body,
+        };
+        format!("{header} {body}")
     }
 
     proptest! {
@@ -1282,19 +1553,24 @@ mod tests {
         }
 
         #[test]
-        fn split_object_grammar_bodies_stay_whole(tape in prop::collection::vec(any::<u8>(), 0..64)) {
-            let create = format!(
-                "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {}",
-                grammar_body(&tape)
-            );
+        fn split_object_grammar_bodies_stay_whole(
+            tape in prop::collection::vec(any::<u8>(), 0..64),
+            ansi in any::<bool>(),
+        ) {
+            let create = grammar_create(&tape, ansi);
+            let mode = LexerMode { backslash_escapes: true, ansi_quotes: ansi };
             let c = split_object_statements_checked(
                 &format!("{create};\nGRANT TRIGGER ON shop.* TO u;"),
                 SqlFlavor::MySql,
-                MYSQL,
+                mode,
             );
             let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
-            prop_assert_eq!(texts, vec![create.as_str(), "GRANT TRIGGER ON shop.* TO u"]);
-            prop_assert!(c.balanced);
+            // One statement equal to the input, or a refusal; never a
+            // balanced cut.
+            if c.balanced {
+                prop_assert_eq!(texts, vec![create.as_str(), "GRANT TRIGGER ON shop.* TO u"]);
+            }
+            prop_assert_eq!(c.balanced, !create.contains("/*!"), "{}", create);
         }
 
         #[test]

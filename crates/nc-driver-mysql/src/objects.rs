@@ -556,7 +556,7 @@ pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectP
         steps.push(run(sql.clone(), explain::MYSQL_OBJECT_STATEMENT, false));
     }
     let plan = ObjectPlan::new(steps);
-    check_plan_statements(&plan, &edit.text, SqlFlavor::MySql)?;
+    check_plan_statements(&plan, SqlFlavor::MySql)?;
     Ok(plan)
 }
 
@@ -1479,9 +1479,10 @@ mod tests {
         for text in [
             "CREATE PROCEDURE p() BEGIN SELECT 1; END CASE; GRANT EXECUTE ON PROCEDURE p TO u",
             "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2",
-            // Valid for the server, but the splitter takes the CASE after an
-            // unlisted SELECT modifier for a CASE statement.
-            "CREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END",
+            // The server runs an executable comment's text, unseen.
+            "CREATE PROCEDURE p() BEGIN /*!50000 SELECT 1; */ SELECT 2; END",
+            // `AS begin` opens nothing, so the END starts a statement.
+            "CREATE PROCEDURE p() SELECT 1 AS begin;\nDROP TABLE t;\nEND",
         ] {
             for original in [None, Some(routine(ObjectKind::Procedure, "p"))] {
                 let e = plan_of(original, text).unwrap_err();
@@ -1492,20 +1493,24 @@ mod tests {
         let stmt = "CREATE PROCEDURE p() SELECT 1; DROP TABLE t".to_owned();
         let e = plan(&edit(None, &stmt), std::slice::from_ref(&stmt)).unwrap_err();
         assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
-        // With DELIMITER lines the user drew the boundaries: one span is
-        // enough, two are still refused.
-        let text = "DELIMITER $$\nCREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END$$\nDELIMITER ;";
+        // DELIMITER pieces get the same check.
+        let text =
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT begin FROM t; END$$\nDELIMITER ;";
         let p = plan_of(None, text).unwrap();
         assert_eq!(
             run(&p.steps[0]).0,
-            "CREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END"
+            "CREATE PROCEDURE p() BEGIN SELECT begin FROM t; END"
         );
-        let text =
-            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END; DROP TABLE t$$\nDELIMITER ;";
-        assert_eq!(
-            plan_of(None, text).unwrap_err().code,
-            codes::DDL_OBJECT_BODY_UNBALANCED
-        );
+        for text in [
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END; DROP TABLE t$$\nDELIMITER ;",
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END IF; END$$\nDELIMITER ;",
+        ] {
+            assert_eq!(
+                plan_of(None, text).unwrap_err().code,
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+                "{text}"
+            );
+        }
     }
 
     /// Review I2: an edit writes the original's qualified name into every
