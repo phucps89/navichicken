@@ -59,6 +59,8 @@
     "close": "Close {{title}}",
     "save_failed": "Could not save the editor tabs: {{message}}",
     "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again.",
+    "unreadable_one": "{{count}} saved tab could not be restored. It is kept in the profile.",
+    "unreadable_other": "{{count}} saved tabs could not be restored. They are kept in the profile.",
     "close_many": {
       "title_one": "Close {{count}} tab?",
       "title_other": "Close {{count}} tabs?",

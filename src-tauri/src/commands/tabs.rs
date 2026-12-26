@@ -10,9 +10,9 @@ use nc_core::NcResult;
 use nc_profile::{EditorTab, TabRepo};
 use tauri::AppHandle;
 
-/// Replaces the stored tabs with `tabs`.
-pub fn save(state: &AppState, tabs: &[EditorTab]) -> NcResult<()> {
-    TabRepo::save_all(&current(state)?.db, tabs)
+/// Replaces the stored tabs with `tabs`, leaving the rows in `keep` alone.
+pub fn save(state: &AppState, tabs: &[EditorTab], keep: &[String]) -> NcResult<()> {
+    TabRepo::save_all(&current(state)?.db, tabs, keep)
 }
 
 /// The stored tabs, in order.
@@ -21,8 +21,12 @@ pub fn load(state: &AppState) -> NcResult<Vec<EditorTab>> {
 }
 
 #[tauri::command]
-pub async fn save_tabs(app: AppHandle, tabs: Vec<EditorTab>) -> Result<(), IpcError> {
-    blocking(app, move |s| save(s, &tabs)).await
+pub async fn save_tabs(
+    app: AppHandle,
+    tabs: Vec<EditorTab>,
+    keep: Vec<String>,
+) -> Result<(), IpcError> {
+    blocking(app, move |s| save(s, &tabs, &keep)).await
 }
 
 #[tauri::command]
@@ -62,17 +66,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path());
         assert_eq!(load(&st).unwrap_err().code, codes::PROFILE_NOT_OPEN);
-        assert_eq!(save(&st, &[]).unwrap_err().code, codes::PROFILE_NOT_OPEN);
+        assert_eq!(
+            save(&st, &[], &[]).unwrap_err().code,
+            codes::PROFILE_NOT_OPEN
+        );
 
         let meta = profile::create(&st, "Work", NewProtectionInput::Os).unwrap();
         profile::open(&st, meta.id, None).unwrap();
         assert!(load(&st).unwrap().is_empty());
 
         let tabs = vec![tab("a", 0, "SELECT 1; -- tiếng Việt 🐔"), tab("b", 1, "")];
-        save(&st, &tabs).unwrap();
+        save(&st, &tabs, &[]).unwrap();
         assert_eq!(load(&st).unwrap(), tabs);
 
-        save(&st, &tabs[1..]).unwrap();
+        save(&st, &tabs[1..], &[]).unwrap();
         assert_eq!(load(&st).unwrap(), &tabs[1..]);
     }
 }

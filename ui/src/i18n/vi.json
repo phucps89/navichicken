@@ -59,6 +59,8 @@
     "close": "Đóng {{title}}",
     "save_failed": "Không lưu được các tab editor: {{message}}",
     "load_failed": "Không tải được các tab editor đã lưu: {{message}} Các thay đổi trong tab sẽ không được lưu cho tới khi mở lại profile.",
+    "unreadable_one": "Không khôi phục được {{count}} tab đã lưu. Tab này vẫn được giữ trong hồ sơ.",
+    "unreadable_other": "Không khôi phục được {{count}} tab đã lưu. Các tab này vẫn được giữ trong hồ sơ.",
     "close_many": {
       "title_one": "Đóng {{count}} tab?",
       "title_other": "Đóng {{count}} tab?",

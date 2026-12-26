@@ -79,6 +79,8 @@ interface TabsState {
   activeId: string | null;
   /** The profile these tabs belong to (`null` before they are restored). */
   profileId: string | null;
+  /** Stored tabs that could not be restored (their ids): autosave leaves them as they are. */
+  unreadable: string[];
   /**
    * Opens a tab and activates it; if one already shows the same thing
    * (`existing`), that one is activated instead. Returns its id.
@@ -106,7 +108,7 @@ interface TabsState {
    */
   updateMongoState: (id: string, patch: Partial<MongoTabState>) => void;
   /** Replaces every tab (start-up, profile switch). */
-  restore: (profileId: string | null, tabs: Tab[]) => void;
+  restore: (profileId: string | null, tabs: Tab[], unreadable?: string[]) => void;
 }
 
 /** The collection a Mongo tab is on (`mongoState.target`, else `target`). */
@@ -198,6 +200,7 @@ export const useTabs = create<TabsState>((set, get) => ({
   tabs: [],
   activeId: null,
   profileId: null,
+  unreadable: [],
   open: (tab) => {
     const found = existing(get().tabs, tab);
     if (found) {
@@ -248,5 +251,5 @@ export const useTabs = create<TabsState>((set, get) => ({
         return base ? patched(t, { mongoState: { ...base, ...patch } }) : t;
       }),
     })),
-  restore: (profileId, tabs) => set({ profileId, tabs, activeId: tabs[0]?.id ?? null }),
+  restore: (profileId, tabs, unreadable = []) => set({ profileId, tabs, unreadable, activeId: tabs[0]?.id ?? null }),
 }));

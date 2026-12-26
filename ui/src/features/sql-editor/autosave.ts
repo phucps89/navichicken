@@ -70,11 +70,16 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
 /**
  * The stored tabs this build restores, in order. A row it cannot use (a
  * kind it does not know, a Mongo tab whose collection or a draft that cannot
- * be read back)
- * is skipped; the others are restored (and saved back on the next save).
+ * be read back) is skipped; the others are restored.
  */
 export function fromEditorTabs(tabs: EditorTab_Serialize[]): Tab[] {
   return tabs.map(fromEditorTab).filter((t): t is Tab => t !== null);
+}
+
+/** Opens a profile's stored tabs, remembering the rows that could not be read so no save removes them. */
+export function restoreTabs(profileId: string, stored: EditorTab_Serialize[]): void {
+  const unreadable = stored.filter((t) => fromEditorTab(t) === null).map((t) => t.id);
+  useTabs.getState().restore(profileId, fromEditorTabs(stored), unreadable);
 }
 
 /** A stored tab as an open tab; `null` when it cannot be restored. */
@@ -131,28 +136,36 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 /** When the oldest unsaved change was scheduled (`Date.now()`), `null` when nothing is pending. */
 let pendingSince: number | null = null;
 /** Saves run one after another, so an older one never lands last. */
-let saving: Promise<void> = Promise.resolve();
+let saving: Promise<boolean> = Promise.resolve(true);
 
-/** Saves the tabs now (cancelling the pending save). */
-function saveNow(): Promise<void> {
+/** Saves the tabs now (cancelling the pending save); `false` when that failed. */
+function saveNow(): Promise<boolean> {
   cancelSave();
-  const { tabs, profileId } = useTabs.getState();
+  const { tabs, profileId, unreadable } = useTabs.getState();
   if (profileId === null) return saving;
   const payload = toEditorTabs(tabs);
   saving = saving
-    .then(() => call(commands.saveTabs(payload)))
+    .then(() => call(commands.saveTabs(payload, unreadable)))
     .then(
-      () => useAutosaveError.setState({ error: null, phase: null }),
-      (error: unknown) => useAutosaveError.setState({ error, phase: "save" }),
+      () => {
+        useAutosaveError.setState({ error: null, phase: null });
+        return true;
+      },
+      (error: unknown) => {
+        useAutosaveError.setState({ error, phase: "save" });
+        return false;
+      },
     );
   return saving;
 }
 
 /**
  * Saves pending tab changes now and waits for every save to finish. Call it
- * before switching profiles, so no save lands in the next profile.
+ * before switching profiles, so no save lands in the next profile. `false`:
+ * the latest save failed (`useAutosaveError` says why), so what is stored is
+ * not what is open.
  */
-export function flushTabs(): Promise<void> {
+export function flushTabs(): Promise<boolean> {
   return timer ? saveNow() : saving;
 }
 

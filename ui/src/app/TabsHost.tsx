@@ -38,6 +38,7 @@ export function TabsHost() {
   const errorText = useErrorText();
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
+  const unreadable = useTabs((s) => s.unreadable.length);
   const autosave = useAutosaveError();
   const connections = useConnections().data;
   const activeConnId = tabs.find((tab) => tab.id === activeId)?.connId;
@@ -112,6 +113,11 @@ export function TabsHost() {
           {autosave.phase === "load"
             ? t("tabs.load_failed", { message: errorText(autosave.error) })
             : t("tabs.save_failed", { message: errorText(autosave.error) })}
+        </p>
+      ) : null}
+      {unreadable > 0 ? (
+        <p role="status" className="border-b px-2 py-1 text-xs text-muted-foreground">
+          {t("tabs.unreadable", { count: unreadable })}
         </p>
       ) : null}
       {tabs.length === 0 ? (

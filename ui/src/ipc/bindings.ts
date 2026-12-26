@@ -240,7 +240,7 @@ export const commands = {
 	clearHistory: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("clear_history", undefined, options)),
 	getHistoryEnabled: (options?: InvokeOptions) => typedError<boolean, IpcError_Serialize>(__TAURI_INVOKE("get_history_enabled", undefined, options)),
 	setHistoryEnabled: (enabled: boolean, options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("set_history_enabled", { enabled }, options)),
-	saveTabs: (tabs: EditorTab_Deserialize[], options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_tabs", { tabs }, options)),
+	saveTabs: (tabs: EditorTab_Deserialize[], keep: string[], options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("save_tabs", { tabs, keep }, options)),
 	loadTabs: (options?: InvokeOptions) => typedError<EditorTab_Serialize[], IpcError_Serialize>(__TAURI_INVOKE("load_tabs", undefined, options)),
 	/** The UI saved its tabs after [`EXIT_REQUESTED_EVENT`]: quit now. */
 	exitReady: (options?: InvokeOptions) => typedError<null, IpcError_Serialize>(__TAURI_INVOKE("exit_ready", undefined, options)),

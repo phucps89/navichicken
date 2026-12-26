@@ -468,3 +468,11 @@ describe("editor focus", () => {
     }
   });
 });
+
+describe("unreadable saved tabs", () => {
+  it("says how many could not be restored", () => {
+    useTabs.getState().restore("p1", [], ["a", "b"]);
+    renderWithProviders(<TabsHost />);
+    expect(screen.getByRole("status")).toHaveTextContent(t("tabs.unreadable", { count: 2 }));
+  });
+});

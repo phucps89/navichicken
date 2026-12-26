@@ -528,18 +528,45 @@ fn tabs_save_all_replaces_previous() {
         missing_dismissed: id == "c",
         kind: EditorTabKind::Sql,
     };
-    TabRepo::save_all(&db, &[tab("a", 1), tab("b", 0)]).unwrap();
+    TabRepo::save_all(&db, &[tab("a", 1), tab("b", 0)], &[]).unwrap();
     let ids: Vec<_> = TabRepo::load_all(&db)
         .unwrap()
         .into_iter()
         .map(|t| t.id)
         .collect();
     assert_eq!(ids, vec!["b", "a"]);
-    TabRepo::save_all(&db, &[tab("c", 0)]).unwrap();
+    TabRepo::save_all(&db, &[tab("c", 0)], &[]).unwrap();
     let loaded = TabRepo::load_all(&db).unwrap();
     assert_eq!(loaded, vec![tab("c", 0)]);
-    TabRepo::save_all(&db, &[]).unwrap();
+    TabRepo::save_all(&db, &[], &[]).unwrap();
     assert!(TabRepo::load_all(&db).unwrap().is_empty());
+}
+
+#[test]
+fn tabs_save_all_leaves_kept_rows_untouched() {
+    let (_d, db) = db();
+    let tab = |id: &str, content: &str| EditorTab {
+        id: id.into(),
+        position: 0,
+        title: format!("t{id}"),
+        connection_id: Some(ConnectionId::new()),
+        database: Some("shop".into()),
+        content: content.into(),
+        cursor: 0,
+        saved_query_id: None,
+        missing_database: None,
+        missing_dismissed: false,
+        kind: EditorTabKind::TableDesign,
+    };
+    let bad = tab("bad", "{garbled");
+    TabRepo::save_all(&db, &[bad.clone(), tab("old", "{}")], &[]).unwrap();
+    let new = tab("new", "{}");
+    // A kept id that is not stored is ignored.
+    let keep = ["bad".to_owned(), "absent".to_owned()];
+    TabRepo::save_all(&db, std::slice::from_ref(&new), &keep).unwrap();
+    assert_eq!(TabRepo::load_all(&db).unwrap(), [bad.clone(), new]);
+    TabRepo::save_all(&db, &[], &keep).unwrap();
+    assert_eq!(TabRepo::load_all(&db).unwrap(), [bad]);
 }
 
 #[test]
@@ -573,7 +600,7 @@ fn tabs_roundtrip_mongo_query_and_collection_kinds() {
             r#"{"collection":"orders","filter":"{\"total\":{\"$gt\":10}}","projection":"","sort":"{\"_id\":-1}","skip":0,"limit":500}"#,
         ),
     ];
-    TabRepo::save_all(&db, &tabs).unwrap();
+    TabRepo::save_all(&db, &tabs, &[]).unwrap();
     assert_eq!(TabRepo::load_all(&db).unwrap(), tabs);
     let stored: Vec<String> = db
         .conn()
@@ -616,7 +643,7 @@ fn tabs_roundtrip_table_design_and_object_edit_kinds() {
         tab("a", 0, EditorTabKind::TableDesign),
         tab("b", 1, EditorTabKind::ObjectEdit),
     ];
-    TabRepo::save_all(&db, &tabs).unwrap();
+    TabRepo::save_all(&db, &tabs, &[]).unwrap();
     assert_eq!(TabRepo::load_all(&db).unwrap(), tabs);
     let stored: Vec<String> = db
         .conn()
@@ -653,6 +680,7 @@ fn unknown_stored_language_or_kind_is_a_db_error() {
             missing_dismissed: false,
             kind: EditorTabKind::Sql,
         }],
+        &[],
     )
     .unwrap();
     db.conn()

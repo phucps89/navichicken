@@ -6,7 +6,7 @@ import { beginApply } from "@/features/table-design/designTabState";
 import { designState } from "@/features/table-design/designTabState.fixtures";
 import { defaultTabState, serializeTabState } from "@/features/mongo/mongoTabState";
 import type { EditorTab_Deserialize, EditorTab_Serialize } from "@/ipc/bindings";
-import { flushTabs, fromEditorTab, fromEditorTabs, scheduleSave, toEditorTabs } from "./autosave";
+import { flushTabs, fromEditorTab, fromEditorTabs, restoreTabs, scheduleSave, toEditorTabs } from "./autosave";
 
 describe("editor tab storage", () => {
   it("carries the saved query id both ways", () => {
@@ -143,6 +143,49 @@ describe("design and object tab storage", () => {
     scheduleSave();
     await flushTabs();
     expect(fromEditorTabs(saved)[0]!.design!.applied).toBeNull();
+    useTabs.getState().restore(null, []);
+  });
+});
+
+describe("saving", () => {
+  const sql: Tab = { id: "good", kind: "sql", title: "Q", connId: "c1", database: null, content: "SELECT 1", cursor: 0 };
+
+  it("autosave_keeps_a_stored_row_it_could_not_restore", async () => {
+    const corrupt = { ...toEditorTabs([sql])[0]!, id: "bad", kind: "table_design", content: "{garbled" } as EditorTab_Serialize;
+    let rows = [corrupt, toEditorTabs([sql])[0] as EditorTab_Serialize];
+    // The backend's replace: every row goes except the kept ones.
+    mockIPC((cmd, args) => {
+      if (cmd !== "save_tabs") return null;
+      const { tabs, keep } = args as { tabs: EditorTab_Serialize[]; keep: string[] };
+      rows = [...rows.filter((r) => keep.includes(r.id)), ...tabs];
+      return null;
+    });
+    restoreTabs("p1", rows);
+    expect(useTabs.getState().tabs.map((t) => t.id)).toEqual(["good"]);
+    useTabs.getState().update("good", { content: "SELECT 2" });
+    scheduleSave();
+    await flushTabs();
+    restoreTabs("p1", rows);
+    expect(rows.find((r) => r.id === "bad")).toEqual(corrupt);
+    expect(useTabs.getState().unreadable).toEqual(["bad"]);
+    expect(useTabs.getState().tabs.map((t) => t.content)).toEqual(["SELECT 2"]);
+    useTabs.getState().restore(null, []);
+  });
+
+  it("flushTabs says whether the latest tabs are stored", async () => {
+    let fail = true;
+    mockIPC(() => {
+      if (fail) throw { code: "profile.db", params: {}, detail: null };
+      return null;
+    });
+    useTabs.getState().restore("p1", [sql]);
+    scheduleSave();
+    await expect(flushTabs()).resolves.toBe(false);
+    // Nothing pending: the last save's outcome still stands.
+    await expect(flushTabs()).resolves.toBe(false);
+    fail = false;
+    scheduleSave();
+    await expect(flushTabs()).resolves.toBe(true);
     useTabs.getState().restore(null, []);
   });
 });

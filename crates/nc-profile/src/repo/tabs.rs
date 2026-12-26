@@ -73,11 +73,17 @@ pub struct EditorTab {
 pub struct TabRepo;
 
 impl TabRepo {
-    /// Replaces all stored tabs in a single transaction.
-    pub fn save_all(db: &ProfileDb, tabs: &[EditorTab]) -> NcResult<()> {
+    /// Replaces the stored tabs with `tabs` in a single transaction, leaving
+    /// the rows named in `keep` (ones the UI could not restore) as they are.
+    pub fn save_all(db: &ProfileDb, tabs: &[EditorTab], keep: &[String]) -> NcResult<()> {
+        let keep = serde_json::to_string(keep).map_err(db_err)?;
         let mut conn = db.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        tx.execute("DELETE FROM editor_tabs", []).map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM editor_tabs WHERE id NOT IN (SELECT value FROM json_each(?1))",
+            [keep],
+        )
+        .map_err(db_err)?;
         for t in tabs {
             tx.execute(
                 "INSERT INTO editor_tabs
