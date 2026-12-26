@@ -78,8 +78,16 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
   // The preview read the table under another fingerprint: it changed on the server (or was dropped).
   const changedOnServer =
     notice?.kind === "changed_on_server" || (!isNew && preview.data !== undefined && preview.data.server_fingerprint !== design.fingerprint);
+  // An unknown log (an apply in flight or with an unknown outcome, a swap that may have run): reload first.
+  const logUnknown = design.applied === null;
   const canApply =
-    !readOnly && enabled && !applying.busy && !applying.swapOpen && !changedOnServer && preview.data?.issues.length === 0;
+    !readOnly &&
+    enabled &&
+    !applying.busy &&
+    !applying.swapOpen &&
+    !logUnknown &&
+    !changedOnServer &&
+    preview.data?.issues.length === 0;
   const close = () => useTabs.getState().close(tab.id);
 
   // No issue is dropped: whatever has no row in the shown section is listed above it.
@@ -113,10 +121,25 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
         {applying.partial ? <p className="font-medium text-amber-700">{t("table_design.partially_applied", applying.partial)}</p> : null}
         {notice?.kind === "error" ? <p className="text-destructive">{errorText(notice.error)}</p> : null}
         {notice?.kind === "retry_with_lock" ? (
-          <Banner text={errorText(notice.error)} actions={[[t("table_design.run_again_with_lock"), () => void applying.retryWithLock()]]} />
+          <Banner
+            disabled={applying.busy}
+            text={errorText(notice.error)}
+            actions={[[t("table_design.run_again_with_lock"), () => void applying.retryWithLock()]]}
+          />
+        ) : null}
+        {logUnknown && !applying.busy && !applying.swapOpen && !changedOnServer ? (
+          <Banner
+            disabled={!enabled}
+            text={t("table_design.log_unknown")}
+            actions={[[t("table_design.reload"), () => void applying.reload()]]}
+          />
         ) : null}
         {changedOnServer ? (
-          <Banner text={t("table_design.changed_on_server")} actions={[[t("table_design.reload"), () => void applying.reload()]]} />
+          <Banner
+            disabled={applying.busy}
+            text={t("table_design.changed_on_server")}
+            actions={[[t("table_design.reload"), () => void applying.reload()]]}
+          />
         ) : null}
         {notice?.kind === "table_gone" ? (
           <Banner
@@ -129,6 +152,7 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
         ) : null}
         {tab.designStale ? (
           <Banner
+            disabled={applying.busy}
             text={t(`table_design.stale_${tab.designStale}`)}
             actions={[
               [
@@ -262,13 +286,13 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
   );
 }
 
-/** A notice with its buttons (label, action). */
-function Banner({ text, actions }: { text: string; actions: [string, () => void][] }) {
+/** A notice with its buttons (label, action), disabled while the tab is busy. */
+function Banner({ text, actions, disabled = false }: { text: string; actions: [string, () => void][]; disabled?: boolean }) {
   return (
     <div className="flex flex-wrap items-center gap-2 rounded border border-amber-500 px-2 py-1">
       <span className="flex-1">{text}</span>
       {actions.map(([label, onClick]) => (
-        <Button key={label} type="button" size="sm" variant="outline" onClick={onClick}>
+        <Button key={label} type="button" size="sm" variant="outline" disabled={disabled} onClick={onClick}>
           {label}
         </Button>
       ))}

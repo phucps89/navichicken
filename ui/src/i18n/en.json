@@ -221,7 +221,6 @@
     "open_in_editor": "Open in editor",
     "apply": "Apply",
     "applying": "Applying…",
-    "algorithm_refused": "The server refused to run this statement online, so it now runs with a table lock.",
     "lock_required": "These statements lock or rewrite the table",
     "lock_required_description": "They run only if you choose Run with lock. Then check the preview and apply again.",
     "run_with_lock": "Run with lock",
@@ -245,7 +244,8 @@
       "keep_pending": "Keep pending",
       "drop_swap": "Drop it",
       "empty_value": "(none)"
-    }
+    },
+    "log_unknown": "It is not known what the last apply ran on the server. Reload the table before applying again."
   },
   "object_editor": {
     "tab_title": "Edit: {{name}}",
@@ -486,18 +486,19 @@
       "unsupported_attribute_timestamp_without_default": "The TIMESTAMP column {{column}} is NOT NULL without a default, so this server would give it a default and an ON UPDATE of its own. Add a default, or allow NULL.",
       "unsupported_attribute_nullability": "The server cannot be given this NULL / NOT NULL setting for {{column}} (a PostgreSQL identity column must be NOT NULL; MariaDB takes none for a generated column). Change Nullable back.",
       "unsupported_attribute_primary_key_nullable": "{{column}} is in the primary key, so it cannot allow NULL. Clear Nullable, or take the column out of the key.",
-      "unsupported_attribute_descending": "This server version ignores DESC in an index ({{column}} in {{index}}). Remove DESC.",
-      "unsupported_attribute_using_hash": "Only MEMORY and NDB tables have HASH indexes, so {{index}} would get another type. Choose BTREE.",
-      "unsupported_attribute_prefix_length": "The prefix length of {{column}} in {{index}} cannot be reproduced: PostgreSQL has none, and on MySQL it must be shorter than the column. Remove or shorten it.",
+      "unsupported_attribute_descending": "This server version ignores DESC in an index ({{column}} in {{element}}). Remove DESC.",
+      "unsupported_attribute_using_hash": "Only MEMORY and NDB tables have HASH indexes, so {{element}} would get another type. Choose BTREE.",
+      "unsupported_attribute_prefix_length": "The prefix length of {{column}} in {{element}} cannot be reproduced: PostgreSQL has none, and on MySQL it must be shorter than the column. Remove or shorten it.",
       "unsupported_attribute_expression": "The expression of {{column}} is not one expression the app can write back safely. Write it as a single expression.",
-      "unsupported_attribute_index_type": "The index {{index}} uses a method the app cannot write. Choose one from the list.",
-      "unsupported_attribute_engine": "The table's storage engine does not keep foreign keys, so {{foreign_key}} would be dropped without a word. Use InnoDB, or remove the foreign key.",
-      "unsupported_attribute_unique_constraint": "{{index}} is a unique constraint, which can only be a plain unique index (B-tree, columns only, no DESC or WHERE). Remove those parts, or make it an index.",
+      "unsupported_attribute_index_type": "{{element}} uses an index method the app cannot write. Choose one from the list.",
+      "unsupported_attribute_engine": "The table's storage engine does not keep foreign keys, so {{element}} would be dropped without a word. Use InnoDB, or remove the foreign key.",
+      "unsupported_attribute_unique_constraint": "{{element}} is a unique constraint, which can only be a plain unique index (B-tree, columns only, no DESC or WHERE). Remove those parts, or make it an index.",
       "unsupported_attribute_not_valid": "The server holds {{column}} as NOT VALID (existing rows not checked); a new version would be checked against every row. Keep it unchanged, or change it outside the app.",
-      "unsupported_attribute_include": "{{index}} may include the column {{column}} (INCLUDE), so dropping the column would drop it too. Remove the index in the design first, or keep the column.",
+      "unsupported_attribute_include": "{{element}} may include the column {{column}} (INCLUDE), so dropping the column would drop it too. Remove it in the design first, or keep the column.",
       "unsupported_attribute_invalid_index": "The table has an invalid index (left by a failed concurrent build) that this change would rebuild. Drop or rebuild it outside the app first.",
       "unsupported_attribute_charset": "PostgreSQL has no character set per column ({{column}}). Clear it.",
       "unsupported_attribute_auto_increment": "PostgreSQL has no AUTO_INCREMENT ({{column}}). Use an identity instead.",
+      "unsupported_attribute_name_length": "The name {{column}} is longer than PostgreSQL keeps (63 bytes; an accented letter takes 2 or 3). Shorten it.",
       "reorder_unsupported": "This database cannot change the order of columns.",
       "check_unsupported": "This server version ({{version}}) does not enforce CHECK constraints.",
       "fk_needs_index": "The foreign key {{foreign_key}} needs an index whose first columns are {{columns}}, in that order. Add one, or keep the one it has.",
@@ -937,7 +938,8 @@
       "pg_signature_changed": "The arguments changed: the old overload is dropped and the new one created, in one transaction ({{name}} in this statement). Privileges granted on the old overload are lost, and objects that depend on it stop the drop.",
       "pg_trigger_recreate": "Drops the trigger {{name}} on {{table}} and creates it again, both in one transaction.",
       "pg_object_statement": "Runs this statement after {{name}}, as written, in the same transaction."
-    }
+    },
+    "refused_online": "The server refused to run this statement online, so it now runs with a table lock."
   },
   "quick_open": {
     "title": "Find an object",

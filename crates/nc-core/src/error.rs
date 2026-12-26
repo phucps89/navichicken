@@ -359,7 +359,11 @@ pub mod codes {
     /// `params.name`.
     pub const DDL_READ_ONLY_ELEMENT: &str = "ddl.read_only_element";
     /// The column has an attribute the app cannot reproduce, so changing it
-    /// would lose that attribute; `params.column`, `params.attribute`.
+    /// would lose that attribute; `params.column`, `params.attribute`. For a
+    /// key, check or the table, `params.column` is the column at fault or the
+    /// element's name, and one more param names the element by its kind:
+    /// `params.index`, `params.primary_key`, `params.foreign_key`,
+    /// `params.check` or `params.table`.
     pub const DDL_UNSUPPORTED_ATTRIBUTE: &str = "ddl.unsupported_attribute";
     /// Columns cannot be reordered on this server (Postgres). No params.
     pub const DDL_REORDER_UNSUPPORTED: &str = "ddl.reorder_unsupported";

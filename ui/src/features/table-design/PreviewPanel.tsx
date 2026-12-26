@@ -3,18 +3,7 @@ import { openQueryTab } from "@/app/tabActions";
 import { Button } from "@/components/ui/button";
 import { DdlLabels } from "@/features/safety/ConfirmDialog";
 import type { DdlStatement_Serialize } from "@/ipc/bindings";
-import type { Refused } from "./useApplyDesign";
-
-/** The online clauses a "Run with lock" rendering leaves out. */
-const ONLINE_CLAUSE = /,\s*(ALGORITHM|LOCK)\s*=\s*\w+/gi;
-
-/** Where the statement the server refused to run online is: by its SQL, else by its place. */
-function refusedAt(statements: DdlStatement_Serialize[], refused: Refused | null): number {
-  if (!refused) return -1;
-  const bare = (sql: string) => sql.replace(ONLINE_CLAUSE, "").trim();
-  const at = statements.findIndex((s) => bare(s.sql) === bare(refused.sql));
-  return at >= 0 ? at : refused.index;
-}
+import { isRefused, type Refused } from "./useApplyDesign";
 
 /**
  * The statements applying the draft would run, in execution order, read-only,
@@ -37,7 +26,6 @@ export function PreviewPanel({
   onApply: () => void;
 }) {
   const { t } = useTranslation();
-  const lockedAt = refusedAt(statements, refused);
   return (
     <div className="grid gap-2 p-1">
       {statements.length === 0 ? (
@@ -45,7 +33,7 @@ export function PreviewPanel({
       ) : (
         <ol aria-label={t("table_design.statements")} className="grid gap-2">
           {statements.map((s, i) => {
-            const locked = i === lockedAt;
+            const locked = isRefused(s.sql, refused);
             return (
               <li key={i} aria-label={t("table_design.statement_n", { n: i + 1 })} className="rounded border px-2 py-1">
                 <pre className="font-mono text-xs break-all whitespace-pre-wrap">{s.sql}</pre>
@@ -53,7 +41,7 @@ export function PreviewPanel({
                 <DdlLabels
                   ddl={s}
                   impact={locked ? "locking" : s.impact}
-                  note={locked ? t("table_design.algorithm_refused") : undefined}
+                  note={locked ? t("ddl.refused_online") : undefined}
                 />
               </li>
             );

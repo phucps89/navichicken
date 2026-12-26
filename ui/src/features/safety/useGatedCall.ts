@@ -1,11 +1,11 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
-import type { ConfirmItem_Serialize, ConnectionView_Serialize, GatedOutcome_Serialize, IpcError_Serialize } from "@/ipc/bindings";
-import type { ConfirmConnection } from "./ConfirmDialog";
+import type { ConnectionView_Serialize, GatedOutcome_Serialize, IpcError_Serialize } from "@/ipc/bindings";
+import type { ConfirmConnection, ConfirmItem } from "./ConfirmDialog";
 
 /** What `GatedCallHost` shows for a gated call: a confirmation to answer, or why it was blocked. */
 export type GatedDialog =
-  | { id: number; kind: "confirm"; connection: ConfirmConnection; items: ConfirmItem_Serialize[]; answer: (ok: boolean) => void }
+  | { id: number; kind: "confirm"; connection: ConfirmConnection; items: ConfirmItem[]; answer: (ok: boolean) => void }
   | { id: number; kind: "blocked"; connection: ConfirmConnection; error: IpcError_Serialize };
 
 /** The dialogs of gated calls waiting to be shown, oldest first (`GatedCallHost` shows the first). */
@@ -23,7 +23,7 @@ export function dismissGatedDialog(id: number) {
 }
 
 /** Shows `items` and waits for the user: `true` once they confirm, `false` if they cancel. */
-function askConfirmation(connection: ConfirmConnection, items: ConfirmItem_Serialize[]): Promise<boolean> {
+function askConfirmation(connection: ConfirmConnection, items: ConfirmItem[]): Promise<boolean> {
   return new Promise((resolve) => {
     const id = ++nextId;
     push({

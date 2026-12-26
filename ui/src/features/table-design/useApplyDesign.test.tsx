@@ -1,5 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTabs } from "@/app/tabsStore";
@@ -23,7 +23,7 @@ import type {
 } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { designState, table } from "./designTabState.fixtures";
-import type { TableDesignState } from "./designTabState";
+import { parseDesignState, serializeDesignState, type TableDesignState } from "./designTabState";
 import { TableDesignTab } from "./TableDesignTab";
 
 const t = i18n.getFixedT("en");
@@ -273,7 +273,7 @@ describe("useApplyDesign", () => {
     const list = await screen.findByRole("list", { name: t("table_design.statements") });
     await within(list).findByText("ALTER TABLE `users` ADD FULLTEXT INDEX `ft` (`note`)");
     expect(within(list).getByText(t("ddl.impact.locking"))).toBeInTheDocument();
-    expect(within(list).getByText(t("table_design.algorithm_refused"))).toBeInTheDocument();
+    expect(within(list).getByText(t("ddl.refused_online"))).toBeInTheDocument();
   });
 
   it("apply_fingerprint_mismatch_reload_shows_conflicts", async () => {
@@ -332,9 +332,12 @@ describe("useApplyDesign", () => {
     const rows = await screen.findByRole("list", { name: t("table_design.conflicts") });
     expect(within(rows).getAllByText(/may already have run/)).toHaveLength(2);
     await toPreview(user);
+    // (Task 19 C1) The log stays unknown while the swap is open.
+    expect(design().applied).toBeNull();
     expect(applyButton()).toBeDisabled();
     await user.click(screen.getByRole("button", { name: t("table_design.conflict.keep_pending") }));
     expect(screen.queryByRole("list", { name: t("table_design.conflicts") })).toBeNull();
+    expect(design().applied).toEqual([]);
     await waitFor(() => expect(applyButton()).toBeEnabled());
     expect(design().draft.columns.map((c) => c.name)).toEqual(["note", "id"]);
   });
@@ -350,6 +353,56 @@ describe("useApplyDesign", () => {
     // Keys follow the names back.
     expect(design().draft.primary_key?.columns).toEqual(["id"]);
     expect(screen.queryByRole("list", { name: t("table_design.conflicts") })).toBeNull();
+    expect(design().applied).toEqual([]);
+  });
+
+  it("swap rows survive a second reload until the user decides", async () => {
+    const user = userEvent.setup();
+    reloadResult = () => ({ design: serverDesign(original, "f1"), draft: swapped, conflicts: swapConflicts });
+    await open({ ...start, draft: swapped }, { restored: true });
+    await screen.findByRole("list", { name: t("table_design.conflicts") });
+    // Something else asks for a reload (here: the table was renamed elsewhere).
+    act(() => useTabs.getState().update("t1", { designStale: "renamed" }));
+    await user.click(await screen.findByRole("button", { name: t("table_design.reload") }));
+    await waitFor(() => expect(reloads).toHaveLength(2));
+    expect(reloads[1]!.applied).toBeNull();
+    const rows = await screen.findByRole("list", { name: t("table_design.conflicts") });
+    expect(within(rows).getAllByText(/may already have run/)).toHaveLength(2);
+    expect(design().applied).toBeNull();
+    await toPreview(user);
+    expect(applyButton()).toBeDisabled();
+  });
+
+  it("swap rows survive a restart", async () => {
+    reloadResult = () => ({ design: serverDesign(original, "f1"), draft: swapped, conflicts: swapConflicts });
+    await open({ ...start, draft: swapped }, { restored: true });
+    await screen.findByRole("list", { name: t("table_design.conflicts") });
+    // What autosave stored, read back by the next start.
+    const stored = parseDesignState(serializeDesignState(design()))!;
+    expect(stored.applied).toBeNull();
+    cleanup();
+    await open(stored, { restored: true });
+    await waitFor(() => expect(reloads).toHaveLength(2));
+    expect(reloads[1]!.applied).toBeNull();
+    expect(await screen.findByRole("list", { name: t("table_design.conflicts") })).toBeInTheDocument();
+  });
+
+  it("a failed restored reload keeps Apply disabled and offers a retry", async () => {
+    const user = userEvent.setup();
+    let calls = 0;
+    reloadResult = () => {
+      if (++calls === 1) throw { code: "ddl.table_busy", params: { secs: "5" }, detail: null };
+      return { design: serverDesign(original, "f1"), draft, conflicts: [] };
+    };
+    await open({ ...start, applied: null }, { restored: true });
+    await screen.findByText(t("errors.ddl.table_busy", { secs: "5" }));
+    await toPreview(user);
+    expect(applyButton()).toBeDisabled();
+    await screen.findByText(t("table_design.log_unknown"));
+    await user.click(screen.getByRole("button", { name: t("table_design.reload") }));
+    await waitFor(() => expect(design().applied).toEqual([]));
+    expect(reloads.map((r) => r.applied)).toEqual([null, null]);
+    await waitFor(() => expect(applyButton()).toBeEnabled());
   });
 
   it("partial_failure_passes_applied_log_to_reload", async () => {
@@ -516,12 +569,13 @@ describe("useApplyDesign", () => {
     expect(design().convertCharset).toBeNull();
   });
 
-  it("clears a conversion a reload shows as done", async () => {
+  it("keeps a conversion after a reload without a log", async () => {
+    // (Task 19 M2) Only the log or the user clears it: re-offering is visible and gated.
     const converted = { ...original, options: { ...original.options, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci" } };
     reloadResult = () => ({ design: serverDesign(converted), draft: converted, conflicts: [] });
     await open({ ...start, applied: null, convertCharset: { charset: "utf8mb4", collation: null } }, { restored: true });
-    await waitFor(() => expect(reloads).toHaveLength(1));
-    await waitFor(() => expect(design().convertCharset).toBeNull());
+    await waitFor(() => expect(design().applied).toEqual([]));
+    expect(design().convertCharset).toEqual({ charset: "utf8mb4", collation: null });
   });
 
   const newDraft: Table_Serialize = { ...draft, id: "n", table: { database: "shop", schema: null, name: "fresh" } };
@@ -538,6 +592,15 @@ describe("useApplyDesign", () => {
     expect(reloads[0]!.original.columns.map((c) => c.id)).toEqual(["c1", "c2"]);
     expect(reloads[0]!.draft).toEqual(newDraft);
     await waitFor(() => expect(design()).toMatchObject({ isNew: false, applied: [] }));
+  });
+
+  it("gives an unnamed primary key the server's name when a new table is read as created", async () => {
+    loadResult = () => ({ ...newDraft, id: "s", primary_key: { ...newDraft.primary_key!, id: "spk", name: "fresh_pkey" } });
+    reloadResult = () => ({ design: serverDesign(newDraft), draft: newDraft, conflicts: [] });
+    await open({ ...newState, applied: null }, { restored: true });
+    await waitFor(() => expect(reloads).toHaveLength(1));
+    expect(reloads[0]!.original.primary_key).toMatchObject({ id: "pk", name: "fresh_pkey" });
+    expect(reloads[0]!.draft.primary_key).toMatchObject({ id: "pk", name: "fresh_pkey" });
   });
 
   it("keeps a new table new when its interrupted apply created nothing", async () => {
@@ -576,5 +639,50 @@ describe("useApplyDesign", () => {
     await user.click(within(dialog).getByRole("button", { name: t("safety.confirm.confirm") }));
     await waitFor(() => expect(loads).toHaveLength(1));
     expect(applyCalls.map((c) => (c as unknown as { confirmToken: string | null }).confirmToken)).toEqual([null, "tok"]);
+  });
+
+  it("the confirmation after Run again with lock shows the refused statement as locking, also after a cancel", async () => {
+    const user = userEvent.setup();
+    env = "Prod";
+    const bare = S2.replace(", ALGORITHM=INPLACE, LOCK=NONE", "");
+    statements = (r) => (r.lock_mode === "safe" ? [stmt(S2)] : [stmt(bare)]);
+    const refusedReport = done(
+      report({
+        executed: 0,
+        total: 1,
+        applied: [],
+        failure: { statement_index: 0, error: { code: "ddl.algorithm_unsupported", params: { statement: "1" }, detail: null }, retry_with_lock: true, original_ddl: null },
+      }),
+    );
+    const confirm: GatedOutcome_Serialize<DdlApplyReport_Serialize> = {
+      kind: "needs_confirmation",
+      token: "tok",
+      items: [{ statement_index: 0, sql_preview: bare, reason: { kind: "prod_write" }, type_name: null, ddl: { impact: "in_place", data_loss: false, explain_key: "mysql_add_index", params: { index: "ft" } } }],
+    };
+    let call = 0;
+    reloadResult = () => ({ design: serverDesign(original, "f1"), draft, conflicts: [] });
+    // First apply: confirmed, then refused online. Later applies ask again.
+    applyResult = () => (++call === 1 ? confirm : call === 2 ? refusedReport : confirm);
+    await open();
+    await applyNow(user);
+    let dialog = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(within(dialog).getByText(t("ddl.impact.in_place"))).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: t("safety.confirm.confirm") }));
+    await user.click(await screen.findByRole("button", { name: t("table_design.run_again_with_lock") }));
+    await waitFor(() => expect(design().lockMode).toBe("allow_locking"));
+    await waitFor(() => expect(applyButton()).toBeEnabled());
+    await user.click(applyButton());
+    dialog = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(within(dialog).getByText(t("ddl.impact.locking"))).toBeInTheDocument();
+    expect(within(dialog).getByText(t("ddl.refused_online"))).toBeInTheDocument();
+    expect(within(dialog).queryByText(t("ddl.impact.in_place"))).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: t("common.cancel") }));
+    // The preview keeps the marker, and the next confirmation shows it again.
+    const list = await screen.findByRole("list", { name: t("table_design.statements") });
+    expect(within(list).getByText(t("ddl.impact.locking"))).toBeInTheDocument();
+    await waitFor(() => expect(applyButton()).toBeEnabled());
+    await user.click(applyButton());
+    dialog = await screen.findByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(within(dialog).getByText(t("ddl.impact.locking"))).toBeInTheDocument();
   });
 });

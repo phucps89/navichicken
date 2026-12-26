@@ -61,6 +61,19 @@ const REASON_MESSAGES: Partial<Record<string, readonly string[]>> = {
 /** The element a `ddl.unsupported_attribute` is about, by the param naming it (else a column). */
 const ATTRIBUTE_OWNERS = ["index", "foreign_key", "check", "primary_key", "table"] as const;
 
+const attributeOwner = (e: IpcError) => ATTRIBUTE_OWNERS.find((kind) => e.params[kind] !== undefined);
+
+/**
+ * The params an error's text is given. A `ddl.unsupported_attribute` also
+ * gets `element`, the name of the element whatever its kind, so an attribute
+ * sentence never shows a placeholder its sender left out.
+ */
+function messageParams(e: IpcError): Record<string, string> {
+  if (e.code !== "ddl.unsupported_attribute") return e.params;
+  const owner = attributeOwner(e);
+  return { element: (owner && e.params[owner]) || e.params.column || "", ...e.params };
+}
+
 /**
  * The translation key of an error. A query timeout whose statement could not
  * be stopped (`outcome_unknown`) gets its own message: it may have completed.
@@ -77,7 +90,7 @@ function messageKey(e: IpcError): string | string[] {
     return "errors.session.connection_lost_not_sent";
   }
   if (e.code === "ddl.unsupported_attribute") {
-    const owner = ATTRIBUTE_OWNERS.find((kind) => e.params[kind] !== undefined);
+    const owner = attributeOwner(e);
     const keys = [`errors.ddl.unsupported_attribute_${e.params.attribute}`];
     return [...keys, ...(owner ? [`errors.ddl.unsupported_attribute_${owner}`] : []), "errors.ddl.unsupported_attribute"];
   }
@@ -97,7 +110,7 @@ export function errorText(t: TFunction, err: unknown): string {
   let detail: string | null;
   if (ipc) {
     message = t(messageKey(ipc), {
-      replace: ipc.params,
+      replace: messageParams(ipc),
       defaultValue: t("errors.unknown", { replace: { code: ipc.code } }),
     });
     detail = ipc.detail;

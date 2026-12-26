@@ -174,8 +174,13 @@ describe("ipc client", () => {
       en("errors.ddl.unsupported_attribute_timestamp_without_default", { column: "created" }),
     );
     expect(text({ column: "a", attribute: "descending", index: "ix_a" })).toBe(
-      en("errors.ddl.unsupported_attribute_descending", { column: "a", index: "ix_a" }),
+      en("errors.ddl.unsupported_attribute_descending", { column: "a", element: "ix_a" }),
     );
+    // Whatever kind of element sends it, no placeholder is left (an INCLUDE primary key).
+    expect(text({ column: "c", attribute: "include", primary_key: "t_pkey" })).toBe(
+      en("errors.ddl.unsupported_attribute_include", { column: "c", element: "t_pkey" }),
+    );
+    expect(text({ column: "c", attribute: "include", primary_key: "t_pkey" })).not.toMatch(/\{\{/);
     expect(text({ column: "a", attribute: "descending", index: "ix_a" })).toMatch(/DESC/);
     // An unknown one falls back to the element kind's sentence, not "column".
     expect(text({ column: "fk_a", attribute: "match_full", foreign_key: "fk_a" })).toBe(
@@ -183,5 +188,14 @@ describe("ipc client", () => {
     );
     expect(text({ column: "fk_a", attribute: "match_full", foreign_key: "fk_a" })).not.toMatch(/column/);
     expect(text({ column: "x", attribute: "srid" })).toBe(en("errors.ddl.unsupported_attribute", { column: "x", attribute: "srid" }));
+  });
+
+  it("attribute sentences only use params every sender gives", async () => {
+    const en = (await import("@/i18n/en.json")).default as { errors: { ddl: Record<string, string> } };
+    const owners = ["index", "foreign_key", "check", "primary_key", "table"].map((k) => `unsupported_attribute_${k}`);
+    for (const [key, text] of Object.entries(en.errors.ddl)) {
+      if (!key.startsWith("unsupported_attribute_") || owners.includes(key)) continue;
+      for (const [, name] of text.matchAll(/\{\{(\w+)\}\}/g)) expect(["column", "element", "attribute"], key).toContain(name);
+    }
   });
 });

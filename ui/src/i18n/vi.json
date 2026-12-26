@@ -221,7 +221,6 @@
     "open_in_editor": "Mở trong trình soạn thảo",
     "apply": "Áp dụng",
     "applying": "Đang áp dụng…",
-    "algorithm_refused": "Máy chủ từ chối chạy câu lệnh này trực tuyến, nên giờ nó chạy với khoá bảng.",
     "lock_required": "Các câu lệnh này khoá hoặc ghi lại toàn bộ bảng",
     "lock_required_description": "Chúng chỉ chạy khi bạn chọn Chạy có khoá. Sau đó hãy xem lại bản xem trước và áp dụng lần nữa.",
     "run_with_lock": "Chạy có khoá",
@@ -245,7 +244,8 @@
       "keep_pending": "Giữ chờ áp dụng",
       "drop_swap": "Bỏ hoán đổi",
       "empty_value": "(trống)"
-    }
+    },
+    "log_unknown": "Không rõ lần áp dụng trước đã chạy gì trên máy chủ. Hãy tải lại bảng trước khi áp dụng tiếp."
   },
   "object_editor": {
     "tab_title": "Sửa: {{name}}",
@@ -486,18 +486,19 @@
       "unsupported_attribute_timestamp_without_default": "Cột TIMESTAMP {{column}} là NOT NULL mà không có giá trị mặc định, nên máy chủ này sẽ tự gán cho nó giá trị mặc định và ON UPDATE. Hãy thêm giá trị mặc định, hoặc cho phép NULL.",
       "unsupported_attribute_nullability": "Không đặt được NULL / NOT NULL này cho {{column}} (cột identity của PostgreSQL phải là NOT NULL; MariaDB không nhận thiết lập nào cho cột sinh). Hãy đổi Nullable lại như cũ.",
       "unsupported_attribute_primary_key_nullable": "{{column}} nằm trong khoá chính nên không được cho phép NULL. Hãy bỏ Nullable, hoặc đưa cột ra khỏi khoá.",
-      "unsupported_attribute_descending": "Phiên bản máy chủ này bỏ qua DESC trong chỉ mục ({{column}} trong {{index}}). Hãy bỏ DESC.",
-      "unsupported_attribute_using_hash": "Chỉ bảng MEMORY và NDB mới có chỉ mục HASH, nên {{index}} sẽ thành kiểu khác. Hãy chọn BTREE.",
-      "unsupported_attribute_prefix_length": "Độ dài tiền tố của {{column}} trong {{index}} không tái tạo được: PostgreSQL không có, còn trên MySQL nó phải ngắn hơn cột. Hãy bỏ hoặc rút ngắn nó.",
+      "unsupported_attribute_descending": "Phiên bản máy chủ này bỏ qua DESC trong chỉ mục ({{column}} trong {{element}}). Hãy bỏ DESC.",
+      "unsupported_attribute_using_hash": "Chỉ bảng MEMORY và NDB mới có chỉ mục HASH, nên {{element}} sẽ thành kiểu khác. Hãy chọn BTREE.",
+      "unsupported_attribute_prefix_length": "Độ dài tiền tố của {{column}} trong {{element}} không tái tạo được: PostgreSQL không có, còn trên MySQL nó phải ngắn hơn cột. Hãy bỏ hoặc rút ngắn nó.",
       "unsupported_attribute_expression": "Biểu thức của {{column}} không phải một biểu thức mà ứng dụng viết lại an toàn được. Hãy viết nó thành một biểu thức duy nhất.",
-      "unsupported_attribute_index_type": "Chỉ mục {{index}} dùng phương thức mà ứng dụng không viết được. Hãy chọn một phương thức trong danh sách.",
-      "unsupported_attribute_engine": "Storage engine của bảng không giữ khoá ngoại, nên {{foreign_key}} sẽ bị bỏ mà không báo. Hãy dùng InnoDB, hoặc xoá khoá ngoại này.",
-      "unsupported_attribute_unique_constraint": "{{index}} là ràng buộc unique, chỉ có thể là một chỉ mục unique thường (B-tree, chỉ gồm cột, không DESC hay WHERE). Hãy bỏ các phần đó, hoặc đổi thành chỉ mục.",
+      "unsupported_attribute_index_type": "{{element}} dùng phương thức chỉ mục mà ứng dụng không viết được. Hãy chọn một phương thức trong danh sách.",
+      "unsupported_attribute_engine": "Storage engine của bảng không giữ khoá ngoại, nên {{element}} sẽ bị bỏ mà không báo. Hãy dùng InnoDB, hoặc xoá khoá ngoại này.",
+      "unsupported_attribute_unique_constraint": "{{element}} là ràng buộc unique, chỉ có thể là một chỉ mục unique thường (B-tree, chỉ gồm cột, không DESC hay WHERE). Hãy bỏ các phần đó, hoặc đổi thành chỉ mục.",
       "unsupported_attribute_not_valid": "Máy chủ giữ {{column}} ở trạng thái NOT VALID (chưa kiểm các dòng hiện có); bản mới sẽ bị kiểm trên mọi dòng. Hãy giữ nguyên, hoặc sửa bên ngoài ứng dụng.",
-      "unsupported_attribute_include": "{{index}} có thể chứa cột {{column}} (INCLUDE), nên xoá cột sẽ xoá luôn chỉ mục. Hãy xoá chỉ mục trong thiết kế trước, hoặc giữ cột.",
+      "unsupported_attribute_include": "{{element}} có thể chứa cột {{column}} (INCLUDE), nên xoá cột sẽ xoá luôn nó. Hãy xoá nó trong thiết kế trước, hoặc giữ cột.",
       "unsupported_attribute_invalid_index": "Bảng có một chỉ mục không hợp lệ (do lần tạo đồng thời bị lỗi để lại) mà thay đổi này sẽ dựng lại. Hãy xoá hoặc dựng lại nó bên ngoài ứng dụng trước.",
       "unsupported_attribute_charset": "PostgreSQL không có bộ ký tự riêng cho từng cột ({{column}}). Hãy xoá nó.",
       "unsupported_attribute_auto_increment": "PostgreSQL không có AUTO_INCREMENT ({{column}}). Hãy dùng identity thay thế.",
+      "unsupported_attribute_name_length": "Tên {{column}} dài hơn mức PostgreSQL giữ (63 byte; một chữ có dấu chiếm 2 hoặc 3). Hãy rút ngắn nó.",
       "reorder_unsupported": "Cơ sở dữ liệu này không hỗ trợ đổi thứ tự cột.",
       "check_unsupported": "Phiên bản máy chủ này ({{version}}) không áp dụng ràng buộc CHECK.",
       "fk_needs_index": "Khoá ngoại {{foreign_key}} cần một chỉ mục có các cột đầu tiên là {{columns}}, theo đúng thứ tự đó. Hãy thêm một chỉ mục như vậy, hoặc giữ lại chỉ mục nó đang có.",
@@ -937,7 +938,8 @@
       "pg_signature_changed": "Tham số đã đổi: bản cũ bị xoá và bản mới được tạo trong một transaction ({{name}} ở câu lệnh này). Quyền GRANT trên bản cũ sẽ mất, và đối tượng phụ thuộc vào bản cũ sẽ chặn lệnh xoá.",
       "pg_trigger_recreate": "Xoá trigger {{name}} trên {{table}} rồi tạo lại, cả hai trong một transaction.",
       "pg_object_statement": "Chạy câu lệnh này sau {{name}}, đúng như văn bản, trong cùng transaction."
-    }
+    },
+    "refused_online": "Máy chủ từ chối chạy câu lệnh này trực tuyến, nên giờ nó chạy với khoá bảng."
   },
   "quick_open": {
     "title": "Tìm đối tượng",

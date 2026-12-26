@@ -1,13 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { type Tab, useTabs } from "@/app/tabsStore";
 import { useConnectionUsable } from "@/features/connections/ConnectionClosed";
 import { explorerKeys } from "@/features/explorer/queries";
+import type { ConfirmItem } from "@/features/safety/ConfirmDialog";
 import { useGatedCall } from "@/features/safety/useGatedCall";
 import { flushTabs, scheduleSave } from "@/features/sql-editor/autosave";
 import {
-  type CharsetChoice_Serialize,
   commands,
   type ConnectionView_Serialize,
   type DdlApplyReport_Serialize,
@@ -25,13 +25,21 @@ import {
 } from "@/ipc/bindings";
 import { call, IpcErrorException } from "@/ipc/client";
 import { undoRenames, withDraftIds } from "./designModel";
-import { afterReload, beginApply, finishApply, type TableDesignState } from "./designTabState";
+import { afterReload, beginApply, finishApply, resolveSwaps, type TableDesignState } from "./designTabState";
 import { designRequest } from "./queries";
 
-/** The statement the server refused to run online: its SQL, and its place in the preview that follows. */
+/** The statement the server refused to run online, by its SQL. */
 export interface Refused {
   sql: string;
-  index: number;
+}
+
+/** The online clauses a "Run with lock" rendering leaves out. */
+const ONLINE_CLAUSE = /,\s*(ALGORITHM|LOCK)\s*=\s*\w+/gi;
+
+/** Whether `sql` is the refused statement, with or without its online clause. */
+export function isRefused(sql: string, refused: Refused | null): boolean {
+  const bare = (text: string) => text.replace(ONLINE_CLAUSE, "").trim();
+  return refused !== null && bare(sql) === bare(refused.sql);
 }
 
 /** What the tab says after an apply or a reload. */
@@ -47,12 +55,6 @@ const codeOf = (e: unknown) => (e instanceof IpcErrorException ? e.error.code : 
 
 const ranConversion = (applied: SchemaChange_Serialize[] | null) =>
   applied?.some((c) => c.kind === "alter_table" && c.change.kind === "convert_charset") ?? false;
-
-/** The server table has what the conversion sets: its default, and no column of a charset of its own. */
-const conversionDone = (table: Table, choice: CharsetChoice_Serialize) =>
-  table.options.charset === choice.charset &&
-  (choice.collation === null || table.options.collation === choice.collation) &&
-  table.columns.every((c) => c.charset === null && c.collation === null);
 
 /** The fields of element `id` of `kind` in `table`. */
 function fieldsOf(table: Table, kind: ElementKind, id: string): Record<string, unknown> | undefined {
@@ -115,17 +117,30 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
   const [partial, setPartial] = useState<{ executed: number; total: number } | null>(null);
   const [unsaved, setUnsaved] = useState(false);
   const [lockStatements, setLockStatements] = useState<DdlStatement_Serialize[] | null>(null);
+  // Kept until an apply succeeds: the preview and the confirmation show it as locking.
   const [refused, setRefused] = useState<Refused | null>(null);
+  const reloading = useRef(false);
   // The draft as it was before the last merge: "Use mine" takes its values back.
   const [merge, setMerge] = useState<{ conflicts: MergeConflict[]; preMerge: Table | null }>({ conflicts: [], preMerge: null });
 
   const gated = useGatedCall(
-    async (token: string | null, request: DesignRequest_Serialize, fingerprint: string, hash: string) => {
+    async (
+      token: string | null,
+      request: DesignRequest_Serialize,
+      fingerprint: string,
+      hash: string,
+    ): Promise<GatedOutcome_Serialize<DdlApplyReport_Serialize | typeof LOCK_REQUIRED>> => {
       const outcome = await call(commands.applyTableChanges(connId!, request, fingerprint, hash, token));
       // Not the gate's refusal: the designer offers "Run with lock" itself.
-      return (
-        outcome.kind === "blocked" && outcome.code === LOCK_REQUIRED ? { kind: "done", value: LOCK_REQUIRED } : outcome
-      ) as GatedOutcome_Serialize<DdlApplyReport_Serialize | typeof LOCK_REQUIRED>;
+      if (outcome.kind === "blocked" && outcome.code === LOCK_REQUIRED) return { kind: "done", value: LOCK_REQUIRED };
+      if (outcome.kind === "needs_confirmation") {
+        // The items are the previewed statements, by index (the apply hashes them).
+        const items: ConfirmItem[] = outcome.items.map((item) =>
+          isRefused(preview?.statements[item.statement_index]?.sql ?? "", refused) ? { ...item, refusedOnline: true } : item,
+        );
+        return { ...outcome, items };
+      }
+      return outcome;
     },
     connection!,
   );
@@ -149,7 +164,8 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
   const reload = useCallback(
     async (lockMode?: LockMode) => {
       const s = current();
-      if (!s || !connId) return;
+      if (!s || !connId || reloading.current) return;
+      reloading.current = true;
       setBusy(true);
       try {
         let result: TableDesignReload_Serialize | null = null;
@@ -161,7 +177,11 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
             });
             if (loaded) {
               const original = withDraftIds(loaded.table, s.draft);
-              result = await call(commands.reloadTableDesign(connId, loaded.table.table, original, s.draft, []));
+              // A primary key the draft left unnamed takes the server's name (PostgreSQL `<t>_pkey`).
+              const key = s.draft.primary_key;
+              const named = key && key.name === null && original.primary_key;
+              const draft = named ? { ...s.draft, primary_key: { ...key, name: original.primary_key!.name } } : s.draft;
+              result = await call(commands.reloadTableDesign(connId, loaded.table.table, original, draft, []));
             }
           }
         } else {
@@ -176,13 +196,12 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
           write({ ...now, applied: [], lockMode: mode });
           return;
         }
-        const next = { ...afterReload(now, result), lockMode: mode };
-        const converted = next.convertCharset && conversionDone(result.design.table, next.convertCharset);
-        write(converted ? { ...next, convertCharset: null } : next, true);
+        write({ ...afterReload(now, result), lockMode: mode }, true);
         setMerge({ conflicts: result.conflicts, preMerge: s.draft });
       } catch (e) {
         setNotice(codeOf(e) === "db.object_not_found" ? { kind: "table_gone" } : { kind: "error", error: e });
       } finally {
+        reloading.current = false;
         setBusy(false);
       }
     },
@@ -223,7 +242,6 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
     if (!s || !preview || !connId || !connection) return;
     setNotice(null);
     setPartial(null);
-    setRefused(null);
     setBusy(true);
     try {
       const before = s.applied;
@@ -253,12 +271,12 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
       void client.invalidateQueries({ queryKey: explorerKeys.connection(connId) });
       const { failure } = report;
       if (!failure) {
+        setRefused(null);
         await loadApplied(next);
         return;
       }
       if (failure.retry_with_lock) {
-        const sql = preview.statements[failure.statement_index]?.sql ?? "";
-        setRefused({ sql, index: failure.statement_index - report.executed });
+        setRefused({ sql: preview.statements[failure.statement_index]?.sql ?? "" });
         setNotice({ kind: "retry_with_lock", error: failure.error });
       } else {
         setNotice({ kind: "error", error: failure.error });
@@ -321,10 +339,14 @@ export function useApplyDesign(tab: Tab, connection: ConnectionView_Serialize | 
       drop([c]);
     },
     dismiss: (c: MergeConflict) => drop([c]),
-    keepPending: () => drop(swaps),
+    keepPending: () => {
+      const s = current();
+      if (s) write(resolveSwaps(s));
+      drop(swaps);
+    },
     dropSwap: () => {
       const s = current();
-      if (s?.original) write({ ...s, draft: undoRenames(s.draft, s.original, swaps.map((c) => c.id)) });
+      if (s?.original) write(resolveSwaps(s, undoRenames(s.draft, s.original, swaps.map((c) => c.id))));
       drop(swaps);
     },
   };

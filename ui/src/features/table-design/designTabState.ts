@@ -34,7 +34,8 @@ export interface TableDesignState {
    * The changes of this draft that ran since `original` was read, which
    * decides how a reload merges the draft. `null`: unknown (an apply in
    * flight or with an unknown outcome, or a state saved before this field).
-   * Change it only through `beginApply`, `finishApply` and `afterReload`.
+   * Change it only through `beginApply`, `finishApply`, `afterReload` and
+   * `resolveSwaps`.
    */
   applied: SchemaChange_Serialize[] | null;
   /** Ids of the columns whose "expression" toggle is on while they have no default. */
@@ -67,10 +68,21 @@ export function finishApply(
   return { ...state, applied: before && report.applied && [...before, ...report.applied] };
 }
 
-/** The state after `reload_table_design`: the server's table (so an existing one), the merged draft, nothing run since. */
+/**
+ * The state after `reload_table_design`: the server's table (so an existing
+ * one), the merged draft, nothing run since. While the merge reports a swap
+ * that may have run, the log stays unknown (`null`), so every later reload,
+ * after a restart too, raises it again until `resolveSwaps` (Task 19 C1).
+ */
 export function afterReload(state: TableDesignState, reload: TableDesignReload_Serialize): TableDesignState {
   const { table: original, fingerprint, capabilities } = reload.design;
-  return { ...state, table: original.table, isNew: false, original, draft: reload.draft, fingerprint, capabilities, applied: [] };
+  const swap = reload.conflicts.some((c) => c.reason.kind === "swap_may_have_run");
+  return { ...state, table: original.table, isNew: false, original, draft: reload.draft, fingerprint, capabilities, applied: swap ? null : [] };
+}
+
+/** The user kept or dropped (with `draft`) the swaps that may have run: nothing ran since `original` was read. */
+export function resolveSwaps(state: TableDesignState, draft = state.draft): TableDesignState {
+  return { ...state, draft, applied: [] };
 }
 
 export function serializeDesignState(s: TableDesignState): string {

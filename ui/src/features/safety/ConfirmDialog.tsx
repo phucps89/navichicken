@@ -12,6 +12,9 @@ import { EnvBadge } from "./EnvBadge";
 import { envStyles } from "./envStyles";
 import { dismissGatedDialog, type GatedDialog, useGatedDialogs } from "./useGatedCall";
 
+/** An item to confirm; `refusedOnline`: a DDL statement the server refused to run online, so it takes a lock. */
+export type ConfirmItem = ConfirmItem_Serialize & { refusedOnline?: boolean };
+
 /** The connection the statements would run on. */
 export interface ConfirmConnection {
   name: string;
@@ -56,7 +59,7 @@ function isDataLoss(reason: ConfirmReasonView): boolean {
   return reason.kind === "dangerous" && reason.reason.t === "data_loss";
 }
 
-/** A DDL statement's labels: its impact, a red data-loss badge, and the explanation. */
+/** A DDL statement's labels: its impact, a red data-loss badge, and the explanation (or `note` instead). */
 export function DdlLabels({ ddl, impact = ddl.impact, note }: { ddl: DdlItemInfo; impact?: DdlItemInfo["impact"]; note?: string }) {
   const { t } = useTranslation();
   return (
@@ -65,8 +68,11 @@ export function DdlLabels({ ddl, impact = ddl.impact, note }: { ddl: DdlItemInfo
         <span className="rounded border px-1">{t(`ddl.impact.${impact}`)}</span>
         {ddl.data_loss ? <span className="rounded bg-red-600 px-1 text-white">{t("ddl.data_loss")}</span> : null}
       </p>
-      <p className="text-muted-foreground">{t(`ddl.explain.${ddl.explain_key}`, { replace: ddl.params })}</p>
-      {note ? <p className="text-red-600">{note}</p> : null}
+      {note ? (
+        <p className="text-red-600">{note}</p>
+      ) : (
+        <p className="text-muted-foreground">{t(`ddl.explain.${ddl.explain_key}`, { replace: ddl.params })}</p>
+      )}
     </div>
   );
 }
@@ -91,7 +97,7 @@ export function ConfirmDialog({
   subject = "statement",
 }: {
   connection: ConfirmConnection;
-  items: ConfirmItem_Serialize[];
+  items: ConfirmItem[];
   onConfirm: () => void;
   onCancel: () => void;
   subject?: "statement" | "operation";
@@ -155,7 +161,13 @@ export function ConfirmDialog({
                 <pre className="mt-1 max-h-40 overflow-auto font-mono text-xs break-all whitespace-pre-wrap">
                   {item.sql_preview}
                 </pre>
-                {item.ddl ? <DdlLabels ddl={item.ddl} /> : null}
+                {item.ddl ? (
+                  <DdlLabels
+                    ddl={item.ddl}
+                    impact={item.refusedOnline ? "locking" : item.ddl.impact}
+                    note={item.refusedOnline ? t("ddl.refused_online") : undefined}
+                  />
+                ) : null}
               </li>
             ))}
           </ul>
