@@ -11,7 +11,7 @@ import { envStyles } from "@/features/safety/envStyles";
 import type { Table_Serialize as Table } from "@/ipc/bindings";
 import { cn } from "@/lib/utils";
 import { ColumnsGrid } from "./ColumnsGrid";
-import { issuesByElement, resetDraft, restoreElement } from "./designModel";
+import { issuesByElement, resetDraft, restoreElement, updateColumn } from "./designModel";
 import type { TableDesignState } from "./designTabState";
 import { designRequest, usePreview } from "./queries";
 import { SummaryBar } from "./SummaryBar";
@@ -93,6 +93,17 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
             issues={issues}
             suggestions={connection ? typeSuggestions(connection.config.kind) : []}
             onEdit={editDraft}
+            onDefault={(columnId, value, expression) =>
+              change((state) => {
+                const others = (state.expressionDefaults ?? []).filter((other) => other !== columnId);
+                return {
+                  ...state,
+                  draft: updateColumn(state.draft, columnId, { default: value }),
+                  // With a value, its kind says it; only an empty one needs remembering.
+                  expressionDefaults: value === null && expression ? [...others, columnId] : others,
+                };
+              })
+            }
             onRestore={(columnId) => change((state) => restoreElement(state, "column", columnId))}
           />
         </TabsContent>

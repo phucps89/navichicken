@@ -222,7 +222,7 @@ export function resetDraft(state: TableDesignState): TableDesignState {
       partition: null,
     },
   };
-  return { ...state, draft: original ?? empty, convertCharset: null };
+  return { ...state, draft: original ?? empty, convertCharset: null, expressionDefaults: [] };
 }
 
 function equal(a: unknown, b: unknown): boolean {

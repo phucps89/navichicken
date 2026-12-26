@@ -27,6 +27,8 @@ interface Props {
   /** Replaces the draft with `edit`'s result; `false` when the edit was refused or changed nothing. */
   onEdit: (edit: (draft: Table) => Table) => boolean;
   onRestore: (columnId: string) => void;
+  /** Sets a column's default; `expression` is its toggle, kept while the value is empty. */
+  onDefault: (columnId: string, value: Column["default"], expression: boolean) => void;
   locked: boolean;
   /** Issues of the current draft only, keyed as `issuesByElement` does. */
   issues: Map<string, ValidationIssue[]>;
@@ -36,7 +38,7 @@ interface Props {
   id: string;
 }
 
-export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggestions, active, id }: Props) {
+export function ColumnsGrid({ design, onEdit, onRestore, onDefault, locked, issues, suggestions, active, id }: Props) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const { draft, original } = design;
@@ -72,6 +74,11 @@ export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggest
   const patch = (columnId: string, value: Partial<Column>) => {
     setRefused(null);
     return onEdit((d) => updateColumn(d, columnId, value));
+  };
+
+  const setDefault = (columnId: string, value: Column["default"], expression: boolean) => {
+    setRefused(null);
+    onDefault(columnId, value, expression);
   };
 
   const add = () => {
@@ -110,6 +117,7 @@ export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggest
     };
     const value = column.default;
     const text = value === null ? "" : value.kind === "literal" ? value.value : value.sql;
+    const isExpression = value ? value.kind === "expression" : (design.expressionDefaults?.includes(column.id) ?? false);
     const mark = marks.get(column.id);
     return (
       <tr key={column.id} className={column.id === selected ? "bg-accent/50" : undefined} onFocus={() => setSelected(column.id)}>
@@ -171,27 +179,27 @@ export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggest
               {...invalid("default")}
               onChange={(e) => {
                 const next = e.target.value;
-                patch(column.id, {
-                  default:
-                    value?.kind !== "expression"
-                      ? { kind: "literal", value: next }
-                      : next === ""
-                        ? null
-                        : { kind: "expression", sql: next },
-                });
+                // An emptied expression is no default; an emptied literal is ''.
+                setDefault(
+                  column.id,
+                  !isExpression ? { kind: "literal", value: next } : next === "" ? null : { kind: "expression", sql: next },
+                  isExpression,
+                );
               }}
             />
             <label className="flex items-center gap-0.5 text-xs">
               <input
                 type="checkbox"
-                checked={value?.kind === "expression"}
-                disabled={disabled || value === null || text === ""}
+                checked={isExpression}
+                // Not on a '' default: ticking would drop it.
+                disabled={disabled || (value?.kind === "literal" && value.value === "")}
                 aria-label={field(t("table_design.expression"))}
-                onChange={(e) =>
-                  patch(column.id, {
-                    default: e.target.checked ? { kind: "expression", sql: text } : { kind: "literal", value: text },
-                  })
-                }
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  const next: Column["default"] =
+                    value === null || text === "" ? null : on ? { kind: "expression", sql: text } : { kind: "literal", value: text };
+                  setDefault(column.id, next, on);
+                }}
               />
               {t("table_design.expression")}
             </label>
@@ -203,7 +211,7 @@ export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggest
                 disabled={disabled}
                 aria-label={field(t("table_design.remove_default"))}
                 title={t("table_design.remove_default")}
-                onClick={() => patch(column.id, { default: null })}
+                onClick={() => setDefault(column.id, null, isExpression)}
               >
                 {"×"}
               </Button>

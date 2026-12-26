@@ -37,6 +37,8 @@ export interface TableDesignState {
    * Change it only through `beginApply`, `finishApply` and `afterReload`.
    */
   applied: SchemaChange_Serialize[] | null;
+  /** Ids of the columns whose "expression" toggle is on while they have no default. */
+  expressionDefaults?: string[];
 }
 
 /**
@@ -167,6 +169,7 @@ const designState = shape<TableDesignState>({
   convertCharset: nullable(shape<CharsetChoice_Serialize>({ charset: str, collation: nullable(str) })),
   lockMode: oneOf("safe", "allow_locking"),
   applied: nullable(list(change)),
+  expressionDefaults: (v) => v === undefined || strings(v),
 });
 
 /** A stored state read back; `null` when it is not one. Never throws. */

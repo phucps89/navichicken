@@ -10,7 +10,7 @@ import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, DesignRequest_Serialize, TablePreview_Serialize, ValidationIssue } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { designState, table } from "./designTabState.fixtures";
-import type { TableDesignState } from "./designTabState";
+import { parseDesignState, serializeDesignState, type TableDesignState } from "./designTabState";
 import { TableDesignTab } from "./TableDesignTab";
 
 const base = { ...table.columns[0]!, auto_increment: false, default: null, generated: null, nullable: true };
@@ -118,6 +118,26 @@ describe("TableDesignTab", () => {
     expect(column("c2").default).toEqual({ kind: "literal", value: "" });
     await user.click(screen.getByRole("button", { name: "body: Remove default" }));
     expect(column("c2").default).toBeNull();
+  });
+
+  it("keeps an emptied expression default an expression, across a restore", async () => {
+    const user = userEvent.setup();
+    await open();
+    await user.type(input("note: Default"), "now()");
+    await user.click(box("note: Expression"));
+    await user.clear(input("note: Default"));
+    expect(column("c2").default).toBeNull();
+    expect(box("note: Expression")).toBeChecked();
+    const restored = parseDesignState(serializeDesignState(design()))!;
+    act(() => useTabs.getState().update("t1", { design: restored }));
+    await user.type(input("note: Default"), "uuid()");
+    expect(column("c2").default).toEqual({ kind: "expression", sql: "uuid()" });
+    // The x button removes the default, not the toggle; only unticking makes literals again.
+    await user.click(screen.getByRole("button", { name: "note: Remove default" }));
+    expect(box("note: Expression")).toBeChecked();
+    await user.click(box("note: Expression"));
+    await user.type(input("note: Default"), "a");
+    expect(column("c2").default).toEqual({ kind: "literal", value: "a" });
   });
 
   it("commits a typed name on Enter, on a sub-tab switch and before discard", async () => {
