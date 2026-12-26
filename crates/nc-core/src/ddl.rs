@@ -364,6 +364,8 @@ pub struct ObjectHeader {
     pub name_span: (usize, usize),
     /// A trigger's table (unqualified; its schema is in `schema`).
     pub table: Option<String>,
+    /// Byte range of a trigger's possibly qualified table name.
+    pub table_span: Option<(usize, usize)>,
 }
 
 impl ObjectHeader {
@@ -371,7 +373,7 @@ impl ObjectHeader {
     /// database) is `original_schema`: the same kind
     /// (`ddl.object_kind_mismatch`), name, schema when the header has one,
     /// and table for a trigger (`ddl.object_renamed`). An unqualified name
-    /// is taken to be in the original's schema.
+    /// passes: the plans write the original's qualified name over it.
     pub fn check_identity(
         &self,
         original: &ObjectRef,
@@ -479,6 +481,43 @@ impl ObjectPlan {
         });
         Self { steps, recreates }
     }
+}
+
+/// Refuses (`ddl.object_body_unbalanced`) a plan with a `Run` or `Probe`
+/// statement that [`crate::sql::split_object_statements_checked`] (in the
+/// flavor's default lexer mode) does not read as exactly one statement
+/// with balanced blocks: with multi-statements on, the server would run
+/// the rest as part of it, unseen by the gate. When the edit's `text` has
+/// `DELIMITER` lines, the user drew the boundaries, so one span is enough.
+pub fn check_plan_statements(plan: &ObjectPlan, text: &str, flavor: SqlFlavor) -> NcResult<()> {
+    use crate::sql::lexer::{LexerMode, TokenKind, tokenize};
+    let delimited = tokenize(text, flavor).any(|t| t.kind == TokenKind::DelimiterDirective);
+    let one = |sql: &str| {
+        let c =
+            crate::sql::split_object_statements_checked(sql, flavor, LexerMode::for_flavor(flavor));
+        c.spans.len() == 1 && (c.balanced || delimited)
+    };
+    let all_one = plan.steps.iter().all(|step| match step {
+        ObjectStep::Run { statement, .. } => one(&statement.sql),
+        ObjectStep::Probe { create, drop, .. } => one(create) && one(drop),
+        ObjectStep::RequireDefiner { .. } => true,
+    });
+    if all_one {
+        Ok(())
+    } else {
+        Err(NcError::new(codes::DDL_OBJECT_BODY_UNBALANCED))
+    }
+}
+
+/// `stmt` with each `(span, text)` written over its byte range; the spans
+/// must not overlap.
+pub fn splice(stmt: &str, mut edits: Vec<((usize, usize), String)>) -> String {
+    edits.sort_by_key(|((start, _), _)| std::cmp::Reverse(*start));
+    let mut out = stmt.to_owned();
+    for ((start, end), text) in edits {
+        out.replace_range(start..end, &text);
+    }
+    out
 }
 
 /// The probe name suffix of an edit: the first 8 hex characters of the

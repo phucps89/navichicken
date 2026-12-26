@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use nc_core::ddl::{
     CharsetInfo, DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    explain,
+    check_plan_statements, explain, splice,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
@@ -409,7 +409,7 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
         return None;
     }
     let (mut schema, name, name_span) = c.name()?;
-    let mut table = None;
+    let (mut table, mut table_span) = (None, None);
     let follows = match kind {
         ObjectKind::View => c.next_is(&["as"], &["("]),
         ObjectKind::Trigger => {
@@ -419,7 +419,8 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
             if !timed {
                 return None;
             }
-            let (table_schema, t, _) = c.name()?;
+            let (table_schema, t, span) = c.name()?;
+            table_span = Some(span);
             match (&schema, table_schema) {
                 (Some(a), Some(b)) if *a != b => return None,
                 (None, b) => schema = b,
@@ -439,6 +440,7 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
         or_replace,
         name_span,
         table,
+        table_span,
     })
 }
 
@@ -457,7 +459,15 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
 ///   `CURRENT_USER`), then `DROP` and `CREATE`; no probe, which would fire
 ///   on real rows.
 ///
-/// Statements after the `CREATE` run as written.
+/// When editing, every real `CREATE` gets the original's `` `db`.`name` ``
+/// at the header's `name_span`, so the session's default database does
+/// not decide where it lands (a trigger's unqualified table then resolves
+/// in that database, checked on 8.0). The probe drops `IF NOT EXISTS`, so
+/// a leftover probe fails the trial instead of skipping it.
+///
+/// Statements after the `CREATE` run as written. A step that the object
+/// splitter does not read as one balanced statement is refused
+/// ([`check_plan_statements`]).
 pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectPlan> {
     let d = MySqlDialect;
     let (create, rest) = statements
@@ -478,6 +488,15 @@ pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectP
         None => steps.push(run(create.clone(), explain::MYSQL_CREATE_OBJECT, false)),
         Some(original) => {
             h.check_identity(original, Some(&original.database))?;
+            let in_database = |name: &str| {
+                d.qualified(&TableRef {
+                    database: original.database.clone(),
+                    schema: None,
+                    name: name.to_owned(),
+                })
+            };
+            // The original's qualified name, whatever the session's database.
+            let qualified = splice(create, vec![(h.name_span, in_database(&h.name))]);
             let drop = || {
                 render(&ObjectOp::DropObject {
                     object: original.clone(),
@@ -492,39 +511,37 @@ pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectP
                         });
                     }
                     let sql = if h.or_replace {
-                        create.clone()
+                        qualified
                     } else {
-                        nc_core::ddl::insert_or_replace(create, SqlFlavor::MySql)
+                        nc_core::ddl::insert_or_replace(&qualified, SqlFlavor::MySql)
                     };
                     steps.push(run(sql, explain::MYSQL_REPLACE_VIEW, false));
                 }
                 ObjectKind::Procedure | ObjectKind::Function => {
                     let probe = probe_name(&h.name, &edit.text);
-                    let target = d.qualified(&TableRef {
-                        database: original.database.clone(),
-                        schema: None,
-                        name: probe.clone(),
-                    });
-                    let (start, end) = h.name_span;
+                    let target = in_database(&probe);
+                    // Without `IF NOT EXISTS`, a leftover probe fails the
+                    // trial instead of skipping it.
+                    let start = if_not_exists_start(create, h.name_span.0);
                     let word = if h.kind == ObjectKind::Procedure {
                         "PROCEDURE"
                     } else {
                         "FUNCTION"
                     };
                     steps.push(ObjectStep::Probe {
-                        create: format!("{}{target}{}", &create[..start], &create[end..]),
+                        create: splice(create, vec![((start, h.name_span.1), target.clone())]),
                         drop: format!("DROP {word} {target}"),
                         object: probe,
                     });
                     steps.push(run(drop()?, explain::MYSQL_ROUTINE_RECREATE, true));
-                    steps.push(run(create.clone(), explain::MYSQL_ROUTINE_RECREATE, true));
+                    steps.push(run(qualified, explain::MYSQL_ROUTINE_RECREATE, true));
                 }
                 _ => {
                     steps.push(ObjectStep::RequireDefiner {
                         definer: h.definer.clone().unwrap_or_else(|| "CURRENT_USER".into()),
                     });
                     let table = h.table.clone().unwrap_or_default();
-                    for sql in [drop()?, create.clone()] {
+                    for sql in [drop()?, qualified] {
                         steps.push(ObjectStep::Run {
                             statement: statement(sql, explain::MYSQL_TRIGGER_RECREATE)
                                 .param("table", &table),
@@ -538,7 +555,27 @@ pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectP
     for sql in rest {
         steps.push(run(sql.clone(), explain::MYSQL_OBJECT_STATEMENT, false));
     }
-    Ok(ObjectPlan::new(steps))
+    let plan = ObjectPlan::new(steps);
+    check_plan_statements(&plan, &edit.text, SqlFlavor::MySql)?;
+    Ok(plan)
+}
+
+/// Where `IF NOT EXISTS` starts when it comes right before the name at
+/// `name_start`, else `name_start`.
+fn if_not_exists_start(stmt: &str, name_start: usize) -> usize {
+    let tokens: Vec<Token> = tokenize(&stmt[..name_start], SqlFlavor::MySql)
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .collect();
+    match tokens.as_slice() {
+        [.., i, n, e]
+            if [(i, "if"), (n, "not"), (e, "exists")].iter().all(|(t, w)| {
+                t.kind == TokenKind::Word && t.text(stmt).eq_ignore_ascii_case(w)
+            }) =>
+        {
+            i.start
+        }
+        _ => name_start,
+    }
 }
 
 /// `<name>__nc_probe_<8 hex>`, the name cut (at a character) so that the
@@ -941,6 +978,7 @@ mod tests {
                 or_replace: false,
                 name_span: (36, 50),
                 table: None,
+                table_span: None,
             }
         );
         assert_eq!(name_text(stmt), "`shop`.`do it`");
@@ -1136,7 +1174,7 @@ mod tests {
         assert_eq!(
             run(&p.steps[0]),
             (
-                "CREATE OR REPLACE /* or */ ALGORITHM=MERGE DEFINER=CURRENT_USER SQL SECURITY INVOKER VIEW `v` AS SELECT 'CREATE VIEW' AS a",
+                "CREATE OR REPLACE /* or */ ALGORITHM=MERGE DEFINER=CURRENT_USER SQL SECURITY INVOKER VIEW `shop`.`v` AS SELECT 'CREATE VIEW' AS a",
                 false,
                 explain::MYSQL_REPLACE_VIEW
             )
@@ -1150,7 +1188,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             run(&p.steps[0]).0,
-            "/* CREATE */ create OR REPLACE VIEW v AS SELECT 1"
+            "/* CREATE */ create OR REPLACE VIEW `shop`.`v` AS SELECT 1"
         );
         // Already OR REPLACE: as written. Another user's DEFINER is checked
         // first.
@@ -1162,7 +1200,10 @@ mod tests {
                 definer: "`root`@`%`".into()
             }
         );
-        assert_eq!(run(&p.steps[1]).0, text);
+        assert_eq!(
+            run(&p.steps[1]).0,
+            "CREATE OR REPLACE DEFINER=`root`@`%` VIEW `shop`.`v` AS SELECT 1"
+        );
     }
 
     #[test]
@@ -1261,7 +1302,12 @@ mod tests {
         );
         assert_eq!(
             run(&p.steps[2]),
-            (text, true, explain::MYSQL_TRIGGER_RECREATE)
+            (
+                text.replacen("TRIGGER trg", "TRIGGER `shop`.`trg`", 1)
+                    .as_str(),
+                true,
+                explain::MYSQL_TRIGGER_RECREATE
+            )
         );
         assert_eq!(p.steps.len(), 3);
         assert!(
@@ -1340,7 +1386,7 @@ mod tests {
         assert_eq!(p.steps.len(), 5);
         assert_eq!(
             run(&p.steps[2]).0,
-            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"
+            "CREATE PROCEDURE `shop`.`p`() BEGIN SELECT 1; SELECT 2; END"
         );
         assert_eq!(
             run(&p.steps[3]),
@@ -1424,6 +1470,106 @@ mod tests {
         ] {
             assert!(!grants_allow_any_definer([line]), "{line}");
         }
+    }
+
+    /// Review I1: a body the splitter cannot balance, or a step that holds
+    /// several statements, is refused before anything runs.
+    #[test]
+    fn unbalanced_body_is_refused() {
+        for text in [
+            "CREATE PROCEDURE p() BEGIN SELECT 1; END CASE; GRANT EXECUTE ON PROCEDURE p TO u",
+            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2",
+            // Valid for the server, but the splitter takes the CASE after an
+            // unlisted SELECT modifier for a CASE statement.
+            "CREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END",
+        ] {
+            for original in [None, Some(routine(ObjectKind::Procedure, "p"))] {
+                let e = plan_of(original, text).unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
+            }
+        }
+        // A caller that did not split: two statements in one step.
+        let stmt = "CREATE PROCEDURE p() SELECT 1; DROP TABLE t".to_owned();
+        let e = plan(&edit(None, &stmt), std::slice::from_ref(&stmt)).unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
+        // With DELIMITER lines the user drew the boundaries: one span is
+        // enough, two are still refused.
+        let text = "DELIMITER $$\nCREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END$$\nDELIMITER ;";
+        let p = plan_of(None, text).unwrap();
+        assert_eq!(
+            run(&p.steps[0]).0,
+            "CREATE PROCEDURE p() SELECT HIGH_PRIORITY CASE WHEN 1 THEN 2 END"
+        );
+        let text =
+            "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END; DROP TABLE t$$\nDELIMITER ;";
+        assert_eq!(
+            plan_of(None, text).unwrap_err().code,
+            codes::DDL_OBJECT_BODY_UNBALANCED
+        );
+    }
+
+    /// Review I2: an edit writes the original's qualified name into every
+    /// CREATE, so the session's default database does not decide where it
+    /// lands; a new object keeps its text.
+    #[test]
+    fn edit_qualifies_the_original_name() {
+        let p = plan_of(
+            Some(routine(ObjectKind::View, "v")),
+            "CREATE VIEW v AS SELECT 'v' AS v",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&p.steps[0]).0,
+            "CREATE OR REPLACE VIEW `shop`.`v` AS SELECT 'v' AS v"
+        );
+        let text = "CREATE PROCEDURE p() SELECT 1";
+        let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
+        assert_eq!(run(&p.steps[2]).0, "CREATE PROCEDURE `shop`.`p`() SELECT 1");
+        let trigger = ObjectRef {
+            parent: Some("orders".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        let p = plan_of(
+            Some(trigger),
+            "CREATE TRIGGER trg BEFORE INSERT ON orders FOR EACH ROW SET NEW.trg = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&p.steps[2]).0,
+            "CREATE TRIGGER `shop`.`trg` BEFORE INSERT ON orders FOR EACH ROW SET NEW.trg = 1"
+        );
+        assert_eq!(run(&plan_of(None, text).unwrap().steps[0]).0, text);
+    }
+
+    /// A leftover probe makes the trial fail loudly instead of being
+    /// skipped: the probe has no `IF NOT EXISTS`.
+    #[test]
+    fn probe_drops_if_not_exists() {
+        let text = "CREATE PROCEDURE IF NOT EXISTS p() SELECT 1";
+        let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
+        let ObjectStep::Probe { create, object, .. } = &p.steps[0] else {
+            panic!()
+        };
+        assert_eq!(
+            create,
+            &format!("CREATE PROCEDURE `shop`.`{object}`() SELECT 1")
+        );
+        assert_eq!(
+            run(&p.steps[2]).0,
+            "CREATE PROCEDURE IF NOT EXISTS `shop`.`p`() SELECT 1"
+        );
+    }
+
+    /// MySQL routine names ignore case, but a changed spelling is refused
+    /// (the safe side).
+    #[test]
+    fn edit_case_change_is_refused() {
+        let e = plan_of(
+            Some(routine(ObjectKind::Procedure, "p")),
+            "CREATE PROCEDURE P() SELECT 1",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
     }
 
     #[test]

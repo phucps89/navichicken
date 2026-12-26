@@ -1333,6 +1333,77 @@ async fn mysql_table_keys_pk_and_unique_not_null(version: &str) {
     db.cleanup().await;
 }
 
+/// Task 13 fix round 1 (review C1): a trigger whose body uses a column
+/// named `end` round-trips through SHOW CREATE TRIGGER and the object
+/// splitter as one statement, and its edit plan recreates it.
+async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
+    use nc_core::ddl::{ObjectEdit, ObjectStep};
+    use nc_core::sql::split_object_statements_checked;
+    let db = containers::mysql(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(
+        s.as_mut(),
+        "CREATE TABLE ranges_t (id INT, start INT, end INT, x INT)",
+    )
+    .await;
+    run(
+        s.as_mut(),
+        "CREATE TRIGGER trg_end BEFORE INSERT ON ranges_t FOR EACH ROW BEGIN\n  \
+           SET NEW.end = NEW.start + 1;\n  \
+           IF NEW.end > 5 THEN SET NEW.x = CASE WHEN NEW.end > 9 THEN 2 ELSE NEW.end END; END IF;\n\
+         END",
+    )
+    .await;
+    let i = introspector(conn.as_ref());
+    let trigger = oref(&db, ObjectKind::Trigger, "trg_end", Some("ranges_t"));
+    let ddl = i.object_ddl(&trigger).await.expect("trigger ddl");
+    let mode = LexerMode::for_flavor(SqlFlavor::MySql);
+    let c = split_object_statements_checked(&format!("{ddl};\nSELECT 1;"), SqlFlavor::MySql, mode);
+    assert!(c.balanced, "{ddl}");
+    let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(texts, [ddl.as_str(), "SELECT 1"]);
+
+    // Edit the body and run the plan's statements.
+    let text = ddl.replacen("NEW.start + 1", "NEW.start + 2", 1);
+    let statements: Vec<String> = split_object_statements_checked(&text, SqlFlavor::MySql, mode)
+        .spans
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    let edit = ObjectEdit {
+        original: Some(trigger.clone()),
+        kind: ObjectKind::Trigger,
+        database: db.database.clone(),
+        schema: None,
+        text,
+    };
+    let server = ServerVersion::parse(&conn.server_info().await.unwrap()).unwrap();
+    let plan = MySqlDialect
+        .plan_object_apply(&edit, &statements, &server)
+        .expect("plan");
+    for step in &plan.steps {
+        match step {
+            ObjectStep::RequireDefiner { definer } => {
+                assert!(i.definer_allowed(definer).await.unwrap(), "{definer}");
+            }
+            ObjectStep::Run { statement, .. } => {
+                run(s.as_mut(), &statement.sql).await;
+            }
+            ObjectStep::Probe { .. } => panic!("no probe for a trigger"),
+        }
+    }
+    run(s.as_mut(), "INSERT INTO ranges_t (id, start) VALUES (1, 8)").await;
+    let got = run(s.as_mut(), "SELECT end, x FROM ranges_t WHERE id = 1").await;
+    assert_eq!(got.rows(), vec![vec![Value::Int(10), Value::Int(2)]]);
+    assert!(
+        i.object_ddl(&trigger)
+            .await
+            .unwrap()
+            .contains("NEW.start + 2")
+    );
+}
+
 async fn mysql_object_ddl_table_and_view(version: &str) {
     let db = containers::mysql(version).await;
     let conn = with_fixture(&db).await;
@@ -4081,6 +4152,7 @@ versions!(
         mysql_list_columns_of_weird_table,
         mysql_table_keys_pk_and_unique_not_null,
         mysql_object_ddl_table_and_view,
+        mysql_object_split_roundtrips_show_create_trigger,
         mysql_completion_schema_lists_columns,
         mysql_dialect_statements_roundtrip_weird_identifiers,
         mysql_nul_in_identifier_cannot_inject,

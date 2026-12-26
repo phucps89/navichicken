@@ -74,23 +74,44 @@ pub fn split_with(script: &str, flavor: SqlFlavor, mode: LexerMode) -> Vec<State
     spans
 }
 
+/// [`split_object_statements`] and whether every compound body in it
+/// balanced. `balanced` is `false` when a routine, trigger or event body's
+/// blocks did not close as they opened: its span then runs to the end of
+/// the text, and the caller must not run it (with multi-statements on,
+/// the server would run the statements after the body as part of it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStatements {
+    pub spans: Vec<StatementSpan>,
+    pub balanced: bool,
+}
+
 /// Like [`split_with`], for the text of an object editor: a MySQL routine,
 /// trigger or event body stays one statement without `DELIMITER` lines.
 ///
 /// For MySQL text without `DELIMITER` lines, a statement that starts
 /// `CREATE [OR REPLACE] [DEFINER = user] [SQL SECURITY ..]
 /// PROCEDURE|FUNCTION|TRIGGER|EVENT [IF NOT EXISTS] name` runs on past
-/// each `;` until its `BEGIN .. END`, `IF .. END IF`, `CASE .. END CASE`
-/// (a CASE expression ends with a plain `END`), `LOOP`, `REPEAT` and
-/// `WHILE` blocks are all closed. Block keywords count only where a
-/// statement can start: not after an operator, `(`, `,`, a word an
-/// expression follows (`SELECT`, `RETURN`, `WHERE`, `IF`, `WHEN`, ..) or
-/// the `THEN` / `ELSE` of a CASE expression, so `IF(..)`, `REPEAT(..)`
-/// and a CASE expression do not open a statement block; nor does the `IF`
-/// of `IF [NOT] EXISTS name`. Strings, comments and quoted names never
-/// count. When the blocks do not balance (a stray `END`,
-/// an `END IF` closing a `LOOP`, a block never closed), the rest of the
-/// text is one statement for the server to refuse: a body is never cut.
+/// each `;` until its `BEGIN .. END`, `IF .. END IF`, `CASE .. END CASE`,
+/// `LOOP`, `REPEAT`, `WHILE` (and MariaDB `FOR`) blocks are all closed.
+///
+/// Inside a block, a block keyword counts only as the first token of a
+/// statement: after `;`, after `BEGIN`, `LOOP` or `REPEAT`, after a `lbl:`
+/// label, after the `THEN` / `ELSE` of an IF or CASE statement, after the
+/// `DO` of `WHILE` / `FOR`, and after a `DECLARE .. HANDLER FOR ..`
+/// condition list. Everywhere else `begin`, `end`, `x.if` or `AS end` are
+/// names, and a CASE there is an expression whose `END` closes no block
+/// (`END REPEAT`, which follows `UNTIL cond`, is the one closer read
+/// anywhere). Before the first block, in the routine's header or a
+/// single-statement body, an opener counts unless an operator, `(`, `,`
+/// or a word an expression follows (`SELECT`, `RETURN`, `WHERE`, `IF`,
+/// `=`, ..) comes before it, so `RETURN IF(..)` and `IF [NOT] EXISTS
+/// name` open nothing; a routine's parameter list is skipped. Strings,
+/// comments and quoted names never count.
+///
+/// When the blocks do not close as they opened (an `END` at a statement
+/// start with no open `BEGIN`, an `END IF` closing a `LOOP`, a block still
+/// open at the end), the rest of the text is one span and
+/// [`split_object_statements_checked`] reports it unbalanced.
 ///
 /// Every other statement, all text with `DELIMITER` lines and all
 /// Postgres text (dollar quotes already keep bodies whole) split as
@@ -100,9 +121,21 @@ pub fn split_object_statements(
     flavor: SqlFlavor,
     mode: LexerMode,
 ) -> Vec<StatementSpan> {
+    split_object_statements_checked(script, flavor, mode).spans
+}
+
+/// [`split_object_statements`], with [`ObjectStatements::balanced`].
+pub fn split_object_statements_checked(
+    script: &str,
+    flavor: SqlFlavor,
+    mode: LexerMode,
+) -> ObjectStatements {
     let spans = split_with(script, flavor, mode);
     if flavor != SqlFlavor::MySql {
-        return spans;
+        return ObjectStatements {
+            spans,
+            balanced: true,
+        };
     }
     let tokens: Vec<Token> = tokenize_with(script, flavor, mode)
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
@@ -111,7 +144,10 @@ pub fn split_object_statements(
         .iter()
         .any(|t| t.kind == TokenKind::DelimiterDirective)
     {
-        return spans;
+        return ObjectStatements {
+            spans,
+            balanced: true,
+        };
     }
     // Without `DELIMITER`, statements end at each `;`, so consecutive
     // spans are separated by one.
@@ -121,23 +157,33 @@ pub fn split_object_statements(
         &tokens[a..b]
     };
     let mut out = Vec::with_capacity(spans.len());
+    let mut balanced = true;
     let mut i = 0;
     while i < spans.len() {
         let mut j = i;
         if let Some(rest) = compound_header(tokens_of(&spans[i]), script) {
-            let mut blocks = Blocks::default();
+            // The header ends at a name or `)`: the body may start next.
+            let mut blocks = Blocks {
+                at_start: true,
+                ..Blocks::default()
+            };
             let mut next = rest;
             loop {
                 if !blocks.read(next, script) {
+                    balanced = false;
                     j = spans.len() - 1;
                     break;
                 }
-                if blocks.stack.is_empty() || j + 1 == spans.len() {
+                if blocks.stack.is_empty() {
+                    break;
+                }
+                if j + 1 == spans.len() {
+                    balanced = false;
                     break;
                 }
                 j += 1;
                 next = tokens_of(&spans[j]);
-                blocks.at_start = true;
+                blocks.statement_end();
             }
         }
         let (first, last) = (&spans[i], &spans[j]);
@@ -149,28 +195,31 @@ pub fn split_object_statements(
         });
         i = j + 1;
     }
-    out
+    ObjectStatements {
+        spans: out,
+        balanced,
+    }
+}
+
+/// Whether `t` is the word `kw` (any case).
+fn is_word(t: Option<&Token>, src: &str, kw: &str) -> bool {
+    t.is_some_and(|t| t.kind == TokenKind::Word && t.text(src).eq_ignore_ascii_case(kw))
+}
+
+fn is_punct(t: Option<&Token>, src: &str, p: &str) -> bool {
+    t.is_some_and(|t| t.kind == TokenKind::Punct && t.text(src) == p)
 }
 
 /// The tokens after `CREATE .. PROCEDURE|FUNCTION|TRIGGER|EVENT [IF NOT
-/// EXISTS] name` (see [`split_object_statements`]), or `None` when
-/// `tokens` do not start so.
+/// EXISTS] name [(parameters)]` (see [`split_object_statements`]), or
+/// `None` when `tokens` do not start so.
 fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
-    let mut at = 0;
-    let is = |at: usize, kw: &str| {
-        tokens
-            .get(at)
-            .is_some_and(|t| t.kind == TokenKind::Word && t.text(src).eq_ignore_ascii_case(kw))
-    };
-    let punct = |at: usize, p: &str| {
-        tokens
-            .get(at)
-            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(src) == p)
-    };
+    let is = |at: usize, kw: &str| is_word(tokens.get(at), src, kw);
+    let punct = |at: usize, p: &str| is_punct(tokens.get(at), src, p);
     if !is(0, "create") {
         return None;
     }
-    at += 1;
+    let mut at = 1;
     if is(at, "or") && is(at + 1, "replace") {
         at += 2;
     }
@@ -187,10 +236,8 @@ fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
     if is(at, "sql") && is(at + 1, "security") {
         at += 3;
     }
-    if !["procedure", "function", "trigger", "event"]
-        .iter()
-        .any(|k| is(at, k))
-    {
+    let routine = is(at, "procedure") || is(at, "function");
+    if !(routine || is(at, "trigger") || is(at, "event")) {
         return None;
     }
     at += 1;
@@ -199,19 +246,36 @@ fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
     }
     // The name: one part, or `db.name`.
     at += if punct(at + 1, ".") { 3 } else { 1 };
-    tokens.get(at..).or(Some(&[]))
+    // A routine's parameters (names such as `begin` are no keywords).
+    if routine && punct(at, "(") {
+        let mut depth = 0usize;
+        while let Some(t) = tokens.get(at) {
+            at += 1;
+            match (t.kind, t.text(src)) {
+                (TokenKind::Punct, "(") => depth += 1,
+                (TokenKind::Punct, ")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(tokens.get(at..).unwrap_or(&[]))
 }
 
-/// A block of a MySQL compound statement.
+/// A statement block of a MySQL compound statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
     Begin,
     If,
-    CaseStatement,
-    CaseExpression,
+    Case,
     Loop,
     Repeat,
     While,
+    For,
 }
 
 /// The open blocks of a routine body (see [`split_object_statements`]).
@@ -220,68 +284,119 @@ struct Blocks {
     stack: Vec<Block>,
     /// The next token starts a statement.
     at_start: bool,
+    /// CASE expressions open in the current statement (none spans a `;`).
+    case_expressions: usize,
 }
 
-/// Words after which an expression, not a statement, follows.
+/// Words after which an expression or a name, not a statement, follows.
 const EXPRESSION_WORDS: &[&str] = &[
     "all", "and", "between", "by", "case", "default", "distinct", "div", "elseif", "escape",
-    "having", "if", "interval", "is", "like", "mod", "not", "on", "or", "regexp", "return",
-    "rlike", "select", "until", "when", "where", "while", "xor",
+    "follows", "having", "if", "interval", "is", "like", "mod", "not", "on", "or", "precedes",
+    "regexp", "return", "rlike", "select", "until", "when", "where", "while", "xor",
 ];
 
 impl Blocks {
-    /// Reads one statement's `tokens`; `false` when an `END` closes no
-    /// open block of its kind.
+    /// The `;` between two spans.
+    fn statement_end(&mut self) {
+        self.at_start = true;
+        self.case_expressions = 0;
+    }
+
+    /// Reads one span's `tokens`; `false` when a block closes that is not
+    /// the innermost open one.
     fn read(&mut self, tokens: &[Token], src: &str) -> bool {
-        let word = |t: Option<&Token>| {
-            t.filter(|t| t.kind == TokenKind::Word)
+        let word = |i: usize| {
+            tokens
+                .get(i)
+                .filter(|t| t.kind == TokenKind::Word)
                 .map(|t| t.text(src).to_ascii_lowercase())
         };
+        // Where a handler's statement starts.
+        let mut handler_body = None;
         let mut k = 0;
         while k < tokens.len() {
             let t = tokens[k];
-            let w = word(Some(&t));
-            let start = std::mem::replace(&mut self.at_start, false);
+            // A word after `.` is a name (`NEW.end`, `t.case`).
+            let after_dot = k
+                .checked_sub(1)
+                .is_some_and(|p| is_punct(tokens.get(p), src, "."));
+            let w = word(k).filter(|_| !after_dot);
+            let in_body = !self.stack.is_empty();
+            let start = std::mem::replace(&mut self.at_start, false) || handler_body == Some(k);
+            let top = self.stack.last().copied();
             match w.as_deref() {
+                Some(w)
+                    if start
+                        && is_punct(tokens.get(k + 1), src, ":")
+                        && !BLOCK_WORDS.contains(&w) =>
+                {
+                    // A label: the statement starts after its `:`.
+                    self.at_start = true;
+                    k += 2;
+                    continue;
+                }
                 Some("end") => {
-                    let closes = match word(tokens.get(k + 1)).as_deref() {
+                    let closes = match word(k + 1).as_deref() {
                         Some("if") => Some(Block::If),
-                        Some("case") => Some(Block::CaseStatement),
+                        Some("case") => Some(Block::Case),
                         Some("loop") => Some(Block::Loop),
                         Some("repeat") => Some(Block::Repeat),
                         Some("while") => Some(Block::While),
+                        Some("for") => Some(Block::For),
                         _ => None,
                     };
-                    let top = self.stack.pop();
-                    let ok = match closes {
-                        Some(b) => {
-                            k += 1;
-                            top == Some(b)
-                        }
-                        None => matches!(top, Some(Block::Begin | Block::CaseExpression)),
-                    };
-                    if !ok {
-                        return false;
+                    if closes == Some(Block::Repeat) && top == Some(Block::Repeat) {
+                        self.stack.pop();
+                        k += 2;
+                        continue;
                     }
-                    // A label may follow; nothing after `END` opens a block.
-                    k += 1;
-                    continue;
+                    if start && in_body {
+                        let ok = self.stack.pop() == Some(closes.unwrap_or(Block::Begin));
+                        if !ok {
+                            return false;
+                        }
+                        // A label may follow; nothing opens before the `;`.
+                        k += if closes.is_some() { 2 } else { 1 };
+                        continue;
+                    }
+                    let ends_case = self.case_expressions > 0
+                        && k.checked_sub(1).is_some_and(|p| ends_value(tokens, p, src));
+                    if ends_case {
+                        self.case_expressions -= 1;
+                    }
+                    // Otherwise a name.
                 }
-                Some("case") if start => self.stack.push(Block::CaseStatement),
-                Some("case") => self.stack.push(Block::CaseExpression),
-                Some("begin") if start => self.stack.push(Block::Begin),
-                Some("loop") if start => self.stack.push(Block::Loop),
-                Some("repeat") if start => self.stack.push(Block::Repeat),
-                Some("while") if start => self.stack.push(Block::While),
+                Some("case") if start => self.stack.push(Block::Case),
+                Some("case") => self.case_expressions += 1,
                 Some("if") if start && !if_exists_clause(&tokens[k + 1..], src) => {
                     self.stack.push(Block::If)
                 }
+                Some("while") if start => self.stack.push(Block::While),
+                Some("for") if start && in_body => self.stack.push(Block::For),
+                Some(w @ ("begin" | "loop" | "repeat")) if start => {
+                    self.stack.push(match w {
+                        "begin" => Block::Begin,
+                        "loop" => Block::Loop,
+                        _ => Block::Repeat,
+                    });
+                    self.at_start = true;
+                    k += 1;
+                    continue;
+                }
+                Some("declare") if start => handler_body = handler_start(tokens, k, src),
                 _ => {}
             }
+            let top = self.stack.last().copied();
             self.at_start = match (t.kind, w.as_deref()) {
                 (TokenKind::Word, Some("then" | "else")) => {
-                    self.stack.last() != Some(&Block::CaseExpression)
+                    self.case_expressions == 0
+                        && (top.is_none() || matches!(top, Some(Block::If | Block::Case)))
                 }
+                (TokenKind::Word, Some("do")) => {
+                    top.is_none() || matches!(top, Some(Block::While | Block::For))
+                }
+                // Inside a block only the positions above start a statement.
+                _ if top.is_some() => false,
                 (TokenKind::Word, Some(w)) => !EXPRESSION_WORDS.contains(&w),
                 (TokenKind::Punct, _) => matches!(t.text(src), ")" | ":"),
                 (TokenKind::Other, _) => false,
@@ -293,20 +408,63 @@ impl Blocks {
     }
 }
 
+/// Words that open or close blocks (never a label).
+const BLOCK_WORDS: &[&str] = &[
+    "begin", "end", "if", "case", "loop", "repeat", "while", "for",
+];
+
+/// Whether `tokens[p]` can end a value, so that an `END` after it closes a
+/// CASE expression (`THEN x END`, `ELSE t.if END`) and is not a name
+/// (`THEN end`, `x.end`).
+fn ends_value(tokens: &[Token], p: usize, src: &str) -> bool {
+    let t = tokens[p];
+    if p > 0 && is_punct(tokens.get(p - 1), src, ".") {
+        return true;
+    }
+    match t.kind {
+        TokenKind::Number | TokenKind::StringLit | TokenKind::QuotedIdent => true,
+        TokenKind::Punct => t.text(src) == ")",
+        TokenKind::Word => {
+            let w = t.text(src).to_ascii_lowercase();
+            !EXPRESSION_WORDS.contains(&w.as_str()) && !matches!(w.as_str(), "then" | "else")
+        }
+        _ => false,
+    }
+}
+
+/// The index of the handler statement after `DECLARE {CONTINUE | EXIT |
+/// UNDO} HANDLER FOR cond[, cond..]` at `k`: each condition is `SQLSTATE
+/// [VALUE] 'xxxxx'`, `NOT FOUND`, or one word or number.
+fn handler_start(tokens: &[Token], k: usize, src: &str) -> Option<usize> {
+    let is = |i: usize, kw: &str| is_word(tokens.get(i), src, kw);
+    if !((is(k + 1, "continue") || is(k + 1, "exit") || is(k + 1, "undo"))
+        && is(k + 2, "handler")
+        && is(k + 3, "for"))
+    {
+        return None;
+    }
+    let mut i = k + 4;
+    loop {
+        if is(i, "sqlstate") {
+            i += if is(i + 1, "value") { 3 } else { 2 };
+        } else if is(i, "not") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        if !is_punct(tokens.get(i), src, ",") {
+            return Some(i);
+        }
+        i += 1;
+    }
+}
+
 /// Whether the tokens after an `IF` are the `[NOT] EXISTS name` of a
 /// `DROP .. IF EXISTS` / `CREATE .. IF NOT EXISTS`, not the condition of an
 /// IF statement (`IF [NOT] EXISTS (SELECT ..) THEN`).
 fn if_exists_clause(after: &[Token], src: &str) -> bool {
-    let is = |i: usize, kw: &str| {
-        after
-            .get(i)
-            .is_some_and(|t| t.kind == TokenKind::Word && t.text(src).eq_ignore_ascii_case(kw))
-    };
-    let exists = if is(0, "not") { 1 } else { 0 };
-    is(exists, "exists")
-        && after
-            .get(exists + 1)
-            .is_none_or(|t| !(t.kind == TokenKind::Punct && t.text(src) == "("))
+    let exists = usize::from(is_word(after.first(), src, "not"));
+    is_word(after.get(exists), src, "exists") && !is_punct(after.get(exists + 1), src, "(")
 }
 
 /// The lexer's whitespace (ASCII only, like the servers').
@@ -827,27 +985,71 @@ mod tests {
         );
     }
 
-    /// Nesting that does not balance leaves the rest of the text as one
-    /// statement, for the server to refuse; a body is never cut.
+    /// Blocks that do not close as they opened leave the rest of the text
+    /// as one span, reported unbalanced so that the caller refuses it.
     #[test]
     fn split_object_unbalanced_keeps_the_rest_whole() {
         for script in [
-            // A stray END.
-            "CREATE PROCEDURE p() BEGIN SELECT 1; END END; SELECT 2",
+            // END CASE closing a BEGIN.
+            "CREATE PROCEDURE p() BEGIN SELECT 1; END CASE; SELECT 2",
             // END IF closing a LOOP.
             "CREATE PROCEDURE p() BEGIN LOOP SELECT 1; END IF; END; SELECT 2",
             // Never closed.
             "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2",
         ] {
-            let spans = split_object_statements(script, SqlFlavor::MySql, MYSQL);
-            assert_eq!(spans.len(), 1, "{script}: {spans:?}");
-            assert_eq!(spans[0].text, script.trim_end_matches(';'));
+            let c = checked(script);
+            assert_eq!(c.spans.len(), 1, "{script}: {c:?}");
+            assert_eq!(c.spans[0].text, script.trim_end_matches(';'));
+            assert!(!c.balanced, "{script}");
         }
+        assert!(checked("CREATE PROCEDURE p() BEGIN SELECT 1; END; SELECT 2").balanced);
+        assert!(checked("SELECT 1; END; END IF").balanced);
         // Before the broken routine, statements still split.
         assert_eq!(
             object_texts("SELECT 0; CREATE PROCEDURE p() BEGIN END IF; SELECT 2;"),
             ["SELECT 0", "CREATE PROCEDURE p() BEGIN END IF; SELECT 2"]
         );
+    }
+
+    fn checked(script: &str) -> ObjectStatements {
+        split_object_statements_checked(script, SqlFlavor::MySql, MYSQL)
+    }
+
+    /// `end`, `begin`, `if`, `loop` and `case` are column names too (END and
+    /// BEGIN are not reserved; any word after `.` is a name): only a block
+    /// keyword where a statement starts counts (review C1).
+    #[test]
+    fn split_object_keeps_identifiers_named_like_block_keywords() {
+        // The text SHOW CREATE TRIGGER returns for the trigger the first
+        // version cut (checked on MySQL 8.0).
+        let trigger = "CREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET NEW.end = NEW.start + 1; SET NEW.x = 2; END";
+        for body in [
+            "BEGIN SET NEW.end = NEW.start + 1; SET NEW.x = 2; END",
+            "BEGIN SELECT start, end INTO a, b FROM ranges LIMIT 1; SET NEW.x = 2; END",
+            "BEGIN SELECT r.end INTO a FROM ranges r LIMIT 1; SET NEW.x = 2; END",
+            "BEGIN SELECT NOW() AS end INTO a; SET NEW.x = 2; END",
+            "BEGIN UPDATE t2 SET end = NOW(), begin = 1; SET NEW.x = 2; END",
+            "BEGIN BEGIN SELECT end INTO a FROM r LIMIT 1; END; SET NEW.x = 2; END",
+            "BEGIN SET NEW.a = CASE WHEN end > 0 THEN t.end ELSE end END; SET NEW.x = 2; END",
+            "BEGIN SET NEW.a = CASE WHEN NEW.if THEN NEW.case ELSE NEW.loop END + end; SET NEW.x = 2; END",
+            "BEGIN IF NEW.end > 0 THEN SET NEW.begin = CASE WHEN x THEN IF(a, 1, 2) ELSE CASE WHEN y THEN 3 END END; END IF; END",
+            "BEGIN REPEAT SET NEW.a = NEW.a + 1; UNTIL NEW.a > end END REPEAT; SET NEW.x = 2; END",
+            "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE VALUE '23000', NOT FOUND BEGIN SET @e = 1; SET @f = 2; END; SET NEW.x = 2; END",
+            "BEGIN DECLARE EXIT HANDLER FOR 1062, SQLEXCEPTION IF @a THEN SET @b = 1; END IF; SET NEW.x = 2; END",
+            "lbl: BEGIN l2: LOOP SET NEW.end = 1; LEAVE l2; END LOOP l2; END lbl",
+            // MariaDB FOR loop.
+            "BEGIN FOR i IN 1..3 DO SET @a = i; END FOR; SET NEW.x = 2; END",
+        ] {
+            let create = format!("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {body}");
+            let c = checked(&format!("{create};\nSELECT 9;"));
+            let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, [create.as_str(), "SELECT 9"], "{body}");
+            assert!(c.balanced, "{body}");
+        }
+        let c = checked(&format!("{trigger};\nGRANT TRIGGER ON shop.* TO u;"));
+        assert_eq!(c.spans.len(), 2);
+        assert_eq!(c.spans[0].text, trigger);
+        assert!(c.balanced);
     }
 
     #[test]
@@ -958,6 +1160,103 @@ mod tests {
         prop::sample::select(v)
     }
 
+    /// A routine body built from a small grammar, choices read from `tape`:
+    /// nested blocks, CASE expressions and statements, labels, handlers,
+    /// names `begin` / `end` / `x.if` / .., and strings and comments with
+    /// `END;` in them.
+    fn grammar_body(tape: &[u8]) -> String {
+        struct Tape<'a>(&'a [u8], usize);
+        impl Tape<'_> {
+            fn pick(&mut self, n: usize) -> usize {
+                let b = self.0.get(self.1).copied().unwrap_or(0);
+                self.1 += 1;
+                usize::from(b) % n
+            }
+        }
+        fn expr(t: &mut Tape, depth: u32) -> String {
+            const ATOMS: &[&str] = &[
+                "1",
+                "end",
+                "begin",
+                "t.end",
+                "t.if",
+                "NEW.case",
+                "t.loop",
+                "t.begin",
+                "'END; END IF;'",
+                "`end`",
+                "IF(a, 1, 2)",
+                "REPEAT('x', 2)",
+                "NOW()",
+                "/* END; */ 2",
+                "(SELECT end FROM r LIMIT 1)",
+            ];
+            match t.pick(if depth > 2 { 1 } else { 3 }) {
+                0 => ATOMS[t.pick(ATOMS.len())].to_owned(),
+                1 => format!(
+                    "CASE WHEN {} THEN {} ELSE {} END",
+                    expr(t, depth + 1),
+                    expr(t, depth + 1),
+                    expr(t, depth + 1)
+                ),
+                _ => format!("{} + {}", expr(t, depth + 1), expr(t, depth + 1)),
+            }
+        }
+        fn stmts(t: &mut Tape, depth: u32) -> String {
+            (0..=t.pick(2))
+                .map(|_| format!("{};\n", stmt(t, depth)))
+                .collect()
+        }
+        fn stmt(t: &mut Tape, depth: u32) -> String {
+            let choices = if depth > 3 { 4 } else { 13 };
+            match t.pick(choices) {
+                0 => format!("SET NEW.end = {}", expr(t, 0)),
+                1 => format!(
+                    "SELECT start, end, {} INTO a, b, c FROM ranges -- END;\n",
+                    expr(t, 0)
+                ),
+                2 => format!("UPDATE t2 SET end = {}, begin = 1", expr(t, 0)),
+                3 => "DROP TEMPORARY TABLE IF EXISTS tmp".to_owned(),
+                4 => format!("BEGIN\n{}END", stmts(t, depth + 1)),
+                5 => format!("lbl{depth}: BEGIN\n{}END lbl{depth}", stmts(t, depth + 1)),
+                6 => format!(
+                    "IF {} THEN\n{}ELSEIF {} THEN\n{}ELSE\n{}END IF",
+                    expr(t, 0),
+                    stmts(t, depth + 1),
+                    expr(t, 0),
+                    stmts(t, depth + 1),
+                    stmts(t, depth + 1)
+                ),
+                7 => format!(
+                    "CASE {} WHEN 1 THEN\n{}ELSE\n{}END CASE",
+                    expr(t, 0),
+                    stmts(t, depth + 1),
+                    stmts(t, depth + 1)
+                ),
+                8 => format!(
+                    "l{depth}: LOOP\n{}LEAVE l{depth};\nEND LOOP l{depth}",
+                    stmts(t, depth + 1)
+                ),
+                9 => format!(
+                    "REPEAT\n{}UNTIL {} END REPEAT",
+                    stmts(t, depth + 1),
+                    expr(t, 0)
+                ),
+                10 => format!("WHILE {} DO\n{}END WHILE", expr(t, 0), stmts(t, depth + 1)),
+                11 => format!(
+                    "DECLARE CONTINUE HANDLER FOR SQLSTATE '23000', NOT FOUND {}",
+                    stmt(t, depth + 1)
+                ),
+                _ => format!(
+                    "IF NOT EXISTS (SELECT end FROM r) THEN\n{}END IF",
+                    stmts(t, depth + 1)
+                ),
+            }
+        }
+        let mut t = Tape(tape, 0);
+        format!("BEGIN\n{}END", stmts(&mut t, 0))
+    }
+
     proptest! {
         #[test]
         fn split_object_never_panics_and_equals_split_without_headers(
@@ -980,6 +1279,22 @@ mod tests {
                     prev_end = span.end;
                 }
             }
+        }
+
+        #[test]
+        fn split_object_grammar_bodies_stay_whole(tape in prop::collection::vec(any::<u8>(), 0..64)) {
+            let create = format!(
+                "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {}",
+                grammar_body(&tape)
+            );
+            let c = split_object_statements_checked(
+                &format!("{create};\nGRANT TRIGGER ON shop.* TO u;"),
+                SqlFlavor::MySql,
+                MYSQL,
+            );
+            let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+            prop_assert_eq!(texts, vec![create.as_str(), "GRANT TRIGGER ON shop.* TO u"]);
+            prop_assert!(c.balanced);
         }
 
         #[test]

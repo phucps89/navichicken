@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc dbec82b1b42286f7e8d04036c4dbc012e8f924d15ed4b4e12d61368ccb23d385 # shrinks to s = "DELIMITER $$\n"
+cc eb123c373e71241d32ecb294b86c171c1d9b0d19df50a6bd309ddf7587c3bc12 # shrinks to tape = [0, 30, 0, 56, 0, 97, 8, 11, 3, 0, 163, 0, 0, 0, 0, 0, 0, 69, 65, 0, 134]

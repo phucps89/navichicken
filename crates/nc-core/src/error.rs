@@ -410,6 +410,10 @@ pub mod codes {
     /// The edited text names another object than the one opened;
     /// `params.expected`, `params.found`.
     pub const DDL_OBJECT_RENAMED: &str = "ddl.object_renamed";
+    /// The app cannot tell where a routine, trigger or event body ends, or
+    /// one statement of the plan holds several; nothing was run. The user
+    /// can put the statements between `DELIMITER` lines. No params.
+    pub const DDL_OBJECT_BODY_UNBALANCED: &str = "ddl.object_body_unbalanced";
     /// The `DEFINER` clause names another user than the connection's, which
     /// the app does not set; `params.definer`.
     pub const DDL_DEFINER_NOT_ALLOWED: &str = "ddl.definer_not_allowed";

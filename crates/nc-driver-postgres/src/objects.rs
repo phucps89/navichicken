@@ -15,7 +15,7 @@
 
 use nc_core::ddl::{
     DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    ServerVersion, explain,
+    ServerVersion, check_plan_statements, explain, splice,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, Value, codes};
@@ -417,7 +417,7 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
     // A trigger's name is never qualified: it lives in its table's schema.
     let max_parts = if kind == ObjectKind::Trigger { 1 } else { 2 };
     let (mut schema, name, name_span) = c.name(max_parts)?;
-    let (mut table, mut signature) = (None, None);
+    let (mut table, mut table_span, mut signature) = (None, None, None);
     let follows = match kind {
         ObjectKind::View => c.next_is(&["as", "with"], &["("]),
         ObjectKind::Trigger => {
@@ -442,7 +442,8 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
                 }
                 events += 1;
             }
-            let (table_schema, t, _) = c.name(2)?;
+            let (table_schema, t, span) = c.name(2)?;
+            table_span = Some(span);
             schema = table_schema;
             table = Some(t);
             const NEXT: &[&str] = &[
@@ -479,6 +480,7 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
         or_replace,
         name_span,
         table,
+        table_span,
     })
 }
 
@@ -730,7 +732,12 @@ fn identity_type(t: &str) -> Option<String> {
 ///   constraint trigger (which PG never replaces), `DROP TRIGGER .. ON` its
 ///   table, then the `CREATE`.
 ///
-/// Statements after the `CREATE` run as written.
+/// When editing, the `CREATE` gets the original's `"schema"."name"` at the
+/// header's `name_span` (a trigger: its table's, at the table's span), so
+/// the session's `search_path` does not pick the object.
+///
+/// Statements after the `CREATE` run as written. A step that is not one
+/// statement is refused ([`check_plan_statements`]).
 pub(crate) fn plan(
     edit: &ObjectEdit,
     statements: &[String],
@@ -755,6 +762,20 @@ pub(crate) fn plan(
         None => steps.push(run(create.clone(), explain::PG_CREATE_OBJECT, false)),
         Some(original) => {
             h.check_identity(original, original.schema.as_deref())?;
+            // The original's qualified name (a trigger's: its table's), so
+            // the session's `search_path` does not pick the object.
+            let in_schema = |name: &str| {
+                PgDialect.qualified(&TableRef {
+                    database: original.database.clone(),
+                    schema: original.schema.clone(),
+                    name: name.to_owned(),
+                })
+            };
+            let edits = match (&h.table, h.table_span) {
+                (Some(table), Some(span)) => vec![(span, in_schema(table))],
+                _ => vec![(h.name_span, in_schema(&h.name))],
+            };
+            let create = &splice(create, edits);
             let drop = || {
                 render(&ObjectOp::DropObject {
                     object: original.clone(),
@@ -798,7 +819,9 @@ pub(crate) fn plan(
     for sql in rest {
         steps.push(run(sql.clone(), explain::PG_OBJECT_STATEMENT, false));
     }
-    Ok(ObjectPlan::new(steps))
+    let plan = ObjectPlan::new(steps);
+    check_plan_statements(&plan, &edit.text, SqlFlavor::Postgres)?;
+    Ok(plan)
 }
 
 /// `CREATE [OR REPLACE] CONSTRAINT TRIGGER ..`.
@@ -1160,6 +1183,7 @@ mod tests {
                 or_replace: false,
                 name_span: (12, 29),
                 table: None,
+                table_span: None,
             }
         );
         assert_eq!(name_text(stmt), "\"My \"\"S\"\"\".\"vüe\"");
@@ -1489,7 +1513,7 @@ mod tests {
     fn pg_same_signature_or_replace_and_changed_signature_drop_create() {
         let f = original(ObjectKind::Function, "f", Some("a integer, b text"));
         // Same identity, other spelling: OR REPLACE inserted.
-        let text = "CREATE FUNCTION s.f(x int4, y text DEFAULT 'CREATE') RETURNS int LANGUAGE sql AS $$ SELECT 1 $$";
+        let text = "CREATE FUNCTION \"s\".\"f\"(x int4, y text DEFAULT 'CREATE') RETURNS int LANGUAGE sql AS $$ SELECT 1 $$";
         let p = plan_of(Some(f.clone()), text, 16).unwrap();
         assert!(!p.recreates);
         assert_eq!(
@@ -1502,21 +1526,19 @@ mod tests {
             )]
         );
         // Already OR REPLACE: as written; a view too.
-        let text =
-            "CREATE OR REPLACE FUNCTION s.f(integer, text) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        let text = "CREATE OR REPLACE FUNCTION \"s\".\"f\"(integer, text) RETURNS int LANGUAGE sql AS 'SELECT 1'";
         assert_eq!(
             runs(&plan_of(Some(f.clone()), text, 12).unwrap())[0].0,
             text
         );
         let view = original(ObjectKind::View, "v", None);
         assert_eq!(
-            runs(&plan_of(Some(view), "CREATE VIEW \"s\".v AS SELECT 1", 12).unwrap())[0].0,
-            "CREATE OR REPLACE VIEW \"s\".v AS SELECT 1"
+            runs(&plan_of(Some(view), "CREATE VIEW \"s\".\"v\" AS SELECT 1", 12).unwrap())[0].0,
+            "CREATE OR REPLACE VIEW \"s\".\"v\" AS SELECT 1"
         );
         // Changed signature: DROP of the original overload, then CREATE,
         // both recreating, in one transaction.
-        let text =
-            "CREATE OR REPLACE FUNCTION s.f(a bigint) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        let text = "CREATE OR REPLACE FUNCTION \"s\".\"f\"(a bigint) RETURNS int LANGUAGE sql AS 'SELECT 1'";
         let p = plan_of(Some(f), text, 16).unwrap();
         assert!(p.recreates);
         assert_eq!(
@@ -1545,13 +1567,14 @@ mod tests {
     #[test]
     fn pg_trigger_or_replace_from_14() {
         let trg = original(ObjectKind::Trigger, "trg", None);
-        let text = "CREATE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()";
+        let text =
+            "CREATE TRIGGER trg BEFORE INSERT ON \"s\".\"t\" FOR EACH ROW EXECUTE FUNCTION s.fn()";
         let p = plan_of(Some(trg.clone()), text, 14).unwrap();
         assert!(!p.recreates);
         assert_eq!(
             runs(&p),
             [step(
-                "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()",
+                "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON \"s\".\"t\" FOR EACH ROW EXECUTE FUNCTION s.fn()",
                 false,
                 explain::PG_REPLACE_OBJECT,
                 "trg"
@@ -1576,10 +1599,61 @@ mod tests {
         };
         assert_eq!(statement.params["table"], "t");
         // PG refuses CREATE OR REPLACE CONSTRAINT TRIGGER: DROP + CREATE.
-        let text = "CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()";
+        let text = "CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON \"s\".\"t\" FOR EACH ROW EXECUTE FUNCTION s.fn()";
         let p = plan_of(Some(trg), text, 16).unwrap();
         assert_eq!(runs(&p)[1].0, text);
         assert!(p.recreates);
+    }
+
+    /// Review I2: an edit writes the original's qualified name (and a
+    /// trigger's qualified table) into the CREATE, so the session's
+    /// `search_path` does not decide which object it replaces.
+    #[test]
+    fn edit_qualifies_the_original_name() {
+        let view = original(ObjectKind::View, "v", None);
+        assert_eq!(
+            runs(&plan_of(Some(view), "CREATE VIEW v AS SELECT 1 AS v", 16).unwrap())[0].0,
+            "CREATE OR REPLACE VIEW \"s\".\"v\" AS SELECT 1 AS v"
+        );
+        let f = original(ObjectKind::Function, "f", Some("integer"));
+        let text = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT f(1)'";
+        assert_eq!(
+            runs(&plan_of(Some(f.clone()), text, 16).unwrap())[0].0,
+            "CREATE OR REPLACE FUNCTION \"s\".\"f\"(a int) RETURNS int LANGUAGE sql AS 'SELECT f(1)'"
+        );
+        let text = "CREATE FUNCTION f(a bigint) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        assert_eq!(
+            runs(&plan_of(Some(f), text, 16).unwrap())[1].0,
+            "CREATE FUNCTION \"s\".\"f\"(a bigint) RETURNS int LANGUAGE sql AS 'SELECT 1'"
+        );
+        let trg = original(ObjectKind::Trigger, "trg", None);
+        let text = "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION fn()";
+        assert_eq!(
+            runs(&plan_of(Some(trg.clone()), text, 16).unwrap())[0].0,
+            "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON \"s\".\"t\" FOR EACH ROW EXECUTE FUNCTION fn()"
+        );
+        assert_eq!(
+            runs(&plan_of(Some(trg), text, 12).unwrap())[1].0,
+            "CREATE TRIGGER trg BEFORE INSERT ON \"s\".\"t\" FOR EACH ROW EXECUTE FUNCTION fn()"
+        );
+        // New: as written.
+        let text = "CREATE VIEW v AS SELECT 1";
+        assert_eq!(runs(&plan_of(None, text, 16).unwrap())[0].0, text);
+    }
+
+    /// A step holding several statements is refused (review I1).
+    #[test]
+    fn several_statements_in_one_step_are_refused() {
+        let stmt = "CREATE VIEW v AS SELECT 1; DROP TABLE t".to_owned();
+        let edit = ObjectEdit {
+            original: None,
+            kind: ObjectKind::View,
+            database: "app".into(),
+            schema: Some("s".into()),
+            text: stmt.clone(),
+        };
+        let e = plan(&edit, std::slice::from_ref(&stmt), &pg(16)).unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
     }
 
     #[test]
@@ -1646,7 +1720,10 @@ mod tests {
         .unwrap();
         let r = runs(&p);
         assert_eq!(r.len(), 3);
-        assert!(r[0].0.starts_with("CREATE OR REPLACE FUNCTION s.f()"));
+        assert!(
+            r[0].0
+                .starts_with("CREATE OR REPLACE FUNCTION \"s\".\"f\"()")
+        );
         assert_eq!(
             r[1],
             step(
