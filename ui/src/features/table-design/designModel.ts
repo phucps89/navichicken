@@ -378,3 +378,46 @@ export function issuesByElement(issues: ValidationIssue[]): Map<string, Validati
   }
   return map;
 }
+
+/**
+ * `draft` with the elements `ids` named as in `original` again ("Drop it" on
+ * a rename swap that may have run); keys follow their columns back.
+ */
+export function undoRenames(draft: Table, original: Table, ids: string[]): Table {
+  const back = <T extends { id: string; name: string }>(list: T[], from: T[]): T[] =>
+    list.map((e) => {
+      const old = ids.includes(e.id) ? from.find((o) => o.id === e.id) : undefined;
+      return old ? { ...e, name: old.name } : e;
+    });
+  const columns = back(draft.columns, original.columns);
+  const map = new Map(draft.columns.map((c, i) => [c.name, columns[i]!.name]));
+  const f: Rename = (name) => map.get(name) ?? name;
+  return {
+    ...draft,
+    columns,
+    primary_key: draft.primary_key && pkRefs(draft.primary_key, f),
+    indexes: back(draft.indexes, original.indexes).map((i) => indexRefs(i, f)),
+    foreign_keys: back(draft.foreign_keys, original.foreign_keys).map((fk) => fkRefs(fk, f, draft.table)),
+    checks: back(draft.checks, original.checks),
+  };
+}
+
+/**
+ * `server` under the ids of `draft`'s elements of the same name (the table's
+ * too), so that a diff from it to `draft` reads what is left as changes to
+ * those elements: a new table read after its first apply.
+ */
+export function withDraftIds(server: Table, draft: Table): Table {
+  const ids = <T extends { id: string; name: string }>(list: T[], mine: T[]): T[] =>
+    list.map((e) => ({ ...e, id: mine.find((m) => m.name === e.name)?.id ?? e.id }));
+  return {
+    ...server,
+    id: draft.id,
+    columns: ids(server.columns, draft.columns),
+    // A table has one primary key, whatever its name.
+    primary_key: server.primary_key && { ...server.primary_key, id: draft.primary_key?.id ?? server.primary_key.id },
+    indexes: ids(server.indexes, draft.indexes),
+    foreign_keys: ids(server.foreign_keys, draft.foreign_keys),
+    checks: ids(server.checks, draft.checks),
+  };
+}

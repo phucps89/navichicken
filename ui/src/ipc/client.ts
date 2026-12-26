@@ -58,18 +58,28 @@ const REASON_MESSAGES: Partial<Record<string, readonly string[]>> = {
   "ddl.probe_failed": ["outcome_unknown"],
 };
 
+/** The element a `ddl.unsupported_attribute` is about, by the param naming it (else a column). */
+const ATTRIBUTE_OWNERS = ["index", "foreign_key", "check", "primary_key", "table"] as const;
+
 /**
  * The translation key of an error. A query timeout whose statement could not
  * be stopped (`outcome_unknown`) gets its own message: it may have completed.
  * A lost connection says the statement may have run unless the driver reports
  * it was never sent (`outcome = not_sent`).
  * Some codes pick their sentence by `params.reason` ([`REASON_MESSAGES`]).
+ * `ddl.unsupported_attribute` says what to change for an attribute it knows,
+ * else names the element's kind (keys tried in order).
  */
-function messageKey(e: IpcError): string {
+function messageKey(e: IpcError): string | string[] {
   if (e.code === "run.timeout" && e.params.outcome_unknown === "true") return "errors.run.timeout_outcome_unknown";
   // Any other outcome (none, "unknown", a value this UI does not know) may have run.
   if (e.code === "session.connection_lost" && e.params.outcome === "not_sent") {
     return "errors.session.connection_lost_not_sent";
+  }
+  if (e.code === "ddl.unsupported_attribute") {
+    const owner = ATTRIBUTE_OWNERS.find((kind) => e.params[kind] !== undefined);
+    const keys = [`errors.ddl.unsupported_attribute_${e.params.attribute}`];
+    return [...keys, ...(owner ? [`errors.ddl.unsupported_attribute_${owner}`] : []), "errors.ddl.unsupported_attribute"];
   }
   const reason = e.params.reason;
   if (reason && REASON_MESSAGES[e.code]?.includes(reason)) return `errors.${e.code}_${reason}`;

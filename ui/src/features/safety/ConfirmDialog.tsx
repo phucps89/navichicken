@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { ConfirmItem_Serialize, ConfirmReasonView, Environment } from "@/ipc/bindings";
+import type { ConfirmItem_Serialize, ConfirmReasonView, DdlItemInfo, Environment } from "@/ipc/bindings";
 import { errorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { EnvBadge } from "./EnvBadge";
@@ -56,11 +56,28 @@ function isDataLoss(reason: ConfirmReasonView): boolean {
   return reason.kind === "dangerous" && reason.reason.t === "data_loss";
 }
 
+/** A DDL statement's labels: its impact, a red data-loss badge, and the explanation. */
+export function DdlLabels({ ddl, impact = ddl.impact, note }: { ddl: DdlItemInfo; impact?: DdlItemInfo["impact"]; note?: string }) {
+  const { t } = useTranslation();
+  return (
+    <div className="mt-1 grid gap-1 text-xs">
+      <p className="flex flex-wrap gap-1">
+        <span className="rounded border px-1">{t(`ddl.impact.${impact}`)}</span>
+        {ddl.data_loss ? <span className="rounded bg-red-600 px-1 text-white">{t("ddl.data_loss")}</span> : null}
+      </p>
+      <p className="text-muted-foreground">{t(`ddl.explain.${ddl.explain_key}`, { replace: ddl.params })}</p>
+      {note ? <p className="text-red-600">{note}</p> : null}
+    </div>
+  );
+}
+
 /**
  * Asks before statements the safety gate held back run (spec §10). Shows the
  * connection and its environment, each statement (its preview, as the backend
  * gave it) with the translated reason, and a field for every name that must
  * be typed back exactly (case-sensitive) before the confirm button enables.
+ * A DDL statement also shows its labels ([`DdlLabels`]); when one may lose
+ * data, a red banner says so, in every environment.
  *
  * Cancel has the focus at first; Escape cancels. Enter never confirms: only a
  * click or Space on the confirm button does. `subject` names the items:
@@ -85,6 +102,7 @@ export function ConfirmDialog({
   const names = useMemo(() => [...new Set(items.flatMap((i) => (i.type_name ? [i.type_name] : [])))], [items]);
   const [typed, setTyped] = useState<Record<string, string>>({});
   const ready = names.every((name) => typed[name] === name);
+  const dataLoss = items.some((i) => i.ddl?.data_loss);
 
   return (
     <AlertDialog.Root
@@ -117,6 +135,11 @@ export function ConfirmDialog({
             <EnvBadge environment={connection.environment} />
             <span className="truncate font-medium">{connection.name}</span>
           </p>
+          {dataLoss ? (
+            <p role="alert" className="rounded border border-red-600 bg-red-600/10 px-2 py-1 text-sm font-medium text-red-600">
+              {t("safety.confirm.data_loss_banner")}
+            </p>
+          ) : null}
           <ul
             aria-label={t(subject === "operation" ? "safety.confirm.operations" : "safety.confirm.statements")}
             className="grid max-h-80 gap-2 overflow-auto"
@@ -132,6 +155,7 @@ export function ConfirmDialog({
                 <pre className="mt-1 max-h-40 overflow-auto font-mono text-xs break-all whitespace-pre-wrap">
                   {item.sql_preview}
                 </pre>
+                {item.ddl ? <DdlLabels ddl={item.ddl} /> : null}
               </li>
             ))}
           </ul>
@@ -205,7 +229,8 @@ export function GatedCallHost() {
   return dialog.kind === "confirm" ? (
     <ConfirmDialog
       key={dialog.id}
-      subject="operation"
+      // Designer DDL are statements; Redis / MongoDB items are operations.
+      subject={dialog.items.some((i) => i.ddl) ? "statement" : "operation"}
       connection={dialog.connection}
       items={dialog.items}
       onConfirm={() => dialog.answer(true)}

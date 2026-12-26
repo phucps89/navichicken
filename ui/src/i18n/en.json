@@ -87,7 +87,6 @@
   "table_design": {
     "tab_title": "Design: {{name}}",
     "new_tab_title": "New table",
-    "placeholder": "This section is not available yet.",
     "title": "Design: {{name}}",
     "table_name": "Table name",
     "sub": {
@@ -215,6 +214,37 @@
       "overrides": "The conversion resets the charset and collation edited here on: {{columns}}.",
       "overrides_default": "The conversion overrides the default charset and collation edited here.",
       "sets_default": "Set by the conversion. Remove the conversion to edit."
+    },
+    "statements": "Statements to run",
+    "statement_n": "Statement {{n}}",
+    "needs_lock": "Needs a lock",
+    "open_in_editor": "Open in editor",
+    "apply": "Apply",
+    "applying": "Applying…",
+    "algorithm_refused": "The server refused to run this statement online, so it now runs with a table lock.",
+    "lock_required": "These statements lock or rewrite the table",
+    "lock_required_description": "They run only if you choose Run with lock. Then check the preview and apply again.",
+    "run_with_lock": "Run with lock",
+    "run_again_with_lock": "Run again with lock",
+    "partially_applied": "{{executed}} of {{total}} statements ran before the error. The table was read again, and the preview now shows only what is left.",
+    "changed_on_server": "The table was changed on the server since it was opened.",
+    "reload": "Reload",
+    "table_gone": "This table no longer exists on the server.",
+    "keep_as_new": "Keep as new table",
+    "stale_dropped": "This table was dropped elsewhere.",
+    "stale_renamed": "This table was renamed elsewhere.",
+    "unsaved_before_apply": "The draft could not be saved before the apply. If the app stops during it, the draft cannot be recovered precisely.",
+    "conflicts": "Conflicts with the server",
+    "conflict": {
+      "removed_on_server": "{{name}} was removed on the server; your changes to it are gone.",
+      "changed_on_server": "{{name}}: {{field}} was changed on the server. The server's value is kept; yours was {{value}}.",
+      "name_taken": "{{name}}: something on the server now has this name.",
+      "swap_may_have_run": "{{name}}: this rename swap may already have run; the server looks the same either way.",
+      "use_mine": "Use mine",
+      "dismiss": "Dismiss",
+      "keep_pending": "Keep pending",
+      "drop_swap": "Drop it",
+      "empty_value": "(none)"
     }
   },
   "object_editor": {
@@ -235,7 +265,9 @@
     "title": "Settings",
     "description": "Changes apply immediately.",
     "language": "Language",
-    "theme": "Theme"
+    "theme": "Theme",
+    "ddl_lock_timeout": "DDL lock timeout (seconds)",
+    "ddl_lock_timeout_hint": "How long a table change waits for a lock before it gives up (1–600 s)."
   },
   "language": {
     "system": "System default",
@@ -442,6 +474,30 @@
       "referenced_by_other_table": "The column {{column}} is referenced by foreign keys of other tables ({{tables}}), so it cannot be dropped, retyped or taken out of the primary key here.",
       "read_only_element": "{{name}} cannot be edited in the designer.",
       "unsupported_attribute": "The column {{column}} has an attribute the app cannot reproduce ({{attribute}}); changing the column would lose it.",
+      "unsupported_attribute_index": "The index {{index}} has an attribute the app cannot reproduce ({{attribute}}); changing the index would lose it.",
+      "unsupported_attribute_foreign_key": "The foreign key {{foreign_key}} has an attribute the app cannot reproduce ({{attribute}}); changing the foreign key would lose it.",
+      "unsupported_attribute_check": "The check {{check}} has an attribute the app cannot reproduce ({{attribute}}); changing the check would lose it.",
+      "unsupported_attribute_primary_key": "The primary key has an attribute the app cannot reproduce ({{attribute}}); changing the key would lose it.",
+      "unsupported_attribute_table": "The table {{table}} has an attribute the app cannot reproduce ({{attribute}}); this change would lose it.",
+      "unsupported_attribute_default": "The default of {{column}} cannot be written so that it stays only a default. Use one value, the current time or one expression in parentheses.",
+      "unsupported_attribute_generated": "The generated column {{column}} cannot be created or changed this way here. Use one stored expression, or change it outside the app.",
+      "unsupported_attribute_on_update": "The ON UPDATE of {{column}} cannot be reproduced. Use the current time (CURRENT_TIMESTAMP), or remove it.",
+      "unsupported_attribute_identity": "{{column}} cannot get this identity here. Remove it (MySQL uses auto-increment instead), or add it outside the app.",
+      "unsupported_attribute_timestamp_without_default": "The TIMESTAMP column {{column}} is NOT NULL without a default, so this server would give it a default and an ON UPDATE of its own. Add a default, or allow NULL.",
+      "unsupported_attribute_nullability": "The server cannot be given this NULL / NOT NULL setting for {{column}} (a PostgreSQL identity column must be NOT NULL; MariaDB takes none for a generated column). Change Nullable back.",
+      "unsupported_attribute_primary_key_nullable": "{{column}} is in the primary key, so it cannot allow NULL. Clear Nullable, or take the column out of the key.",
+      "unsupported_attribute_descending": "This server version ignores DESC in an index ({{column}} in {{index}}). Remove DESC.",
+      "unsupported_attribute_using_hash": "Only MEMORY and NDB tables have HASH indexes, so {{index}} would get another type. Choose BTREE.",
+      "unsupported_attribute_prefix_length": "The prefix length of {{column}} in {{index}} cannot be reproduced: PostgreSQL has none, and on MySQL it must be shorter than the column. Remove or shorten it.",
+      "unsupported_attribute_expression": "The expression of {{column}} is not one expression the app can write back safely. Write it as a single expression.",
+      "unsupported_attribute_index_type": "The index {{index}} uses a method the app cannot write. Choose one from the list.",
+      "unsupported_attribute_engine": "The table's storage engine does not keep foreign keys, so {{foreign_key}} would be dropped without a word. Use InnoDB, or remove the foreign key.",
+      "unsupported_attribute_unique_constraint": "{{index}} is a unique constraint, which can only be a plain unique index (B-tree, columns only, no DESC or WHERE). Remove those parts, or make it an index.",
+      "unsupported_attribute_not_valid": "The server holds {{column}} as NOT VALID (existing rows not checked); a new version would be checked against every row. Keep it unchanged, or change it outside the app.",
+      "unsupported_attribute_include": "{{index}} may include the column {{column}} (INCLUDE), so dropping the column would drop it too. Remove the index in the design first, or keep the column.",
+      "unsupported_attribute_invalid_index": "The table has an invalid index (left by a failed concurrent build) that this change would rebuild. Drop or rebuild it outside the app first.",
+      "unsupported_attribute_charset": "PostgreSQL has no character set per column ({{column}}). Clear it.",
+      "unsupported_attribute_auto_increment": "PostgreSQL has no AUTO_INCREMENT ({{column}}). Use an identity instead.",
       "reorder_unsupported": "This database cannot change the order of columns.",
       "check_unsupported": "This server version ({{version}}) does not enforce CHECK constraints.",
       "fk_needs_index": "The foreign key {{foreign_key}} needs an index whose first columns are {{columns}}, in that order. Add one, or keep the one it has.",
@@ -510,7 +566,8 @@
       "description_operations_one": "{{count}} operation on {{connection}} needs your confirmation. Nothing has run yet.",
       "description_operations_other": "{{count}} operations on {{connection}} need your confirmation. Nothing has run yet.",
       "operations": "Operations to confirm",
-      "item_operation": "Operation {{n}}: {{reason}}"
+      "item_operation": "Operation {{n}}: {{reason}}",
+      "data_loss_banner": "Some statements may lose data. Check them before you confirm."
     },
     "blocked": {
       "title": "Not run"

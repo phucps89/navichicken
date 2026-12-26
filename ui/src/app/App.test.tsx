@@ -93,6 +93,8 @@ function installIpc() {
         return ["orders"];
       case "completion_schema":
         return [];
+      case "get_ddl_settings":
+        return { lock_timeout_secs: 5 };
       default:
         throw { code: "test.unknown_command", params: {}, detail: cmd };
     }

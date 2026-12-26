@@ -87,7 +87,6 @@
   "table_design": {
     "tab_title": "Thiết kế: {{name}}",
     "new_tab_title": "Bảng mới",
-    "placeholder": "Phần này chưa dùng được.",
     "title": "Thiết kế: {{name}}",
     "table_name": "Tên bảng",
     "sub": {
@@ -215,6 +214,37 @@
       "overrides": "Việc chuyển đổi đặt lại charset và collation đã sửa ở đây của: {{columns}}.",
       "overrides_default": "Việc chuyển đổi ghi đè charset và collation mặc định đã sửa ở đây.",
       "sets_default": "Do chuyển đổi quyết định. Bỏ chuyển đổi để sửa."
+    },
+    "statements": "Câu lệnh sẽ chạy",
+    "statement_n": "Câu lệnh {{n}}",
+    "needs_lock": "Cần khoá",
+    "open_in_editor": "Mở trong trình soạn thảo",
+    "apply": "Áp dụng",
+    "applying": "Đang áp dụng…",
+    "algorithm_refused": "Máy chủ từ chối chạy câu lệnh này trực tuyến, nên giờ nó chạy với khoá bảng.",
+    "lock_required": "Các câu lệnh này khoá hoặc ghi lại toàn bộ bảng",
+    "lock_required_description": "Chúng chỉ chạy khi bạn chọn Chạy có khoá. Sau đó hãy xem lại bản xem trước và áp dụng lần nữa.",
+    "run_with_lock": "Chạy có khoá",
+    "run_again_with_lock": "Chạy lại có khoá",
+    "partially_applied": "{{executed}} trên {{total}} câu lệnh đã chạy trước khi lỗi. Bảng đã được đọc lại, và bản xem trước giờ chỉ còn phần chưa chạy.",
+    "changed_on_server": "Bảng đã bị thay đổi trên máy chủ kể từ khi mở.",
+    "reload": "Tải lại",
+    "table_gone": "Bảng này không còn trên máy chủ.",
+    "keep_as_new": "Giữ thành bảng mới",
+    "stale_dropped": "Bảng này đã bị xoá ở nơi khác.",
+    "stale_renamed": "Bảng này đã bị đổi tên ở nơi khác.",
+    "unsaved_before_apply": "Không lưu được bản nháp trước khi áp dụng. Nếu ứng dụng dừng giữa chừng, bản nháp không khôi phục chính xác được.",
+    "conflicts": "Xung đột với máy chủ",
+    "conflict": {
+      "removed_on_server": "{{name}} đã bị xoá trên máy chủ; các thay đổi của bạn cho nó không còn.",
+      "changed_on_server": "{{name}}: {{field}} đã bị thay đổi trên máy chủ. Giá trị của máy chủ được giữ; giá trị của bạn là {{value}}.",
+      "name_taken": "{{name}}: trên máy chủ đã có thứ khác mang tên này.",
+      "swap_may_have_run": "{{name}}: việc hoán đổi tên này có thể đã chạy; máy chủ trông giống hệt nhau dù đã chạy hay chưa.",
+      "use_mine": "Dùng của tôi",
+      "dismiss": "Bỏ qua",
+      "keep_pending": "Giữ chờ áp dụng",
+      "drop_swap": "Bỏ hoán đổi",
+      "empty_value": "(trống)"
     }
   },
   "object_editor": {
@@ -235,7 +265,9 @@
     "title": "Cài đặt",
     "description": "Thay đổi được áp dụng ngay.",
     "language": "Ngôn ngữ",
-    "theme": "Giao diện"
+    "theme": "Giao diện",
+    "ddl_lock_timeout": "Thời gian chờ khoá DDL (giây)",
+    "ddl_lock_timeout_hint": "Thời gian một thay đổi bảng chờ khoá trước khi bỏ cuộc (1–600 giây)."
   },
   "language": {
     "system": "Theo hệ thống",
@@ -442,6 +474,30 @@
       "referenced_by_other_table": "Cột {{column}} đang được khoá ngoại của bảng khác tham chiếu ({{tables}}), nên không thể xoá, đổi kiểu hoặc bỏ khỏi khoá chính ở đây.",
       "read_only_element": "Không thể sửa {{name}} trong trình thiết kế.",
       "unsupported_attribute": "Cột {{column}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa cột này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_index": "Chỉ mục {{index}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa chỉ mục này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_foreign_key": "Khoá ngoại {{foreign_key}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa khoá ngoại này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_check": "Ràng buộc check {{check}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa check này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_primary_key": "Khoá chính có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); sửa khoá này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_table": "Bảng {{table}} có thuộc tính mà ứng dụng không tái tạo được ({{attribute}}); thay đổi này sẽ làm mất thuộc tính đó.",
+      "unsupported_attribute_default": "Giá trị mặc định của {{column}} không viết được sao cho nó chỉ là giá trị mặc định. Hãy dùng một giá trị, thời điểm hiện tại hoặc một biểu thức trong ngoặc.",
+      "unsupported_attribute_generated": "Cột sinh {{column}} không tạo hay sửa được theo cách này ở đây. Hãy dùng một biểu thức lưu sẵn (STORED), hoặc sửa bên ngoài ứng dụng.",
+      "unsupported_attribute_on_update": "ON UPDATE của {{column}} không tái tạo được. Hãy dùng thời điểm hiện tại (CURRENT_TIMESTAMP), hoặc bỏ nó.",
+      "unsupported_attribute_identity": "{{column}} không nhận được identity này ở đây. Hãy bỏ nó (MySQL dùng auto-increment thay thế), hoặc thêm bên ngoài ứng dụng.",
+      "unsupported_attribute_timestamp_without_default": "Cột TIMESTAMP {{column}} là NOT NULL mà không có giá trị mặc định, nên máy chủ này sẽ tự gán cho nó giá trị mặc định và ON UPDATE. Hãy thêm giá trị mặc định, hoặc cho phép NULL.",
+      "unsupported_attribute_nullability": "Không đặt được NULL / NOT NULL này cho {{column}} (cột identity của PostgreSQL phải là NOT NULL; MariaDB không nhận thiết lập nào cho cột sinh). Hãy đổi Nullable lại như cũ.",
+      "unsupported_attribute_primary_key_nullable": "{{column}} nằm trong khoá chính nên không được cho phép NULL. Hãy bỏ Nullable, hoặc đưa cột ra khỏi khoá.",
+      "unsupported_attribute_descending": "Phiên bản máy chủ này bỏ qua DESC trong chỉ mục ({{column}} trong {{index}}). Hãy bỏ DESC.",
+      "unsupported_attribute_using_hash": "Chỉ bảng MEMORY và NDB mới có chỉ mục HASH, nên {{index}} sẽ thành kiểu khác. Hãy chọn BTREE.",
+      "unsupported_attribute_prefix_length": "Độ dài tiền tố của {{column}} trong {{index}} không tái tạo được: PostgreSQL không có, còn trên MySQL nó phải ngắn hơn cột. Hãy bỏ hoặc rút ngắn nó.",
+      "unsupported_attribute_expression": "Biểu thức của {{column}} không phải một biểu thức mà ứng dụng viết lại an toàn được. Hãy viết nó thành một biểu thức duy nhất.",
+      "unsupported_attribute_index_type": "Chỉ mục {{index}} dùng phương thức mà ứng dụng không viết được. Hãy chọn một phương thức trong danh sách.",
+      "unsupported_attribute_engine": "Storage engine của bảng không giữ khoá ngoại, nên {{foreign_key}} sẽ bị bỏ mà không báo. Hãy dùng InnoDB, hoặc xoá khoá ngoại này.",
+      "unsupported_attribute_unique_constraint": "{{index}} là ràng buộc unique, chỉ có thể là một chỉ mục unique thường (B-tree, chỉ gồm cột, không DESC hay WHERE). Hãy bỏ các phần đó, hoặc đổi thành chỉ mục.",
+      "unsupported_attribute_not_valid": "Máy chủ giữ {{column}} ở trạng thái NOT VALID (chưa kiểm các dòng hiện có); bản mới sẽ bị kiểm trên mọi dòng. Hãy giữ nguyên, hoặc sửa bên ngoài ứng dụng.",
+      "unsupported_attribute_include": "{{index}} có thể chứa cột {{column}} (INCLUDE), nên xoá cột sẽ xoá luôn chỉ mục. Hãy xoá chỉ mục trong thiết kế trước, hoặc giữ cột.",
+      "unsupported_attribute_invalid_index": "Bảng có một chỉ mục không hợp lệ (do lần tạo đồng thời bị lỗi để lại) mà thay đổi này sẽ dựng lại. Hãy xoá hoặc dựng lại nó bên ngoài ứng dụng trước.",
+      "unsupported_attribute_charset": "PostgreSQL không có bộ ký tự riêng cho từng cột ({{column}}). Hãy xoá nó.",
+      "unsupported_attribute_auto_increment": "PostgreSQL không có AUTO_INCREMENT ({{column}}). Hãy dùng identity thay thế.",
       "reorder_unsupported": "Cơ sở dữ liệu này không hỗ trợ đổi thứ tự cột.",
       "check_unsupported": "Phiên bản máy chủ này ({{version}}) không áp dụng ràng buộc CHECK.",
       "fk_needs_index": "Khoá ngoại {{foreign_key}} cần một chỉ mục có các cột đầu tiên là {{columns}}, theo đúng thứ tự đó. Hãy thêm một chỉ mục như vậy, hoặc giữ lại chỉ mục nó đang có.",
@@ -510,7 +566,8 @@
       "description_operations_one": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
       "description_operations_other": "{{count}} thao tác trên {{connection}} cần bạn xác nhận. Chưa có gì được chạy.",
       "operations": "Các thao tác cần xác nhận",
-      "item_operation": "Thao tác {{n}}: {{reason}}"
+      "item_operation": "Thao tác {{n}}: {{reason}}",
+      "data_loss_banner": "Một số câu lệnh có thể làm mất dữ liệu. Hãy kiểm tra trước khi xác nhận."
     },
     "blocked": {
       "title": "Không chạy"

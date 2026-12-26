@@ -390,7 +390,8 @@ describe("designer sub-tabs", () => {
     expect(await within(screen.getByRole("group", { name: "fk" })).findByText(/needs an index/)).toBeInTheDocument();
     const list = screen.getByRole("list", { name: "Problems" });
     expect(list).toHaveTextContent("5.7.44");
-    expect(list).toHaveTextContent("cannot reproduce (expression)");
+    // (Task 19) An unsupported attribute says what to change.
+    expect(list).toHaveTextContent("Write it as a single expression");
     expect(list).not.toHaveTextContent("needs an index");
   });
 

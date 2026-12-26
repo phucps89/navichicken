@@ -1,7 +1,8 @@
+import { AlertDialog } from "radix-ui";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { type Tab, useTabs } from "@/app/tabsStore";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ConnectionClosedBar, useConnectionUsable } from "@/features/connections/ConnectionClosed";
@@ -13,6 +14,7 @@ import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { ChecksPanel } from "./ChecksPanel";
 import { ColumnsGrid, PLACED_FIELDS } from "./ColumnsGrid";
+import { ConflictsPanel } from "./ConflictsPanel";
 import {
   followTableRename,
   issuesByElement,
@@ -25,9 +27,11 @@ import type { TableDesignState } from "./designTabState";
 import { ForeignKeysPanel } from "./ForeignKeysPanel";
 import { IndexesPanel } from "./IndexesPanel";
 import { OptionsPanel } from "./OptionsPanel";
+import { PreviewPanel } from "./PreviewPanel";
 import { designRequest, usePreview } from "./queries";
 import { SummaryBar } from "./SummaryBar";
 import { typeSuggestions } from "./typeSuggestions";
+import { useApplyDesign } from "./useApplyDesign";
 
 const SECTIONS = ["columns", "indexes", "foreign_keys", "checks", "options", "ddl"] as const;
 
@@ -41,6 +45,7 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
   const usable = useConnectionUsable(tab.connId);
   const design = tab.design;
   const preview = usePreview(tab.connId, design && active && usable ? designRequest(design) : null);
+  const applying = useApplyDesign(tab, connection, preview.data);
   if (!design) return null;
 
   const { draft, isNew } = design;
@@ -69,6 +74,13 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
   const panel = { design, locked: readOnly, issues, onEdit: editDraft, onRestore: restore, id: `design-${tab.id}` };
   const connId = tab.connId ?? "";
   const enabled = active && usable && tab.connId !== null;
+  const { notice } = applying;
+  // The preview read the table under another fingerprint: it changed on the server (or was dropped).
+  const changedOnServer =
+    notice?.kind === "changed_on_server" || (!isNew && preview.data !== undefined && preview.data.server_fingerprint !== design.fingerprint);
+  const canApply =
+    !readOnly && enabled && !applying.busy && !applying.swapOpen && !changedOnServer && preview.data?.issues.length === 0;
+  const close = () => useTabs.getState().close(tab.id);
 
   // No issue is dropped: whatever has no row in the shown section is listed above it.
   const rows = {
@@ -96,6 +108,50 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
           {t("errors.safety.read_only_blocked")}
         </p>
       ) : null}
+      <div className="grid gap-1 px-2 text-xs empty:hidden">
+        {applying.unsaved ? <p className="text-destructive">{t("table_design.unsaved_before_apply")}</p> : null}
+        {applying.partial ? <p className="font-medium text-amber-700">{t("table_design.partially_applied", applying.partial)}</p> : null}
+        {notice?.kind === "error" ? <p className="text-destructive">{errorText(notice.error)}</p> : null}
+        {notice?.kind === "retry_with_lock" ? (
+          <Banner text={errorText(notice.error)} actions={[[t("table_design.run_again_with_lock"), () => void applying.retryWithLock()]]} />
+        ) : null}
+        {changedOnServer ? (
+          <Banner text={t("table_design.changed_on_server")} actions={[[t("table_design.reload"), () => void applying.reload()]]} />
+        ) : null}
+        {notice?.kind === "table_gone" ? (
+          <Banner
+            text={t("table_design.table_gone")}
+            actions={[
+              [t("common.close"), close],
+              [t("table_design.keep_as_new"), applying.keepAsNew],
+            ]}
+          />
+        ) : null}
+        {tab.designStale ? (
+          <Banner
+            text={t(`table_design.stale_${tab.designStale}`)}
+            actions={[
+              [
+                t("table_design.reload"),
+                () => {
+                  useTabs.getState().update(tab.id, { designStale: undefined });
+                  void applying.reload();
+                },
+              ],
+              [t("common.close"), close],
+            ]}
+          />
+        ) : null}
+      </div>
+      <div className="px-2">
+        <ConflictsPanel
+          conflicts={applying.conflicts}
+          onUseMine={applying.takeMine}
+          onDismiss={applying.dismiss}
+          onKeepPending={applying.keepPending}
+          onDropSwap={applying.dropSwap}
+        />
+      </div>
       {isNew ? (
         <label className="flex items-center gap-2 px-2 pt-2 text-xs">
           {t("table_design.table_name")}
@@ -166,12 +222,33 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
             onConvert={(convertCharset) => change((state) => ({ ...state, convertCharset }))}
           />
         </TabsContent>
-        <TabsContent value="ddl">
-          <p className="p-6 text-center text-muted-foreground">{t("table_design.placeholder")}</p>
+        <TabsContent value="ddl" className="min-h-0 overflow-auto">
+          {preview.data ? (
+            preview.data.issues.length > 0 ? (
+              <p className="p-2 text-sm text-destructive">{t("errors.ddl.validation_failed", { count: preview.data.issues.length })}</p>
+            ) : (
+              <PreviewPanel
+                statements={preview.data.statements}
+                connId={connId}
+                database={design.table.database}
+                refused={applying.refused}
+                canApply={canApply}
+                onApply={() => void applying.apply()}
+              />
+            )
+          ) : (
+            <p className="p-2 text-sm text-muted-foreground">
+              {preview.error ? errorText(preview.error) : t("table_design.summary_updating")}
+            </p>
+          )}
         </TabsContent>
       </Tabs>
+      {applying.lockStatements ? (
+        <LockDialog statements={applying.lockStatements.map((st) => st.sql)} onRun={applying.runWithLock} onCancel={applying.cancelLock} />
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t px-2 py-1">
         <SummaryBar preview={preview} />
+        {applying.busy ? <span className="text-xs font-medium">{t("table_design.applying")}</span> : null}
         <div className="ml-auto flex gap-2">
           <Button type="button" size="sm" variant="outline" onClick={() => change(resetDraft)}>
             {t("table_design.discard")}
@@ -182,5 +259,55 @@ export function TableDesignTab({ tab, active }: { tab: Tab; active: boolean }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** A notice with its buttons (label, action). */
+function Banner({ text, actions }: { text: string; actions: [string, () => void][] }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded border border-amber-500 px-2 py-1">
+      <span className="flex-1">{text}</span>
+      {actions.map(([label, onClick]) => (
+        <Button key={label} type="button" size="sm" variant="outline" onClick={onClick}>
+          {label}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/** `ddl.lock_required`: the statements that lock or rewrite the table, and "Run with lock". */
+function LockDialog({ statements, onRun, onCancel }: { statements: string[]; onRun: () => void; onCancel: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <AlertDialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="fixed inset-0 z-50 bg-black/50" />
+        <AlertDialog.Content className="fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100%-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 overflow-auto rounded-lg border bg-background p-6 shadow-lg outline-none sm:max-w-2xl">
+          <AlertDialog.Title className="text-lg leading-none font-semibold">{t("table_design.lock_required")}</AlertDialog.Title>
+          <AlertDialog.Description className="text-sm text-muted-foreground">
+            {t("table_design.lock_required_description")}
+          </AlertDialog.Description>
+          <ul className="grid max-h-80 gap-2 overflow-auto">
+            {statements.map((sql, i) => (
+              <li key={i}>
+                <pre className="rounded border px-2 py-1 font-mono text-xs break-all whitespace-pre-wrap">{sql}</pre>
+              </li>
+            ))}
+          </ul>
+          <div className="flex justify-end gap-2">
+            <AlertDialog.Cancel className={buttonVariants({ variant: "outline" })}>{t("common.cancel")}</AlertDialog.Cancel>
+            <Button type="button" onClick={onRun}>
+              {t("table_design.run_with_lock")}
+            </Button>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
   );
 }

@@ -1,6 +1,8 @@
 import { Keyboard } from "lucide-react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { HistorySettings } from "@/features/history/HistorySettings";
@@ -10,7 +12,7 @@ import type { Theme } from "@/ipc/bindings";
 import { useErrorText } from "@/ipc/client";
 import { shortcutLabel } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
-import { useAppSettings, useSaveAppSettings } from "./queries";
+import { useAppSettings, useDdlSettings, useSaveAppSettings, useSaveDdlSettings } from "./queries";
 
 const LANGUAGE_CHOICES = [
   { value: null, label: "language.system" },
@@ -76,11 +78,56 @@ export function SettingsDialog() {
             {t("shortcuts.hint", { label: t("shortcuts.open"), keys: shortcutLabel("global.shortcuts") })}
           </Button>
         </div>
+        <DdlLockTimeout />
         <HistorySettings />
         <KnownHostsSection />
         <BackupSection />
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** How long a table change waits for a lock (1–600 s): saved on blur when valid, else the stored value comes back. */
+function DdlLockTimeout() {
+  const { t } = useTranslation();
+  const id = useId();
+  const errorText = useErrorText();
+  const { data, error } = useDdlSettings();
+  const save = useSaveDdlSettings();
+  const stored = data?.lock_timeout_secs;
+  // What is being typed; `null` shows the stored value.
+  const [edit, setEdit] = useState<string | null>(null);
+  const commit = () => {
+    const secs = Number(edit);
+    if (edit !== null && Number.isInteger(secs) && secs >= 1 && secs <= 600 && secs !== stored) {
+      save.mutate({ lock_timeout_secs: secs });
+    }
+    setEdit(null);
+  };
+  return (
+    <div className="grid gap-2">
+      <Label htmlFor={id}>{t("settings.ddl_lock_timeout")}</Label>
+      <Input
+        id={id}
+        type="number"
+        min={1}
+        max={600}
+        className="w-28"
+        value={edit ?? stored ?? ""}
+        disabled={stored === undefined || save.isPending}
+        onChange={(e) => setEdit(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commit();
+        }}
+      />
+      <p className="text-sm text-muted-foreground">{t("settings.ddl_lock_timeout_hint")}</p>
+      {error || save.error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {errorText(error ?? save.error)}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

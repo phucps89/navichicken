@@ -195,4 +195,27 @@ describe("ConfirmDialog", () => {
       "deletes 1 key",
     );
   });
+
+  it("ConfirmDialog_data_loss_banner_in_dev", () => {
+    const dev = { name: "shop-dev", environment: "Dev" as const };
+    const dropColumn: ConfirmItem_Serialize = {
+      statement_index: 0,
+      sql_preview: "ALTER TABLE users DROP COLUMN old",
+      reason: { kind: "dangerous", reason: { t: "data_loss", v: { object: "shop.users" } } },
+      type_name: null,
+      ddl: { impact: "rewrite", data_loss: true, explain_key: "mysql_drop_column_rewrite", params: { column: "old" } },
+    };
+    renderWithProviders(<ConfirmDialog connection={dev} items={[dropColumn]} onConfirm={vi.fn()} onCancel={vi.fn()} />);
+    const dialog = screen.getByRole("alertdialog", { name: t("safety.confirm.title") });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(t("safety.confirm.data_loss_banner"));
+    expect(within(dialog).getByText(t("ddl.impact.rewrite"))).toBeInTheDocument();
+    expect(within(dialog).getByText(t("ddl.data_loss"))).toBeInTheDocument();
+    expect(within(dialog).getByText(t("ddl.explain.mysql_drop_column_rewrite", { column: "old" }))).toBeInTheDocument();
+  });
+
+  it("shows no DDL labels or banner for other statements", () => {
+    const { dialog } = show([update, dropOrders]);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(within(dialog).queryByText(t("ddl.data_loss"))).toBeNull();
+  });
 });

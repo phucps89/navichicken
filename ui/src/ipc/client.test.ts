@@ -163,4 +163,25 @@ describe("ipc client", () => {
       i18n.getFixedT("vi")("errors.config.invalid_uri_tls_conflict"),
     );
   });
+
+  it("words an unsupported attribute by element kind and attribute", async () => {
+    await i18n.changeLanguage("en");
+    const text = (params: Record<string, string>) =>
+      renderHook(() => useErrorText()).result.current(err({ code: "ddl.unsupported_attribute", params }));
+    const en = i18n.getFixedT("en");
+    // A known attribute says what to change.
+    expect(text({ column: "created", attribute: "timestamp_without_default" })).toBe(
+      en("errors.ddl.unsupported_attribute_timestamp_without_default", { column: "created" }),
+    );
+    expect(text({ column: "a", attribute: "descending", index: "ix_a" })).toBe(
+      en("errors.ddl.unsupported_attribute_descending", { column: "a", index: "ix_a" }),
+    );
+    expect(text({ column: "a", attribute: "descending", index: "ix_a" })).toMatch(/DESC/);
+    // An unknown one falls back to the element kind's sentence, not "column".
+    expect(text({ column: "fk_a", attribute: "match_full", foreign_key: "fk_a" })).toBe(
+      en("errors.ddl.unsupported_attribute_foreign_key", { foreign_key: "fk_a", attribute: "match_full" }),
+    );
+    expect(text({ column: "fk_a", attribute: "match_full", foreign_key: "fk_a" })).not.toMatch(/column/);
+    expect(text({ column: "x", attribute: "srid" })).toBe(en("errors.ddl.unsupported_attribute", { column: "x", attribute: "srid" }));
+  });
 });
