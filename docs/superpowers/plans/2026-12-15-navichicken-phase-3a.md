@@ -1028,6 +1028,10 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 - [ ] **Step 4:** Run again and the UI gate. Expected: PASS.
 - [ ] **Step 5:** Commit: `git add ui/src && git commit -m "feat(ui): designer indexes, foreign keys, checks and table options"`
 
+  - **Fix round 1 (review I1, I2).**
+    - **Charset names.** MySQL `database_options` returns charsets, collations and the server defaults in the model's form (`utf8mb3`, `utf8mb3_*`), so the UI compares names as they come. `render_object_op` (and the drop inside `plan_object_apply`) writes them as the server knows them (`utf8` before 8.0.30).
+    - **Conversion and defaults.** The dialog prefills charset and collation from the draft's defaults. While `convertCharset` is set, the Options defaults show the conversion's values, disabled, with a note; `options` is not changed. The dialog warns about edited column charsets or collations and about an edited table default the conversion overrides. It says all existing character columns are converted and that `params.columns` are those whose own collation is reset.
+
 ### Task 19: UI: DDL preview, apply flow, conflicts and lock-timeout setting
 
 **Files:**
