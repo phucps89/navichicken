@@ -278,7 +278,8 @@
     "dismiss": "Đã khôi phục / Bỏ",
     "dismiss_title": "Xoá định nghĩa đã lưu?",
     "dismiss_description": "Đây có thể là bản duy nhất của định nghĩa gốc. Chỉ xoá khi bạn đã kiểm tra đối tượng trên máy chủ hoặc đã lưu định nghĩa ở nơi khác.",
-    "dismiss_confirm": "Xoá"
+    "dismiss_confirm": "Xoá",
+    "apply_blocked_recovery": "Nút Áp dụng bị tắt cho tới khi bạn khôi phục định nghĩa gốc (rồi Tải lại) hoặc bỏ nó."
   },
   "status": {
     "not_connected": "Chưa kết nối",

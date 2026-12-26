@@ -278,7 +278,8 @@
     "dismiss": "I have restored it / Dismiss",
     "dismiss_title": "Delete the saved definition?",
     "dismiss_description": "This may be the only copy of the object's original definition. Delete it only after you have checked the object on the server, or saved the definition elsewhere.",
-    "dismiss_confirm": "Delete it"
+    "dismiss_confirm": "Delete it",
+    "apply_blocked_recovery": "Apply is off until you restore the original definition (then Reload) or dismiss it."
   },
   "status": {
     "not_connected": "Not connected",

@@ -29,7 +29,7 @@ import {
 } from "@/ipc/bindings";
 import { call, IpcErrorException, useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
-import type { ObjectEditState } from "./objectEditState";
+import { keepRecovery, type ObjectEditState } from "./objectEditState";
 import { loadObjectState } from "./queries";
 
 const codeOf = (e: unknown) =>
@@ -73,7 +73,7 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
   const env = connection ? envStyles(connection.config.environment) : null;
   const target = unreloaded ?? edit.original;
   const canApply =
-    active && usable && connId !== null && connection !== undefined && !readOnly && !busy && !tab.designStale && !unreloaded && edit.text.trim() !== "";
+    active && usable && connId !== null && connection !== undefined && !readOnly && !busy && !tab.designStale && !unreloaded && !recovery && edit.text.trim() !== "";
 
   // Read from the store at call time: these run across awaits.
   const current = () => useTabs.getState().tabs.find((other) => other.id === tab.id)?.objectEdit;
@@ -87,7 +87,8 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
   const store = async (patch: Pick<ObjectEditState, "recovery" | "applying">, id = tab.id) => {
     const now = useTabs.getState().tabs.find((other) => other.id === id)?.objectEdit;
     if (!now) return;
-    useTabs.getState().update(id, { objectEdit: { ...now, ...patch } });
+    const recovered = patch.recovery ? { recovery: keepRecovery(now.recovery, patch.recovery) } : {};
+    useTabs.getState().update(id, { objectEdit: { ...now, ...patch, ...recovered } });
     scheduleSave();
     await flushTabs();
   };
@@ -269,6 +270,7 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
             </Button>
           </div>
         ) : null}
+        {recovery ? <p className="text-destructive">{t("object_editor.apply_blocked_recovery")}</p> : null}
         {unreloaded && !busy ? <p className="text-amber-700">{t("object_editor.not_reloaded")}</p> : null}
         <div className="flex gap-2 empty:hidden">
           {target && !recovery && (changed || (unreloaded && !busy)) ? (

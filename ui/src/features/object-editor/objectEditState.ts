@@ -19,6 +19,15 @@ export interface ObjectEditState {
   applying?: boolean;
 }
 
+type Recovery = NonNullable<ObjectEditState["recovery"]>;
+
+/** `next` added to the recovery: one that is there is never replaced, a different text goes after it. */
+export function keepRecovery(kept: Recovery | null | undefined, next: Recovery): Recovery {
+  if (!kept) return next;
+  if (kept.ddl.includes(next.ddl)) return kept;
+  return { ...kept, ddl: `${kept.ddl.replace(/;\s*$/, "")};\n\n${next.ddl}` };
+}
+
 export function serializeObjectEdit(s: ObjectEditState): string {
   return JSON.stringify(s);
 }
@@ -75,5 +84,5 @@ export function parseObjectEdit(text: string): ObjectEditState | null {
   if ((parsed.mode === "edit") !== (original !== null)) return null;
   if (!parsed.applying || parsed.loaded === undefined || !original) return parsed;
   const object = `${original.schema ?? original.database}.${original.name}`;
-  return { ...parsed, applying: false, recovery: { ddl: parsed.loaded, object } };
+  return { ...parsed, applying: false, recovery: keepRecovery(parsed.recovery, { ddl: parsed.loaded, object }) };
 }

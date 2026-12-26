@@ -14,7 +14,7 @@ import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, ObjectEdit_Serialize, ObjectRef_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
 import { ObjectEditorTab } from "./ObjectEditorTab";
-import type { ObjectEditState } from "./objectEditState";
+import { type ObjectEditState, parseObjectEdit, serializeObjectEdit } from "./objectEditState";
 
 const t = i18n.getFixedT("en");
 
@@ -333,6 +333,20 @@ describe("ObjectEditorTab", () => {
     expect(tab().objectEdit!.edit.text).toBe(editing.edit.text);
     expect(tab().objectEdit!.loaded).toBe(sourceText);
     expect(screen.getByRole("alert")).toHaveTextContent("server says no");
+  });
+
+  it("does not apply over an original that is not restored or dismissed", async () => {
+    await open({ ...editing, recovery: { ddl: original, object: "shop.p" } });
+    expect(applyButton()).toBeDisabled();
+    expect(screen.getByText(t("object_editor.apply_blocked_recovery"))).toBeInTheDocument();
+  });
+
+  it("keeps the first original when a second recreate is interrupted", () => {
+    const first = { ddl: original, object: "shop.p" };
+    const read = (loaded: string) =>
+      parseObjectEdit(serializeObjectEdit({ ...editing, recovery: first, loaded, applying: true }))!.recovery!;
+    expect(read("CREATE PROCEDURE p() SELECT 9")).toEqual({ ...first, ddl: `${original};\n\nCREATE PROCEDURE p() SELECT 9` });
+    expect(read(original)).toEqual(first);
   });
 
   const trailing = (executed: number) =>
