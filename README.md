@@ -131,6 +131,7 @@ Open it from the tree: **Design table** on a table, or **New table** on a databa
 - **Concurrent change.** If the table changed on the server since you opened it, nothing runs. **Reload** reads it again and puts your pending changes on top (a pending rename stays a rename); what cannot be merged is listed for you to decide.
 - **Drafts** are autosaved every 3 seconds and restored after a restart. Closing the tab discards its draft.
 - **Confirmations:** every DDL statement on Prod; drops and data-loss statements in every environment; on Prod, dropping a table, database or schema asks you to type its name. Read-only connections run no DDL.
+- **Foreign keys on MySQL** need an index that starts with their columns. The designer does not add it for you: add it in **Indexes**, or the design is refused.
 - **Limits:** only the open table is edited (changing a column that another table's foreign key references is refused); PostgreSQL cannot reorder columns; generated columns, partitioning and attributes the designer cannot reproduce are read-only, or the change is refused.
 
 ### Views, routines, triggers

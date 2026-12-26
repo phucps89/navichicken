@@ -70,8 +70,10 @@ Dọn sau khi xong: `docker rm -fv nc-accept-mysql nc-accept-pg`.
 
 **1. Bảng mới có khoá ngoại.** Trên server: `CREATE TABLE customers (id int PRIMARY KEY);`
 Trong app: chuột phải nhóm **Bảng** → **Tạo bảng**, tên `orders`, cột `id` (khoá chính, tự
-tăng / identity) và `customer_id` (cùng kiểu với `customers.id`), tab **Khoá ngoại** thêm khoá
-trỏ tới `customers(id)`. **Xem trước & áp dụng**: thấy `CREATE TABLE` và `FOREIGN KEY`. Áp dụng,
+tăng / identity) và `customer_id` (cùng kiểu với `customers.id`), tab **Index** thêm index trên
+`customer_id` (MySQL bắt buộc: thiếu thì app báo khoá ngoại cần index và không có câu nào để
+chạy), tab **Khoá ngoại** thêm khoá trỏ tới `customers(id)`. **Xem trước & áp dụng**: thấy
+`CREATE TABLE`, index và `FOREIGN KEY`. Áp dụng,
 rồi so với `SHOW CREATE TABLE orders;` (MySQL) hoặc `\d orders` (PostgreSQL): tên, kiểu, khoá
 và khoá ngoại khớp.
 
@@ -83,9 +85,9 @@ tên (`RENAME COLUMN` hoặc `CHANGE COLUMN`), không có `DROP`. Áp dụng;
 **3. MySQL bị chặn mặc định.** Thêm vào `orders` một cột `qty int` không thuộc khoá nào, áp
 dụng. Đổi kiểu `qty` thành `bigint` rồi áp dụng: server từ chối, app báo không chạy online
 được và đưa nút **Chạy lại có khoá**; cấu trúc chưa đổi (`SHOW CREATE TABLE`). Bấm nút, xem
-trước lại (không còn `ALGORITHM` / `LOCK`), áp dụng: thành công. Thêm cột `customer2 int` và
-apply, rồi thêm khoá ngoại `customer2` → `customers(id)` (bảng đang có dữ liệu): bị chặn ngay
-với hộp **Chạy có khoá**.
+trước lại (không còn `ALGORITHM` / `LOCK`), áp dụng: thành công. Thêm cột `customer2 int` cùng
+một index trên nó và áp dụng, rồi thêm khoá ngoại `customer2` → `customers(id)` (bảng đang có
+dữ liệu) và áp dụng: bị chặn ngay với hộp **Chạy có khoá**.
 
 **4. Prod.** Tạo kết nối thứ hai tới cùng server, môi trường **Prod**. Thử: thêm cột, tạo view,
 sửa view, đổi tên bảng, xoá bảng. Mỗi thao tác đều hiện hộp xác nhận trước khi chạy; bấm

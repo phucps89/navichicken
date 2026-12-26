@@ -131,6 +131,7 @@ Mở từ cây explorer: **Thiết kế bảng** trên một bảng, hoặc **T�
 - **Thay đổi đồng thời.** Nếu bảng đã đổi trên server từ lúc mở, không chạy gì. **Tải lại** đọc lại và đặt các thay đổi đang soạn lên trên (đổi tên chưa chạy vẫn là đổi tên); phần không ghép được sẽ được liệt kê để bạn quyết định.
 - **Bản nháp** tự lưu mỗi 3 giây và khôi phục khi mở lại app. Đóng tab thì bỏ bản nháp.
 - **Xác nhận:** mọi câu DDL trên Prod; lệnh xoá và câu có thể mất dữ liệu ở mọi môi trường; trên Prod, xoá bảng, database hay schema phải gõ lại tên. Kết nối chỉ đọc không chạy DDL nào.
+- **Khoá ngoại trên MySQL** cần một index bắt đầu bằng các cột của nó. Designer không tự thêm: hãy thêm ở tab **Index**, nếu không thiết kế bị từ chối.
 - **Giới hạn:** chỉ sửa bảng đang mở (đổi cột đang được khoá ngoại của bảng khác trỏ tới bị từ chối); PostgreSQL không đổi được thứ tự cột; cột generated, partition và thuộc tính app không tái tạo được thì chỉ đọc hoặc thay đổi bị từ chối.
 
 ### View, routine, trigger

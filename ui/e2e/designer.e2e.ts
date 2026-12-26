@@ -82,6 +82,7 @@ function designerSuite(db: TestDb) {
   const customers = `customers_${suffix}`;
   const orders = `orders_${suffix}`;
   const fk = `fk_${suffix}`;
+  const ix = `ix_${suffix}`;
   const pg = db === POSTGRES;
   const database = new URL(db.uri).pathname.slice(1);
   const name = `${db.label} designer`;
@@ -97,7 +98,7 @@ function designerSuite(db: TestDb) {
       await waitForMessage(tPrefix("results.done", "ms", { count: 1 }));
     });
 
-    it("designs a new table with a foreign key", async () => {
+    it("designs a new table with an indexed foreign key", async () => {
       await objectNode(name, database).click();
       if (pg) await objectNode(name, "public").click();
       await openContextMenu(tables());
@@ -120,17 +121,24 @@ function designerSuite(db: TestDb) {
       await nameColumn(1, "customer_id");
       await typeInto(designerInput(1, type), pg ? "integer" : "int");
 
-      await panel.$(`.//*[@role='tab'][normalize-space()=${lit(t("table_design.sub.foreign_keys"))}]`).click();
-      await button(t("table_design.fk.add"), panel).click();
+      const section = (key: string) => panel.$(`.//*[@role='tab'][normalize-space()=${lit(t(key))}]`).click();
       const field = (column: string, key: string) => `[aria-label="${t("table_design.field_label", { column, field: t(key) })}"]`;
+      // MySQL refuses a foreign key without an index on its column; PostgreSQL takes the same path.
+      await section("table_design.sub.indexes");
+      await button(t("table_design.index.add"), panel).click();
+      await typeInto(panel.$(`input${field("#1", "table_design.col.name")}`), ix);
+      await panel.$(`select${field(ix, "table_design.add_column")}`).selectByAttribute("value", "customer_id");
+
+      await section("table_design.sub.foreign_keys");
+      await button(t("table_design.fk.add"), panel).click();
       await typeInto(panel.$(`input${field("#1", "table_design.col.name")}`), fk);
       await panel.$(`select${field(fk, "table_design.add_column")}`).selectByAttribute("value", "customer_id");
       await panel.$(`select${field(fk, "table_design.fk.ref_table")}`).selectByAttribute("value", customers);
       await panel.$(`select${field(fk, "table_design.fk.add_ref_column")}`).selectByAttribute("value", "id");
     });
 
-    it("previews and applies the CREATE TABLE with its foreign key", async () => {
-      await preview((all) => all.some((s) => s.includes("CREATE TABLE")) && all.some((s) => s.includes("FOREIGN KEY")));
+    it("previews and applies the CREATE TABLE with its index and foreign key", async () => {
+      await preview((all) => ["CREATE TABLE", ix, "FOREIGN KEY"].every((part) => all.some((s) => s.includes(part))));
       await apply();
     });
 
