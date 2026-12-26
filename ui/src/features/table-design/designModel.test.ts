@@ -88,7 +88,7 @@ describe("indexes, foreign keys, checks, options", () => {
     expect(m.setOptions(orig, { comment: "x" }).options).toEqual({ ...orig.options, comment: "x" });
   });
 
-  it("leaves read-only elements unchanged", () => {
+  it("does not update read-only elements, but removes and restores them", () => {
     const ro = <T,>(e: T) => ({ ...e, unsupported: ["x"] });
     const d = {
       ...orig,
@@ -101,17 +101,58 @@ describe("indexes, foreign keys, checks, options", () => {
     expect(m.isReadOnly(orig.columns[0]!)).toBe(false);
     for (const out of [
       m.updateColumn(d, "c1", { name: "z" }),
-      m.removeColumn(d, "c1"),
       m.updateIndex(d, "i1", { name: "z" }),
-      m.removeIndex(d, "i1"),
       m.updateForeignKey(d, "f1", { name: "z" }),
-      m.removeForeignKey(d, "f1"),
       m.updateCheck(d, "k1", { name: "z" }),
-      m.removeCheck(d, "k1"),
     ])
       expect(out).toBe(d);
+    const s = { ...designState, original: d, draft: d };
+    for (const [kind, id, remove] of [
+      ["column", "c1", m.removeColumn],
+      ["index", "i1", m.removeIndex],
+      ["foreign_key", "f1", m.removeForeignKey],
+      ["check", "k1", m.removeCheck],
+    ] as const) {
+      const gone = remove(d, id);
+      expect(m.removedElements(d, gone).map((r) => r.id)).toEqual([id]);
+      expect(m.restoreElement({ ...s, draft: gone }, kind, id).draft).toEqual(d);
+    }
     expect(m.isReadOnlyColumn(base)).toBe(true);
     expect(m.isReadOnlyColumn(orig.columns[0]!)).toBe(false);
+  });
+});
+
+describe("primary key", () => {
+  const key = (t: Table_Serialize) => t.primary_key && [t.primary_key.id, t.primary_key.columns];
+  const none = { ...orig, primary_key: null };
+
+  it("sets, keeping the id of an existing key, and clears", () => {
+    expect(key(m.setPrimaryKey(orig, ["c3", "c2"]))).toEqual(["pk", ["c", "b"]]);
+    expect(m.setPrimaryKey(none, ["c2"]).primary_key).toMatchObject({ name: null, columns: ["b"], unsupported: [] });
+    expect(m.setPrimaryKey(none, ["c2"]).primary_key!.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(m.setPrimaryKey(orig, null).primary_key).toBeNull();
+    expect(m.setPrimaryKey(orig, []).primary_key).toBeNull();
+    expect(m.setPrimaryKey(none, null)).toBe(none);
+  });
+
+  it("toggles a column at the end, and clears with the last one", () => {
+    const two = m.togglePrimaryKeyColumn(orig, "c3");
+    expect(key(two)).toEqual(["pk", ["a", "c"]]);
+    expect(key(m.togglePrimaryKeyColumn(two, "c1"))).toEqual(["pk", ["c"]]);
+    expect(m.togglePrimaryKeyColumn(orig, "c1").primary_key).toBeNull();
+  });
+
+  it("leaves a read-only key, and refuses a column without its own name", () => {
+    const ro = { ...orig, primary_key: { ...orig.primary_key!, unsupported: ["x"] } };
+    expect(m.setPrimaryKey(ro, null)).toBe(ro);
+    expect(m.setPrimaryKey(ro, ["c2"])).toBe(ro);
+    expect(m.togglePrimaryKeyColumn(ro, "c2")).toBe(ro);
+    const unnamed = m.addColumn(orig);
+    expect(m.togglePrimaryKeyColumn(unnamed.draft, unnamed.id)).toBe(unnamed.draft);
+    expect(m.setPrimaryKey(unnamed.draft, [unnamed.id])).toBe(unnamed.draft);
+    const twins = m.updateColumn(orig, "c2", { name: "c" });
+    expect(m.togglePrimaryKeyColumn(twins, "c2")).toBe(twins);
+    expect(m.setPrimaryKey(orig, ["nope"])).toBe(orig);
   });
 });
 
@@ -217,6 +258,8 @@ it("never mutates its input", () => {
   m.updateColumn(d, "c1", { name: "z" });
   m.moveColumn(d, "c2", "up");
   m.removeColumn(d, "c1");
+  m.setPrimaryKey(d, ["c2"]);
+  m.togglePrimaryKeyColumn(d, "c2");
   m.addIndex(d);
   m.updateIndex(d, "i1", { name: "z" });
   m.removeIndex(d, "i1");

@@ -41,9 +41,9 @@ function update<K extends ListKey>(draft: Table, key: K, id: string, patch: Part
 
 function remove(draft: Table, key: ListKey, id: string): Table {
   const list: Element<ListKey>[] = draft[key];
-  const old = list.find((e) => e.id === id);
-  if (!old || isReadOnly(old)) return draft;
-  return { ...draft, [key]: list.filter((e) => e !== old) };
+  // Read-only elements may be dropped: that loses no attribute.
+  if (!list.some((e) => e.id === id)) return draft;
+  return { ...draft, [key]: list.filter((e) => e.id !== id) };
 }
 
 // Column references: keys name their columns, so they follow a rename.
@@ -132,6 +132,35 @@ export function moveColumn(draft: Table, id: string, dir: "up" | "down"): Table 
 
 /** Keys that name the column are left for validation to flag. */
 export const removeColumn = (draft: Table, id: string): Table => remove(draft, "columns", id);
+
+// A key may only name a column that has a name of its own.
+const keyName = (draft: Table, columnId: string): string | null => {
+  const name = draft.columns.find((c) => c.id === columnId)?.name;
+  return name && draft.columns.filter((c) => c.name === name).length === 1 ? name : null;
+};
+
+function writePrimaryKey(draft: Table, columns: string[]): Table {
+  const old = draft.primary_key;
+  if (old && isReadOnly(old)) return draft;
+  if (columns.length === 0) return old ? { ...draft, primary_key: null } : draft;
+  const key = old ?? { id: newElementId(), name: null, columns: [], unsupported: [] };
+  return { ...draft, primary_key: { ...key, columns } };
+}
+
+/** `null` or `[]` clears it. Refused for a column without a name of its own. */
+export function setPrimaryKey(draft: Table, columnIds: string[] | null): Table {
+  const names = (columnIds ?? []).map((id) => keyName(draft, id));
+  return names.every((n) => n !== null) ? writePrimaryKey(draft, names) : draft;
+}
+
+/** Appends the column to the key, or takes it out. */
+export function togglePrimaryKeyColumn(draft: Table, columnId: string): Table {
+  const name = draft.columns.find((c) => c.id === columnId)?.name;
+  const columns = draft.primary_key?.columns ?? [];
+  if (name && columns.includes(name)) return writePrimaryKey(draft, columns.filter((n) => n !== name));
+  const added = keyName(draft, columnId);
+  return added === null ? draft : writePrimaryKey(draft, [...columns, added]);
+}
 
 export const addIndex = (draft: Table) =>
   append(draft, "indexes", {
