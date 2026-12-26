@@ -16,6 +16,7 @@
 use nc_core::ddl::{
     DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
     ServerVersion, check_plan_statements, check_trailing_statements, explain, splice,
+    unquote_ident,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{
@@ -359,7 +360,7 @@ impl<'a> Cursor<'a> {
                 return None;
             }
             TokenKind::Word => text.to_ascii_lowercase(),
-            TokenKind::QuotedIdent => unquote(text)?,
+            TokenKind::QuotedIdent => unquote_ident(text, '"')?,
             _ => return None,
         };
         (!name.is_empty() && name.len() <= MAX_NAME_BYTES).then_some(name)
@@ -372,23 +373,6 @@ fn is_word(src: &str, t: Token, kw: &str) -> bool {
 
 fn is_punct(src: &str, t: Token, p: &str) -> bool {
     t.kind == TokenKind::Punct && t.text(src) == p
-}
-
-/// The content of a terminated `".."` identifier, `""` read as `"`.
-fn unquote(text: &str) -> Option<String> {
-    let mut chars = text.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        if c != '"' {
-            out.push(c);
-        } else if chars.clone().next() == Some('"') {
-            chars.next();
-            out.push('"');
-        } else {
-            return chars.next().is_none().then_some(out);
-        }
-    }
-    None
 }
 
 fn read_header(stmt: &str) -> Option<ObjectHeader> {
@@ -623,7 +607,7 @@ fn type_text(a: &[Token], src: &str) -> Option<String> {
         let piece = match t.kind {
             TokenKind::Word => text.to_ascii_lowercase(),
             TokenKind::QuotedIdent => {
-                let name = unquote(text).filter(|n| !n.is_empty())?;
+                let name = unquote_ident(text, '"').filter(|n| !n.is_empty())?;
                 if crate::model::is_bare_identifier(&name) {
                     name
                 } else {
@@ -742,21 +726,45 @@ fn identity_type(t: &str) -> Option<String> {
 /// [`check_trailing_statements`] and run as written, in the same
 /// transaction. A step that is not one statement is refused
 /// ([`check_plan_statements`]).
+///
+/// A new trigger (an editor tab of kind `Trigger`) may start with
+/// `CREATE [OR REPLACE] FUNCTION` statements, its trigger function, before
+/// the `CREATE TRIGGER`: each is a step of the same transaction, and the
+/// rest of the plan (header, allow-list) is the trigger's.
 pub(crate) fn plan(
     edit: &ObjectEdit,
     statements: &[String],
     server: &ServerVersion,
     mode: LexerMode,
 ) -> NcResult<ObjectPlan> {
+    let kind_of = |sql: &String| header(sql).ok().map(|h| h.kind);
+    let mut functions = 0;
+    if edit.original.is_none() && edit.kind == ObjectKind::Trigger {
+        let n = statements
+            .iter()
+            .take_while(|s| kind_of(s) == Some(ObjectKind::Function))
+            .count();
+        // Only before a trigger: a function alone is a new function.
+        if statements.get(n).and_then(kind_of) == Some(ObjectKind::Trigger) {
+            functions = n;
+        }
+    }
+    let (functions, statements) = statements.split_at(functions);
     let (create, rest) = statements
         .split_first()
         .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))?;
     let h = header(create)?;
-    check_trailing_statements(h.kind, &h.name, rest, SqlFlavor::Postgres, mode)?;
-    let name = match &h.signature {
+    // Where an unqualified name resolves (Task 14 sets the search_path).
+    let schema = match &edit.original {
+        Some(original) => original.schema.as_deref(),
+        None => edit.schema.as_deref(),
+    };
+    check_trailing_statements(&h, schema, rest, SqlFlavor::Postgres, mode)?;
+    let name_of = |h: &ObjectHeader| match &h.signature {
         Some(types) => format!("{}({})", h.name, types.join(", ")),
         None => h.name.clone(),
     };
+    let name = name_of(&h);
     let statement =
         |sql: String, key: &str| DdlStatement::new(sql, Impact::Instant, key).param("name", &name);
     let run = |sql: String, key: &str, recreates: bool| ObjectStep::Run {
@@ -764,10 +772,18 @@ pub(crate) fn plan(
         recreates,
     };
     let mut steps = Vec::new();
+    for sql in functions {
+        let statement = DdlStatement::new(sql.clone(), Impact::Instant, explain::PG_CREATE_OBJECT)
+            .param("name", name_of(&header(sql)?));
+        steps.push(ObjectStep::Run {
+            statement,
+            recreates: false,
+        });
+    }
     match &edit.original {
         None => steps.push(run(create.clone(), explain::PG_CREATE_OBJECT, false)),
         Some(original) => {
-            h.check_identity(original, original.schema.as_deref())?;
+            h.check_identity(original, original.schema.as_deref(), false)?;
             // The original's qualified name (a trigger's: its table's), so
             // the session's `search_path` does not pick the object.
             let in_schema = |name: &str| {
@@ -1470,6 +1486,17 @@ mod tests {
     }
 
     fn plan_of(original: Option<ObjectRef>, text: &str, major: u16) -> NcResult<ObjectPlan> {
+        let kind = original.as_ref().map_or(ObjectKind::Function, |o| o.kind);
+        plan_with(kind, original, text, major)
+    }
+
+    /// The plan of `text` in an editor tab of `kind`.
+    fn plan_with(
+        kind: ObjectKind,
+        original: Option<ObjectRef>,
+        text: &str,
+        major: u16,
+    ) -> NcResult<ObjectPlan> {
         let statements: Vec<String> = nc_core::sql::split_object_statements(
             text,
             SqlFlavor::Postgres,
@@ -1479,7 +1506,7 @@ mod tests {
         .map(|s| s.text)
         .collect();
         let edit = ObjectEdit {
-            kind: original.as_ref().map_or(ObjectKind::Function, |o| o.kind),
+            kind,
             original,
             database: "app".into(),
             schema: Some("s".into()),
@@ -1491,6 +1518,197 @@ mod tests {
             &pg(major),
             nc_core::LexerMode::for_flavor(SqlFlavor::Postgres),
         )
+    }
+
+    /// Task 21's PG "New… trigger" template: the trigger function, then
+    /// `CREATE TRIGGER … EXECUTE FUNCTION` (plan, Task 21 `objectTemplates`).
+    const TRIGGER_TEMPLATE: &str = "CREATE OR REPLACE FUNCTION s.new_trigger_fn()\n\
+        RETURNS trigger\n\
+        LANGUAGE plpgsql\n\
+        AS $$\n\
+        BEGIN\n\
+        \x20 RETURN NEW;\n\
+        END;\n\
+        $$;\n\
+        \n\
+        CREATE TRIGGER new_trigger\n\
+        BEFORE INSERT ON s.t\n\
+        FOR EACH ROW\n\
+        EXECUTE FUNCTION s.new_trigger_fn();\n";
+
+    /// Ruling round 4: in a new trigger's tab, `CREATE [OR REPLACE]
+    /// FUNCTION` statements may come before the `CREATE TRIGGER`; each is a
+    /// step of the one transaction, and the allow-list follows the trigger.
+    #[test]
+    fn pg_new_trigger_template_creates_its_function_first() {
+        let (function, trigger) = TRIGGER_TEMPLATE.split_once(";\n\n").unwrap();
+        let trigger = trigger.trim_end().trim_end_matches(';');
+        let p = plan_with(ObjectKind::Trigger, None, TRIGGER_TEMPLATE, 16).unwrap();
+        assert!(!p.recreates);
+        assert_eq!(
+            runs(&p),
+            vec![
+                step(
+                    function,
+                    false,
+                    explain::PG_CREATE_OBJECT,
+                    "new_trigger_fn()"
+                ),
+                step(trigger, false, explain::PG_CREATE_OBJECT, "new_trigger"),
+            ]
+        );
+        // Two functions, then the trigger and its allow-listed tail.
+        let text = format!(
+            "CREATE FUNCTION s.g() RETURNS int LANGUAGE sql AS 'SELECT 1';\n{TRIGGER_TEMPLATE}\
+             COMMENT ON TRIGGER new_trigger ON s.t IS 'x';"
+        );
+        let r = runs(&plan_with(ObjectKind::Trigger, None, &text, 12).unwrap());
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0].3, "g()");
+        assert_eq!(r[2].3, "new_trigger");
+        assert_eq!(r[3].0, "COMMENT ON TRIGGER new_trigger ON s.t IS 'x'");
+        // The function alone (applied before the trigger) is a new function.
+        let r = runs(&plan_with(ObjectKind::Trigger, None, function, 16).unwrap());
+        assert_eq!(
+            r,
+            vec![step(
+                function,
+                false,
+                explain::PG_CREATE_OBJECT,
+                "new_trigger_fn()"
+            )]
+        );
+        // Refused: an edit, another tab kind, a function after the trigger,
+        // two functions with no trigger, a procedure before it.
+        let two =
+            format!("{function};\nCREATE FUNCTION s.h() RETURNS int LANGUAGE sql AS 'SELECT 1';");
+        let refused = [
+            (
+                Some(original(ObjectKind::Trigger, "new_trigger", None)),
+                ObjectKind::Trigger,
+                TRIGGER_TEMPLATE.to_owned(),
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+            (
+                None,
+                ObjectKind::Function,
+                TRIGGER_TEMPLATE.to_owned(),
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+            (
+                None,
+                ObjectKind::Trigger,
+                format!(
+                    "{TRIGGER_TEMPLATE}CREATE FUNCTION s.h() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+                ),
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+            (
+                None,
+                ObjectKind::Trigger,
+                two,
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+            (
+                None,
+                ObjectKind::Trigger,
+                format!("CREATE PROCEDURE s.q() LANGUAGE sql AS 'SELECT 1';\n{TRIGGER_TEMPLATE}"),
+                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+        ];
+        for (original, kind, text, code) in refused {
+            let e = plan_with(kind, original, &text, 16).unwrap_err();
+            assert_eq!(e.code, code, "{text}");
+        }
+    }
+
+    /// Re-review 3: an unterminated quoted name that ends in a multibyte
+    /// character is refused, not a panic.
+    #[test]
+    fn unterminated_multibyte_name_is_refused() {
+        for original in [None, Some(original(ObjectKind::View, "v", None))] {
+            for tail in ["\"é", "\"vé", "s.\"é", "\"s\"é"] {
+                let text = format!("CREATE VIEW s.v AS SELECT 1;\nALTER VIEW {tail}");
+                let e = plan_with(ObjectKind::View, original.clone(), &text, 16).unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
+            }
+        }
+    }
+
+    /// Ruling round 4: a trailing ALTER names the object with its schema
+    /// (the edit's when unqualified), never renames or moves it, and may
+    /// say `IF EXISTS`.
+    #[test]
+    fn trailing_alter_names_the_same_object() {
+        let create = "CREATE VIEW v AS SELECT 1";
+        for original in [None, Some(original(ObjectKind::View, "v", None))] {
+            let plan = |tail: &str| {
+                plan_with(
+                    ObjectKind::View,
+                    original.clone(),
+                    &format!("{create};\n{tail};"),
+                    16,
+                )
+            };
+            for tail in [
+                "ALTER VIEW s.v OWNER TO app",
+                "ALTER VIEW IF EXISTS v OWNER TO app",
+                "alter view if exists \"s\".\"v\" alter column a set default 1",
+            ] {
+                let p = plan(tail).unwrap_or_else(|e| panic!("{tail}: {e:?}"));
+                assert_eq!(runs(&p).last().unwrap().0, tail);
+            }
+            for tail in [
+                "ALTER VIEW s.v RENAME TO w",
+                "ALTER VIEW v RENAME TO w",
+                "ALTER VIEW IF EXISTS s.v RENAME COLUMN a TO b",
+                "ALTER VIEW s.v SET SCHEMA t",
+                "ALTER VIEW other.v OWNER TO app",
+                "ALTER VIEW IF v OWNER TO app",
+            ] {
+                let e = plan(tail).unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+            }
+        }
+        let f = original(ObjectKind::Function, "f", Some(""));
+        let create = "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        for tail in [
+            "ALTER FUNCTION s.f() RENAME TO g",
+            "ALTER FUNCTION f() SET SCHEMA t",
+            "ALTER FUNCTION t.f() OWNER TO app",
+        ] {
+            let e = plan_of(Some(f.clone()), &format!("{create};\n{tail};"), 16).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+        }
+        let trg = original(ObjectKind::Trigger, "trg", None);
+        let create = "CREATE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn()";
+        for tail in [
+            "ALTER TRIGGER trg ON s.t RENAME TO u",
+            "ALTER TRIGGER trg ON other.t DEPENDS ON EXTENSION e",
+            "ALTER TRIGGER trg ON s.u DEPENDS ON EXTENSION e",
+            "ALTER TRIGGER trg DEPENDS ON EXTENSION e",
+            "ALTER TRIGGER s.trg ON s.t DEPENDS ON EXTENSION e",
+        ] {
+            let e = plan_of(Some(trg.clone()), &format!("{create};\n{tail};"), 16).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+        }
+        let p = plan_of(
+            Some(trg),
+            &format!("{create};\nALTER TRIGGER trg ON t DEPENDS ON EXTENSION e;"),
+            16,
+        )
+        .unwrap();
+        assert_eq!(runs(&p).len(), 2);
+        // A new trigger on a table in another schema than the tab's.
+        let p = plan_with(
+            ObjectKind::Trigger,
+            None,
+            "CREATE TRIGGER trg BEFORE INSERT ON o.t FOR EACH ROW EXECUTE FUNCTION o.fn();\n\
+             ALTER TRIGGER trg ON o.t DEPENDS ON EXTENSION e;",
+            16,
+        )
+        .unwrap();
+        assert_eq!(runs(&p).len(), 2);
     }
 
     /// `(sql, recreates, explain_key, params.name)` of each step, all `Run`
@@ -1798,6 +2016,39 @@ mod tests {
         #[test]
         fn header_parser_never_panics(s in ".*") {
             let _ = PgDialect.object_header(&s);
+        }
+
+        /// Split and plan never panic (re-review 3): any text, or a valid
+        /// CREATE then soup with unterminated quotes and multibyte
+        /// characters; new and edit mode, every kind.
+        #[test]
+        fn split_and_plan_never_panic(
+            head in proptest::prop_oneof![
+                proptest::strategy::Just(""),
+                proptest::strategy::Just("CREATE VIEW s.v AS SELECT 1;\nALTER VIEW "),
+                proptest::strategy::Just(
+                    "CREATE FUNCTION s.v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\n"
+                ),
+                proptest::strategy::Just(
+                    "CREATE TRIGGER v BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.f();\nALTER TRIGGER v ON "
+                ),
+            ],
+            tail in proptest::prop_oneof![
+                ".*",
+                "\"?(ALTER |CREATE |(VIEW|FUNCTION|TRIGGER) |IF EXISTS |RENAME |ON |[a-zA-Zé1$]{1,4}\
+                 |\"[^\"]{0,3}\"?|'[^']{0,3}'?|\\$\\$|[ .,();:=&\\n]|é|ệ){0,24}[éệ]?",
+            ],
+        ) {
+            let text = format!("{head}{tail}");
+            for kind in [ObjectKind::View, ObjectKind::Procedure, ObjectKind::Function, ObjectKind::Trigger] {
+                let routine = matches!(kind, ObjectKind::Function | ObjectKind::Procedure);
+                let original = original(kind, "v", routine.then_some(""));
+                for original in [None, Some(original)] {
+                    for major in [13, 16] {
+                        let _ = plan_with(kind, original.clone(), &text, major);
+                    }
+                }
+            }
         }
 
         /// Past the first token: a header start, then token soup.

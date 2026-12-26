@@ -374,10 +374,13 @@ impl ObjectHeader {
     /// (`ddl.object_kind_mismatch`), name, schema when the header has one,
     /// and table for a trigger (`ddl.object_renamed`). An unqualified name
     /// passes: the plans write the original's qualified name over it.
+    /// `name_ignores_case`: the name compares ignoring ASCII case (MySQL
+    /// routines).
     pub fn check_identity(
         &self,
         original: &ObjectRef,
         original_schema: Option<&str>,
+        name_ignores_case: bool,
     ) -> NcResult<()> {
         let kind = |k: ObjectKind| format!("{k:?}").to_lowercase();
         if self.kind != original.kind {
@@ -390,7 +393,12 @@ impl ObjectHeader {
                 .with_param("expected", expected)
                 .with_param("found", found))
         };
-        if self.name != original.name {
+        let same_name = if name_ignores_case {
+            self.name.eq_ignore_ascii_case(&original.name)
+        } else {
+            self.name == original.name
+        };
+        if !same_name {
             return renamed(original.name.clone(), self.name.clone());
         }
         if let (Some(found), Some(expected)) = (&self.schema, original_schema)
@@ -511,57 +519,115 @@ pub fn check_plan_statements(
 }
 
 /// Refuses (`ddl.object_body_unbalanced`) object text with a statement
-/// after its `CREATE` that is not one of: `GRANT`, `REVOKE`, `ALTER` of
-/// the same kind and name (MySQL: a view, procedure or function), and on
-/// Postgres `COMMENT ON`. A body the splitter cut always leaves such a
-/// statement (its `END ..` or `UNTIL ..` tail, or the statements between),
-/// so no cut is applied, whatever caused it.
+/// after its `CREATE` (read as `header`) that is not one of: `GRANT`,
+/// `REVOKE`, `ALTER` of the same object (MySQL: a view, procedure or
+/// function; Postgres also a trigger, `ON` its table), and on Postgres
+/// `COMMENT ON`. A body the splitter cut always leaves such a statement
+/// (its `END ..` or `UNTIL ..` tail, or the statements between), so no cut
+/// is applied, whatever caused it.
+///
+/// "The same object" is the header's name in the schema (MySQL: database)
+/// the `CREATE` lands in: the header's, else `default_schema`, where an
+/// unqualified name resolves (in edit mode the original's). MySQL routine
+/// names compare ignoring ASCII case, as the server does. An `ALTER` that
+/// renames or moves the object (`RENAME`, `SET SCHEMA`) is refused: it
+/// would get round `ddl.object_renamed`. MySQL view options (`ALGORITHM`,
+/// `DEFINER`, `SQL SECURITY`) may come before `VIEW`, and Postgres `ALTER
+/// VIEW IF EXISTS` is read.
 pub fn check_trailing_statements(
-    kind: ObjectKind,
-    name: &str,
+    header: &ObjectHeader,
+    default_schema: Option<&str>,
     rest: &[String],
     flavor: SqlFlavor,
     mode: LexerMode,
 ) -> NcResult<()> {
     use crate::sql::lexer::{TokenKind, tokenize_with};
+    let pg = flavor == SqlFlavor::Postgres;
+    let schema = header.schema.as_deref().or(default_schema);
+    let ignore_case = !pg && matches!(header.kind, ObjectKind::Procedure | ObjectKind::Function);
+    let same = |a: &str, b: &str| {
+        if ignore_case {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     let allowed = |stmt: &str| {
         let tokens: Vec<_> = tokenize_with(stmt, flavor, mode)
             .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
             .collect();
-        let word = |i: usize| {
+        let is = |i: usize, w: &str| {
             tokens
                 .get(i)
-                .filter(|t| t.kind == TokenKind::Word)
-                .map(|t| t.text(stmt).to_ascii_lowercase())
+                .is_some_and(|t| t.kind == TokenKind::Word && t.text(stmt).eq_ignore_ascii_case(w))
         };
-        let pg = flavor == SqlFlavor::Postgres;
-        match word(0).as_deref() {
-            Some("grant" | "revoke") => true,
-            Some("comment") => pg && word(1).as_deref() == Some("on"),
-            Some("alter") => {
-                let kind_word = match kind {
-                    ObjectKind::View => "view",
-                    ObjectKind::Procedure => "procedure",
-                    ObjectKind::Function => "function",
-                    ObjectKind::Trigger if pg => "trigger",
-                    _ => return false,
-                };
-                // `ALTER kind [schema.]name ..`: the last name part.
-                let at = if tokens.get(3).is_some_and(|t| t.text(stmt) == ".") {
-                    4
-                } else {
-                    2
-                };
-                word(1).as_deref() == Some(kind_word)
-                    && tokens.get(at).is_some_and(|t| match t.kind {
-                        TokenKind::Word if pg => t.text(stmt).to_ascii_lowercase() == name,
-                        TokenKind::Word => t.text(stmt) == name,
-                        TokenKind::QuotedIdent => unquote_ident(t.text(stmt)) == name,
-                        _ => false,
-                    })
+        // A name part as the server stores it.
+        let ident = |i: usize| {
+            let t = tokens.get(i)?;
+            let text = t.text(stmt);
+            match t.kind {
+                TokenKind::Word if pg => Some(text.to_ascii_lowercase()),
+                TokenKind::Word => Some(text.to_owned()),
+                TokenKind::QuotedIdent => unquote_ident(text, text.chars().next()?),
+                _ => None,
             }
-            _ => false,
+        };
+        // `[schema.]name` at `i` naming `name` in `schema`: the index after.
+        let names = |i: usize, name: &str| {
+            let dot = tokens.get(i + 1).is_some_and(|t| t.text(stmt) == ".");
+            let (qualifier, found, next) = if dot {
+                (Some(ident(i)?), ident(i + 2)?, i + 3)
+            } else {
+                (None, ident(i)?, i + 1)
+            };
+            (same(&found, name) && qualifier.as_deref().or(default_schema) == schema)
+                .then_some(next)
+        };
+        if is(0, "grant") || is(0, "revoke") {
+            return true;
         }
+        if is(0, "comment") {
+            return pg && is(1, "on");
+        }
+        if !is(0, "alter") {
+            return false;
+        }
+        let kind_word = match header.kind {
+            ObjectKind::View => "view",
+            ObjectKind::Procedure => "procedure",
+            ObjectKind::Function => "function",
+            ObjectKind::Trigger if pg => "trigger",
+            _ => return false,
+        };
+        // MySQL `ALTER [ALGORITHM = ..] [DEFINER = ..] [SQL SECURITY ..] VIEW`.
+        let view_options =
+            !pg && kind_word == "view" && ["algorithm", "definer", "sql"].iter().any(|w| is(1, w));
+        let Some(at) = (1..tokens.len())
+            .find(|&i| is(i, kind_word))
+            .filter(|&i| i == 1 || view_options)
+        else {
+            return false;
+        };
+        let at = if pg && is(at + 1, "if") && is(at + 2, "exists") {
+            at + 3
+        } else {
+            at + 1
+        };
+        let same_object = match header.kind {
+            // A trigger's name is never qualified; its table carries the schema.
+            ObjectKind::Trigger => {
+                ident(at).as_deref() == Some(header.name.as_str())
+                    && is(at + 1, "on")
+                    && header
+                        .table
+                        .as_deref()
+                        .is_some_and(|table| names(at + 2, table).is_some())
+            }
+            _ => names(at, &header.name).is_some(),
+        };
+        let renames =
+            (0..tokens.len()).any(|i| is(i, "rename") || (is(i, "set") && is(i + 1, "schema")));
+        same_object && !renames
     };
     if rest.iter().all(|s| allowed(s)) {
         Ok(())
@@ -570,10 +636,22 @@ pub fn check_trailing_statements(
     }
 }
 
-/// The name in a quoted identifier (`` `a``b` ``, `"a""b"`).
-fn unquote_ident(text: &str) -> String {
-    let q = &text[..1];
-    text[1..text.len().saturating_sub(1).max(1)].replace(&format!("{q}{q}"), q)
+/// The content of a terminated quoted identifier `q..q` (`` `a``b` ``,
+/// `"a""b"`), `qq` read as `q`; `None` for anything else.
+pub fn unquote_ident(text: &str, q: char) -> Option<String> {
+    let mut chars = text.strip_prefix(q)?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != q {
+            out.push(c);
+        } else if chars.clone().next() == Some(q) {
+            chars.next();
+            out.push(q);
+        } else {
+            return chars.next().is_none().then_some(out);
+        }
+    }
+    None
 }
 
 /// `stmt` with each `(span, text)` written over its byte range; the spans
@@ -994,12 +1072,69 @@ mod tests {
         ServerVersion::parse(&info(product, version)).unwrap()
     }
 
+    /// The header of an unqualified `kind name` (a trigger on table `x`).
+    fn target(kind: ObjectKind, name: &str) -> ObjectHeader {
+        ObjectHeader {
+            kind,
+            schema: None,
+            name: name.into(),
+            signature: None,
+            definer: None,
+            or_replace: false,
+            name_span: (0, 0),
+            table: (kind == ObjectKind::Trigger).then(|| "x".into()),
+            table_span: None,
+        }
+    }
+
+    /// Re-review 3: an unterminated quoted name that ends in a multibyte
+    /// character is refused, not a panic.
+    #[test]
+    fn unterminated_multibyte_names_are_refused() {
+        for (flavor, tails) in [
+            (SqlFlavor::MySql, ["`é", "`vé", "`v``é"]),
+            (SqlFlavor::Postgres, ["\"é", "\"vé", "\"v\"\"é"]),
+        ] {
+            for tail in tails {
+                let stmt = format!("ALTER VIEW {tail}");
+                let r = check_trailing_statements(
+                    &target(ObjectKind::View, "v"),
+                    None,
+                    &[stmt],
+                    flavor,
+                    LexerMode::for_flavor(flavor),
+                );
+                assert_eq!(r.unwrap_err().code, codes::DDL_OBJECT_BODY_UNBALANCED);
+            }
+        }
+        assert_eq!(unquote_ident("`a``é`", '`').as_deref(), Some("a`é"));
+        for text in ["`é", "`", "\"é", "`a`é", "", "é"] {
+            assert_eq!(
+                unquote_ident(text, text.chars().next().unwrap_or('`')),
+                None,
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn trailing_statements_allow_list() {
         let mysql = LexerMode::for_flavor(SqlFlavor::MySql);
         let pg = LexerMode::for_flavor(SqlFlavor::Postgres);
         let ok = |kind, name, tail: &str, flavor, mode| {
-            check_trailing_statements(kind, name, &[tail.to_owned()], flavor, mode).is_ok()
+            let default = if flavor == SqlFlavor::Postgres {
+                "s"
+            } else {
+                "db"
+            };
+            check_trailing_statements(
+                &target(kind, name),
+                Some(default),
+                &[tail.to_owned()],
+                flavor,
+                mode,
+            )
+            .is_ok()
         };
         use ObjectKind::{Function, Procedure, Trigger, View};
         use SqlFlavor::{MySql, Postgres};
@@ -1010,6 +1145,14 @@ mod tests {
             (Procedure, "p`q", "ALTER PROCEDURE db.`p``q` COMMENT 'x'"),
             (Function, "f", "/* c */ ALTER FUNCTION f COMMENT 'x'"),
             (View, "v", "ALTER VIEW v AS SELECT 2"),
+            // Routine names ignore case (ruling, round 4); view options.
+            (Procedure, "p", "ALTER PROCEDURE P COMMENT 'x'"),
+            (Function, "F", "ALTER FUNCTION db.f COMMENT 'x'"),
+            (
+                View,
+                "v",
+                "ALTER ALGORITHM = MERGE DEFINER = `a`@`%` SQL SECURITY INVOKER VIEW db.v AS SELECT 2",
+            ),
         ] {
             assert!(ok(kind, name, tail, MySql, mysql), "{tail}");
         }
@@ -1019,8 +1162,11 @@ mod tests {
             (Procedure, "p", "END"),
             (Procedure, "p", "SET @a = 1"),
             (Procedure, "p", "DELIMITER ;"),
-            (Procedure, "p", "ALTER PROCEDURE P COMMENT 'x'"),
+            (Procedure, "p", "ALTER PROCEDURE p2 COMMENT 'x'"),
+            (Procedure, "p", "ALTER PROCEDURE db2.p COMMENT 'x'"),
             (Procedure, "p", "ALTER FUNCTION p COMMENT 'x'"),
+            (View, "v", "ALTER VIEW V AS SELECT 2"),
+            (View, "v", "ALTER ALGORITHM=MERGE PROCEDURE v"),
             (Trigger, "t", "ALTER TRIGGER t"),
             (Function, "f", "COMMENT ON FUNCTION f IS 'x'"),
             (View, "v", "ALTER VIEW"),
@@ -1051,7 +1197,31 @@ mod tests {
         assert!(ok(
             Trigger,
             "t",
+            "ALTER TRIGGER t ON s.x DEPENDS ON EXTENSION e",
+            Postgres,
+            pg
+        ));
+        for tail in [
             "ALTER TRIGGER t ON s.x RENAME TO u",
+            "ALTER TRIGGER t ON y DEPENDS ON EXTENSION e",
+            "ALTER TRIGGER t DEPENDS ON EXTENSION e",
+            "ALTER VIEW t RENAME TO u",
+        ] {
+            assert!(!ok(Trigger, "t", tail, Postgres, pg), "{tail}");
+        }
+        assert!(ok(
+            View,
+            "v",
+            "ALTER VIEW IF EXISTS s.v OWNER TO a",
+            Postgres,
+            pg
+        ));
+        assert!(!ok(View, "v", "ALTER VIEW s.v RENAME TO w", Postgres, pg));
+        assert!(!ok(View, "v", "ALTER VIEW t.v OWNER TO a", Postgres, pg));
+        assert!(!ok(
+            Function,
+            "f",
+            "ALTER FUNCTION f() SET SCHEMA t",
             Postgres,
             pg
         ));
@@ -1065,8 +1235,8 @@ mod tests {
         assert!(!ok(View, "v", "ALTER VIEW \"v\" AS SELECT 1", MySql, mysql));
         // Several statements: each must pass.
         let e = check_trailing_statements(
-            Procedure,
-            "p",
+            &target(Procedure, "p"),
+            None,
             &[
                 "GRANT EXECUTE ON PROCEDURE p TO u".into(),
                 "SELECT 1".into(),

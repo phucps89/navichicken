@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eb143da5b97b17c16db5d60d762e11005bdc5107b1c993231f02ec0b7be087cc # shrinks to head = "CREATE VIEW v AS SELECT 1;\nALTER VIEW ", tail = "```ệ", mode = (false, false)

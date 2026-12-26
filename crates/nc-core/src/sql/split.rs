@@ -1658,10 +1658,22 @@ mod tests {
             // The plan's allow-list passes exactly what the splitter keeps
             // whole: the GRANT after the CREATE.
             if let Some((kind, name)) = object {
+                let header = crate::ddl::ObjectHeader {
+                    kind,
+                    schema: None,
+                    name: name.into(),
+                    signature: None,
+                    definer: None,
+                    or_replace: false,
+                    name_span: (0, 0),
+                    table: None,
+                    table_span: None,
+                };
+                let check = |rest: &[String]| {
+                    crate::ddl::check_trailing_statements(&header, None, rest, SqlFlavor::MySql, mode)
+                };
                 let rest: Vec<String> = texts[1..].iter().map(|t| t.to_string()).collect();
-                let allowed =
-                    crate::ddl::check_trailing_statements(kind, name, &rest, SqlFlavor::MySql, mode)
-                        .is_ok();
+                let allowed = check(&rest).is_ok();
                 prop_assert!(allowed || !c.balanced, "{}", create);
                 // Whatever cut the body at one of its `;`, the tail holds a
                 // statement off the allow-list, so the plan refuses it.
@@ -1670,8 +1682,7 @@ mod tests {
                 for cut in 1..pieces.len() {
                     let tail = &pieces[cut..];
                     prop_assert!(
-                        crate::ddl::check_trailing_statements(kind, name, tail, SqlFlavor::MySql, mode)
-                            .is_err(),
+                        check(tail).is_err(),
                         "{:?}",
                         tail
                     );

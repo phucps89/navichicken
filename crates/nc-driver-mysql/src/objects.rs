@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use nc_core::ddl::{
     CharsetInfo, DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    check_plan_statements, check_trailing_statements, explain, splice,
+    check_plan_statements, check_trailing_statements, explain, splice, unquote_ident,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{LexerMode, NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
@@ -316,9 +316,9 @@ fn quoted_name(src: &str, t: Token) -> Option<String> {
     let text = t.text(src);
     let name = match t.kind {
         TokenKind::Word => text.to_owned(),
-        TokenKind::QuotedIdent => unquote(text, '`')?,
+        TokenKind::QuotedIdent => unquote_ident(text, '`')?,
         TokenKind::StringLit if text.starts_with('"') && !text.contains('\\') => {
-            unquote(text, '"')?
+            unquote_ident(text, '"')?
         }
         _ => return None,
     };
@@ -330,30 +330,13 @@ fn user_part(src: &str, t: Token) -> Option<()> {
     let text = t.text(src);
     match t.kind {
         TokenKind::Word => Some(()),
-        TokenKind::QuotedIdent => unquote(text, '`').map(drop),
+        TokenKind::QuotedIdent => unquote_ident(text, '`').map(drop),
         TokenKind::StringLit if !text.contains('\\') => {
             let q = text.chars().next()?;
-            unquote(text, q).map(drop)
+            unquote_ident(text, q).map(drop)
         }
         _ => None,
     }
-}
-
-/// The content of a terminated `q..q` run, `qq` read as `q`.
-fn unquote(text: &str, q: char) -> Option<String> {
-    let mut chars = text.strip_prefix(q)?.chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        if c != q {
-            out.push(c);
-        } else if chars.clone().next() == Some(q) {
-            chars.next();
-            out.push(q);
-        } else {
-            return chars.next().is_none().then_some(out);
-        }
-    }
-    None
 }
 
 fn read_header(stmt: &str) -> Option<ObjectHeader> {
@@ -479,7 +462,12 @@ pub(crate) fn plan(
         .split_first()
         .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))?;
     let h = header(create)?;
-    check_trailing_statements(h.kind, &h.name, rest, SqlFlavor::MySql, mode)?;
+    // Where an unqualified name resolves: the database the apply runs in.
+    let database = edit
+        .original
+        .as_ref()
+        .map_or(&edit.database, |o| &o.database);
+    check_trailing_statements(&h, Some(database), rest, SqlFlavor::MySql, mode)?;
     let statement = |sql: String, key: &str| {
         DdlStatement::new(sql, Impact::Instant, key)
             .non_transactional()
@@ -493,7 +481,8 @@ pub(crate) fn plan(
     match &edit.original {
         None => steps.push(run(create.clone(), explain::MYSQL_CREATE_OBJECT, false)),
         Some(original) => {
-            h.check_identity(original, Some(&original.database))?;
+            let routine = matches!(h.kind, ObjectKind::Procedure | ObjectKind::Function);
+            h.check_identity(original, Some(&original.database), routine)?;
             let in_database = |name: &str| {
                 d.qualified(&TableRef {
                     database: original.database.clone(),
@@ -1583,16 +1572,100 @@ mod tests {
         );
     }
 
-    /// MySQL routine names ignore case, but a changed spelling is refused
-    /// (the safe side).
+    /// MySQL routine names ignore case, so a changed spelling is the same
+    /// routine (ruling, round 4); a view's case change is still a rename.
     #[test]
-    fn edit_case_change_is_refused() {
-        let e = plan_of(
+    fn edit_case_change_of_a_routine_is_the_same_routine() {
+        let p = plan_of(
             Some(routine(ObjectKind::Procedure, "p")),
             "CREATE PROCEDURE P() SELECT 1",
         )
+        .unwrap();
+        assert_eq!(run(&p.steps[1]).0, "DROP PROCEDURE `shop`.`p`");
+        assert_eq!(run(&p.steps[2]).0, "CREATE PROCEDURE `shop`.`P`() SELECT 1");
+        let e = plan_of(
+            Some(routine(ObjectKind::View, "v")),
+            "CREATE VIEW V AS SELECT 1",
+        )
         .unwrap_err();
         assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
+    }
+
+    /// Re-review 3: an unterminated quoted name that ends in a multibyte
+    /// character is refused, not a panic.
+    #[test]
+    fn unterminated_multibyte_name_is_refused() {
+        for original in [None, Some(routine(ObjectKind::View, "v"))] {
+            for tail in ["`é", "`vé", "`v``é"] {
+                let text = format!("CREATE VIEW v AS SELECT 1;\nALTER VIEW {tail}");
+                let e = plan_of(original.clone(), &text).unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
+            }
+        }
+    }
+
+    /// Ruling round 4: a trailing ALTER names the object with its database
+    /// (the edit's when unqualified); routine names ignore case; a view's
+    /// ALGORITHM, DEFINER and SQL SECURITY may come before VIEW.
+    #[test]
+    fn trailing_alter_names_the_same_object() {
+        let cases = [
+            (ObjectKind::Procedure, "CREATE PROCEDURE p() SELECT 1"),
+            (ObjectKind::View, "CREATE VIEW v AS SELECT 1"),
+        ];
+        for (kind, create) in cases {
+            let name = if kind == ObjectKind::View { "v" } else { "p" };
+            for original in [None, Some(routine(kind, name))] {
+                let plan = |tail: &str| plan_of(original.clone(), &format!("{create};\n{tail};"));
+                let allowed: &[&str] = match kind {
+                    ObjectKind::View => &[
+                        "ALTER VIEW shop.v AS SELECT 2",
+                        "ALTER ALGORITHM=MERGE VIEW v AS SELECT 2",
+                        "ALTER DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `shop`.`v` AS SELECT 2",
+                        "alter definer = current_user() view v as select 2",
+                        "ALTER SQL SECURITY INVOKER VIEW v AS SELECT 2",
+                    ],
+                    _ => &[
+                        "ALTER PROCEDURE P COMMENT 'x'",
+                        "ALTER PROCEDURE shop.`P` COMMENT 'x'",
+                    ],
+                };
+                for tail in allowed {
+                    let p = plan(tail).unwrap_or_else(|e| panic!("{tail}: {e:?}"));
+                    assert_eq!(run(p.steps.last().unwrap()).0, *tail);
+                }
+                let refused: &[&str] = match kind {
+                    ObjectKind::View => &[
+                        "ALTER VIEW otherdb.v AS SELECT 2",
+                        "ALTER VIEW V AS SELECT 2",
+                        "ALTER ALGORITHM=MERGE VIEW w AS SELECT 2",
+                        "ALTER DEFINER=CURRENT_USER VIEW otherdb.v AS SELECT 2",
+                        "ALTER ALGORITHM=MERGE PROCEDURE v COMMENT 'x'",
+                    ],
+                    _ => &[
+                        "ALTER PROCEDURE otherdb.p SQL SECURITY INVOKER",
+                        "ALTER PROCEDURE SHOP2.P COMMENT 'x'",
+                    ],
+                };
+                for tail in refused {
+                    let e = plan(tail).unwrap_err();
+                    assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+                }
+            }
+        }
+        // A create in another database takes its ALTERs there.
+        let p = plan_of(
+            None,
+            "CREATE PROCEDURE `o`.p() SELECT 1; ALTER PROCEDURE o.P COMMENT 'x'",
+        )
+        .unwrap();
+        assert_eq!(p.steps.len(), 2);
+        let e = plan_of(
+            None,
+            "CREATE PROCEDURE `o`.p() SELECT 1; ALTER PROCEDURE P COMMENT 'x'",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
     }
 
     /// Re-review 2: only GRANT, REVOKE and ALTER of the same object may
@@ -1694,6 +1767,34 @@ mod tests {
         #[test]
         fn header_parser_never_panics(s in ".*") {
             let _ = MySqlDialect.object_header(&s);
+        }
+
+        /// Split and plan never panic (re-review 3): any text, or a valid
+        /// CREATE then soup with unterminated quotes and multibyte
+        /// characters; new and edit mode, every kind, every lexer mode.
+        #[test]
+        fn split_and_plan_never_panic(
+            head in proptest::prop_oneof![
+                proptest::strategy::Just(""),
+                proptest::strategy::Just("CREATE VIEW v AS SELECT 1;\nALTER VIEW "),
+                proptest::strategy::Just("CREATE PROCEDURE v() SELECT 1;\nALTER PROCEDURE "),
+                proptest::strategy::Just("CREATE TRIGGER v BEFORE INSERT ON t FOR EACH ROW BEGIN "),
+            ],
+            tail in proptest::prop_oneof![
+                ".*",
+                "[`\"]?(ALTER |(ALGORITHM=MERGE |DEFINER=`a`@`%` )?(VIEW|PROCEDURE) |RENAME |BEGIN |END \
+                 |UNTIL |[a-zA-Zé1$]{1,4}|`[^`]{0,3}`?|\"[^\"]{0,3}\"?|'[^']{0,3}'?|[ .,();:=@\\n]|é|ệ){0,24}[éệ]?",
+            ],
+            mode in (proptest::bool::ANY, proptest::bool::ANY),
+        ) {
+            let text = format!("{head}{tail}");
+            let mode = LexerMode { backslash_escapes: mode.0, ansi_quotes: mode.1 };
+            for kind in [ObjectKind::View, ObjectKind::Procedure, ObjectKind::Function, ObjectKind::Trigger] {
+                let original = ObjectRef { parent: Some("t".into()), ..routine(kind, "v") };
+                for original in [None, Some(original)] {
+                    let _ = plan_in(original, &text, mode);
+                }
+            }
         }
 
         /// Past the first token: a header start, then token soup.
