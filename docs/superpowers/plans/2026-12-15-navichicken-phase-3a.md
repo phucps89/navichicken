@@ -1094,6 +1094,8 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 - [ ] **Step 4:** Run again and the UI gate. Expected: PASS.
 - [ ] **Step 5:** Commit: `git add ui/src && git commit -m "feat(ui): explorer menus for table design and database, schema, table dialogs"`
 
+**Notes at Task 20 (for Task 21 and review):** `dropObject(client, connection, obj)` and `dropDatabase` take the `QueryClient` first, run the gate through `gatedCall` (the non-hook form of `useGatedCall`) and show their own errors. Function and procedure nodes already have "Drop name(signature)…"; Task 21 extends that branch of `DdlMenuItems` (Edit, view and trigger Drop) instead of adding a second item. On a read-only connection the items show and the gate blocks them. The gate confirms a rename only on Prod, so the MySQL rename explanation is not shown in Dev / Staging.
+
 ### Task 21: UI: object editor tab with templates
 
 **Files:**
