@@ -35,6 +35,9 @@ pub struct MergeOutcome {
 /// below runs against that table, so a change that ran is never offered
 /// again: a rename that ran (even half of a temp-name cycle), the drop of
 /// a changed index, foreign key or check whose add failed, and so on.
+/// A `ConvertCharset` that ran (it is not part of the draft) is replayed on
+/// the draft as well: the new table default, and no charset or collation of
+/// their own on the columns it converted.
 /// Without a record, a pending cycle of renames (a swap) among elements of
 /// any kind whose server definitions are identical and which the draft only
 /// renames stays pending with a `SwapMayHaveRun` conflict on each member,
@@ -109,6 +112,9 @@ pub fn merge_draft(
     fresh: &Table,
     applied: Option<&[SchemaChange]>,
 ) -> MergeOutcome {
+    // A conversion is state beside the draft: one that ran applies to it too.
+    let converted = applied.and_then(|changes| converted(original, draft, changes));
+    let draft = converted.as_ref().unwrap_or(draft);
     // With a record of what ran, merge against what the server should hold.
     let rebased = applied.map(|changes| rebase(original, changes));
     let original = rebased.as_ref().unwrap_or(original);
@@ -397,10 +403,40 @@ fn replay(t: &mut Table, change: &TableChange) {
         TableChange::ConvertCharset {
             charset, collation, ..
         } => {
+            // As the renderers model it: every column takes the new default.
             t.options.charset = Some(charset.clone());
             t.options.collation = collation.clone();
+            for c in &mut t.columns {
+                c.charset = None;
+                c.collation = None;
+            }
         }
     }
+}
+
+/// `draft` with the conversion in `applied`, if one ran: the new table
+/// default, and no charset or collation of their own on the columns that
+/// existed then (columns the draft adds are created after it).
+fn converted(original: &Table, draft: &Table, applied: &[SchemaChange]) -> Option<Table> {
+    let (charset, collation) = applied.iter().find_map(|c| match c {
+        SchemaChange::AlterTable {
+            change:
+                TableChange::ConvertCharset {
+                    charset, collation, ..
+                },
+            ..
+        } => Some((charset, collation)),
+        _ => None,
+    })?;
+    let existed: HashSet<&ElementId> = original.columns.iter().map(|c| &c.id).collect();
+    let mut t = draft.clone();
+    t.options.charset = Some(charset.clone());
+    t.options.collation = collation.clone();
+    for c in t.columns.iter_mut().filter(|c| existed.contains(&c.id)) {
+        c.charset = None;
+        c.collation = None;
+    }
+    Some(t)
 }
 
 /// Where a column at `position` goes in `columns`.
@@ -2072,6 +2108,42 @@ mod tests {
             )]
         );
         assert_eq!(m.draft.options.comment.as_deref(), Some("server"));
+    }
+
+    /// (Task 18 re-review) A conversion that ran before a failure: the next
+    /// diff neither restores the old table default nor the columns' own
+    /// collations, and the server's concrete collation is no conflict.
+    #[test]
+    fn merge_with_a_log_adopts_a_conversion_that_ran() {
+        let (mut orig, _) = orders();
+        orig.options.charset = Some("latin1".into());
+        orig.options.collation = Some("latin1_swedish_ci".into());
+        orig.columns[2].collation = Some("latin1_bin".into());
+        let convert = nc_core::ddl::CharsetChoice {
+            charset: "utf8mb4".into(),
+            collation: None,
+        };
+        let mut server = orig.clone();
+        server.options.charset = Some("utf8mb4".into());
+        server.options.collation = Some("utf8mb4_0900_ai_ci".into());
+        server.columns[2].collation = None;
+        // A pure conversion, and one under an edited table default.
+        let mut edited = orig.clone();
+        edited.options.charset = Some("utf8mb3".into());
+        edited.options.collation = None;
+        for draft in [orig.clone(), edited] {
+            let mut draft = draft;
+            draft.indexes = vec![index("ix_note", "note")];
+            let changes = diff_table(Some(&orig), &draft, Some(&convert)).changes;
+            let at = kinds(&changes)
+                .iter()
+                .position(|k| *k == "ConvertCharset")
+                .unwrap();
+            let ran = &changes[..=at];
+            let m = merge_draft(&orig, &draft, &reload(&server), Some(ran));
+            assert_eq!(m.conflicts, []);
+            assert_eq!(diff_kinds(&m), ["AddIndex"]);
+        }
     }
 
     #[test]
