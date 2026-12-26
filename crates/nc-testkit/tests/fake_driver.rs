@@ -683,3 +683,73 @@ async fn fake_driver_scripts_ddl_hooks() {
         .unwrap();
     assert!(ServerVersion::parse(&info).is_err());
 }
+
+#[tokio::test]
+async fn fake_driver_scripts_object_edit_hooks() {
+    use nc_core::ddl::{
+        DdlStatement, Impact, ObjectEdit, ObjectPlan, ObjectStep, ServerVersion, SqlProduct,
+    };
+    use nc_core::{LexerMode, ObjectKind, ObjectRef, SqlFlavor};
+
+    let view = ObjectRef {
+        kind: ObjectKind::View,
+        database: "shop".into(),
+        schema: None,
+        name: "v".into(),
+        parent: None,
+        signature: None,
+    };
+    let plan = ObjectPlan::new(
+        vec![ObjectStep::Run {
+            statement: DdlStatement::new("CREATE VIEW v AS SELECT 1", Impact::Instant, "k"),
+            recreates: false,
+        }],
+        view.clone(),
+    );
+    let driver = FakeDriver::new();
+    let conn = driver.connect(params()).await.unwrap();
+    let sql = conn.as_sql().unwrap();
+    let edit = ObjectEdit {
+        original: None,
+        kind: ObjectKind::View,
+        database: "shop".into(),
+        schema: None,
+        text: "CREATE VIEW v AS SELECT 1".into(),
+    };
+    let server = ServerVersion {
+        product: SqlProduct::MySql,
+        major: 8,
+        minor: 0,
+        patch: 36,
+    };
+    let mode = LexerMode::for_flavor(SqlFlavor::MySql);
+    let statements = vec![edit.text.clone()];
+    // Nothing scripted: not implemented, and the call is kept.
+    let e = sql
+        .dialect()
+        .plan_object_apply(&edit, &statements, &server, mode)
+        .unwrap_err();
+    assert_eq!(e.code, codes::DB_NOT_IMPLEMENTED);
+    driver.with_object_plan(Ok(plan.clone()));
+    assert_eq!(
+        sql.dialect()
+            .plan_object_apply(&edit, &statements, &server, mode)
+            .unwrap(),
+        plan
+    );
+    assert_eq!(driver.planned(), vec![(statements.clone(), mode); 2]);
+
+    let introspector = sql.introspector();
+    assert!(introspector.definer_allowed("`root`@`%`").await.unwrap());
+    driver.deny_definer("`root`@`%`");
+    assert!(!introspector.definer_allowed("`root`@`%`").await.unwrap());
+    assert!(introspector.definer_allowed("`app`@`%`").await.unwrap());
+
+    let e = introspector.object_ddl(&view).await.unwrap_err();
+    assert_eq!(e.code, codes::OBJECT_NOT_FOUND);
+    driver.with_object_ddl(view.clone(), "CREATE VIEW v AS SELECT 0");
+    assert_eq!(
+        introspector.object_ddl(&view).await.unwrap(),
+        "CREATE VIEW v AS SELECT 0"
+    );
+}

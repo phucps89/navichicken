@@ -12,12 +12,13 @@
 
 use nc_app::commands::profile::{self, NewProtectionInput};
 use nc_app::engine::ddl::DdlApplyReport;
+use nc_app::engine::objects::ObjectPreview;
 use nc_app::engine::{
     ConnectionStatus, DesignRequest, Engine, EngineCtx, GatedOutcome, HostKeyPrompt, PromptSink,
     StatusSink, TableDesign, TablePreview,
 };
 use nc_app::state::AppState;
-use nc_core::ddl::{DatabaseOptions, LockMode, ObjectOp};
+use nc_core::ddl::{DatabaseOptions, LockMode, ObjectEdit, ObjectOp};
 use nc_core::model::{
     Check, Column, ColumnDefault, ConflictReason, ElementId, FkAction, ForeignKey, Index,
     IndexPart, PrimaryKey, SchemaChange, Table, TableChange,
@@ -76,6 +77,46 @@ async fn setup_isolated(kind: DataSourceKind, version: &str) -> Setup {
     setup_on(kind, version, db).await
 }
 
+/// A connection to `db` as `user`.
+fn connection_config(kind: DataSourceKind, db: &TestDb, user: &str) -> ConnectionConfig {
+    ConnectionConfig {
+        id: ConnectionId::new(),
+        name: "it".into(),
+        kind,
+        group_id: None,
+        environment: Environment::Dev,
+        read_only: false,
+        endpoint: Endpoint::Tcp {
+            host: db.host.clone(),
+            port: db.port,
+        },
+        auth: AuthConfig {
+            username: Some(user.to_owned()),
+            method: AuthMethod::Password,
+        },
+        default_database: Some(db.database.clone()),
+        tls: TlsConfig {
+            mode: TlsMode::Disable,
+            ..TlsConfig::default()
+        },
+        ssh: None,
+        timeouts: Timeouts::default(),
+        options: Default::default(),
+    }
+}
+
+fn save_password(ctx: &EngineCtx, cfg: &ConnectionConfig, password: &str) {
+    ConnectionRepo::save_with_secrets(
+        &ctx.profile.db,
+        cfg,
+        &[(
+            SecretKind::DbPassword,
+            Some(SecretString::from(password.to_owned())),
+        )],
+    )
+    .unwrap();
+}
+
 async fn setup_on(kind: DataSourceKind, version: &str, db: TestDb) -> Setup {
     nc_core::tls::ensure_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
@@ -89,39 +130,8 @@ async fn setup_on(kind: DataSourceKind, version: &str, db: TestDb) -> Setup {
         st.registry.clone(),
         st.rds_ca.clone(),
     );
-    let cfg = ConnectionConfig {
-        id: ConnectionId::new(),
-        name: "it".into(),
-        kind,
-        group_id: None,
-        environment: Environment::Dev,
-        read_only: false,
-        endpoint: Endpoint::Tcp {
-            host: db.host.clone(),
-            port: db.port,
-        },
-        auth: AuthConfig {
-            username: Some(db.user.clone()),
-            method: AuthMethod::Password,
-        },
-        default_database: Some(db.database.clone()),
-        tls: TlsConfig {
-            mode: TlsMode::Disable,
-            ..TlsConfig::default()
-        },
-        ssh: None,
-        timeouts: Timeouts::default(),
-        options: Default::default(),
-    };
-    ConnectionRepo::save_with_secrets(
-        &ctx.profile.db,
-        &cfg,
-        &[(
-            SecretKind::DbPassword,
-            Some(SecretString::from(db.password.clone())),
-        )],
-    )
-    .unwrap();
+    let cfg = connection_config(kind, &db, &db.user);
+    save_password(&ctx, &cfg, &db.password);
     engine.open(&ctx, cfg.id).await.expect("open");
     Setup {
         _dir: dir,
@@ -289,6 +299,68 @@ impl Setup {
             other => other,
         };
         Ok(done(out))
+    }
+
+    /// Opens another connection to the test server as `user`.
+    async fn connect_as(&self, user: &str, password: &str) -> ConnectionId {
+        let cfg = connection_config(self.kind, &self.db, user);
+        save_password(&self.ctx, &cfg, password);
+        self.engine.open(&self.ctx, cfg.id).await.expect("open");
+        cfg.id
+    }
+
+    /// An object editor's text over `original` (`None`: a new object) in
+    /// the test database (Postgres: in `schema`, else `public`).
+    fn object_edit(&self, original: Option<ObjectRef>, kind: ObjectKind, text: &str) -> ObjectEdit {
+        ObjectEdit {
+            schema: original.as_ref().map_or_else(
+                || self.pg().then(|| "public".to_owned()),
+                |o| o.schema.clone(),
+            ),
+            original,
+            kind,
+            database: self.db.database.clone(),
+            text: text.to_owned(),
+        }
+    }
+
+    /// The test database's `kind` object `name` (Postgres: in `public`).
+    fn object(&self, kind: ObjectKind, name: &str) -> ObjectRef {
+        ObjectRef {
+            kind,
+            database: self.db.database.clone(),
+            schema: self.pg().then(|| "public".to_owned()),
+            name: name.to_owned(),
+            parent: None,
+            signature: None,
+        }
+    }
+
+    async fn preview_edit(&self, edit: &ObjectEdit) -> nc_core::NcResult<ObjectPreview> {
+        self.engine
+            .preview_object_ddl(&self.ctx, self.conn_id, edit.clone())
+            .await
+    }
+
+    /// Applies `edit` on `conn_id` (confirming once when the gate asks).
+    async fn apply_edit_on(
+        &self,
+        conn_id: ConnectionId,
+        edit: &ObjectEdit,
+    ) -> nc_core::NcResult<DdlApplyReport> {
+        let run = |token| {
+            self.engine
+                .apply_object_ddl(&self.ctx, conn_id, edit.clone(), token)
+        };
+        let out = match run(None).await? {
+            GatedOutcome::NeedsConfirmation { token, .. } => run(Some(token)).await?,
+            other => other,
+        };
+        Ok(done(out))
+    }
+
+    async fn apply_edit(&self, edit: &ObjectEdit) -> nc_core::NcResult<DdlApplyReport> {
+        self.apply_edit_on(self.conn_id, edit).await
     }
 
     /// Lists the schemas of `database` through the introspector, as the
@@ -1623,6 +1695,372 @@ async fn drop_and_rename_table(kind: DataSourceKind, v: &str) {
     s.finish().await;
 }
 
+// Object edits: views, routines and triggers (Task 14).
+
+/// The user without `SUPER` / `SET_USER_ID` the definer tests connect as.
+const LOW_USER: &str = "nc_low";
+const LOW_PASSWORD: &str = "low-pass";
+
+/// Creates [`LOW_USER`] with `grants` on the test database and connects as
+/// it. Only on a container of its own (F23).
+async fn low_user(s: &Setup, grants: &str) -> ConnectionId {
+    let db = s.q(&s.db.database);
+    s.sql(&[
+        &format!("CREATE USER '{LOW_USER}'@'%' IDENTIFIED BY '{LOW_PASSWORD}'"),
+        &format!("GRANT {grants} ON {db}.* TO '{LOW_USER}'@'%'"),
+    ])
+    .await;
+    s.connect_as(LOW_USER, LOW_PASSWORD).await
+}
+
+async fn drop_low_user(s: &Setup, low: ConnectionId) {
+    s.engine.close(low).await;
+    s.sql(&[&format!("DROP USER '{LOW_USER}'@'%'")]).await;
+}
+
+/// Leftover probes (`<name>__nc_probe_<hex>`) in the test database.
+async fn probes_left(s: &Setup) -> i64 {
+    s.count(
+        "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() \
+         AND ROUTINE_NAME LIKE '%\\_\\_nc\\_probe\\_%'",
+    )
+    .await
+}
+
+async fn mysql_edit_routine_with_foreign_definer_stops_before_drop(kind: DataSourceKind, v: &str) {
+    let s = setup_isolated(kind, v).await;
+    s.sql(&["CREATE DEFINER=`root`@`%` PROCEDURE p() SELECT 1 AS r"])
+        .await;
+    let show = "SHOW CREATE PROCEDURE p";
+    let original = s.text(show, 2).await;
+    let low = low_user(&s, "CREATE ROUTINE, ALTER ROUTINE, EXECUTE").await;
+    let edit = s.object_edit(
+        Some(s.object(ObjectKind::Procedure, "p")),
+        ObjectKind::Procedure,
+        &original.replace("SELECT 1", "SELECT 2"),
+    );
+    let e = s.apply_edit_on(low, &edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_PROBE_FAILED, "{e:?}");
+    assert!(e.params["object"].starts_with("p__nc_probe_"), "{e:?}");
+    assert_eq!(s.text(show, 2).await, original);
+    assert_eq!(probes_left(&s).await, 0);
+    drop_low_user(&s, low).await;
+    s.finish().await;
+}
+
+/// A procedure like the Task 21 template: a `BEGIN .. END` body of several
+/// statements, without `DELIMITER` lines.
+const MULTI_STATEMENT_PROCEDURE: &str = "CREATE PROCEDURE new_procedure()
+BEGIN
+  DECLARE n INT DEFAULT 1;
+  SET n = n + 1;
+  SELECT n AS r;
+END";
+
+async fn mysql_create_and_edit_multi_statement_routine(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let new = s.object_edit(None, ObjectKind::Procedure, MULTI_STATEMENT_PROCEDURE);
+    let preview = s.preview_edit(&new).await.unwrap();
+    assert_eq!(preview.statements.len(), 1, "{preview:?}");
+    assert_eq!(
+        preview.identity,
+        s.object(ObjectKind::Procedure, "new_procedure")
+    );
+    let report = s.apply_edit(&new).await.unwrap();
+    all_ran(&report);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(s.count("CALL new_procedure()").await, 2);
+
+    let show = s.text("SHOW CREATE PROCEDURE new_procedure", 2).await;
+    let edit = s.object_edit(
+        Some(preview.identity),
+        ObjectKind::Procedure,
+        &show.replace("SET n = n + 1", "SET n = n + 41"),
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.count("CALL new_procedure()").await, 42);
+    assert_eq!(probes_left(&s).await, 0);
+    s.finish().await;
+}
+
+async fn mysql_edit_trigger_definer_not_allowed(kind: DataSourceKind, v: &str) {
+    let s = setup_isolated(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE tt (a INT, b INT)",
+        "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW SET NEW.b = 1",
+    ])
+    .await;
+    let show = "SHOW CREATE TRIGGER trg";
+    let original = s.text(show, 2).await;
+    let low = low_user(&s, "TRIGGER, SELECT, INSERT").await;
+    let trigger = ObjectRef {
+        parent: Some("tt".into()),
+        ..s.object(ObjectKind::Trigger, "trg")
+    };
+    let edit = s.object_edit(
+        Some(trigger),
+        ObjectKind::Trigger,
+        &original.replace("SET NEW.b = 1", "SET NEW.b = 2"),
+    );
+    let e = s.apply_edit_on(low, &edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_DEFINER_NOT_ALLOWED, "{e:?}");
+    assert!(e.params["definer"].contains("root"), "{e:?}");
+    assert_eq!(s.text(show, 2).await, original);
+    drop_low_user(&s, low).await;
+    s.finish().await;
+}
+
+async fn mysql_edit_routine_recreates_without_leftover_probe(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE PROCEDURE p2() SELECT 1 AS r"]).await;
+    let show = s.text("SHOW CREATE PROCEDURE p2", 2).await;
+    let edit = s.object_edit(
+        Some(s.object(ObjectKind::Procedure, "p2")),
+        ObjectKind::Procedure,
+        &show.replace("SELECT 1", "SELECT 2"),
+    );
+    let preview = s.preview_edit(&edit).await.unwrap();
+    assert!(preview.recreates);
+    let probe = preview.probe.clone().unwrap();
+    assert!(probe.starts_with("p2__nc_probe_"), "{probe}");
+    let report = s.apply_edit(&edit).await.unwrap();
+    all_ran(&report);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(s.count("CALL p2()").await, 2);
+    assert_eq!(probes_left(&s).await, 0);
+    s.finish().await;
+}
+
+async fn mysql_edit_view_uses_or_replace(kind: DataSourceKind, v: &str) {
+    // Another database (F23: a container of its own): the view's
+    // unqualified table must resolve there, not in the connection's.
+    let s = setup_isolated(kind, v).await;
+    s.sql(&[
+        "CREATE DATABASE other",
+        "CREATE TABLE other.vt (a INT)",
+        "INSERT INTO other.vt VALUES (1)",
+        "CREATE VIEW other.v1 AS SELECT a FROM other.vt",
+    ])
+    .await;
+    let view = ObjectRef {
+        database: "other".into(),
+        ..s.object(ObjectKind::View, "v1")
+    };
+    let edit = ObjectEdit {
+        database: "other".into(),
+        ..s.object_edit(
+            Some(view),
+            ObjectKind::View,
+            "CREATE VIEW v1 AS SELECT a + 1 AS a FROM vt",
+        )
+    };
+    let preview = s.preview_edit(&edit).await.unwrap();
+    assert!(!preview.recreates);
+    assert_eq!(preview.statements.len(), 1);
+    assert!(
+        preview.statements[0].sql.contains("OR REPLACE"),
+        "{preview:?}"
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.count("SELECT a FROM other.v1").await, 2);
+    s.sql(&["DROP DATABASE other"]).await;
+    s.finish().await;
+}
+
+async fn mysql_failed_trigger_edit_restores_original(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE rt (a INT, b INT)",
+        "CREATE TRIGGER rtrg BEFORE INSERT ON rt FOR EACH ROW SET NEW.b = NEW.a * 10",
+    ])
+    .await;
+    let show = "SHOW CREATE TRIGGER rtrg";
+    let original = s.text(show, 2).await;
+    let trigger = ObjectRef {
+        parent: Some("rt".into()),
+        ..s.object(ObjectKind::Trigger, "rtrg")
+    };
+    // The server rejects the new body after the DROP ran.
+    let edit = s.object_edit(
+        Some(trigger),
+        ObjectKind::Trigger,
+        &original.replace("SET NEW.b = NEW.a * 10", "SET NEW.nope = 1"),
+    );
+    let report = s.apply_edit(&edit).await.unwrap();
+    let failure = report.failure.expect("the CREATE fails");
+    assert_eq!(
+        failure.error.code,
+        codes::DDL_RECREATE_FAILED,
+        "{failure:?}"
+    );
+    assert_eq!(failure.error.params["restored"], "true", "{failure:?}");
+    assert_eq!(failure.original_ddl.as_deref(), Some(original.as_str()));
+    // Back, unchanged, and it fires.
+    assert_eq!(s.text(show, 2).await, original);
+    s.sql(&["INSERT INTO rt (a) VALUES (3)"]).await;
+    assert_eq!(s.count("SELECT b FROM rt").await, 30);
+    s.finish().await;
+}
+
+async fn pg_edit_function_signature_change_drops_old_overload(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS $$ SELECT a $$",
+        "CREATE FUNCTION f(a text) RETURNS text LANGUAGE sql AS $$ SELECT a $$",
+    ])
+    .await;
+    let f = ObjectRef {
+        signature: Some("integer".into()),
+        ..s.object(ObjectKind::Function, "f")
+    };
+    let edit = s.object_edit(
+        Some(f),
+        ObjectKind::Function,
+        "CREATE FUNCTION f(a bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT a $$",
+    );
+    let preview = s.preview_edit(&edit).await.unwrap();
+    assert!(preview.recreates);
+    assert_eq!(preview.identity.signature.as_deref(), Some("bigint"));
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    let overloads = |args: &str| {
+        format!(
+            "SELECT COUNT(*) FROM pg_proc WHERE proname = 'f' \
+             AND pg_get_function_identity_arguments(oid) = '{args}'"
+        )
+    };
+    assert_eq!(s.count(&overloads("a integer")).await, 0);
+    assert_eq!(s.count(&overloads("a text")).await, 1);
+    assert_eq!(s.count(&overloads("a bigint")).await, 1);
+    s.finish().await;
+}
+
+async fn pg_edit_rename_refused(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE VIEW rv AS SELECT 1 AS x"]).await;
+    let edit = s.object_edit(
+        Some(s.object(ObjectKind::View, "rv")),
+        ObjectKind::View,
+        "CREATE VIEW rv2 AS SELECT 1 AS x",
+    );
+    let e = s.apply_edit(&edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
+    assert_eq!(s.tables_named("rv2").await, 0);
+    // A BEGIN ATOMIC body gets its own message (refused before the server).
+    let atomic = s.object_edit(
+        None,
+        ObjectKind::Function,
+        "CREATE FUNCTION fa() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
+    );
+    let e = s.preview_edit(&atomic).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_BEGIN_ATOMIC_UNSUPPORTED);
+    s.finish().await;
+}
+
+async fn pg_edit_trigger(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let function = |name: &str, b: i32| {
+        format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN NEW.b := {b}; RETURN NEW; END $$"
+        )
+    };
+    s.sql(&[
+        "CREATE TABLE tt (a int, b int)",
+        &function("tf1", 1),
+        &function("tf2", 2),
+        "CREATE TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW EXECUTE FUNCTION tf1()",
+    ])
+    .await;
+    let trigger = ObjectRef {
+        parent: Some("tt".into()),
+        ..s.object(ObjectKind::Trigger, "trg")
+    };
+    let edit = s.object_edit(
+        Some(trigger),
+        ObjectKind::Trigger,
+        "CREATE TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW EXECUTE FUNCTION tf2()",
+    );
+    let preview = s.preview_edit(&edit).await.unwrap();
+    if s.version == "12" {
+        assert_eq!(preview.statements.len(), 2, "{preview:?}");
+        assert!(preview.statements[0].sql.starts_with("DROP TRIGGER"));
+        assert!(preview.recreates);
+    } else {
+        assert_eq!(preview.statements.len(), 1, "{preview:?}");
+        assert!(preview.statements[0].sql.contains("OR REPLACE"));
+    }
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    s.sql(&["INSERT INTO tt (a) VALUES (1)"]).await;
+    assert_eq!(s.count("SELECT b FROM tt").await, 2);
+    s.finish().await;
+}
+
+async fn pg_edit_view_resolves_names_in_its_schema(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s2.t (a int)",
+        "INSERT INTO s2.t VALUES (5)",
+        // The connection's search_path finds this one first.
+        "CREATE TABLE public.t (b int)",
+        "CREATE VIEW s2.v AS SELECT a FROM s2.t",
+    ])
+    .await;
+    let view = ObjectRef {
+        schema: Some("s2".into()),
+        ..s.object(ObjectKind::View, "v")
+    };
+    let edit = s.object_edit(
+        Some(view),
+        ObjectKind::View,
+        "CREATE OR REPLACE VIEW v AS SELECT a, a + 1 AS c FROM t",
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.count("SELECT c FROM s2.v").await, 6);
+    // Only that transaction had the original's schema first.
+    assert_eq!(s.count("SELECT COUNT(*) FROM t").await, 0);
+    s.finish().await;
+}
+
+async fn pg_new_view_not_where_expected_is_reported(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&["CREATE SCHEMA s3"]).await;
+    let in_s3 = |text: &str| ObjectEdit {
+        schema: Some("s3".into()),
+        ..s.object_edit(None, ObjectKind::View, text)
+    };
+    let not_there = |report: &DdlApplyReport, object: &str| {
+        all_ran(report);
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        assert_eq!(
+            report.warnings[0].code,
+            codes::DDL_OBJECT_NOT_WHERE_EXPECTED
+        );
+        assert_eq!(report.warnings[0].params["object"], object);
+    };
+    // Unqualified: it lands in the search_path's first schema, not s3.
+    let report = s
+        .apply_edit(&in_s3("CREATE VIEW nv AS SELECT 1 AS x"))
+        .await
+        .unwrap();
+    not_there(&report, "s3.nv");
+    assert_eq!(s.tables_named("nv").await, 1);
+    // A temporary view lives in the apply session's pg_temp only.
+    let report = s
+        .apply_edit(&in_s3("CREATE VIEW pg_temp.tv AS SELECT 1 AS x"))
+        .await
+        .unwrap();
+    not_there(&report, "pg_temp.tv");
+    // Where the edit named it: no warning.
+    let report = s
+        .apply_edit(&in_s3("CREATE VIEW s3.ok AS SELECT 1 AS x"))
+        .await
+        .unwrap();
+    all_ran(&report);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    s.finish().await;
+}
+
 /// One module per version, one test per function in it.
 macro_rules! versions {
     ($kind:expr; $($m:ident = $v:literal),+; $tests:tt) => {
@@ -1654,6 +2092,12 @@ versions!(
         unrelated_change_preserves_generated_and_partition,
         mysql_create_alter_drop_database,
         drop_and_rename_table,
+        mysql_edit_routine_with_foreign_definer_stops_before_drop,
+        mysql_create_and_edit_multi_statement_routine,
+        mysql_edit_trigger_definer_not_allowed,
+        mysql_edit_routine_recreates_without_leftover_probe,
+        mysql_edit_view_uses_or_replace,
+        mysql_failed_trigger_edit_restores_original,
     ]
 );
 
@@ -1671,6 +2115,11 @@ versions!(
         pg_create_database_with_owner_and_encoding,
         pg_create_and_drop_schema_cascade,
         drop_and_rename_table,
+        pg_edit_function_signature_change_drops_old_overload,
+        pg_edit_rename_refused,
+        pg_edit_trigger,
+        pg_edit_view_resolves_names_in_its_schema,
+        pg_new_view_not_where_expected_is_reported,
     ]
 );
 

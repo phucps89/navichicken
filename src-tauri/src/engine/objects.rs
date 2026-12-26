@@ -1,6 +1,8 @@
 //! Database, schema and object operations (design §5, spec §10): create,
 //! alter and drop a database, create and drop a schema, drop a table, view,
-//! routine or trigger, rename a table.
+//! routine or trigger, rename a table. Also the object editor's preview and
+//! apply of view, routine and trigger DDL (design §6,
+//! [`Engine::apply_object_ddl`]).
 //!
 //! [`Engine::apply_object_op`] checks the option values of a database
 //! operation against the server's [`DatabaseOptions`] (they come from the
@@ -18,12 +20,38 @@
 //! that database too. Other sessions are left alone: Postgres then
 //! refuses with SQLSTATE 55006, reported as `ddl.database_in_use`.
 
-use super::ddl::DdlApplyReport;
+use super::ddl::{DdlApplyReport, DdlSession};
 use super::run::GatedOutcome;
+use super::sessions::OpenConnection;
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
-use nc_core::ddl::{DatabaseOptions, LockMode, ObjectOp};
-use nc_core::{ConnectionId, LexerMode, NcResult, codes};
+use nc_core::ddl::{
+    DatabaseOptions, DdlOptions, DdlStatement, LockMode, ObjectEdit, ObjectOp, ObjectPlan,
+    ObjectStep,
+};
+use nc_core::sql::lexer::{TokenKind, tokenize_with};
+use nc_core::sql::split_object_statements;
+use nc_core::{ConnectionId, LexerMode, NcError, NcResult, ObjectRef, SqlFlavor, Value, codes};
+use serde::Serialize;
+use specta::Type;
+
+/// What applying an object edit would do ([`Engine::preview_object_ddl`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct ObjectPreview {
+    /// The statements the apply runs, in order (the plan's `Run` steps).
+    pub statements: Vec<DdlStatement>,
+    /// A statement drops and recreates the object (privileges granted on
+    /// it may be lost).
+    pub recreates: bool,
+    /// The temporary trial object created and dropped before the real one
+    /// is touched (MySQL routines: `<name>__nc_probe_<8 hex>`).
+    pub probe: Option<String>,
+    /// The `DEFINER` the connection's user must be allowed to set.
+    pub definer_check: Option<String>,
+    /// The object the edit leaves in place (`ObjectPlan::identity`): a
+    /// "new" tab switches to editing it.
+    pub identity: ObjectRef,
+}
 
 impl Engine {
     /// What the server offers for a new database (the values
@@ -92,6 +120,328 @@ impl Engine {
         )
         .await
     }
+}
+
+impl Engine {
+    /// What applying `edit` would run (see [`Engine::apply_object_ddl`]):
+    /// the same plan, read on a session like the apply's. Nothing runs.
+    pub async fn preview_object_ddl(
+        &self,
+        ctx: &EngineCtx,
+        conn_id: ConnectionId,
+        edit: ObjectEdit,
+    ) -> NcResult<ObjectPreview> {
+        let conn = self.sql_conn(conn_id)?;
+        let planned = self.plan_object_edit(ctx, &conn, &edit).await?;
+        let plan = &planned.plan;
+        Ok(ObjectPreview {
+            statements: run_statements(plan),
+            recreates: plan.recreates,
+            probe: probe_of(plan).map(|(_, _, object)| object.to_owned()),
+            definer_check: plan.steps.iter().find_map(|s| match s {
+                ObjectStep::RequireDefiner { definer } => Some(definer.clone()),
+                _ => None,
+            }),
+            identity: plan.identity.clone(),
+        })
+    }
+
+    /// Applies `edit` (design §6). The text is split with
+    /// `split_object_statements` in the apply session's lexer mode and
+    /// planned by the dialect's `plan_object_apply`; its `Run` statements go
+    /// through [`Engine::gated_ddl`] (purpose `object_ddl`; the token binds
+    /// the edit and its target, every statement, the probe's SQL and the
+    /// identity). Once allowed, on that one session, before anything is
+    /// sent: each `RequireDefiner` the user may not set gives
+    /// `ddl.definer_not_allowed {definer}`; the probe's `create` then
+    /// `drop` run (a failing `create`: `ddl.probe_failed {object}`, the
+    /// server's message as `detail`; a `drop` failing twice is a warning);
+    /// a plan that recreates reads the original's DDL (`object_ddl`). Then
+    /// [`Engine::run_ddl`].
+    ///
+    /// Names resolve where the object is: MySQL runs in the original's
+    /// database (new: the edit's); a Postgres edit puts the original's
+    /// schema first on the `search_path` for its transaction.
+    ///
+    /// A `CREATE` that failed after its `DROP` ran (MySQL, or any `DROP`
+    /// run outside a transaction) gives `ddl.recreate_failed` with the
+    /// original DDL in `original_ddl`: the app runs that DDL again right
+    /// away (`restored`), except when the `DROP`'s own outcome is unknown
+    /// (`reason = drop_outcome_unknown`). A new object the server does not
+    /// have where the plan's identity says gives the warning
+    /// `ddl.object_not_where_expected`.
+    pub async fn apply_object_ddl(
+        &self,
+        ctx: &EngineCtx,
+        conn_id: ConnectionId,
+        edit: ObjectEdit,
+        confirm_token: Option<String>,
+    ) -> NcResult<GatedOutcome<DdlApplyReport>> {
+        let conn = self.sql_conn(conn_id)?;
+        let PlannedEdit {
+            mut session,
+            plan,
+            opts,
+            lexer,
+        } = self.plan_object_edit(ctx, &conn, &edit).await?;
+        let statements = run_statements(&plan);
+        let object = display_name(&plan.identity);
+        let probe = probe_of(&plan).map(|(create, drop, _)| (create, drop));
+        let payload = (&edit, probe, &plan.identity);
+        self.gated_ddl(
+            &conn,
+            "object_ddl",
+            &payload,
+            &statements,
+            opts.lock_mode,
+            lexer,
+            &object,
+            confirm_token,
+            self.run_object_edit(&conn, &mut session, &edit, &plan, &statements, &opts),
+        )
+        .await
+    }
+
+    /// Opens the apply session for `edit` and plans it there.
+    async fn plan_object_edit(
+        &self,
+        ctx: &EngineCtx,
+        conn: &OpenConnection,
+        edit: &ObjectEdit,
+    ) -> NcResult<PlannedEdit> {
+        let opts = self.ddl_options(ctx, conn, LockMode::Safe).await?;
+        let dialect = conn.sql()?.dialect();
+        let flavor = dialect.flavor();
+        // Unqualified names in the text resolve in the session's database.
+        let database = edit
+            .original
+            .as_ref()
+            .map_or(edit.database.as_str(), |o| o.database.as_str());
+        let mut session = self
+            .open_ddl_session(conn, Some(database).filter(|d| !d.is_empty()), &opts)
+            .await?;
+        let lexer = session.refresh_lexer_mode().await?;
+        let statements: Vec<String> = split_object_statements(&edit.text, flavor, lexer)
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        let plan = dialect
+            .plan_object_apply(edit, &statements, &opts.server, lexer)
+            .map_err(|e| {
+                if e.code == codes::DDL_OBJECT_BODY_UNBALANCED
+                    && flavor == SqlFlavor::Postgres
+                    && begin_atomic(&edit.text, lexer)
+                {
+                    NcError::new(codes::DDL_BEGIN_ATOMIC_UNSUPPORTED)
+                } else {
+                    e
+                }
+            })?;
+        Ok(PlannedEdit {
+            session,
+            plan,
+            opts,
+            lexer,
+        })
+    }
+
+    /// Runs a confirmed object edit (see [`Engine::apply_object_ddl`]).
+    async fn run_object_edit(
+        &self,
+        conn: &OpenConnection,
+        session: &mut DdlSession,
+        edit: &ObjectEdit,
+        plan: &ObjectPlan,
+        statements: &[DdlStatement],
+        opts: &DdlOptions,
+    ) -> NcResult<DdlApplyReport> {
+        let sql = conn.sql()?;
+        let introspector = sql.introspector();
+        for step in &plan.steps {
+            if let ObjectStep::RequireDefiner { definer } = step
+                && !introspector.definer_allowed(definer).await?
+            {
+                return Err(
+                    NcError::new(codes::DDL_DEFINER_NOT_ALLOWED).with_param("definer", definer)
+                );
+            }
+        }
+        let mut warnings = Vec::new();
+        if let Some((create, drop, object)) = probe_of(plan) {
+            if let Err(e) = session.run(create).await {
+                let detail = e.detail.unwrap_or(e.code);
+                return Err(NcError::new(codes::DDL_PROBE_FAILED)
+                    .with_param("object", object)
+                    .with_detail(detail));
+            }
+            let mut dropped = session.run(drop).await;
+            if dropped.is_err() && !session.abandoned() {
+                dropped = session.run(drop).await;
+            }
+            if let Err(e) = dropped {
+                if session.abandoned() {
+                    // Nothing more may be sent; the real object is untouched.
+                    return Err(e);
+                }
+                warnings.push(IpcError::from(e));
+            }
+        }
+        // Read before anything is dropped: what a failed recreate restores.
+        let original_ddl = match (&edit.original, plan.recreates) {
+            (Some(original), true) => Some(introspector.object_ddl(original).await?),
+            _ => None,
+        };
+        if session.transactional()
+            && let Some(schema) = edit.original.as_ref().and_then(|o| o.schema.as_deref())
+        {
+            let dialect = sql.dialect();
+            let first = dialect.render_literal(&Value::Text(dialect.quote_ident(schema)));
+            session.transaction_setup = vec![format!(
+                "SELECT pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', {first}, \
+                 NULLIF(pg_catalog.current_setting('search_path'), '')), true)"
+            )];
+        }
+        let mut report = self.run_ddl(session, statements, opts).await?;
+        report.warnings.splice(0..0, warnings);
+        let object = display_name(&plan.identity);
+        if let Some(original_ddl) = original_ddl {
+            restore_if_dropped(
+                session,
+                plan,
+                statements,
+                &mut report,
+                original_ddl,
+                &object,
+            )
+            .await;
+        }
+        if edit.original.is_none()
+            && report.failure.is_none()
+            && let Err(e) = introspector.object_ddl(&plan.identity).await
+        {
+            let mut warning =
+                NcError::new(codes::DDL_OBJECT_NOT_WHERE_EXPECTED).with_param("object", &object);
+            warning.detail = e.detail;
+            report.warnings.push(IpcError::from(warning));
+        }
+        Ok(report)
+    }
+}
+
+/// An object edit planned on the session it will run on.
+struct PlannedEdit {
+    session: DdlSession,
+    plan: ObjectPlan,
+    opts: DdlOptions,
+    lexer: LexerMode,
+}
+
+/// The plan's `Run` statements, in order.
+fn run_statements(plan: &ObjectPlan) -> Vec<DdlStatement> {
+    plan.steps
+        .iter()
+        .filter_map(|s| match s {
+            ObjectStep::Run { statement, .. } => Some(statement.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The plan's probe: `create`, `drop` and the temporary object's name.
+fn probe_of(plan: &ObjectPlan) -> Option<(&str, &str, &str)> {
+    plan.steps.iter().find_map(|s| match s {
+        ObjectStep::Probe {
+            create,
+            drop,
+            object,
+        } => Some((create.as_str(), drop.as_str(), object.as_str())),
+        _ => None,
+    })
+}
+
+/// `schema.name` (MySQL `database.name`).
+fn display_name(o: &ObjectRef) -> String {
+    format!("{}.{}", o.schema.as_deref().unwrap_or(&o.database), o.name)
+}
+
+/// After a failed apply of a plan that recreates the object: when the
+/// statement that failed is the `CREATE` and its `DROP` ran, the original
+/// DDL runs again on the same session; the failure becomes
+/// `ddl.recreate_failed` with `original_ddl`. A `DROP` of unknown outcome
+/// (run alone, then timed out or lost) is reported without a restore.
+async fn restore_if_dropped(
+    session: &mut DdlSession,
+    plan: &ObjectPlan,
+    statements: &[DdlStatement],
+    report: &mut DdlApplyReport,
+    original_ddl: String,
+    object: &str,
+) {
+    let recreating: Vec<usize> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            ObjectStep::Run { recreates, .. } => Some(*recreates),
+            _ => None,
+        })
+        .enumerate()
+        .filter_map(|(i, r)| r.then_some(i))
+        .collect();
+    let (Some(failure), Some(&drop)) = (report.failure.as_mut(), recreating.first()) else {
+        return;
+    };
+    let at = failure.statement_index as usize;
+    let dropped = drop < at
+        && u32::try_from(drop).is_ok_and(|d| d < report.executed)
+        && recreating.contains(&at);
+    let in_transaction = statements[drop].transactional && session.transactional();
+    let drop_unknown = at == drop && report.applied.is_none() && !in_transaction;
+    if !dropped && !drop_unknown {
+        return;
+    }
+    let mut error = NcError::new(codes::DDL_RECREATE_FAILED)
+        .with_param("object", object)
+        .with_param("statement", at + 1);
+    let mut details: Vec<String> = failure.error.detail.take().into_iter().collect();
+    let restored = if drop_unknown {
+        error = error.with_param("reason", "drop_outcome_unknown");
+        false
+    } else if session.abandoned() {
+        false
+    } else {
+        match session.run(&original_ddl).await {
+            Ok(()) => {
+                error = error.with_param("reason", "restored");
+                true
+            }
+            Err(e) => {
+                details.push(e.detail.unwrap_or(e.code));
+                false
+            }
+        }
+    };
+    error = error.with_param("restored", restored);
+    if !details.is_empty() {
+        error.detail = Some(details.join("\n"));
+    }
+    failure.error = IpcError::from(error);
+    failure.original_ddl = Some(original_ddl);
+}
+
+/// The text has a Postgres `BEGIN ATOMIC` body (outside strings and
+/// comments), which the statement split cuts.
+fn begin_atomic(text: &str, mode: LexerMode) -> bool {
+    let mut after_begin = false;
+    for t in tokenize_with(text, SqlFlavor::Postgres, mode)
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+    {
+        let word = |w: &str| t.kind == TokenKind::Word && t.text(text).eq_ignore_ascii_case(w);
+        if after_begin && word("atomic") {
+            return true;
+        }
+        after_begin = word("begin");
+    }
+    false
 }
 
 /// Postgres SQLSTATE `object_in_use`: other sessions are connected to the

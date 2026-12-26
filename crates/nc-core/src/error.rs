@@ -422,9 +422,25 @@ pub mod codes {
     /// The new object definition failed its trial run; the original is
     /// untouched. `params.object`.
     pub const DDL_PROBE_FAILED: &str = "ddl.probe_failed";
-    /// Recreating the object failed after it was dropped; `params.object`
-    /// (its original text is kept for restore).
+    /// Recreating the object failed after it was dropped; `params.object`,
+    /// `params.statement` (1-based, the statement that failed),
+    /// `params.restored` (`"true"` when the app ran the original
+    /// definition again and it succeeded, else `"false"`) and
+    /// `params.reason`: `restored`, or `drop_outcome_unknown` when the
+    /// `DROP` itself timed out or lost its connection (the object may be
+    /// gone; no restore was tried); absent when the restore failed or
+    /// could not be sent (the server's messages are in `detail`). The original definition is in
+    /// the failure's `original_ddl`.
     pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// A Postgres routine whose body is `BEGIN ATOMIC .. END` (PostgreSQL
+    /// 14+): the app cannot edit it yet. Nothing was run. No params.
+    pub const DDL_BEGIN_ATOMIC_UNSUPPORTED: &str = "ddl.begin_atomic_unsupported";
+    /// A warning after a new object was created: the server does not have
+    /// it where the edit named it (Postgres puts a view over a temporary
+    /// table in `pg_temp_N`, and an unqualified name in the first schema
+    /// of the `search_path`). The tab stays a new object. `params.object`
+    /// (`schema.name`, MySQL `database.name`).
+    pub const DDL_OBJECT_NOT_WHERE_EXPECTED: &str = "ddl.object_not_where_expected";
     /// A database option the server does not offer (from
     /// `database_options`); `params.option` (`charset`, `collation`,
     /// `owner`, `encoding`, `locale` or `template`), `params.value`.

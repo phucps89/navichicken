@@ -54,6 +54,7 @@ const REASON_MESSAGES: Partial<Record<string, readonly string[]>> = {
   "db.server_error": ["metadata_changed", "columns_hidden"],
   "redis.command_refused": ["invalid_index"],
   "mongo.document_not_editable": ["duplicate_keys", "not_round_trippable"],
+  "ddl.recreate_failed": ["restored", "drop_outcome_unknown"],
 };
 
 /**

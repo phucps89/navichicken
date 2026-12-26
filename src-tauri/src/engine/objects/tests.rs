@@ -400,3 +400,457 @@ async fn dropping_a_database_releases_its_data_session_once_confirmed() {
         .unwrap();
     assert_eq!(opened(), after_drop + 1);
 }
+
+// Object edits: preview and apply of view, routine and trigger DDL.
+
+use nc_core::ddl::{ObjectPlan, ObjectStep};
+use nc_core::{LexerMode, SqlFlavor};
+
+const PROBE: &str = "p__nc_probe_0123abcd";
+const PROBE_CREATE: &str = "CREATE PROCEDURE `shop`.`p__nc_probe_0123abcd`() SELECT 2";
+const PROBE_DROP: &str = "DROP PROCEDURE `shop`.`p__nc_probe_0123abcd`";
+const DROP: &str = "DROP PROCEDURE `shop`.`p`";
+const CREATE: &str = "CREATE PROCEDURE `shop`.`p`() SELECT 2";
+const ORIGINAL: &str = "CREATE DEFINER=`root`@`%` PROCEDURE `p`() SELECT 1";
+
+fn object(kind: ObjectKind, database: &str, schema: Option<&str>, name: &str) -> ObjectRef {
+    ObjectRef {
+        kind,
+        database: database.into(),
+        schema: schema.map(str::to_owned),
+        name: name.into(),
+        parent: None,
+        signature: None,
+    }
+}
+
+fn procedure() -> ObjectRef {
+    object(ObjectKind::Procedure, "shop", None, "p")
+}
+
+fn run_step(sql: &str, recreates: bool) -> ObjectStep {
+    ObjectStep::Run {
+        statement: DdlStatement::new(sql, Impact::Instant, explain::MYSQL_ROUTINE_RECREATE)
+            .non_transactional(),
+        recreates,
+    }
+}
+
+/// A MySQL routine edit: probe, then DROP + CREATE.
+fn routine_plan(probe_create: &str) -> ObjectPlan {
+    ObjectPlan::new(
+        vec![
+            ObjectStep::Probe {
+                create: probe_create.into(),
+                drop: PROBE_DROP.into(),
+                object: PROBE.into(),
+            },
+            run_step(DROP, true),
+            run_step(CREATE, true),
+        ],
+        procedure(),
+    )
+}
+
+fn edit_of(original: Option<ObjectRef>, database: &str, text: &str) -> ObjectEdit {
+    ObjectEdit {
+        kind: original.as_ref().map_or(ObjectKind::View, |o| o.kind),
+        original,
+        database: database.into(),
+        schema: None,
+        text: text.into(),
+    }
+}
+
+fn routine_edit() -> ObjectEdit {
+    edit_of(Some(procedure()), "shop", "CREATE PROCEDURE p() SELECT 2")
+}
+
+/// A MySQL connection in Dev whose `plan_object_apply` returns `plan`.
+async fn mysql_edit(plan: NcResult<ObjectPlan>) -> (H, ConnectionId) {
+    let (h, id) = open(
+        FakeDriver::new().with_server("MySQL", "8.0.36"),
+        Environment::Dev,
+        false,
+    )
+    .await;
+    h.fake.with_object_plan(plan);
+    (h, id)
+}
+
+async fn apply_edit(
+    h: &H,
+    conn_id: ConnectionId,
+    edit: &ObjectEdit,
+    token: Option<String>,
+) -> NcResult<GatedOutcome<DdlApplyReport>> {
+    h.engine
+        .apply_object_ddl(&h.ctx, conn_id, edit.clone(), token)
+        .await
+}
+
+/// Applies `edit`, confirming once when the gate asks.
+async fn apply_confirmed(
+    h: &H,
+    conn_id: ConnectionId,
+    edit: &ObjectEdit,
+) -> NcResult<DdlApplyReport> {
+    let out = match apply_edit(h, conn_id, edit, None).await? {
+        GatedOutcome::NeedsConfirmation { token, .. } => {
+            apply_edit(h, conn_id, edit, Some(token)).await?
+        }
+        other => other,
+    };
+    Ok(done(out))
+}
+
+fn server_error(detail: &str) -> NcError {
+    NcError::new(codes::DB_SERVER_ERROR)
+        .with_param("server_code", "1064")
+        .with_detail(detail)
+}
+
+#[tokio::test]
+async fn definer_refused_before_any_statement() {
+    let trigger = ObjectRef {
+        parent: Some("orders".into()),
+        ..object(ObjectKind::Trigger, "shop", None, "trg")
+    };
+    let plan = ObjectPlan::new(
+        vec![
+            ObjectStep::RequireDefiner {
+                definer: "`root`@`%`".into(),
+            },
+            run_step("DROP TRIGGER `shop`.`trg`", true),
+            run_step("CREATE DEFINER=`root`@`%` TRIGGER `shop`.`trg` ..", true),
+        ],
+        trigger.clone(),
+    );
+    let (h, id) = mysql_edit(Ok(plan)).await;
+    h.fake.deny_definer("`root`@`%`");
+    let edit = edit_of(
+        Some(trigger),
+        "shop",
+        "CREATE DEFINER=`root`@`%` TRIGGER trg ..",
+    );
+    let e = apply_confirmed(&h, id, &edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_DEFINER_NOT_ALLOWED);
+    assert_eq!(e.params["definer"], "`root`@`%`");
+    assert!(h.fake.executed().is_empty(), "{:?}", h.fake.executed());
+}
+
+#[tokio::test]
+async fn probe_failure_leaves_object_untouched() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_object_ddl(procedure(), ORIGINAL);
+    h.fake
+        .fail_statement(PROBE_CREATE, server_error("Access denied; you need SUPER"));
+    let e = apply_confirmed(&h, id, &routine_edit()).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_PROBE_FAILED);
+    assert_eq!(e.params["object"], PROBE);
+    assert_eq!(e.detail.as_deref(), Some("Access denied; you need SUPER"));
+    // Only the trial ran: the real routine was never dropped.
+    assert_eq!(h.fake.executed(), [PROBE_CREATE]);
+}
+
+#[tokio::test]
+async fn probe_drop_failing_twice_is_a_warning() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_object_ddl(procedure(), ORIGINAL);
+    h.fake.fail_statement(PROBE_DROP, server_error("lock wait"));
+    let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
+    assert_eq!(report.failure, None);
+    assert_eq!(
+        h.fake.executed(),
+        [PROBE_CREATE, PROBE_DROP, PROBE_DROP, DROP, CREATE]
+    );
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].detail.as_deref(), Some("lock wait"));
+}
+
+#[tokio::test]
+async fn recreate_failure_returns_original_ddl() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_object_ddl(procedure(), ORIGINAL);
+    h.fake
+        .fail_statement(CREATE, server_error("syntax error near SELECT"));
+    let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
+    let failure = report.failure.as_ref().expect("CREATE failed");
+    assert_eq!(failure.statement_index, 1);
+    assert_eq!(failure.error.code, codes::DDL_RECREATE_FAILED);
+    assert_eq!(failure.error.params["restored"], "true");
+    assert_eq!(failure.error.params["reason"], "restored");
+    assert_eq!(failure.error.params["object"], "shop.p");
+    assert_eq!(failure.error.params["statement"], "2");
+    assert_eq!(
+        failure.error.detail.as_deref(),
+        Some("syntax error near SELECT")
+    );
+    assert_eq!(failure.original_ddl.as_deref(), Some(ORIGINAL));
+    assert_eq!(report.executed, 1);
+    // The original definition ran again on the apply session, right after.
+    assert_eq!(
+        h.fake.executed(),
+        [PROBE_CREATE, PROBE_DROP, DROP, CREATE, ORIGINAL]
+    );
+    // One session per call: the one asking for confirmation, then the
+    // apply's, which ran everything above.
+    assert_eq!(h.fake.sessions_opened().len(), 2);
+}
+
+#[tokio::test]
+async fn failed_restore_still_returns_original_ddl() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_object_ddl(procedure(), ORIGINAL);
+    h.fake
+        .fail_statement(CREATE, server_error("syntax error near SELECT"));
+    h.fake
+        .fail_statement(ORIGINAL, server_error("Access denied; you need SUPER"));
+    let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
+    let failure = report.failure.expect("CREATE failed");
+    assert_eq!(failure.error.code, codes::DDL_RECREATE_FAILED);
+    assert_eq!(failure.error.params["restored"], "false");
+    assert!(!failure.error.params.contains_key("reason"));
+    let detail = failure.error.detail.unwrap();
+    assert!(detail.contains("syntax error near SELECT"), "{detail}");
+    assert!(detail.contains("Access denied; you need SUPER"), "{detail}");
+    assert_eq!(failure.original_ddl.as_deref(), Some(ORIGINAL));
+}
+
+#[tokio::test]
+async fn drop_of_unknown_outcome_is_not_restored() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_object_ddl(procedure(), ORIGINAL);
+    h.fake
+        .fail_statement(DROP, NcError::new(codes::SESSION_CONNECTION_LOST));
+    let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
+    assert_eq!(report.applied, None);
+    let failure = report.failure.expect("DROP lost");
+    assert_eq!(failure.statement_index, 0);
+    assert_eq!(failure.error.code, codes::DDL_RECREATE_FAILED);
+    assert_eq!(failure.error.params["reason"], "drop_outcome_unknown");
+    assert_eq!(failure.error.params["restored"], "false");
+    assert_eq!(failure.original_ddl.as_deref(), Some(ORIGINAL));
+    assert_eq!(h.fake.executed(), [PROBE_CREATE, PROBE_DROP, DROP]);
+}
+
+#[tokio::test]
+async fn object_apply_confirms_drop_in_dev() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    let out = apply_edit(&h, id, &routine_edit(), None).await.unwrap();
+    let (_, items) = needs_confirmation(out);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].statement_index, 0);
+    match &items[0].reason {
+        crate::engine::ConfirmReasonView::Dangerous {
+            reason: nc_core::sql::DangerReason::DropOther { kind, .. },
+        } => assert_eq!(kind, "procedure"),
+        other => panic!("{other:?}"),
+    }
+    assert!(h.fake.executed().is_empty());
+}
+
+#[tokio::test]
+async fn preview_returns_identity_and_probe_name() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    let ansi = LexerMode {
+        ansi_quotes: true,
+        ..LexerMode::for_flavor(SqlFlavor::MySql)
+    };
+    h.fake.set_lexer_mode(ansi);
+    // The edit's tab names another database: the original's is used.
+    let edit = ObjectEdit {
+        database: "other".into(),
+        text: "CREATE PROCEDURE p() SELECT 2; GRANT EXECUTE ON PROCEDURE p TO u".into(),
+        ..routine_edit()
+    };
+    let preview = h
+        .engine
+        .preview_object_ddl(&h.ctx, id, edit.clone())
+        .await
+        .unwrap();
+    let plan = routine_plan(PROBE_CREATE);
+    assert_eq!(preview.identity, plan.identity);
+    assert_eq!(preview.probe.as_deref(), Some(PROBE));
+    assert!(PROBE.starts_with("p__nc_probe_") && PROBE.len() == "p__nc_probe_".len() + 8);
+    assert!(preview.recreates);
+    assert_eq!(preview.definer_check, None);
+    let sql: Vec<&str> = preview.statements.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(sql, [DROP, CREATE]);
+    // Split with the apply session's refreshed lexer mode, in the
+    // original's database; nothing ran.
+    assert_eq!(
+        h.fake.planned(),
+        vec![(
+            vec![
+                "CREATE PROCEDURE p() SELECT 2".to_owned(),
+                "GRANT EXECUTE ON PROCEDURE p TO u".to_owned()
+            ],
+            ansi
+        )]
+    );
+    assert_eq!(
+        h.fake.sessions_opened()[0].database.as_deref(),
+        Some("shop")
+    );
+    assert!(h.fake.executed().is_empty());
+}
+
+#[tokio::test]
+async fn probe_sql_is_in_gate_payload() {
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    let (token, _) = needs_confirmation(apply_edit(&h, id, &routine_edit(), None).await.unwrap());
+    // Only the probe SQL changed: the confirmation does not carry over.
+    h.fake.with_object_plan(Ok(routine_plan(
+        "CREATE PROCEDURE `shop`.`p__nc_probe_0123abcd`() SELECT 3",
+    )));
+    needs_confirmation(
+        apply_edit(&h, id, &routine_edit(), Some(token))
+            .await
+            .unwrap(),
+    );
+    assert!(h.fake.executed().is_empty());
+
+    // Nor does it to another target with the same statements.
+    h.fake.with_object_plan(Ok(routine_plan(PROBE_CREATE)));
+    let (token, _) = needs_confirmation(apply_edit(&h, id, &routine_edit(), None).await.unwrap());
+    let elsewhere = ObjectEdit {
+        original: Some(object(ObjectKind::Procedure, "shop2", None, "p")),
+        database: "shop2".into(),
+        ..routine_edit()
+    };
+    needs_confirmation(apply_edit(&h, id, &elsewhere, Some(token)).await.unwrap());
+    assert!(h.fake.executed().is_empty());
+}
+
+#[tokio::test]
+async fn new_object_not_found_where_expected_is_a_warning() {
+    let view = object(ObjectKind::View, "shop", None, "v");
+    let plan = ObjectPlan::new(
+        vec![ObjectStep::Run {
+            statement: DdlStatement::new(
+                "CREATE VIEW v AS SELECT 1",
+                Impact::Instant,
+                explain::MYSQL_CREATE_OBJECT,
+            )
+            .non_transactional(),
+            recreates: false,
+        }],
+        view.clone(),
+    );
+    let (h, id) = mysql_edit(Ok(plan)).await;
+    let edit = edit_of(None, "shop", "CREATE VIEW v AS SELECT 1");
+    let report = apply_confirmed(&h, id, &edit).await.unwrap();
+    assert_eq!(report.failure, None);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert_eq!(
+        report.warnings[0].code,
+        codes::DDL_OBJECT_NOT_WHERE_EXPECTED
+    );
+    assert_eq!(report.warnings[0].params["object"], "shop.v");
+    // New mode: the session opens in the edit's database.
+    assert_eq!(
+        h.fake.sessions_opened()[0].database.as_deref(),
+        Some("shop")
+    );
+
+    // Where the edit named it: no warning.
+    h.fake.with_object_ddl(view, "CREATE VIEW v AS SELECT 1");
+    let report = apply_confirmed(&h, id, &edit).await.unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[tokio::test]
+async fn pg_begin_atomic_body_has_its_own_message() {
+    let (h, id) = open(
+        FakeDriver::new()
+            .with_kind(DataSourceKind::Postgres)
+            .with_server("PostgreSQL", "16.4"),
+        Environment::Dev,
+        false,
+    )
+    .await;
+    h.fake
+        .with_object_plan(Err(NcError::new(codes::DDL_OBJECT_BODY_UNBALANCED)));
+    let function = object(ObjectKind::Function, "app", Some("s"), "f");
+    let edit = |text: &str| ObjectEdit {
+        schema: Some("s".into()),
+        ..edit_of(Some(function.clone()), "app", text)
+    };
+    let atomic = edit(
+        "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql\n-- body\nbegin /* c */ Atomic SELECT 1; END",
+    );
+    let e = h
+        .engine
+        .preview_object_ddl(&h.ctx, id, atomic.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::DDL_BEGIN_ATOMIC_UNSUPPORTED);
+    let e = apply_edit(&h, id, &atomic, None).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_BEGIN_ATOMIC_UNSUPPORTED);
+    // Words in a string or a dollar-quoted body are not a BEGIN ATOMIC body.
+    for text in [
+        "CREATE FUNCTION s.f() RETURNS text LANGUAGE sql AS $$ SELECT 'BEGIN ATOMIC'; $$; END",
+        "CREATE VIEW v AS SELECT 'begin atomic' AS x; END",
+    ] {
+        let e = h
+            .engine
+            .preview_object_ddl(&h.ctx, id, edit(text))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
+    }
+    assert!(h.fake.executed().is_empty());
+}
+
+#[tokio::test]
+async fn pg_edit_resolves_names_in_the_original_schema() {
+    let (h, id) = open(
+        FakeDriver::new()
+            .with_kind(DataSourceKind::Postgres)
+            .with_server("PostgreSQL", "16.4"),
+        Environment::Dev,
+        false,
+    )
+    .await;
+    let view = object(ObjectKind::View, "app", Some("s\"2"), "v");
+    let replace = "CREATE OR REPLACE VIEW \"s\"\"2\".\"v\" AS SELECT a FROM t";
+    h.fake.with_object_plan(Ok(ObjectPlan::new(
+        vec![ObjectStep::Run {
+            statement: DdlStatement::new(replace, Impact::Instant, explain::PG_REPLACE_OBJECT),
+            recreates: false,
+        }],
+        view.clone(),
+    )));
+    let edit = ObjectEdit {
+        schema: Some("s\"2".into()),
+        ..edit_of(
+            Some(view.clone()),
+            "app",
+            "CREATE VIEW v AS SELECT a FROM t",
+        )
+    };
+    let report = apply_confirmed(&h, id, &edit).await.unwrap();
+    assert_eq!(report.failure, None);
+    // For the apply transaction only: the original's schema first, then the
+    // connection's path.
+    assert_eq!(
+        h.fake.executed(),
+        [
+            "SELECT pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', '\"s\"\"2\"', \
+             NULLIF(pg_catalog.current_setting('search_path'), '')), true)",
+            replace,
+        ]
+    );
+    assert_eq!(
+        h.fake.transactions(),
+        [nc_testkit::TxEvent::Begin, nc_testkit::TxEvent::Commit]
+    );
+
+    // New mode: the text says where the object goes.
+    let new = edit_of(None, "app", "CREATE VIEW s.w AS SELECT 1");
+    let before = h.fake.executed().len();
+    h.fake.with_object_ddl(view.clone(), "CREATE VIEW ..");
+    apply_confirmed(&h, id, &new).await.unwrap();
+    assert_eq!(h.fake.executed()[before..], [replace]);
+}

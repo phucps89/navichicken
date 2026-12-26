@@ -37,6 +37,11 @@
 //!   [`FakeDriver::with_transactional_ddl`], [`FakeDriver::fail_statement`]
 //!   and [`FakeDriver::with_server`]; `ddl_failure` maps the codes
 //!   [`FAKE_ALGORITHM`] and [`FAKE_LOCK_TIMEOUT`].
+//! - Object edit hooks: [`FakeDriver::with_object_plan`] (what
+//!   `plan_object_apply` returns; its inputs are kept,
+//!   [`FakeDriver::planned`]), [`FakeDriver::deny_definer`]
+//!   (`definer_allowed`) and [`FakeDriver::with_object_ddl`] (`object_ddl`
+//!   of a view, routine or trigger).
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
 //!   to take a while ([`FakeDriver::slow_connect`]); every attempt's
 //!   [`ConnectParams`] is recorded.
@@ -46,7 +51,8 @@
 
 use async_trait::async_trait;
 use nc_core::ddl::{
-    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectOp, ServerVersion,
+    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectEdit, ObjectOp, ObjectPlan,
+    ServerVersion,
 };
 use nc_core::model::{ModelScope, SchemaChange, SchemaDiff, SchemaModel, Table};
 use nc_core::{
@@ -134,6 +140,14 @@ struct State {
     database_options: Option<DatabaseOptions>,
     /// The operations `release_for_object_op` was called with.
     released: Vec<ObjectOp>,
+    /// What `plan_object_apply` returns (`db.not_implemented` when `None`).
+    object_plan: Option<NcResult<ObjectPlan>>,
+    /// The statements and lexer mode `plan_object_apply` was called with.
+    planned: Vec<(Vec<String>, LexerMode)>,
+    /// Definers `definer_allowed` refuses.
+    denied_definers: Vec<String>,
+    /// What `object_ddl` returns for these objects.
+    object_ddls: Vec<(ObjectRef, String)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -490,6 +504,32 @@ impl FakeDriver {
     #[must_use]
     pub fn with_database_options(self, options: DatabaseOptions) -> Self {
         lock(&self.state).database_options = Some(options);
+        self
+    }
+
+    /// `plan_object_apply` returns `plan` for any edit.
+    pub fn with_object_plan(&self, plan: NcResult<ObjectPlan>) -> &Self {
+        lock(&self.state).object_plan = Some(plan);
+        self
+    }
+
+    /// The statements and lexer mode of every `plan_object_apply` call, in
+    /// order.
+    pub fn planned(&self) -> Vec<(Vec<String>, LexerMode)> {
+        lock(&self.state).planned.clone()
+    }
+
+    /// `definer_allowed(definer)` returns `false` (`true` for any other).
+    pub fn deny_definer(&self, definer: &str) -> &Self {
+        lock(&self.state).denied_definers.push(definer.to_owned());
+        self
+    }
+
+    /// `object_ddl(object)` returns `text` (the object exists).
+    pub fn with_object_ddl(&self, object: ObjectRef, text: &str) -> &Self {
+        lock(&self.state)
+            .object_ddls
+            .push((object, text.to_owned()));
         self
     }
 }
@@ -1149,6 +1189,20 @@ impl SqlDialect for FakeDialect {
         Ok(st.rendered.clone())
     }
 
+    fn plan_object_apply(
+        &self,
+        _edit: &ObjectEdit,
+        statements: &[String],
+        _server: &ServerVersion,
+        mode: LexerMode,
+    ) -> NcResult<ObjectPlan> {
+        let mut st = lock(&self.state);
+        st.planned.push((statements.to_vec(), mode));
+        st.object_plan.clone().unwrap_or_else(|| {
+            Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "plan_object_apply"))
+        })
+    }
+
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
         lock(&self.state).ddl_setup.clone()
     }
@@ -1274,6 +1328,14 @@ impl SchemaIntrospector for FakeIntrospector {
 
     async fn object_ddl(&self, obj: &ObjectRef) -> NcResult<String> {
         self.injected_failure()?;
+        let scripted = lock(&self.state)
+            .object_ddls
+            .iter()
+            .find(|(o, _)| o == obj)
+            .map(|(_, text)| text.clone());
+        if let Some(text) = scripted {
+            return Ok(text);
+        }
         let t = TableRef {
             database: obj.database.clone(),
             schema: obj.schema.clone(),
@@ -1300,6 +1362,14 @@ impl SchemaIntrospector for FakeIntrospector {
             self.dialect.qualified(&t),
             cols.join(",\n")
         ))
+    }
+
+    async fn definer_allowed(&self, definer: &str) -> NcResult<bool> {
+        self.injected_failure()?;
+        Ok(!lock(&self.state)
+            .denied_definers
+            .iter()
+            .any(|d| d == definer))
     }
 
     async fn database_options(&self) -> NcResult<DatabaseOptions> {

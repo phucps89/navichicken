@@ -13,7 +13,9 @@
 //!   (never an editor's, where the user may have changed settings), after
 //!   the dialect's `ddl_session_setup`. A Postgres run of transactional
 //!   statements runs in one transaction; anything else runs alone. The
-//!   first failure stops everything and the report says what ran.
+//!   first failure stops everything and the report says what ran. It is
+//!   [`Engine::open_ddl_session`] then [`Engine::run_ddl`]: an object edit
+//!   runs its probe and restore on that same session.
 
 use super::run::{Gate, GatedOutcome, bounded, gate_kinds, gated_with, query_timeout};
 use super::sessions::{OpenConnection, blocking};
@@ -214,10 +216,65 @@ impl Engine {
     }
 
     /// Runs `statements` in order (see the module docs) on a new session in
-    /// `database` with the connection's read-only flag, after
-    /// `ddl_session_setup(opts)`. Each statement is bounded by the query
-    /// timeout; when it fires, the statement is cancelled on the server
-    /// (`KILL QUERY` / Postgres cancel, as the editor's cancel does).
+    /// `database`: [`Engine::open_ddl_session`], then [`Engine::run_ddl`].
+    ///
+    /// Errors (nothing ran): `ddl.lock_required` when a statement needs the
+    /// lock and `opts.lock_mode` is `Safe` (the gate refuses it first; this
+    /// is defence in depth), the session cannot be opened, or a setup
+    /// statement failed.
+    pub async fn execute_ddl(
+        &self,
+        conn: &OpenConnection,
+        database: Option<&str>,
+        statements: &[DdlStatement],
+        opts: &DdlOptions,
+    ) -> NcResult<DdlApplyReport> {
+        if lock_blocked(statements, opts.lock_mode).is_some() {
+            return Err(NcError::new(codes::DDL_LOCK_REQUIRED));
+        }
+        let mut session = self.open_ddl_session(conn, database, opts).await?;
+        self.run_ddl(&mut session, statements, opts).await
+    }
+
+    /// A new session in `database` with the connection's read-only flag
+    /// (never an editor's, where the user may have changed settings), after
+    /// `ddl_session_setup(opts)`. Every call on it is bounded by the query
+    /// timeout. Errors: the session cannot be opened, or a setup statement
+    /// failed.
+    pub async fn open_ddl_session(
+        &self,
+        conn: &OpenConnection,
+        database: Option<&str>,
+        opts: &DdlOptions,
+    ) -> NcResult<DdlSession> {
+        let sql = conn.sql()?;
+        let dialect = sql.dialect();
+        let session = sql
+            .open_session(SessionOptions {
+                database: database.map(str::to_owned),
+                read_only: conn.config.read_only,
+            })
+            .await?;
+        let mut session = DdlSession {
+            apply: ApplySession {
+                session,
+                timeout: query_timeout(&conn.config),
+                limits: self.result_limits,
+                abandoned: false,
+            },
+            dialect,
+            transaction_setup: Vec::new(),
+        };
+        for setup in session.dialect.ddl_session_setup(opts) {
+            session.apply.run(&setup).await?;
+        }
+        Ok(session)
+    }
+
+    /// Runs `statements` in order (see the module docs) on `session`. Each
+    /// statement is bounded by the query timeout; when it fires, the
+    /// statement is cancelled on the server (`KILL QUERY` / Postgres
+    /// cancel, as the editor's cancel does).
     ///
     /// The first failure stops the apply. A Postgres transaction is rolled
     /// back. A statement with `cleanup_on_failure` runs it (best effort; a
@@ -235,41 +292,19 @@ impl Engine {
     /// A statement that times out or loses its connection (or such a
     /// `COMMIT`) leaves `applied` `None`: its outcome is unknown.
     ///
-    /// Errors (nothing ran): `ddl.lock_required` when a statement needs the
-    /// lock and `opts.lock_mode` is `Safe` (the gate refuses it first; this
-    /// is defence in depth), the session cannot be opened, or a setup
-    /// statement failed.
-    pub async fn execute_ddl(
+    /// Errors (nothing ran): `ddl.lock_required`, as [`Engine::execute_ddl`].
+    pub async fn run_ddl(
         &self,
-        conn: &OpenConnection,
-        database: Option<&str>,
+        session: &mut DdlSession,
         statements: &[DdlStatement],
         opts: &DdlOptions,
     ) -> NcResult<DdlApplyReport> {
         if lock_blocked(statements, opts.lock_mode).is_some() {
             return Err(NcError::new(codes::DDL_LOCK_REQUIRED));
         }
-        let sql = conn.sql()?;
-        let dialect = sql.dialect();
-        let session = sql
-            .open_session(SessionOptions {
-                database: database.map(str::to_owned),
-                read_only: conn.config.read_only,
-            })
-            .await?;
-        let transactional_ddl = session.flavor() == SqlFlavor::Postgres;
-        let mut apply = ApplySession {
-            session,
-            timeout: query_timeout(&conn.config),
-            limits: self.result_limits,
-            abandoned: false,
-        };
-        for setup in dialect.ddl_session_setup(opts) {
-            apply.run(&setup).await?;
-        }
+        let transactional_ddl = session.transactional();
         let mut run = Executor {
-            apply,
-            dialect,
+            session,
             opts,
             statements,
             report: DdlApplyReport {
@@ -385,10 +420,42 @@ impl ApplySession {
     }
 }
 
-/// One apply in progress: what runs, and what the report says so far.
-struct Executor<'a> {
+/// A dedicated apply session ([`Engine::open_ddl_session`]): its setup ran,
+/// and every call on it is bounded by the query timeout.
+pub struct DdlSession {
     apply: ApplySession,
     dialect: Arc<dyn SqlDialect>,
+    /// Run right after each `BEGIN` of [`Engine::run_ddl`], so they hold for
+    /// that transaction only (an object edit's Postgres `search_path`).
+    pub(super) transaction_setup: Vec<String>,
+}
+
+impl DdlSession {
+    /// Runs one statement outside [`Engine::run_ddl`] (an object edit's
+    /// probe and restore).
+    pub(super) async fn run(&mut self, sql: &str) -> NcResult<()> {
+        self.apply.run(sql).await
+    }
+
+    /// See [`nc_core::SqlSession::refresh_lexer_mode`].
+    pub(super) async fn refresh_lexer_mode(&mut self) -> NcResult<LexerMode> {
+        self.apply.session.refresh_lexer_mode().await
+    }
+
+    /// A statement did not stop when cancelled: nothing more may be sent.
+    pub(super) fn abandoned(&self) -> bool {
+        self.apply.abandoned
+    }
+
+    /// Transactional statements run in one transaction (Postgres).
+    pub(super) fn transactional(&self) -> bool {
+        self.apply.session.flavor() == SqlFlavor::Postgres
+    }
+}
+
+/// One apply in progress: what runs, and what the report says so far.
+struct Executor<'a> {
+    session: &'a mut DdlSession,
     opts: &'a DdlOptions,
     statements: &'a [DdlStatement],
     report: DdlApplyReport,
@@ -397,17 +464,21 @@ struct Executor<'a> {
 impl Executor<'_> {
     /// Runs `range` in one transaction; `false` when it failed (rolled back).
     async fn transaction(&mut self, range: Range<usize>) -> bool {
-        if let Err(e) = self.apply.begin().await {
+        if let Err(e) = self.session.apply.begin().await {
             self.fail(range.start, e, false);
             return false;
         }
+        for setup in self.session.transaction_setup.clone() {
+            if let Err(e) = self.session.apply.run(&setup).await {
+                self.rollback().await;
+                // No statement of the range was sent.
+                self.fail(range.start, e, false);
+                return false;
+            }
+        }
         for i in range.clone() {
-            if let Err(e) = self.apply.run(&self.statements[i].sql).await {
-                if !self.apply.abandoned
-                    && let Err(r) = self.apply.rollback().await
-                {
-                    tracing::warn!(code = %r.code, "rollback after a failed DDL statement failed");
-                }
+            if let Err(e) = self.session.apply.run(&self.statements[i].sql).await {
+                self.rollback().await;
                 let unknown = outcome_unknown(&e);
                 let (error, retry) = self.mapped(i, e, false);
                 self.fail_with(i, error, retry, unknown);
@@ -416,7 +487,7 @@ impl Executor<'_> {
         }
         // A commit that fails is rolled back by the server; one that timed
         // out or lost its connection may have committed.
-        if let Err(e) = self.apply.commit().await {
+        if let Err(e) = self.session.apply.commit().await {
             let unknown = outcome_unknown(&e);
             self.fail(range.end - 1, e, unknown);
             return false;
@@ -425,20 +496,30 @@ impl Executor<'_> {
         true
     }
 
+    /// Rolls the transaction back after a failure, unless the session was
+    /// abandoned.
+    async fn rollback(&mut self) {
+        if !self.session.apply.abandoned
+            && let Err(r) = self.session.apply.rollback().await
+        {
+            tracing::warn!(code = %r.code, "rollback after a failed DDL statement failed");
+        }
+    }
+
     /// Runs statement `i` on its own; `false` when the apply must stop.
     async fn alone(&mut self, i: usize) -> bool {
         let statements = self.statements;
         let s = &statements[i];
         if s.no_lock_timeout
-            && let Err(e) = self.apply.run(NO_LOCK_TIMEOUT).await
+            && let Err(e) = self.session.apply.run(NO_LOCK_TIMEOUT).await
         {
             // The statement was not sent.
             self.fail(i, e, false);
             return false;
         }
-        let res = self.apply.run(&s.sql).await;
+        let res = self.session.apply.run(&s.sql).await;
         let cleanup = match &res {
-            Err(e) if !self.apply.abandoned => {
+            Err(e) if !self.session.apply.abandoned => {
                 s.cleanup_on_failure.as_deref().filter(|_| !name_exists(e))
             }
             _ => None,
@@ -446,12 +527,12 @@ impl Executor<'_> {
         let more = i + 1 < statements.len();
         // Restored before anything else runs: a cleanup may block writers.
         let restored = if s.no_lock_timeout
-            && !self.apply.abandoned
+            && !self.session.apply.abandoned
             && ((res.is_ok() && more) || cleanup.is_some())
         {
             // As the Postgres `ddl_session_setup` sets it.
             let restore = format!("SET lock_timeout = '{}s'", self.opts.lock_timeout_secs);
-            self.apply.run(&restore).await
+            self.session.apply.run(&restore).await
         } else {
             Ok(())
         };
@@ -469,7 +550,7 @@ impl Executor<'_> {
                 let mut cleaned = false;
                 match (restored, cleanup) {
                     (Err(r), _) => self.report.warnings.push(IpcError::from(r)),
-                    (Ok(()), Some(cleanup)) => match self.apply.run(cleanup).await {
+                    (Ok(()), Some(cleanup)) => match self.session.apply.run(cleanup).await {
                         Ok(()) => cleaned = true,
                         Err(c) => self.report.warnings.push(IpcError::from(c)),
                     },
@@ -491,7 +572,7 @@ impl Executor<'_> {
             new.detail = e.detail.clone();
             new
         };
-        match self.dialect.ddl_failure(&e) {
+        match self.session.dialect.ddl_failure(&e) {
             DdlFailure::AlgorithmUnsupported => (
                 with_detail(
                     NcError::new(codes::DDL_ALGORITHM_UNSUPPORTED).with_param("statement", number),

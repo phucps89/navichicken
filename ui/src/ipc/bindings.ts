@@ -199,6 +199,10 @@ export const commands = {
 	/** Drops a table, view, procedure, function or trigger. */
 	dropObject: (connId: ConnectionId, object: ObjectRef_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("drop_object", { connId, object, confirmToken }, options)),
 	renameTable: (connId: ConnectionId, table: TableRef_Deserialize, newName: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("rename_table", { connId, table, newName, confirmToken }, options)),
+	/** What applying an object editor's text would run. */
+	previewObjectDdl: (connId: ConnectionId, edit: ObjectEdit_Deserialize, options?: InvokeOptions) => typedError<ObjectPreview_Serialize, IpcError_Serialize>(__TAURI_INVOKE("preview_object_ddl", { connId, edit }, options)),
+	/** Applies an object editor's text through the safety gate. */
+	applyObjectDdl: (connId: ConnectionId, edit: ObjectEdit_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("apply_object_ddl", { connId, edit, confirmToken }, options)),
 	/**
 	 * Writes every buffered row of the result (full values, not previews) as
 	 * CSV or JSON to `path`. The summary warns when the result had been cut at
@@ -2416,6 +2420,36 @@ export type NewProtectionInput =
 /**  Key wrapped with a master passphrase, asked for on every open. */
 { kind: "passphrase"; passphrase: string };
 
+/**
+ *  The text of an object editor tab: a new object (`original = None`, the
+ *  "New…" menu) or a change to the existing `original`.
+ */
+export type ObjectEdit = ObjectEdit_Serialize | ObjectEdit_Deserialize;
+
+/**
+ *  The text of an object editor tab: a new object (`original = None`, the
+ *  "New…" menu) or a change to the existing `original`.
+ */
+export type ObjectEdit_Deserialize = {
+	original?: ObjectRef_Deserialize | null,
+	kind: ObjectKind,
+	database: string,
+	schema?: string | null,
+	text: string,
+};
+
+/**
+ *  The text of an object editor tab: a new object (`original = None`, the
+ *  "New…" menu) or a change to the existing `original`.
+ */
+export type ObjectEdit_Serialize = {
+	original: ObjectRef_Serialize | null,
+	kind: ObjectKind,
+	database: string,
+	schema: string | null,
+	text: string,
+};
+
 export type ObjectKind = "Database" | "Schema" | "Table" | "View" | "Procedure" | "Function" | "Trigger" | "Sequence" | "Index";
 
 /**
@@ -2473,6 +2507,55 @@ export type ObjectOp_Serialize =
  *  names its table in `parent`).
  */
 { kind: "drop_object"; object: ObjectRef_Serialize } | { kind: "rename_table"; table: TableRef_Serialize; new_name: string };
+
+/**  What applying an object edit would do ([`Engine::preview_object_ddl`]). */
+export type ObjectPreview = ObjectPreview_Serialize | ObjectPreview_Deserialize;
+
+/**  What applying an object edit would do ([`Engine::preview_object_ddl`]). */
+export type ObjectPreview_Deserialize = {
+	/**  The statements the apply runs, in order (the plan's `Run` steps). */
+	statements: DdlStatement_Deserialize[],
+	/**
+	 *  A statement drops and recreates the object (privileges granted on
+	 *  it may be lost).
+	 */
+	recreates: boolean,
+	/**
+	 *  The temporary trial object created and dropped before the real one
+	 *  is touched (MySQL routines: `<name>__nc_probe_<8 hex>`).
+	 */
+	probe?: string | null,
+	/**  The `DEFINER` the connection's user must be allowed to set. */
+	definer_check?: string | null,
+	/**
+	 *  The object the edit leaves in place (`ObjectPlan::identity`): a
+	 *  "new" tab switches to editing it.
+	 */
+	identity: ObjectRef_Deserialize,
+};
+
+/**  What applying an object edit would do ([`Engine::preview_object_ddl`]). */
+export type ObjectPreview_Serialize = {
+	/**  The statements the apply runs, in order (the plan's `Run` steps). */
+	statements: DdlStatement_Serialize[],
+	/**
+	 *  A statement drops and recreates the object (privileges granted on
+	 *  it may be lost).
+	 */
+	recreates: boolean,
+	/**
+	 *  The temporary trial object created and dropped before the real one
+	 *  is touched (MySQL routines: `<name>__nc_probe_<8 hex>`).
+	 */
+	probe: string | null,
+	/**  The `DEFINER` the connection's user must be allowed to set. */
+	definer_check: string | null,
+	/**
+	 *  The object the edit leaves in place (`ObjectPlan::identity`): a
+	 *  "new" tab switches to editing it.
+	 */
+	identity: ObjectRef_Serialize,
+};
 
 /**  One node of the object tree. `parent` names the owning table for triggers and indexes. */
 export type ObjectRef = ObjectRef_Serialize | ObjectRef_Deserialize;

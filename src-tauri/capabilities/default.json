@@ -90,6 +90,8 @@
     "allow-drop-schema",
     "allow-drop-object",
     "allow-rename-table",
+    "allow-preview-object-ddl",
+    "allow-apply-object-ddl",
     "allow-export-result",
     "allow-copy-rows",
     "allow-list-databases",

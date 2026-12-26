@@ -107,6 +107,8 @@ pub fn builder() -> Builder<tauri::Wry> {
             ddl::drop_schema,
             ddl::drop_object,
             ddl::rename_table,
+            ddl::preview_object_ddl,
+            ddl::apply_object_ddl,
             export::export_result,
             export::copy_rows,
             explorer::list_databases,

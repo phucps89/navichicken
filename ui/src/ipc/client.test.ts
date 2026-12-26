@@ -131,6 +131,17 @@ describe("ipc client", () => {
       en("errors.db.server_error"),
     );
 
+    // ddl.recreate_failed: restored, a DROP of unknown outcome, or a failed restore.
+    const recreate = { object: "shop.p", statement: "2" };
+    for (const reason of ["restored", "drop_outcome_unknown"]) {
+      const message = text(err({ code: "ddl.recreate_failed", params: { ...recreate, reason } }));
+      expect(message).toBe(en(`errors.ddl.recreate_failed_${reason}`, { replace: recreate }));
+      expect(message).toContain("shop.p");
+    }
+    expect(text(err({ code: "ddl.recreate_failed", params: { ...recreate, restored: "false" } }))).toBe(
+      en("errors.ddl.recreate_failed", { replace: recreate }),
+    );
+
     // session.connection_lost: the statement may have run unless the driver says it was not sent.
     const unknownOutcome = en("errors.session.connection_lost");
     expect(unknownOutcome).toContain("whether it took effect is unknown");

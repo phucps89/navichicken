@@ -1,14 +1,15 @@
 //! DDL settings of the open profile (the lock timeout of applies), the
-//! table designer, and database, schema and object operations: thin
-//! wrappers over [`crate::engine::table_design`] and
-//! [`crate::engine::objects`].
+//! table designer, database, schema and object operations, and the object
+//! editor (views, routines, triggers): thin wrappers over
+//! [`crate::engine::table_design`] and [`crate::engine::objects`].
 
 use super::{blocking, profile::current};
 use crate::engine::ddl::DdlApplyReport;
+use crate::engine::objects::ObjectPreview;
 use crate::engine::{DesignRequest, GatedOutcome, TableDesign, TableDesignReload, TablePreview};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
-use nc_core::ddl::{DatabaseOptions, ObjectOp};
+use nc_core::ddl::{DatabaseOptions, ObjectEdit, ObjectOp};
 use nc_core::model::{SchemaChange, Table};
 use nc_core::{ConnectionId, NcError, NcResult, ObjectRef, TableRef, codes};
 use nc_profile::ProfileSettingsRepo;
@@ -260,6 +261,32 @@ pub async fn rename_table(
 ) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
     let op = ObjectOp::RenameTable { table, new_name };
     apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
+/// What applying an object editor's text would run.
+#[tauri::command]
+pub async fn preview_object_ddl(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    edit: ObjectEdit,
+) -> Result<ObjectPreview, IpcError> {
+    let ctx = state.engine_ctx()?;
+    Ok(state.engine.preview_object_ddl(&ctx, conn_id, edit).await?)
+}
+
+/// Applies an object editor's text through the safety gate.
+#[tauri::command]
+pub async fn apply_object_ddl(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    edit: ObjectEdit,
+    confirm_token: Option<String>,
+) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
+    let ctx = state.engine_ctx()?;
+    Ok(state
+        .engine
+        .apply_object_ddl(&ctx, conn_id, edit, confirm_token)
+        .await?)
 }
 
 #[cfg(test)]
