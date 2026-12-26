@@ -1063,6 +1063,16 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 - [ ] **Step 4:** Run again and the UI gate. Expected: PASS.
 - [ ] **Step 5:** Commit: `git add ui/src && git commit -m "feat(ui): ddl preview, gated apply, lock retry, conflicts and lock timeout setting"`
 
+- **Notes at Task 19.**
+  - `ddl.lock_required` arrives as the gate's `blocked` outcome; `useApplyDesign` turns it into its own dialog (the shared `useGatedCall` is unchanged), every other `blocked` keeps the generic dialog.
+  - "Run again with lock": the re-preview marks the refused statement (matched by its SQL without `ALGORITHM`/`LOCK`, else by `statement_index - executed`) as Locking with `table_design.algorithm_refused`, whatever the renderer predicted (Task 5 ruling).
+  - A new table (no original) after a partial or interrupted first apply: `load_table_model` of the draft's table; not found → nothing ran, the draft stays new with `applied: []`; found → that table, under the ids of the draft's elements of the same name (`withDraftIds`), is the original for `reload_table_design` with `applied: []` (it was read after the apply, so nothing ran since; the created table's own ids would make the merge read every element as dropped and added).
+  - A partial apply whose log holds `RenameTable` reloads under the new name. `convertCharset` is cleared when the log holds `ConvertCharset`, and after a reload whose table has the conversion's default and no column charset or collation of its own.
+  - Apply is also disabled while the preview's `server_fingerprint` differs from the state's (banner `table_design.changed_on_server` + "Reload", before any apply; Task 17).
+  - `nc-diff` `merge_draft`: a `ConvertCharset` in the log is replayed on the original as the renderers model it (columns lose their own charset and collation) and on the draft too (the conversion is not part of it), so a partial apply in which CONVERT ran re-offers neither the old default nor the columns' collations, and raises no collation conflict (Task 18 re-review).
+  - `ddl.unsupported_attribute`: `errors.ddl.unsupported_attribute_<attribute>` for the attributes the drivers emit (what to change), else `errors.ddl.unsupported_attribute_<index|foreign_key|check|primary_key|table>` by the param that names the element, else the column sentence.
+  - The ConfirmDialog of a gated call whose items carry `ddl` calls them statements, not operations.
+
 ### Task 20: UI: explorer menus and database/schema/table dialogs
 
 **Files:**
