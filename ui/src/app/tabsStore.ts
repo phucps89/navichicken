@@ -1,12 +1,23 @@
 import { create } from "zustand";
 import { defaultTabState, type MongoTabState } from "@/features/mongo/mongoTabState";
+import type { ObjectEditState } from "@/features/object-editor/objectEditState";
+import type { TableDesignState } from "@/features/table-design/designTabState";
 import type { DocTarget, ObjectRef_Serialize, TableRef_Serialize } from "@/ipc/bindings";
 
-export type TabKind = "sql" | "table" | "ddl" | "redis" | "mongo_collection" | "mongo_query";
+export type TabKind =
+  | "sql"
+  | "table"
+  | "ddl"
+  | "redis"
+  | "mongo_collection"
+  | "mongo_query"
+  | "table_design"
+  | "object_edit";
 
 /**
- * One tab of the workspace. `sql`, `mongo_query` and `mongo_collection` tabs
- * are autosaved and restored; the others are not.
+ * One tab of the workspace. `sql`, `mongo_query`, `mongo_collection`,
+ * `table_design` and `object_edit` tabs are autosaved and restored; the
+ * others are not.
  */
 export interface Tab {
   id: string;
@@ -51,6 +62,14 @@ export interface Tab {
   mongoState?: MongoTabState;
   /** What a `mongo_collection` tab shows: its documents (the default) or its indexes. Not stored. */
   mongoView?: "documents" | "indexes";
+  /** The draft of a `table_design` tab; autosaved with it. */
+  design?: TableDesignState;
+  /** The draft of an `object_edit` tab; autosaved with it. */
+  objectEdit?: ObjectEditState;
+  /** The `table_design` tab's table was dropped or renamed elsewhere. Not stored. */
+  designStale?: "dropped" | "renamed";
+  /** Restored from autosave and not reloaded from the server yet. */
+  restored?: boolean;
 }
 
 export type NewTab = Omit<Tab, "id"> & { id?: string };
@@ -61,8 +80,8 @@ interface TabsState {
   /** The profile these tabs belong to (`null` before they are restored). */
   profileId: string | null;
   /**
-   * Opens a tab and activates it; a table, object, Redis database or Mongo
-   * collection already open is activated instead. Returns its id.
+   * Opens a tab and activates it; if one already shows the same thing
+   * (`existing`), that one is activated instead. Returns its id.
    */
   open: (tab: NewTab) => string;
   close: (id: string) => void;
@@ -116,6 +135,20 @@ function sameTarget(a: DocTarget | undefined, b: DocTarget | undefined): boolean
   return a !== undefined && b !== undefined && a.database === b.database && a.collection === b.collection;
 }
 
+/** Whether both tabs edit the same existing table (a new table is never shared). */
+function sameDesign(a: TableDesignState | undefined, b: TableDesignState | undefined): boolean {
+  if (!a || !b || a.isNew || b.isNew) return false;
+  return a.table.database === b.table.database && a.table.schema === b.table.schema && a.table.name === b.table.name;
+}
+
+/** Whether both tabs edit the same existing object. */
+function sameObject(a: ObjectEditState | undefined, b: ObjectEditState | undefined): boolean {
+  const x = a?.mode === "edit" ? a.edit.original : null;
+  const y = b?.mode === "edit" ? b.edit.original : null;
+  if (!x || !y) return false;
+  return (["kind", "database", "schema", "name", "parent", "signature"] as const).every((key) => x[key] === y[key]);
+}
+
 /** Whether `t` (of the same kind and connection) shows what `tab` would. */
 function sameContent(t: Tab, tab: NewTab): boolean {
   switch (tab.kind) {
@@ -127,6 +160,10 @@ function sameContent(t: Tab, tab: NewTab): boolean {
       return t.redisDb === tab.redisDb;
     case "mongo_collection":
       return sameTarget(t.target, tab.target);
+    case "table_design":
+      return sameDesign(t.design, tab.design);
+    case "object_edit":
+      return sameObject(t.objectEdit, tab.objectEdit);
     case "sql":
     case "mongo_query":
       // Editors: every one is a new tab.
@@ -136,8 +173,9 @@ function sameContent(t: Tab, tab: NewTab): boolean {
 
 /**
  * The open tab showing the same thing as `tab`, if any: one per table,
- * object, Redis database (per connection) and Mongo collection. Editor tabs
- * (`sql`, `mongo_query`) are never reused.
+ * object, Redis database (per connection), Mongo collection, designed table
+ * and edited object. Editor tabs (`sql`, `mongo_query`) and new tables or
+ * objects are never reused.
  */
 function existing(tabs: Tab[], tab: NewTab): Tab | undefined {
   return tabs.find((t) => t.kind === tab.kind && t.connId === tab.connId && sameContent(t, tab));

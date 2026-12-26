@@ -597,6 +597,44 @@ fn tabs_roundtrip_mongo_query_and_collection_kinds() {
 }
 
 #[test]
+fn tabs_roundtrip_table_design_and_object_edit_kinds() {
+    let (_d, db) = db();
+    let tab = |id: &str, position: i32, kind: EditorTabKind| EditorTab {
+        id: id.into(),
+        position,
+        title: format!("t{id}"),
+        connection_id: Some(ConnectionId::new()),
+        database: Some("shop".into()),
+        content: "{}".into(),
+        cursor: 0,
+        saved_query_id: None,
+        missing_database: None,
+        missing_dismissed: false,
+        kind,
+    };
+    let tabs = vec![
+        tab("a", 0, EditorTabKind::TableDesign),
+        tab("b", 1, EditorTabKind::ObjectEdit),
+    ];
+    TabRepo::save_all(&db, &tabs).unwrap();
+    assert_eq!(TabRepo::load_all(&db).unwrap(), tabs);
+    let stored: Vec<String> = db
+        .conn()
+        .prepare("SELECT kind FROM editor_tabs ORDER BY position")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, ["table_design", "object_edit"]);
+    // The IPC spelling matches the stored one.
+    assert_eq!(
+        serde_json::to_value([EditorTabKind::TableDesign, EditorTabKind::ObjectEdit]).unwrap(),
+        serde_json::json!(stored)
+    );
+}
+
+#[test]
 fn unknown_stored_language_or_kind_is_a_db_error() {
     let (_d, db) = db();
     HistoryRepo::record(&db, hist("SELECT 1")).unwrap();

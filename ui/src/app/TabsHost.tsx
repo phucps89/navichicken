@@ -167,7 +167,16 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
       return <MongoCollectionTab tab={tab} />;
     case "mongo_query":
       return <MongoQueryTab tab={tab} />;
+    case "table_design":
+      return <Placeholder text="table_design.placeholder" />;
+    case "object_edit":
+      return <Placeholder text="object_editor.placeholder" />;
   }
+}
+
+function Placeholder({ text }: { text: "table_design.placeholder" | "object_editor.placeholder" }) {
+  const { t } = useTranslation();
+  return <p className="p-6 text-center text-muted-foreground">{t(text)}</p>;
 }
 
 /** The icon of what a tab shows (none for SQL editors). */
@@ -185,6 +194,10 @@ function TabIcon({ tab }: { tab: Tab }) {
       return <CollectionKindIcon kind="collection" className="size-3.5" />;
     case "mongo_query":
       return <Braces aria-hidden data-tab-kind="mongo_query" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />;
+    case "table_design":
+      return <ObjectKindIcon kind="Table" className="size-3.5" />;
+    case "object_edit":
+      return tab.objectEdit ? <ObjectKindIcon kind={tab.objectEdit.edit.kind} className="size-3.5" /> : null;
     case "sql":
       return null;
   }

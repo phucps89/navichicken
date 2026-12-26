@@ -82,6 +82,16 @@
       "settings_changed": "“{{name}}” was closed because its environment or read-only setting changed. Open it again to work under the new settings."
     }
   },
+  "table_design": {
+    "tab_title": "Design: {{name}}",
+    "new_tab_title": "New table",
+    "placeholder": "The table designer is not available yet. This draft is saved."
+  },
+  "object_editor": {
+    "tab_title": "Edit: {{name}}",
+    "new_tab_title": "New object",
+    "placeholder": "The object editor is not available yet. This draft is saved."
+  },
   "status": {
     "not_connected": "Not connected",
     "version": "Navichicken {{version}}",

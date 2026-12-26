@@ -1471,7 +1471,11 @@ export type EditorTabKind =
  *  A MongoDB collection view: `content` is its query bar state (filter,
  *  projection, sort, skip, limit) as JSON.
  */
-"mongo_collection";
+"mongo_collection" | 
+/**  A table designer: `content` is its draft state as JSON. */
+"table_design" | 
+/**  A view, routine or trigger editor: `content` is its draft as JSON. */
+"object_edit";
 
 export type EditorTab_Deserialize = {
 	id: string,

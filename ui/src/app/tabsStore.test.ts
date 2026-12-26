@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { defaultTabState } from "@/features/mongo/mongoTabState";
+import type { ObjectEditState } from "@/features/object-editor/objectEditState";
+import { designState } from "@/features/table-design/designTabState.fixtures";
 import { useTabs } from "./tabsStore";
 
 const users = { database: "shop", schema: null, name: "users" };
@@ -163,5 +165,34 @@ describe("closing several tabs", () => {
     const bare = s().open({ kind: "mongo_collection", title: "orders", connId: "m1", target: orders });
     s().updateMongoState(bare, { filter: "{b: 2}" });
     expect(s().tabs.find((t) => t.id === bare)!.mongoState).toEqual({ ...defaultTabState(orders), filter: "{b: 2}" });
+  });
+});
+
+describe("design and object tabs", () => {
+  const s = () => useTabs.getState();
+  const design = (name: string, isNew = false) => ({ ...designState, isNew, table: { ...designState.table, name } });
+
+  it("tabsStore_reuses_design_tab_per_table_but_not_new_tables", () => {
+    const open = (connId: string, d: typeof designState) => s().open({ kind: "table_design", title: "d", connId, design: d });
+    const first = open("c1", design("users"));
+    expect(open("c1", design("users"))).toBe(first);
+    expect(open("c2", design("users"))).not.toBe(first);
+    expect(open("c1", design("orders"))).not.toBe(first);
+    const created = open("c1", design("users", true));
+    expect(created).not.toBe(first);
+    expect(open("c1", design("users", true))).not.toBe(created);
+    expect(s().tabs).toHaveLength(5);
+  });
+
+  it("tabsStore_reuses_object_tab_per_original_object", () => {
+    const original = { kind: "Trigger" as const, database: "shop", schema: "public", name: "touch", parent: "users", signature: null };
+    const edit = { original, kind: original.kind, database: "shop", schema: "public", text: "x", original_fingerprint: null };
+    const open = (state: ObjectEditState) => s().open({ kind: "object_edit", title: "o", connId: "c1", objectEdit: state });
+    const first = open({ mode: "edit", edit });
+    expect(open({ mode: "edit", edit: { ...edit, text: "y" } })).toBe(first);
+    // The same trigger name on another table is another object.
+    expect(open({ mode: "edit", edit: { ...edit, original: { ...original, parent: "orders" } } })).not.toBe(first);
+    const fresh: ObjectEditState = { mode: "new", edit: { ...edit, original: null } };
+    expect(open(fresh)).not.toBe(open(fresh));
   });
 });

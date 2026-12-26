@@ -1,7 +1,9 @@
-// Autosave of the editor tabs: debounced saves, run one at a time, and a flush.
+// Autosave of the editor and designer tabs: debounced saves, run one at a time, and a flush.
 import { create } from "zustand";
 import { type Tab, useTabs } from "@/app/tabsStore";
 import { defaultTabState, type MongoTabState, parseTabState, serializeTabState } from "@/features/mongo/mongoTabState";
+import { parseObjectEdit, serializeObjectEdit } from "@/features/object-editor/objectEditState";
+import { parseDesignState, serializeDesignState } from "@/features/table-design/designTabState";
 import { commands, type EditorTab_Deserialize, type EditorTab_Serialize } from "@/ipc/bindings";
 import { call } from "@/ipc/client";
 
@@ -11,10 +13,12 @@ export const AUTOSAVE_MS = 3000;
 export const AUTOSAVE_MAX_WAIT_MS = 3000;
 
 /** Tab kinds that are autosaved, as their stored kind. */
-type StoredKind = "sql" | "mongo_query" | "mongo_collection";
+type StoredKind = "sql" | "mongo_query" | "mongo_collection" | "table_design" | "object_edit";
+
+const STORED: string[] = ["sql", "mongo_query", "mongo_collection", "table_design", "object_edit"] satisfies StoredKind[];
 
 function isStored(tab: Tab): tab is Tab & { kind: StoredKind } {
-  return tab.kind === "sql" || tab.kind === "mongo_query" || tab.kind === "mongo_collection";
+  return STORED.includes(tab.kind);
 }
 
 /** A Mongo tab's state: its own, else the defaults on its collection. */
@@ -26,8 +30,8 @@ function mongoStateOf(tab: Tab): MongoTabState {
  * The stored form of the editor tabs, in order (never a secret). SQL tabs:
  * text and cursor, and a saved query's database found missing (a re-save
  * after a restart still keeps the query on it). Mongo query and collection
- * tabs: their state (collection, query texts) as `content`, on its database.
- * Table, DDL and Redis tabs are not stored.
+ * tabs: their state (collection, query texts) as `content`, on its database;
+ * designer and object editor tabs: their draft the same way. Table, DDL and Redis tabs are not stored.
  */
 export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
   return tabs.filter(isStored).map((t, position) => {
@@ -40,7 +44,13 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
       missing_database: null,
       missing_dismissed: false,
     };
-    if (t.kind !== "sql") {
+    if (t.kind === "table_design" && t.design) {
+      return { ...common, database: t.design.table.database, content: serializeDesignState(t.design), cursor: 0, kind: t.kind };
+    }
+    if (t.kind === "object_edit" && t.objectEdit) {
+      return { ...common, database: t.objectEdit.edit.database, content: serializeObjectEdit(t.objectEdit), cursor: 0, kind: t.kind };
+    }
+    if (t.kind === "mongo_query" || t.kind === "mongo_collection") {
       const state = mongoStateOf(t);
       return { ...common, database: state.target.database, content: serializeTabState(state), cursor: 0, kind: t.kind };
     }
@@ -59,7 +69,8 @@ export function toEditorTabs(tabs: Tab[]): EditorTab_Deserialize[] {
 
 /**
  * The stored tabs this build restores, in order. A row it cannot use (a
- * kind it does not know, a Mongo tab whose collection cannot be read back)
+ * kind it does not know, a Mongo tab whose collection or a draft that cannot
+ * be read back)
  * is skipped; the others are restored (and saved back on the next save).
  */
 export function fromEditorTabs(tabs: EditorTab_Serialize[]): Tab[] {
@@ -82,6 +93,15 @@ export function fromEditorTab(t: EditorTab_Serialize): Tab | null {
       target: mongoState.target,
       mongoState,
     };
+  }
+  const restored = { id: t.id, title: t.title, connId: t.connection_id, restored: true };
+  if (kind === "table_design") {
+    const design = parseDesignState(t.content);
+    return design && { ...restored, kind, database: design.table.database, design };
+  }
+  if (kind === "object_edit") {
+    const objectEdit = parseObjectEdit(t.content);
+    return objectEdit && { ...restored, kind, database: objectEdit.edit.database, objectEdit };
   }
   if (kind !== "sql") return null;
   return {

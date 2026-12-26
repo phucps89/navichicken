@@ -1,8 +1,12 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
 import { describe, expect, it } from "vitest";
-import type { Tab } from "@/app/tabsStore";
+import { type Tab, useTabs } from "@/app/tabsStore";
+import type { ObjectEditState } from "@/features/object-editor/objectEditState";
+import { beginApply } from "@/features/table-design/designTabState";
+import { designState } from "@/features/table-design/designTabState.fixtures";
 import { defaultTabState, serializeTabState } from "@/features/mongo/mongoTabState";
-import type { EditorTab_Serialize } from "@/ipc/bindings";
-import { fromEditorTab, fromEditorTabs, toEditorTabs } from "./autosave";
+import type { EditorTab_Deserialize, EditorTab_Serialize } from "@/ipc/bindings";
+import { flushTabs, fromEditorTab, fromEditorTabs, scheduleSave, toEditorTabs } from "./autosave";
 
 describe("editor tab storage", () => {
   it("carries the saved query id both ways", () => {
@@ -100,5 +104,45 @@ describe("editor tab storage", () => {
     expect(toEditorTabs([fresh])[0]!.content).toBe(serializeTabState(defaultTabState(target)));
     // Redis, table and DDL tabs are not stored.
     expect(toEditorTabs([{ id: "r", kind: "redis", title: "db0", connId: "c1", redisDb: 0 }])).toEqual([]);
+  });
+});
+
+describe("design and object tab storage", () => {
+  const objectEdit: ObjectEditState = {
+    mode: "new",
+    edit: { original: null, kind: "View", database: "shop", schema: null, text: "CREATE VIEW v AS SELECT 1", original_fingerprint: null },
+  };
+  const design: Tab = { id: "d", kind: "table_design", title: "Design: users", connId: "c1", database: "shop", design: designState };
+  const object: Tab = { id: "o", kind: "object_edit", title: "New object", connId: "c1", database: "shop", objectEdit };
+  const row = (t: EditorTab_Deserialize) => t as EditorTab_Serialize;
+
+  it("autosave_persists_and_restores_design_and_object_tabs", () => {
+    const stored = toEditorTabs([design, object]);
+    expect(stored.map((t) => [t.kind, t.database, t.position])).toEqual([
+      ["table_design", "shop", 0],
+      ["object_edit", "shop", 1],
+    ]);
+    expect(fromEditorTabs(stored.map(row))).toEqual([
+      { ...design, restored: true },
+      { ...object, restored: true },
+    ]);
+    // An unreadable draft is skipped; the others are restored.
+    const [d, o] = stored.map(row);
+    expect(fromEditorTabs([{ ...d!, content: "{garbled" }, o!]).map((t) => t.id)).toEqual(["o"]);
+    expect(fromEditorTabs([d!, { ...o!, content: "{}" }]).map((t) => t.id)).toEqual(["d"]);
+  });
+
+  it("autosave_restores_null_applied_saved_mid_apply", async () => {
+    let saved: EditorTab_Serialize[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "save_tabs") saved = (args as { tabs: EditorTab_Serialize[] }).tabs;
+      return null;
+    });
+    useTabs.getState().restore("p1", [design]);
+    useTabs.getState().update("d", { design: beginApply(designState) });
+    scheduleSave();
+    await flushTabs();
+    expect(fromEditorTabs(saved)[0]!.design!.applied).toBeNull();
+    useTabs.getState().restore(null, []);
   });
 });

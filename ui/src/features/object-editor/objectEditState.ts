@@ -1,0 +1,57 @@
+import type { ObjectEdit_Serialize, ObjectKind, ObjectRef_Serialize } from "@/ipc/bindings";
+import { isRecord, nullable, oneOf, parseJson, shape, str } from "@/lib/guards";
+
+/** What an `object_edit` tab edits. Autosaved as the tab's `content`. */
+export interface ObjectEditState {
+  mode: "new" | "edit";
+  edit: ObjectEdit_Serialize;
+}
+
+export function serializeObjectEdit(s: ObjectEditState): string {
+  return JSON.stringify(s);
+}
+
+// A record, so the compiler requires every kind.
+const KINDS: Record<ObjectKind, true> = {
+  Database: true,
+  Schema: true,
+  Table: true,
+  View: true,
+  Procedure: true,
+  Function: true,
+  Trigger: true,
+  Sequence: true,
+  Index: true,
+};
+const kind = oneOf(...Object.keys(KINDS));
+
+const objectEditState = shape<ObjectEditState>({
+  mode: oneOf("new", "edit"),
+  edit: shape<ObjectEdit_Serialize>({
+    original: nullable(
+      shape<ObjectRef_Serialize>({
+        kind,
+        database: str,
+        schema: nullable(str),
+        name: str,
+        parent: nullable(str),
+        signature: nullable(str),
+      }),
+    ),
+    kind,
+    database: str,
+    schema: nullable(str),
+    text: str,
+    original_fingerprint: nullable(str),
+  }),
+});
+
+/** A stored draft read back; `null` when it is not one. Never throws. */
+export function parseObjectEdit(text: string): ObjectEditState | null {
+  const raw = parseJson(text);
+  if (!isRecord(raw) || !isRecord(raw.edit)) return null;
+  // Saved before the fingerprint existed: none (the server skips its change check).
+  const fingerprint = raw.edit.original_fingerprint === undefined ? null : raw.edit.original_fingerprint;
+  const state = { ...raw, edit: { ...raw.edit, original_fingerprint: fingerprint } };
+  return objectEditState(state) ? (state as unknown as ObjectEditState) : null;
+}

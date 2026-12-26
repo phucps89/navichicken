@@ -1,5 +1,7 @@
 import type { TFunction } from "i18next";
 import { defaultTabState } from "@/features/mongo/mongoTabState";
+import type { ObjectEditState } from "@/features/object-editor/objectEditState";
+import type { TableDesignState } from "@/features/table-design/designTabState";
 import type { DocTarget, ObjectRef_Serialize } from "@/ipc/bindings";
 import { useTabs } from "./tabsStore";
 
@@ -87,5 +89,28 @@ export function openMongoQueryTab(t: TFunction, connId: string, target: DocTarge
     database: target.database,
     target,
     mongoState: defaultTabState(target),
+  });
+}
+
+/** Opens a table designer; an existing table already open there is activated instead. */
+export function openTableDesignTab(t: TFunction, connId: string, design: TableDesignState): string {
+  return useTabs.getState().open({
+    kind: "table_design",
+    title: design.isNew ? t("table_design.new_tab_title") : t("table_design.tab_title", { name: design.table.name }),
+    connId,
+    database: design.table.database,
+    design,
+  });
+}
+
+/** Opens the editor of a view, routine or trigger; an existing object already open there is activated instead. */
+export function openObjectEditTab(t: TFunction, connId: string, state: ObjectEditState): string {
+  const { original, database } = state.edit;
+  return useTabs.getState().open({
+    kind: "object_edit",
+    title: original ? t("object_editor.tab_title", { name: original.name }) : t("object_editor.new_tab_title"),
+    connId,
+    database,
+    objectEdit: state,
   });
 }

@@ -17,6 +17,10 @@ pub enum EditorTabKind {
     /// A MongoDB collection view: `content` is its query bar state (filter,
     /// projection, sort, skip, limit) as JSON.
     MongoCollection,
+    /// A table designer: `content` is its draft state as JSON.
+    TableDesign,
+    /// A view, routine or trigger editor: `content` is its draft as JSON.
+    ObjectEdit,
 }
 
 impl EditorTabKind {
@@ -26,6 +30,8 @@ impl EditorTabKind {
             Self::Sql => "sql",
             Self::MongoQuery => "mongo_query",
             Self::MongoCollection => "mongo_collection",
+            Self::TableDesign => "table_design",
+            Self::ObjectEdit => "object_edit",
         }
     }
 
@@ -34,6 +40,8 @@ impl EditorTabKind {
             "sql" => Ok(Self::Sql),
             "mongo_query" => Ok(Self::MongoQuery),
             "mongo_collection" => Ok(Self::MongoCollection),
+            "table_design" => Ok(Self::TableDesign),
+            "object_edit" => Ok(Self::ObjectEdit),
             other => Err(db_err(format!("unknown editor tab kind `{other}`"))),
         }
     }

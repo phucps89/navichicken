@@ -82,6 +82,16 @@
       "settings_changed": "“{{name}}” đã được đóng vì môi trường hoặc chế độ chỉ đọc của nó vừa thay đổi. Hãy mở lại để làm việc với thiết lập mới."
     }
   },
+  "table_design": {
+    "tab_title": "Thiết kế: {{name}}",
+    "new_tab_title": "Bảng mới",
+    "placeholder": "Trình thiết kế bảng chưa dùng được. Bản nháp này đã được lưu."
+  },
+  "object_editor": {
+    "tab_title": "Sửa: {{name}}",
+    "new_tab_title": "Đối tượng mới",
+    "placeholder": "Trình sửa đối tượng chưa dùng được. Bản nháp này đã được lưu."
+  },
   "status": {
     "not_connected": "Chưa kết nối",
     "version": "Navichicken {{version}}",
