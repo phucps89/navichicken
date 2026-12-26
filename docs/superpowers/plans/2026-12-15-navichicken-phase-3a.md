@@ -1117,6 +1117,15 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 - [ ] **Step 4:** Run again and the UI gate. Expected: PASS.
 - [ ] **Step 5:** Commit: `git add ui/src && git commit -m "feat(ui): view, routine and trigger editor with templates"`
 
+**Notes (Task 21):**
+- Every template is a plain `CREATE` (no `OR REPLACE`), so a new tab never replaces an object. PG names are qualified with the quoted tab schema.
+- The template texts are copied in `ui/src/features/object-editor/objectTemplates.fixtures.json`: a vitest keeps them equal to `templateFor`, and each driver's `editor_templates_pass_the_new_object_checks` runs them through split and plan (new mode).
+- A `ddl.recreate_failed` with `restored = "true"` is shown inline (the original is back). Every other failure with `original_ddl` opens the dialog, which can be reopened until an apply succeeds; it is not stored, so it is lost with the tab or the app.
+- If the object cannot be read again after a successful apply, Apply stays disabled until Reload succeeds.
+- "Edit" and "Drop name…" are on view, routine and trigger nodes. A drop marks that object's open editor (a table drop: its triggers') `designStale: "dropped"`.
+- `errors.ddl.schema_missing`, `object_renamed` and `probe_failed` now say what to do.
+- Open: a new object whose trailing `GRANT` / `ALTER` fails after the `CREATE` ran stays in mode `new`; applying again is refused by the server ("already exists").
+
 ---
 
 ## Milestone F: Release
