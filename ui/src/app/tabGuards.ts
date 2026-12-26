@@ -61,7 +61,7 @@ function hasText(tab: Tab): boolean {
   const d = tab.design;
   if (d) return d.isNew || d.convertCharset !== null || JSON.stringify(d.draft) !== JSON.stringify(d.original);
   // shortcut: an edit tab does not keep the server's text, so an untouched one asks too.
-  if (tab.objectEdit) return tab.objectEdit.edit.text.trim() !== "";
+  if (tab.objectEdit) return tab.objectEdit.edit.text.trim() !== "" || !!tab.objectEdit.recovery;
   const m = tab.mongoState;
   if (!m) return false;
   return [m.filter, m.projection, m.sort].some((text) => text.trim() !== "") || m.pipeline.replace(/\s/g, "") !== "[]";

@@ -17,6 +17,7 @@ import { DdlLabels } from "@/features/safety/ConfirmDialog";
 import { EnvBadge } from "@/features/safety/EnvBadge";
 import { envStyles } from "@/features/safety/envStyles";
 import { useGatedCall } from "@/features/safety/useGatedCall";
+import { flushTabs, scheduleSave } from "@/features/sql-editor/autosave";
 import { baseExtensions, sqlLanguage } from "@/features/sql-editor/editorSetup";
 import {
   commands,
@@ -28,6 +29,7 @@ import {
 } from "@/ipc/bindings";
 import { call, IpcErrorException, useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
+import type { ObjectEditState } from "./objectEditState";
 import { loadObjectState } from "./queries";
 
 const codeOf = (e: unknown) =>
@@ -50,13 +52,12 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
   const [error, setError] = useState<unknown>(null);
   const [warnings, setWarnings] = useState<IpcError_Serialize[]>([]);
   const [partial, setPartial] = useState<{ executed: number; total: number } | null>(null);
-  // The dropped object's definition that the server could not take back: kept until an apply succeeds.
-  const [recovery, setRecovery] = useState<{ ddl: string; error: IpcError_Serialize } | null>(null);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   // Applied, but not read again: the tab's fingerprint is out of date.
   const [unreloaded, setUnreloaded] = useState<ObjectRef_Serialize | null>(null);
   const [askReload, setAskReload] = useState(false);
-  useTabGuard({ pendingEdits: busy || recovery !== null });
+  const [askDismiss, setAskDismiss] = useState(false);
+  useTabGuard({ pendingEdits: busy });
 
   const gated = useGatedCall(
     (token: string | null, edit: ObjectEdit_Serialize) => call(commands.applyObjectDdl(tab.connId!, edit, token)),
@@ -66,6 +67,7 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
   const state = tab.objectEdit;
   if (!state) return null;
   const { edit } = state;
+  const recovery = state.recovery ?? null;
   const connId = tab.connId;
   const readOnly = connection?.config.read_only ?? false;
   const env = connection ? envStyles(connection.config.environment) : null;
@@ -74,28 +76,52 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
     active && usable && connId !== null && connection !== undefined && !readOnly && !busy && !tab.designStale && !unreloaded && edit.text.trim() !== "";
 
   // Read from the store at call time: these run across awaits.
+  const current = () => useTabs.getState().tabs.find((other) => other.id === tab.id)?.objectEdit;
   const setText = (text: string) => {
-    const current = useTabs.getState().tabs.find((other) => other.id === tab.id)?.objectEdit;
-    if (current && current.edit.text !== text) {
-      useTabs.getState().update(tab.id, { objectEdit: { ...current, edit: { ...current.edit, text } } });
+    const now = current();
+    if (now && now.edit.text !== text) {
+      useTabs.getState().update(tab.id, { objectEdit: { ...now, edit: { ...now.edit, text } } });
     }
   };
+  /** Stores the recovery and saves the tabs now: after a dropped object, the debounce is too long to wait. */
+  const setRecovery = (next: ObjectEditState["recovery"]) => {
+    const now = current();
+    if (!now) return;
+    useTabs.getState().update(tab.id, { objectEdit: { ...now, recovery: next } });
+    scheduleSave();
+    void flushTabs();
+  };
+  const editing = (object: ObjectRef_Serialize, next: ObjectEditState) =>
+    useTabs.getState().update(tab.id, {
+      objectEdit: { ...next, recovery: current()?.recovery },
+      title: t("object_editor.tab_title", { name: object.name }),
+      designStale: undefined,
+    });
 
   const reload = async (object: ObjectRef_Serialize) => {
     setBusy(true);
     try {
-      const next = await loadObjectState(connId!, object);
-      useTabs.getState().update(tab.id, {
-        objectEdit: next,
-        title: t("object_editor.tab_title", { name: object.name }),
-        designStale: undefined,
-      });
+      editing(object, await loadObjectState(connId!, object));
       setUnreloaded(null);
       setError(null);
     } catch (e) {
       setError(e);
     } finally {
       setBusy(false);
+    }
+  };
+
+  /**
+   * The CREATE ran but a later statement failed: the tab now edits the created
+   * object. The text stays (the failed statement is in it) and so does the error.
+   */
+  const adopt = async (object: ObjectRef_Serialize) => {
+    try {
+      const next = await loadObjectState(connId!, object);
+      const text = current()?.edit.text ?? next.edit.text;
+      editing(object, { ...next, edit: { ...next.edit, text } });
+    } catch {
+      setUnreloaded(object);
     }
   };
 
@@ -132,19 +158,23 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
         setError(failure.error);
         const { original_ddl: ddl, error } = failure;
         if (ddl !== null && error.params.restored !== "true") {
-          setRecovery({ ddl, error });
-          setRecoveryOpen(true);
           // The tab was closed meanwhile: this may be the only copy of the dropped object.
-          if (!useTabs.getState().tabs.some((other) => other.id === tab.id)) openQueryTab(t, connId!, previewed.edit.database, ddl);
-        } else if (ddl === null && report.executed > 0) {
-          setPartial({ executed: report.executed, total: report.total });
+          if (!current()) openQueryTab(t, connId!, previewed.edit.database, ddl);
+          setRecovery({ ddl, object: error.params.object ?? previewed.preview.identity.name });
+          setRecoveryOpen(true);
+          return;
         }
+        if (ddl === null && report.executed > 0) setPartial({ executed: report.executed, total: report.total });
+      }
+      const created = previewed.edit.original === null;
+      const misplaced = report.warnings.some((w) => w.code === "ddl.object_not_where_expected");
+      if (created && misplaced) return;
+      const { identity } = previewed.preview;
+      if (failure) {
+        // A new object's CREATE is the first statement to run (Postgres rolls back all or none).
+        if (created && report.executed > 0) await adopt(identity);
         return;
       }
-      setRecovery(null);
-      const misplaced = report.warnings.some((w) => w.code === "ddl.object_not_where_expected");
-      if (previewed.edit.original === null && misplaced) return;
-      const { identity } = previewed.preview;
       setUnreloaded(identity);
       await reload(identity);
     } catch (e) {
@@ -153,6 +183,11 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
     } finally {
       setBusy(false);
     }
+  };
+
+  const copyOriginal = () => void navigator.clipboard?.writeText(recovery?.ddl ?? "").catch(() => undefined);
+  const openOriginal = () => {
+    if (recovery && connId) openQueryTab(t, connId, edit.database, recovery.ddl);
   };
 
   const name = edit.original
@@ -196,16 +231,28 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
             {errorText(warning)}
           </p>
         ))}
+        {recovery ? (
+          <div className="flex flex-wrap items-center gap-2 rounded border border-destructive px-2 py-1">
+            <span className="flex-1">{t("object_editor.recovery_banner", { object: recovery.object })}</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => setRecoveryOpen(true)}>
+              {t("object_editor.show_original")}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={copyOriginal}>
+              {t("object_editor.copy")}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={openOriginal}>
+              {t("object_editor.open_in_editor")}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => setAskDismiss(true)}>
+              {t("object_editor.dismiss")}
+            </Button>
+          </div>
+        ) : null}
         {unreloaded && !busy ? <p className="text-amber-700">{t("object_editor.not_reloaded")}</p> : null}
         <div className="flex gap-2 empty:hidden">
           {target && (changed || (unreloaded && !busy)) ? (
             <Button type="button" size="sm" variant="outline" disabled={busy || !usable} onClick={() => setAskReload(true)}>
               {t("object_editor.reload")}
-            </Button>
-          ) : null}
-          {recovery ? (
-            <Button type="button" size="sm" variant="outline" onClick={() => setRecoveryOpen(true)}>
-              {t("object_editor.show_original")}
             </Button>
           ) : null}
         </div>
@@ -224,6 +271,20 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
           if (target) void reload(target);
         }}
         onOpenChange={setAskReload}
+      />
+
+      <ConfirmDialog
+        open={askDismiss}
+        title={t("object_editor.dismiss_title")}
+        description={t("object_editor.dismiss_description")}
+        confirmLabel={t("object_editor.dismiss_confirm")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          setAskDismiss(false);
+          setRecovery(null);
+        }}
+        onOpenChange={setAskDismiss}
       />
 
       <Dialog
@@ -277,25 +338,23 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
           >
             <AlertDialog.Title className="text-lg leading-none font-semibold">{t("object_editor.recreate_failed")}</AlertDialog.Title>
             <AlertDialog.Description className="text-sm break-words text-destructive">
-              {recovery ? errorText(recovery.error) : null}
+              {codeOf(error) === "ddl.recreate_failed"
+                ? errorText(error)
+                : t("object_editor.recovery_banner", { object: recovery?.object })}
             </AlertDialog.Description>
             <pre className="max-h-80 overflow-auto rounded border px-2 py-1 font-mono text-xs break-all whitespace-pre-wrap">
               {recovery?.ddl}
             </pre>
             <div className="flex flex-wrap justify-end gap-2">
               <AlertDialog.Cancel className={buttonVariants({ variant: "outline" })}>{t("common.close")}</AlertDialog.Cancel>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => void navigator.clipboard?.writeText(recovery?.ddl ?? "").catch(() => undefined)}
-              >
+              <Button type="button" variant="outline" onClick={copyOriginal}>
                 {t("object_editor.copy")}
               </Button>
               <Button
                 type="button"
                 onClick={() => {
                   setRecoveryOpen(false);
-                  if (recovery && connId) openQueryTab(t, connId, edit.database, recovery.ddl);
+                  openOriginal();
                 }}
               >
                 {t("object_editor.open_in_editor")}

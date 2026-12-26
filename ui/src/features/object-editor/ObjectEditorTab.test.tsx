@@ -4,9 +4,12 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTabs } from "@/app/tabsStore";
+import { tabsWithUnsavedWork } from "@/app/tabGuards";
+import { TabsHost } from "@/app/TabsHost";
 import { useSessions } from "@/features/connections/sessionStore";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
 import { GatedCallHost } from "@/features/safety/ConfirmDialog";
+import { flushTabs, restoreTabs } from "@/features/sql-editor/autosave";
 import { i18n } from "@/i18n";
 import type { ConnectionView_Serialize, ObjectEdit_Serialize, ObjectRef_Serialize } from "@/ipc/bindings";
 import { renderWithProviders } from "@/test/render";
@@ -220,6 +223,84 @@ describe("ObjectEditorTab", () => {
     await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: t("object_editor.reload") }));
     await waitFor(() => expect(applyButton()).toBeEnabled());
     expect(tab().objectEdit!.edit.original_fingerprint).toBe("f2");
+  });
+
+  const unrestored = () =>
+    report({ total: 2, failure: failure("ddl.recreate_failed", { object: "shop.p", statement: "2", restored: "false" }) });
+  const original = "CREATE PROCEDURE p() SELECT 1";
+
+  it("keeps the unrestored original across a restart, until it is dismissed", async () => {
+    outcomes = [unrestored()];
+    const user = await open(editing);
+    useTabs.setState({ profileId: "p1" });
+    await apply(user);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: t("common.close") }));
+    await flushTabs();
+    const stored = sent("save_tabs").at(-1)!.args.tabs as Parameters<typeof restoreTabs>[1];
+    act(() => useTabs.getState().restore(null, []));
+    act(() => restoreTabs("p1", stored));
+    expect(tab().objectEdit!.recovery).toEqual({ ddl: original, object: "shop.p" });
+    expect(await screen.findByText(t("object_editor.recovery_banner", { object: "shop.p" }))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: t("object_editor.copy") })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: t("object_editor.open_in_editor") }));
+    expect(useTabs.getState().tabs.at(-1)).toMatchObject({ kind: "sql", content: original });
+    await user.click(screen.getByRole("button", { name: t("object_editor.dismiss") }));
+    const dialog = await screen.findByRole("dialog", { name: t("object_editor.dismiss_title") });
+    expect(tab().objectEdit!.recovery).not.toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: t("object_editor.dismiss_confirm") }));
+    expect(tab().objectEdit!.recovery).toBeNull();
+    expect(screen.queryByText(t("object_editor.recovery_banner", { object: "shop.p" }))).not.toBeInTheDocument();
+  });
+
+  it("asks before closing a tab that holds an unrestored original", async () => {
+    const state = { ...editing, recovery: { ddl: original, object: "shop.p" } };
+    useTabs.setState({ tabs: [{ id: "t1", kind: "object_edit", title: "o", connId: "c1", objectEdit: state }], activeId: "t1" });
+    renderWithProviders(<TabsHost />);
+    const user = userEvent.setup();
+    expect(tabsWithUnsavedWork([{ ...tab(), objectEdit: { ...state, edit: { ...state.edit, text: "" } } }], {})).toHaveLength(1);
+    await user.click(await screen.findByRole("button", { name: t("tabs.close", { title: "o" }) }));
+    const dialog = await screen.findByRole("dialog", { name: t("tabs.close_recovery.title") });
+    // Asking again (the close shortcut) does not close it either.
+    act(() => useTabs.getState().close("t1"));
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: t("common.cancel") }));
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: t("tabs.close", { title: "o" }) }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: t("tabs.close_recovery.confirm") }));
+    expect(useTabs.getState().tabs).toHaveLength(0);
+  });
+
+  it("opens the original as a query tab when the editor was closed during the apply", async () => {
+    let answer!: (outcome: unknown) => void;
+    outcomes = [new Promise((resolve) => (answer = resolve))];
+    const user = await open(editing);
+    await apply(user);
+    act(() => useTabs.getState().close("t1"));
+    await act(async () => answer(unrestored()));
+    await waitFor(() => expect(useTabs.getState().tabs).toMatchObject([{ kind: "sql", content: original }]));
+  });
+
+  const trailing = (executed: number) =>
+    report({ executed, total: 2, failure: { ...failure("db.server_error", {}), original_ddl: null } });
+
+  it("edits the created object when only a trailing statement failed, keeping the text", async () => {
+    outcomes = [trailing(1)];
+    const user = await open(creating);
+    await apply(user);
+    await waitFor(() => expect(tab().objectEdit!.mode).toBe("edit"));
+    expect(tab().objectEdit!.edit).toMatchObject({ original: proc, original_fingerprint: "f2", text: creating.edit.text });
+    expect(screen.getByRole("alert")).toHaveTextContent("server says no");
+    expect(screen.getByText(t("object_editor.partially_applied", { executed: 1, total: 2 }))).toBeInTheDocument();
+    expect(applyButton()).toBeEnabled();
+  });
+
+  it("stays a new object when the CREATE itself failed", async () => {
+    outcomes = [trailing(0)];
+    const user = await open(creating);
+    await apply(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent("server says no");
+    expect(tab().objectEdit!.mode).toBe("new");
+    expect(sent("object_edit_source")).toHaveLength(0);
   });
 
   it("shows a dropped object with a Close action and applies nothing", async () => {

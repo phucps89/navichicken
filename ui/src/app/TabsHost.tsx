@@ -41,6 +41,7 @@ export function TabsHost() {
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
   const unreadable = useTabs((s) => s.unreadable.length);
+  const closing = useTabs((s) => s.closing);
   const autosave = useAutosaveError();
   const connections = useConnections().data;
   const activeConnId = tabs.find((tab) => tab.id === activeId)?.connId;
@@ -155,6 +156,20 @@ export function TabsHost() {
         }}
         onOpenChange={(open) => {
           if (!open) setCloseMany(null);
+        }}
+      />
+      <ConfirmDialog
+        open={closing !== null}
+        title={t("tabs.close_recovery.title")}
+        description={t("tabs.close_recovery.description")}
+        confirmLabel={t("tabs.close_recovery.confirm")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          if (closing) useTabs.getState().close(closing, true);
+        }}
+        onOpenChange={(open) => {
+          if (!open) useTabs.setState({ closing: null });
         }}
       />
     </main>

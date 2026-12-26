@@ -5,6 +5,11 @@ import { isRecord, nullable, oneOf, parseJson, shape, str } from "@/lib/guards";
 export interface ObjectEditState {
   mode: "new" | "edit";
   edit: ObjectEdit_Serialize;
+  /**
+   * The definition of an object that was dropped and not restored: the only
+   * copy of it, kept until the user dismisses it.
+   */
+  recovery?: { ddl: string; object: string } | null;
 }
 
 export function serializeObjectEdit(s: ObjectEditState): string {
@@ -44,6 +49,7 @@ const objectEditState = shape<ObjectEditState>({
     text: str,
     original_fingerprint: nullable(str),
   }),
+  recovery: (v) => v === undefined || nullable(shape<NonNullable<ObjectEditState["recovery"]>>({ ddl: str, object: str }))(v),
 });
 
 /** A stored draft read back; `null` when it is not one. Never throws. */

@@ -423,4 +423,20 @@ describe("ObjectTree DDL menus", () => {
     await user.click(item("explorer.menu.drop_routine", "v")!);
     await waitFor(() => expect(useTabs.getState().tabs[0]!.designStale).toBe("dropped"));
   });
+
+  it("marks the editor of a dropped table's trigger", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await openTables(user);
+    const original = { kind: "Trigger" as const, database: "shop", schema: null, name: "tg", parent: "users", signature: null };
+    const id = useTabs.getState().open({
+      kind: "object_edit",
+      title: "tg",
+      connId: "c1",
+      objectEdit: { mode: "edit", edit: { original, kind: "Trigger", database: "shop", schema: null, text: "x", original_fingerprint: null } },
+    });
+    await openMenu("users");
+    await user.click(item("explorer.menu.drop_table")!);
+    await waitFor(() => expect(useTabs.getState().tabs.find((x) => x.id === id)!.designStale).toBe("dropped"));
+  });
 });

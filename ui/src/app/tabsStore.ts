@@ -89,7 +89,13 @@ interface TabsState {
    * (`existing`), that one is activated instead. Returns its id.
    */
   open: (tab: NewTab) => string;
-  close: (id: string) => void;
+  /**
+   * Closes tab `id`. One holding an unrestored definition (`recovery`) is
+   * only asked about (`closing`) until called again with `confirmed`.
+   */
+  close: (id: string, confirmed?: boolean) => void;
+  /** The tab `close` is asking about. */
+  closing: string | null;
   /** Closes every tab except `id`, and activates `id`. */
   closeOthers: (id: string) => void;
   /** Closes the tabs after `id` in the strip. */
@@ -204,6 +210,7 @@ export const useTabs = create<TabsState>((set, get) => ({
   activeId: null,
   profileId: null,
   unreadable: [],
+  closing: null,
   open: (tab) => {
     const found = existing(get().tabs, tab);
     if (found) {
@@ -214,14 +221,15 @@ export const useTabs = create<TabsState>((set, get) => ({
     set((s) => ({ tabs: [...s.tabs, { ...tab, id }], activeId: id }));
     return id;
   },
-  close: (id) =>
+  close: (id, confirmed = false) =>
     set((s) => {
       const index = s.tabs.findIndex((t) => t.id === id);
       if (index < 0) return {};
+      if (!confirmed && s.tabs[index]?.objectEdit?.recovery) return { closing: id, activeId: id };
       const tabs = s.tabs.filter((t) => t.id !== id);
-      if (s.activeId !== id) return { tabs };
+      if (s.activeId !== id) return { tabs, closing: null };
       const next = tabs[index] ?? tabs[index - 1] ?? null;
-      return { tabs, activeId: next?.id ?? null };
+      return { tabs, activeId: next?.id ?? null, closing: null };
     }),
   closeOthers: (id) =>
     set((s) => {
@@ -254,5 +262,5 @@ export const useTabs = create<TabsState>((set, get) => ({
         return base ? patched(t, { mongoState: { ...base, ...patch } }) : t;
       }),
     })),
-  restore: (profileId, tabs, unreadable = []) => set({ profileId, tabs, unreadable, activeId: tabs[0]?.id ?? null }),
+  restore: (profileId, tabs, unreadable = []) => set({ profileId, tabs, unreadable, closing: null, activeId: tabs[0]?.id ?? null }),
 }));

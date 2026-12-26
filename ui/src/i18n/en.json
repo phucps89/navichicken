@@ -82,6 +82,11 @@
       "lost": "The connection to “{{name}}” was lost.",
       "deleted": "The connection of this tab no longer exists.",
       "settings_changed": "“{{name}}” was closed because its environment or read-only setting changed. Open it again to work under the new settings."
+    },
+    "close_recovery": {
+      "title": "Close and lose the original definition?",
+      "description": "This tab holds the definition of a dropped object that was not restored. It may be the only copy.",
+      "confirm": "Close and delete it"
     }
   },
   "table_design": {
@@ -268,7 +273,12 @@
     "reload_description": "The text in this tab is replaced by the server's current definition, and your edits in it are lost. Copy what you want to keep first.",
     "stale_dropped": "This object, or the database or schema it is in, was dropped.",
     "partially_applied": "{{executed}} of {{total}} statements ran before the error.",
-    "not_reloaded": "The statements ran, but the object could not be read again. Reload before the next change."
+    "not_reloaded": "The statements ran, but the object could not be read again. Reload before the next change.",
+    "recovery_banner": "{{object}} was dropped and its original definition was not restored. This tab keeps that definition until you dismiss it.",
+    "dismiss": "I have restored it / Dismiss",
+    "dismiss_title": "Delete the saved definition?",
+    "dismiss_description": "This may be the only copy of the dropped object. Delete it only after you have restored the object or saved the definition elsewhere.",
+    "dismiss_confirm": "Delete it"
   },
   "status": {
     "not_connected": "Not connected",
