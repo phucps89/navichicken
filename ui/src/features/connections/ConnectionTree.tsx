@@ -24,7 +24,9 @@ import { RedisTree } from "@/features/explorer/RedisTree";
 import { useExplorerUi } from "@/features/explorer/explorerStore";
 import { FilteredObjectTree, ObjectTree } from "@/features/explorer/ObjectTree";
 import { DriverBadge, ObjectKindIcon } from "@/features/explorer/objectKindIcon";
+import { SchemaDialogs } from "@/features/explorer/dialogs/SchemaDialogs";
 import { explorerKeys, useDatabases } from "@/features/explorer/queries";
+import { supportsDdl, useSchemaDialogs } from "@/features/explorer/schemaActions";
 import { type ConnectionHits, useExplorerSearch } from "@/features/explorer/search";
 import { useProfileUi } from "@/features/profile/profileStore";
 import { useProfiles } from "@/features/profile/queries";
@@ -150,6 +152,7 @@ export function ConnectionTree() {
         </ContextMenu>
       )}
       <SavedQueryDialogs />
+      <SchemaDialogs />
     </nav>
   );
 }
@@ -304,7 +307,8 @@ function ConnectionRow({
   // An open connection expands into its objects; matches inside it are always shown.
   const expanded = (useExplorerUi((s) => s.expanded[config.id] === true) || hits !== undefined) && link !== undefined;
   const toggleObjects = useExplorerUi((s) => s.toggle);
-  const paradigm = paradigmOf(config.kind, useAppInfo().data?.drivers);
+  const drivers = useAppInfo().data?.drivers;
+  const paradigm = paradigmOf(config.kind, drivers);
   const sql = paradigm === "sql";
   // The database nodes listed under it (their saved queries are shown there).
   const databases = useDatabases(config.id, sql && expanded && hits === undefined);
@@ -411,6 +415,11 @@ function ConnectionRow({
           {link && sql ? (
             <ContextMenuItem onSelect={() => openQueryTab(t, config.id, config.default_database)}>
               {t("explorer.menu.new_query")}
+            </ContextMenuItem>
+          ) : null}
+          {link && sql && supportsDdl(config.kind, drivers) ? (
+            <ContextMenuItem onSelect={() => useSchemaDialogs.getState().show({ kind: "create_database", connection })}>
+              {t("explorer.menu.new_database")}
             </ContextMenuItem>
           ) : null}
           <ContextMenuItem onSelect={edit}>{t("tree.menu.edit")}</ContextMenuItem>

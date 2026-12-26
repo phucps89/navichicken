@@ -39,6 +39,27 @@ function askConfirmation(connection: ConfirmConnection, items: ConfirmItem[]): P
   });
 }
 
+/** [`useGatedCall`] for code outside a component: runs `run` on `connection` through the gate. */
+export async function gatedCall<T>(
+  connection: ConnectionView_Serialize,
+  run: (token: string | null) => Promise<GatedOutcome_Serialize<T>>,
+): Promise<T | null> {
+  const shown: ConfirmConnection = { name: connection.config.name, environment: connection.config.environment };
+  let outcome = await run(null);
+  for (;;) {
+    switch (outcome.kind) {
+      case "done":
+        return outcome.value;
+      case "blocked":
+        push({ id: ++nextId, kind: "blocked", connection: shown, error: { code: outcome.code, params: {}, detail: null } });
+        return null;
+      case "needs_confirmation":
+        if (!(await askConfirmation(shown, outcome.items))) return null;
+        outcome = await run(outcome.token);
+    }
+  }
+}
+
 /**
  * Runs a typed (Redis / MongoDB) operation through the safety gate. The
  * returned function calls `run(null, ...args)`; then by the outcome:
@@ -61,21 +82,8 @@ export function useGatedCall<T, A extends unknown[] = []>(
   useLayoutEffect(() => {
     latest.current = { run, connection };
   });
-  return useCallback(async (...args: A) => {
+  return useCallback((...args: A) => {
     const { run, connection } = latest.current;
-    const shown: ConfirmConnection = { name: connection.config.name, environment: connection.config.environment };
-    let outcome = await run(null, ...args);
-    for (;;) {
-      switch (outcome.kind) {
-        case "done":
-          return outcome.value;
-        case "blocked":
-          push({ id: ++nextId, kind: "blocked", connection: shown, error: { code: outcome.code, params: {}, detail: null } });
-          return null;
-        case "needs_confirmation":
-          if (!(await askConfirmation(shown, outcome.items))) return null;
-          outcome = await run(outcome.token, ...args);
-      }
-    }
+    return gatedCall(connection, (token) => run(token, ...args));
   }, []);
 }

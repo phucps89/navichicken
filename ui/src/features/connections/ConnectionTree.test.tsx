@@ -75,6 +75,30 @@ function dataTransfer() {
 }
 
 describe("ConnectionTree", () => {
+  it.each([
+    ["Postgres", "sql", ["ddl"], true],
+    ["Postgres", "sql", [], false],
+    ["Redis", "key_value", ["query"], false],
+    ["Mongo", "document", ["query"], false],
+  ] as const)("offers New database on an open %s (%s, %j) connection: %s", async (kind, paradigm, capabilities, offered) => {
+    const view = { ...conn, config: { ...conn.config, kind } };
+    mockIPC((cmd) => {
+      if (cmd === "list_connections") return [view];
+      if (cmd === "list_groups") return [];
+      if (cmd === "list_profiles") return { profiles: [], active: "p1", os_keychain_available: true };
+      if (cmd === "get_app_info") {
+        return { version: "1", os: "macos", drivers: [{ kind, display_name: kind, default_port: 1, paradigm, capabilities }] };
+      }
+      throw { code: "test.unknown_command", params: {}, detail: cmd };
+    });
+    useSessions.setState({ open: { c1: { link: "connected" } as never } });
+    const { client } = renderWithProviders(<ConnectionTree />);
+    fireEvent.contextMenu(await screen.findByRole("treeitem", { name: /orders/ }));
+    await screen.findByRole("menu");
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByRole("menuitem", { name: t("explorer.menu.new_database") }) !== null).toBe(offered);
+  });
+
   it("dragging a connection onto a group moves it there and keeps its secrets", async () => {
     renderWithProviders(<ConnectionTree />);
     const row = await screen.findByRole("treeitem", { name: /orders/ });

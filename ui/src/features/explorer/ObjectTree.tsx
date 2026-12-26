@@ -1,7 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { KeyboardEvent, ReactNode } from "react";
+import { createContext, type KeyboardEvent, type ReactNode, useContext } from "react";
 import { useTranslation } from "react-i18next";
+import { useAppInfo } from "@/app/queries";
 import { hasData, openDdlTab, openQueryTab, openTableTab } from "@/app/tabActions";
 import {
   ContextMenu,
@@ -15,6 +16,7 @@ import { useErrorText } from "@/ipc/client";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectKindIcon } from "./objectKindIcon";
+import { designTable, dropDatabase, dropObject, newTable, supportsDdl, useSchemaDialogs } from "./schemaActions";
 import { DatabaseSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
 import { type ConnectionHits, type DatabaseHit, MAX_DATABASES } from "./search";
@@ -27,6 +29,14 @@ const rowClass =
 
 const indent = (depth: number) => ({ paddingLeft: `${depth * 12 + 4}px` });
 
+/** The connection the menus change objects on; `null` when its driver has no `"ddl"`. */
+const DdlConnection = createContext<ConnectionView_Serialize | null>(null);
+
+function DdlProvider({ connection, children }: { connection: ConnectionView_Serialize; children: ReactNode }) {
+  const drivers = useAppInfo().data?.drivers;
+  return <DdlConnection.Provider value={supportsDdl(connection.config.kind, drivers) ? connection : null}>{children}</DdlConnection.Provider>;
+}
+
 /**
  * The objects of an open connection, loaded one level at a time as nodes
  * are expanded: databases → schemas (Postgres) → object kinds → objects.
@@ -37,13 +47,15 @@ export function ObjectTree({ connection, depth }: { connection: ConnectionView_S
   const connId = connection.config.id;
   const databases = useDatabases(connId, true);
   return (
-    <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
-      <Status depth={depth} loading={databases.isPending} error={databases.error ? errorText(databases.error) : null} />
-      {databases.data?.map((db) => (
-        <DatabaseNode key={db} connection={connection} db={db} depth={depth} />
-      ))}
-      {databases.data?.length === 0 ? <Empty depth={depth} /> : null}
-    </div>
+    <DdlProvider connection={connection}>
+      <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
+        <Status depth={depth} loading={databases.isPending} error={databases.error ? errorText(databases.error) : null} />
+        {databases.data?.map((db) => (
+          <DatabaseNode key={db} connection={connection} db={db} depth={depth} />
+        ))}
+        {databases.data?.length === 0 ? <Empty depth={depth} /> : null}
+      </div>
+    </DdlProvider>
   );
 }
 
@@ -58,18 +70,20 @@ export function FilteredObjectTree(props: { connection: ConnectionView_Serialize
   const { t } = useTranslation();
   const { connection, depth } = props;
   return (
-    <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
-      {props.hits.capped ? <Note depth={depth}>{t("explorer.filter_capped", { max: MAX_DATABASES })}</Note> : null}
-      {props.hits.databases.map((hit) =>
-        hit.objects.length === 0 ? (
-          <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth} />
-        ) : (
-          <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth}>
-            <FilteredObjects connId={connection.config.id} hit={hit} depth={depth + 1} />
-          </DatabaseNode>
-        ),
-      )}
-    </div>
+    <DdlProvider connection={connection}>
+      <div role="group" aria-label={t("explorer.objects_of", { name: connection.config.name })}>
+        {props.hits.capped ? <Note depth={depth}>{t("explorer.filter_capped", { max: MAX_DATABASES })}</Note> : null}
+        {props.hits.databases.map((hit) =>
+          hit.objects.length === 0 ? (
+            <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth} />
+          ) : (
+            <DatabaseNode key={hit.db} connection={connection} db={hit.db} depth={depth}>
+              <FilteredObjects connId={connection.config.id} hit={hit} depth={depth + 1} />
+            </DatabaseNode>
+          ),
+        )}
+      </div>
+    </DdlProvider>
   );
 }
 
@@ -223,8 +237,64 @@ function copy(text: string) {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
 }
 
-/** "New query here", "View DDL", "Copy name" and "Refresh", shared by every node. */
-function NodeMenu(props: { connId: string; db: string; obj?: ObjectRef_Serialize; copyName: string }) {
+/** The operations that change the node's objects. */
+function DdlMenuItems({ db, obj, tables }: { db: string; obj?: ObjectRef_Serialize; tables?: { schema: string | null } }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const connection = useContext(DdlConnection);
+  if (!connection) return null;
+  const connId = connection.config.id;
+  const pg = connection.config.kind === "Postgres";
+  const open = useSchemaDialogs.getState().show;
+  const item = (key: string, onSelect: () => void, destructive = false, name?: string) => (
+    <ContextMenuItem key={key} variant={destructive ? "destructive" : "default"} onSelect={onSelect}>
+      {t(`explorer.menu.${key}`, { name })}
+    </ContextMenuItem>
+  );
+  const newTableItem = (schema: string | null) => item("new_table", () => void newTable(t, connId, db, schema));
+  const items: ReactNode[] = [];
+  if (tables) items.push(newTableItem(tables.schema));
+  if (obj?.kind === "Table") {
+    const table = { database: obj.database, schema: obj.schema, name: obj.name };
+    items.push(
+      item("design_table", () => void designTable(t, connId, table)),
+      item("rename_table", () => open({ kind: "rename_table", connection, table })),
+      item("drop_table", () => void dropObject(client, connection, obj), true),
+    );
+  } else if (obj?.kind === "Function" || obj?.kind === "Procedure") {
+    const name = typeof obj.signature === "string" ? `${obj.name}(${obj.signature})` : obj.name;
+    items.push(item("drop_routine", () => void dropObject(client, connection, obj), true, name));
+  } else if (obj?.kind === "Database") {
+    items.push(
+      ...(pg
+        ? [item("new_schema", () => open({ kind: "create_schema", connection, database: db }))]
+        : [newTableItem(null), item("edit_database", () => open({ kind: "alter_database", connection, database: db }))]),
+      item("drop_database", () => void dropDatabase(client, connection, db), true),
+    );
+  } else if (obj?.kind === "Schema") {
+    items.push(
+      newTableItem(obj.name),
+      item("drop_schema", () => open({ kind: "drop_schema", connection, database: db, schema: obj.name }), true),
+    );
+  }
+  if (items.length === 0) return null;
+  return (
+    <>
+      <ContextMenuSeparator />
+      {items}
+    </>
+  );
+}
+
+/** "New query here", "View DDL", "Copy name", the DDL operations and "Refresh", shared by every node. */
+function NodeMenu(props: {
+  connId: string;
+  db: string;
+  obj?: ObjectRef_Serialize;
+  copyName: string;
+  /** Set on the "Tables" group: where its "New table" creates. */
+  tables?: { schema: string | null };
+}) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const { connId, db, obj } = props;
@@ -236,6 +306,7 @@ function NodeMenu(props: { connId: string; db: string; obj?: ObjectRef_Serialize
       {obj ? <ContextMenuItem onSelect={() => openDdlTab(connId, obj)}>{t("explorer.menu.view_ddl")}</ContextMenuItem> : null}
       <ContextMenuItem onSelect={() => openQueryTab(t, connId, db)}>{t("explorer.menu.new_query")}</ContextMenuItem>
       <ContextMenuItem onSelect={() => copy(props.copyName)}>{t("explorer.menu.copy_name")}</ContextMenuItem>
+      <DdlMenuItems db={db} obj={obj} tables={props.tables} />
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={() => void client.invalidateQueries({ queryKey: explorerKeys.connection(connId) })}>
         {t("explorer.menu.refresh")}
@@ -361,7 +432,7 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
       kind={kind}
       label={label}
       onRefresh={refresh}
-      menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} />}
+      menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} tables={kind === "Table" ? { schema } : undefined} />}
     >
       <Status depth={depth} loading={objects.isPending} error={objects.error ? errorText(objects.error) : null} />
       {objects.data?.map((obj) => (

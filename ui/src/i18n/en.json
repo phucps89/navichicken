@@ -528,8 +528,8 @@
       "begin_atomic_unsupported": "This PostgreSQL routine has a BEGIN ATOMIC … END body, which the app cannot edit yet. Write the body as a string (AS $$ … $$) or change it outside the app. Nothing was run.",
       "object_not_where_expected": "{{object}} was created, but the server does not have it there: it may have gone to another schema (PostgreSQL puts a view over a temporary table in pg_temp, and an unqualified name in the first schema of the search path). Check the explorer. The tab stays a new object.",
       "option_not_offered": "The server does not offer {{value}} as the {{option}}. Pick one from the list.",
-      "system_object": "{{name}} is a system database or schema: the app does not drop or change it, or the objects in it.",
-      "name_too_long": "The name {{name}} is too long: the server keeps at most {{max}} of it (bytes on PostgreSQL, where an accented letter takes 2 or 3; characters on MySQL).",
+      "system_object": "{{name}} is a system database or schema: the app does not drop or change it, or the objects in it. Pick one that is not a system object.",
+      "name_too_long": "The name {{name}} is too long: the server keeps at most {{max}} of it (bytes on PostgreSQL, where an accented letter takes 2 or 3; characters on MySQL). Shorten it.",
       "database_in_use": "The database {{database}} is in use: other sessions are connected to it (open editor tabs, other clients or users), or it is the database this connection works in. Close them, or connect to another database, and try again."
     }
   },
@@ -805,7 +805,17 @@
       "copy_name": "Copy name",
       "refresh": "Refresh",
       "open": "Open",
-      "manage_indexes": "Manage indexes"
+      "manage_indexes": "Manage indexes",
+      "design_table": "Design table",
+      "rename_table": "Rename table…",
+      "drop_table": "Drop table…",
+      "new_table": "New table",
+      "new_database": "New database…",
+      "edit_database": "Edit database…",
+      "drop_database": "Drop database…",
+      "new_schema": "New schema…",
+      "drop_schema": "Drop schema…",
+      "drop_routine": "Drop {{name}}…"
     },
     "redis": {
       "db": "db{{db}} ({{keys}})",
@@ -1748,5 +1758,32 @@
     "reload_view": "Reload view",
     "close_tab": "Close tab",
     "reload_app": "Reload app view"
+  },
+  "schema_dialogs": {
+    "create_database_title": "New database",
+    "alter_database_title": "Edit database {{name}}",
+    "create_schema_title": "New schema",
+    "drop_schema_title": "Drop schema {{name}}",
+    "rename_table_title": "Rename table {{name}}",
+    "error_title": "The operation failed",
+    "name": "Name",
+    "new_name": "New name",
+    "name_limit_pg": "At most 63 bytes; an accented letter takes 2 or 3.",
+    "name_limit_mysql": "At most 64 characters.",
+    "charset": "Character set",
+    "collation": "Collation",
+    "owner": "Owner",
+    "encoding": "Encoding",
+    "template": "Template",
+    "locale": "Locale",
+    "server_default": "Server default",
+    "choose": "Choose…",
+    "alter_database_hint": "Affects only tables created later. Existing tables keep their character set.",
+    "cascade": "Also drop everything in the schema (CASCADE)",
+    "cascade_warning": "Every table, view and function in this schema will be dropped with its data, and so will objects elsewhere that depend on them.",
+    "create": "Create",
+    "save": "Save",
+    "rename": "Rename",
+    "drop": "Drop"
   }
 }

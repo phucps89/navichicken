@@ -8,6 +8,10 @@ import type { ConnectionView_Serialize, ObjectScope_Deserialize } from "@/ipc/bi
 import { renderWithProviders } from "@/test/render";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectTree } from "./ObjectTree";
+import { GatedCallHost } from "@/features/safety/ConfirmDialog";
+import { useGatedDialogs } from "@/features/safety/useGatedCall";
+import { designState } from "@/features/table-design/designTabState.fixtures";
+import { useSchemaDialogs } from "./schemaActions";
 
 const t = i18n.getFixedT("en");
 
@@ -33,16 +37,45 @@ function connection(kind: "MySql" | "Postgres"): ConnectionView_Serialize {
 }
 
 let calls: { cmd: string; args: Record<string, unknown> }[];
+let capabilities: string[];
+let outcomes: unknown[];
+
+const done = (failure: unknown = null) => ({ kind: "done", value: { executed: failure ? 0 : 1, total: 1, applied: [], failure } });
+
+async function openMenu(name: string | RegExp) {
+  fireEvent.contextMenu(await screen.findByRole("treeitem", { name }));
+  await screen.findByRole("menu");
+}
+const item = (key: string, name?: string) => screen.queryByRole("menuitem", { name: t(key, { name }) });
+
+async function openTables(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+  await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Table") }));
+  await screen.findByRole("treeitem", { name: "users" });
+}
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   calls = [];
+  capabilities = ["query", "ddl"];
+  outcomes = [];
+  useSchemaDialogs.setState({ dialog: null });
+  useGatedDialogs.setState({ queue: [] });
   useExplorerUi.setState({ expanded: {} });
   useTabs.getState().restore("p1", []);
   mockIPC((cmd, args) => {
     calls.push({ cmd, args: args as Record<string, unknown> });
     const scope = (args as { scope?: ObjectScope_Deserialize }).scope;
     switch (cmd) {
+      case "get_app_info":
+        return {
+          version: "1",
+          os: "macos",
+          drivers: ["MySql", "Postgres"].map((kind) => ({ kind, display_name: kind, default_port: 1, paradigm: "sql", capabilities })),
+        };
+      case "drop_object":
+      case "drop_database":
+        return outcomes.shift() ?? done();
       case "list_databases":
         return ["shop"];
       case "list_profiles":
@@ -177,5 +210,98 @@ describe("ObjectTree", () => {
     await user.click(savedFolder);
     expect(await screen.findByText("Top khách hàng")).toBeInTheDocument();
     expect(screen.queryByText("Elsewhere")).toBeNull();
+  });
+});
+
+describe("ObjectTree DDL menus", () => {
+  const confirm = {
+    kind: "needs_confirmation",
+    token: "tk",
+    items: [{ statement_index: 0, sql_preview: "DROP TABLE `shop`.`users`", type_name: null, reason: { kind: "prod_write" }, ddl: null }],
+  };
+
+  it("ObjectTree_table_menu_has_design_rename_drop", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await openTables(user);
+    await openMenu("users");
+    for (const key of ["design_table", "rename_table", "drop_table"]) {
+      await waitFor(() => expect(item(`explorer.menu.${key}`)).toBeInTheDocument());
+    }
+    await user.keyboard("{Escape}");
+    await openMenu("shop");
+    for (const key of ["new_table", "edit_database", "drop_database"]) expect(item(`explorer.menu.${key}`)).toBeInTheDocument();
+    expect(item("explorer.menu.new_schema")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await openMenu(new RegExp(t("explorer.kind.Table")));
+    expect(item("explorer.menu.new_table")).toBeInTheDocument();
+  });
+
+  it("offers schema operations on Postgres and drops one function overload by signature", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    await openMenu("shop");
+    await waitFor(() => expect(item("explorer.menu.new_schema")).toBeInTheDocument());
+    expect(item("explorer.menu.drop_database")).toBeInTheDocument();
+    expect(item("explorer.menu.edit_database")).not.toBeInTheDocument();
+    expect(item("explorer.menu.new_table")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("treeitem", { name: "shop" }));
+    await openMenu("public");
+    expect(item("explorer.menu.new_table")).toBeInTheDocument();
+    expect(item("explorer.menu.drop_schema")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("treeitem", { name: "public" }));
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Function") }));
+    await openMenu("f (text)");
+    await user.click(item("explorer.menu.drop_routine", "f(text)")!);
+    await waitFor(() => expect(calls.find((c) => c.cmd === "drop_object")?.args.object).toMatchObject({ name: "f", signature: "text" }));
+  });
+
+  it("ObjectTree_hides_ddl_menus_without_capability", async () => {
+    capabilities = ["query"];
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await openTables(user);
+    await waitFor(() => expect(calls.some((c) => c.cmd === "get_app_info")).toBe(true));
+    for (const name of ["users", "shop"]) {
+      await openMenu(name);
+      for (const key of ["design_table", "rename_table", "drop_table", "new_table", "edit_database", "drop_database"]) {
+        expect(item(`explorer.menu.${key}`)).not.toBeInTheDocument();
+      }
+      await user.keyboard("{Escape}");
+    }
+  });
+
+  it("drop_table_marks_design_tab_stale_and_refreshes_tree", async () => {
+    outcomes = [confirm, done()];
+    const user = userEvent.setup();
+    renderWithProviders(
+      <>
+        <ObjectTree connection={connection("MySql")} depth={1} />
+        <GatedCallHost />
+      </>,
+    );
+    await openTables(user);
+    const id = useTabs.getState().open({ kind: "table_design", title: "Design: users", connId: "c1", design: designState });
+    const listed = () => calls.filter((c) => c.cmd === "list_objects").length;
+    const before = listed();
+    await openMenu("users");
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.drop_table") }));
+    await user.click(await screen.findByRole("button", { name: t("safety.confirm.confirm") }));
+    await waitFor(() => expect(useTabs.getState().tabs.find((x) => x.id === id)?.designStale).toBe("dropped"));
+    expect(calls.filter((c) => c.cmd === "drop_object").map((c) => c.args.confirmToken)).toEqual([null, "tk"]);
+    await waitFor(() => expect(listed()).toBeGreaterThan(before));
+  });
+
+  it("a refused drop says why and leaves the design tab alone", async () => {
+    outcomes = [done({ statement_index: 0, retry_with_lock: false, error: { code: "ddl.database_in_use", params: { database: "shop" }, detail: null } })];
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await openMenu("shop");
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.drop_database") }));
+    await waitFor(() =>
+      expect(useSchemaDialogs.getState().dialog).toMatchObject({ kind: "error", error: { error: { code: "ddl.database_in_use" } } }),
+    );
   });
 });

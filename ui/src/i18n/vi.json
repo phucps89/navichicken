@@ -528,8 +528,8 @@
       "begin_atomic_unsupported": "Routine PostgreSQL này có thân BEGIN ATOMIC … END, loại thân mà ứng dụng chưa chỉnh sửa được. Hãy viết thân dưới dạng chuỗi (AS $$ … $$) hoặc sửa nó bên ngoài ứng dụng. Chưa có gì được chạy.",
       "object_not_where_expected": "{{object}} đã được tạo, nhưng máy chủ không có nó ở đó: có thể nó nằm ở schema khác (PostgreSQL đặt view dựa trên bảng tạm vào pg_temp, và tên không chỉ rõ schema vào schema đầu tiên của search path). Hãy kiểm tra cây đối tượng. Tab vẫn là đối tượng mới.",
       "option_not_offered": "Server không cung cấp {{value}} cho {{option}}. Hãy chọn một giá trị trong danh sách.",
-      "system_object": "{{name}} là cơ sở dữ liệu hoặc schema hệ thống: ứng dụng không xoá hay thay đổi nó, cũng như các đối tượng bên trong.",
-      "name_too_long": "Tên {{name}} quá dài: server chỉ giữ tối đa {{max}} (tính theo byte trên PostgreSQL, nơi một chữ có dấu chiếm 2 hoặc 3 byte; tính theo ký tự trên MySQL).",
+      "system_object": "{{name}} là cơ sở dữ liệu hoặc schema hệ thống: ứng dụng không xoá hay thay đổi nó, cũng như các đối tượng bên trong. Hãy chọn đối tượng không thuộc hệ thống.",
+      "name_too_long": "Tên {{name}} quá dài: server chỉ giữ tối đa {{max}} (tính theo byte trên PostgreSQL, nơi một chữ có dấu chiếm 2 hoặc 3 byte; tính theo ký tự trên MySQL). Hãy rút ngắn tên.",
       "database_in_use": "Cơ sở dữ liệu {{database}} đang được dùng: có phiên khác đang kết nối tới nó (tab soạn thảo đang mở, ứng dụng hoặc người dùng khác), hoặc đây là cơ sở dữ liệu mà kết nối này đang làm việc. Hãy đóng các phiên đó, hoặc kết nối tới cơ sở dữ liệu khác, rồi thử lại."
     }
   },
@@ -805,7 +805,17 @@
       "copy_name": "Copy tên",
       "refresh": "Làm mới",
       "open": "Mở",
-      "manage_indexes": "Quản lý chỉ mục"
+      "manage_indexes": "Quản lý chỉ mục",
+      "design_table": "Thiết kế bảng",
+      "rename_table": "Đổi tên bảng…",
+      "drop_table": "Xoá bảng…",
+      "new_table": "Tạo bảng",
+      "new_database": "Tạo cơ sở dữ liệu…",
+      "edit_database": "Sửa cơ sở dữ liệu…",
+      "drop_database": "Xoá cơ sở dữ liệu…",
+      "new_schema": "Tạo schema…",
+      "drop_schema": "Xoá schema…",
+      "drop_routine": "Xoá {{name}}…"
     },
     "redis": {
       "db": "db{{db}} ({{keys}})",
@@ -1748,5 +1758,32 @@
     "reload_view": "Tải lại tab",
     "close_tab": "Đóng tab",
     "reload_app": "Tải lại giao diện"
+  },
+  "schema_dialogs": {
+    "create_database_title": "Tạo cơ sở dữ liệu",
+    "alter_database_title": "Sửa cơ sở dữ liệu {{name}}",
+    "create_schema_title": "Tạo schema",
+    "drop_schema_title": "Xoá schema {{name}}",
+    "rename_table_title": "Đổi tên bảng {{name}}",
+    "error_title": "Thao tác thất bại",
+    "name": "Tên",
+    "new_name": "Tên mới",
+    "name_limit_pg": "Tối đa 63 byte; mỗi chữ có dấu chiếm 2 hoặc 3 byte.",
+    "name_limit_mysql": "Tối đa 64 ký tự.",
+    "charset": "Bộ ký tự",
+    "collation": "Collation",
+    "owner": "Chủ sở hữu",
+    "encoding": "Bảng mã",
+    "template": "Template",
+    "locale": "Locale",
+    "server_default": "Mặc định của máy chủ",
+    "choose": "Chọn…",
+    "alter_database_hint": "Chỉ ảnh hưởng các bảng tạo sau này. Bảng hiện có giữ nguyên bộ ký tự.",
+    "cascade": "Xoá cả mọi thứ trong schema (CASCADE)",
+    "cascade_warning": "Mọi bảng, view và hàm trong schema này sẽ bị xoá cùng dữ liệu, kể cả các đối tượng ở nơi khác phụ thuộc vào chúng.",
+    "create": "Tạo",
+    "save": "Lưu",
+    "rename": "Đổi tên",
+    "drop": "Xoá"
   }
 }
