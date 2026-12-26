@@ -70,6 +70,7 @@ let calls: { cmd: string; args: Record<string, unknown> }[];
 let outcomes: unknown[];
 let previewError: unknown;
 let sourceError: unknown;
+let sourceText: string;
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
@@ -77,6 +78,7 @@ beforeEach(async () => {
   outcomes = [];
   previewError = null;
   sourceError = null;
+  sourceText = "CREATE PROCEDURE p() SELECT 3";
   useGatedDialogs.setState({ queue: [] });
   useSessions.getState().opened({ conn_id: "c1", server: { product: "MySQL", version: "8.0.36" }, via_tunnel: false, warnings: [] });
   mockIPC((cmd, args) => {
@@ -93,7 +95,7 @@ beforeEach(async () => {
         return outcomes.shift() ?? report();
       case "object_edit_source":
         if (sourceError) throw sourceError;
-        return { text: "CREATE PROCEDURE p() SELECT 3", fingerprint: "f2" };
+        return { text: sourceText, fingerprint: "f2" };
     }
     return null;
   });
@@ -270,14 +272,67 @@ describe("ObjectEditorTab", () => {
     expect(useTabs.getState().tabs).toHaveLength(0);
   });
 
-  it("opens the original as a query tab when the editor was closed during the apply", async () => {
+  it("reopens the editor with the original when it was closed during the apply, saved at once", async () => {
     let answer!: (outcome: unknown) => void;
     outcomes = [new Promise((resolve) => (answer = resolve))];
     const user = await open(editing);
+    useTabs.setState({ profileId: "p1" });
     await apply(user);
     act(() => useTabs.getState().close("t1"));
     await act(async () => answer(unrestored()));
-    await waitFor(() => expect(useTabs.getState().tabs).toMatchObject([{ kind: "sql", content: original }]));
+    await waitFor(() => expect(tab()?.objectEdit?.recovery).toEqual({ ddl: original, object: "shop.p" }));
+    await flushTabs();
+    expect(JSON.stringify(sent("save_tabs").at(-1)!.args.tabs)).toContain("recovery");
+    act(() => useTabs.getState().close(tab().id));
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    expect(useTabs.getState().closing).toBe(tab().id);
+  });
+
+  it("shows the original after a restart in the middle of a recreate, until a reload finds it unchanged", async () => {
+    outcomes = [new Promise(() => {})];
+    const user = await open({ ...editing, loaded: original });
+    useTabs.setState({ profileId: "p1" });
+    await apply(user);
+    await waitFor(() => expect(sent("apply_object_ddl")).toHaveLength(1));
+    // Stored before the call was sent; closing asks while it runs.
+    const stored = sent("save_tabs").at(-1)!.args.tabs as Parameters<typeof restoreTabs>[1];
+    expect(calls.findIndex((c) => c.cmd === "save_tabs")).toBeLessThan(calls.findIndex((c) => c.cmd === "apply_object_ddl"));
+    act(() => useTabs.getState().close("t1"));
+    expect(useTabs.getState().closing).toBe("t1");
+    act(() => useTabs.getState().restore(null, []));
+    act(() => restoreTabs("p1", stored));
+    expect(tab().objectEdit!.recovery).toEqual({ ddl: original, object: "shop.p" });
+    const banner = t("object_editor.recovery_banner", { object: "shop.p" });
+    const reload = async () => {
+      await user.click(screen.getByRole("button", { name: t("object_editor.reload") }));
+      await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: t("object_editor.reload") }));
+    };
+    expect(await screen.findByText(banner)).toBeInTheDocument();
+    await reload();
+    await waitFor(() => expect(tab().objectEdit!.edit.original_fingerprint).toBe("f2"));
+    expect(screen.getByText(banner)).toBeInTheDocument();
+    sourceText = original;
+    await reload();
+    await waitFor(() => expect(screen.queryByText(banner)).not.toBeInTheDocument());
+  });
+
+  it("clears the apply marker when the call returns", async () => {
+    outcomes = [{ kind: "blocked", code: "safety.read_only_blocked" }];
+    const user = await open({ ...editing, loaded: original });
+    await apply(user);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(t("errors.safety.read_only_blocked"));
+    expect(tab().objectEdit!.applying).toBe(false);
+    expect(tab().objectEdit!.recovery).toBeUndefined();
+  });
+
+  it("rereads the fingerprint after a partly applied edit, keeping the text", async () => {
+    outcomes = [report({ executed: 2, total: 3, failure: { ...failure("db.server_error", {}), original_ddl: null } })];
+    const user = await open(editing);
+    await apply(user);
+    await waitFor(() => expect(tab().objectEdit!.edit.original_fingerprint).toBe("f2"));
+    expect(tab().objectEdit!.edit.text).toBe(editing.edit.text);
+    expect(tab().objectEdit!.loaded).toBe(sourceText);
+    expect(screen.getByRole("alert")).toHaveTextContent("server says no");
   });
 
   const trailing = (executed: number) =>

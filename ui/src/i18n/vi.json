@@ -85,7 +85,7 @@
     },
     "close_recovery": {
       "title": "Đóng và mất định nghĩa gốc?",
-      "description": "Tab này đang giữ định nghĩa của một đối tượng đã bị xoá và chưa được khôi phục. Đây có thể là bản duy nhất.",
+      "description": "Tab này đang giữ định nghĩa gốc của một đối tượng có thể đã bị xoá và chưa được khôi phục. Đây có thể là bản duy nhất.",
       "confirm": "Đóng và xoá"
     }
   },
@@ -274,10 +274,10 @@
     "stale_dropped": "Đối tượng này, hoặc cơ sở dữ liệu hay schema chứa nó, đã bị xoá.",
     "partially_applied": "{{executed}} trên {{total}} câu lệnh đã chạy trước khi gặp lỗi.",
     "not_reloaded": "Các câu lệnh đã chạy nhưng không đọc lại được đối tượng. Hãy tải lại trước khi sửa tiếp.",
-    "recovery_banner": "{{object}} đã bị xoá và định nghĩa gốc chưa được khôi phục. Tab này giữ định nghĩa đó cho tới khi bạn bỏ nó.",
+    "recovery_banner": "{{object}} có thể đã bị xoá mà định nghĩa gốc chưa được khôi phục. Hãy kiểm tra nó trên máy chủ. Tab này giữ định nghĩa gốc đó cho tới khi bạn bỏ nó.",
     "dismiss": "Đã khôi phục / Bỏ",
     "dismiss_title": "Xoá định nghĩa đã lưu?",
-    "dismiss_description": "Đây có thể là bản duy nhất của đối tượng đã bị xoá. Chỉ xoá khi bạn đã khôi phục đối tượng hoặc đã lưu định nghĩa ở nơi khác.",
+    "dismiss_description": "Đây có thể là bản duy nhất của định nghĩa gốc. Chỉ xoá khi bạn đã kiểm tra đối tượng trên máy chủ hoặc đã lưu định nghĩa ở nơi khác.",
     "dismiss_confirm": "Xoá"
   },
   "status": {

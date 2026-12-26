@@ -8,6 +8,7 @@ export async function loadObjectState(connId: string, object: ObjectRef_Serializ
   const { kind, database, schema } = object;
   return {
     mode: "edit",
+    loaded: source.text,
     edit: { original: object, kind, database, schema, text: source.text, original_fingerprint: source.fingerprint },
   };
 }

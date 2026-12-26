@@ -85,7 +85,7 @@
     },
     "close_recovery": {
       "title": "Close and lose the original definition?",
-      "description": "This tab holds the definition of a dropped object that was not restored. It may be the only copy.",
+      "description": "This tab holds the original definition of an object that may have been dropped and not restored. It may be the only copy.",
       "confirm": "Close and delete it"
     }
   },
@@ -274,10 +274,10 @@
     "stale_dropped": "This object, or the database or schema it is in, was dropped.",
     "partially_applied": "{{executed}} of {{total}} statements ran before the error.",
     "not_reloaded": "The statements ran, but the object could not be read again. Reload before the next change.",
-    "recovery_banner": "{{object}} was dropped and its original definition was not restored. This tab keeps that definition until you dismiss it.",
+    "recovery_banner": "{{object}} may have been dropped without its original definition being restored. Check it on the server. This tab keeps that original definition until you dismiss it.",
     "dismiss": "I have restored it / Dismiss",
     "dismiss_title": "Delete the saved definition?",
-    "dismiss_description": "This may be the only copy of the dropped object. Delete it only after you have restored the object or saved the definition elsewhere.",
+    "dismiss_description": "This may be the only copy of the object's original definition. Delete it only after you have checked the object on the server, or saved the definition elsewhere.",
     "dismiss_confirm": "Delete it"
   },
   "status": {

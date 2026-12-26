@@ -408,6 +408,7 @@ describe("ObjectTree DDL menus", () => {
     expect(useTabs.getState().tabs[0]!.objectEdit).toEqual({
       mode: "edit",
       edit: { original: object, kind: "Function", database: "shop", schema: "public", text: "CREATE VIEW v AS SELECT 1", original_fingerprint: "f1" },
+      loaded: "CREATE VIEW v AS SELECT 1",
     });
   });
 

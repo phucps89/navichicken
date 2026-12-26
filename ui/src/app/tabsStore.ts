@@ -90,8 +90,8 @@ interface TabsState {
    */
   open: (tab: NewTab) => string;
   /**
-   * Closes tab `id`. One holding an unrestored definition (`recovery`) is
-   * only asked about (`closing`) until called again with `confirmed`.
+   * Closes tab `id`. One holding an unrestored definition (`recovery`), or
+   * with a recreate in flight (`applying`), is only asked about (`closing`) until called again with `confirmed`.
    */
   close: (id: string, confirmed?: boolean) => void;
   /** The tab `close` is asking about. */
@@ -225,7 +225,8 @@ export const useTabs = create<TabsState>((set, get) => ({
     set((s) => {
       const index = s.tabs.findIndex((t) => t.id === id);
       if (index < 0) return {};
-      if (!confirmed && s.tabs[index]?.objectEdit?.recovery) return { closing: id, activeId: id };
+      const object = s.tabs[index]?.objectEdit;
+      if (!confirmed && (object?.recovery || object?.applying)) return { closing: id, activeId: id };
       const tabs = s.tabs.filter((t) => t.id !== id);
       if (s.activeId !== id) return { tabs, closing: null };
       const next = tabs[index] ?? tabs[index - 1] ?? null;

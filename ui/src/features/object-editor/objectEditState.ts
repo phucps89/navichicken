@@ -1,5 +1,5 @@
 import type { ObjectEdit_Serialize, ObjectKind, ObjectRef_Serialize } from "@/ipc/bindings";
-import { isRecord, nullable, oneOf, parseJson, shape, str } from "@/lib/guards";
+import { bool, isRecord, nullable, oneOf, parseJson, shape, str } from "@/lib/guards";
 
 /** What an `object_edit` tab edits. Autosaved as the tab's `content`. */
 export interface ObjectEditState {
@@ -10,6 +10,13 @@ export interface ObjectEditState {
    * copy of it, kept until the user dismisses it.
    */
   recovery?: { ddl: string; object: string } | null;
+  /** The server's text that `original_fingerprint` is of: what a recreate would drop. */
+  loaded?: string;
+  /**
+   * A recreating apply is in flight. Read back from storage, its outcome is
+   * unknown, so `loaded` becomes the `recovery`.
+   */
+  applying?: boolean;
 }
 
 export function serializeObjectEdit(s: ObjectEditState): string {
@@ -50,6 +57,8 @@ const objectEditState = shape<ObjectEditState>({
     original_fingerprint: nullable(str),
   }),
   recovery: (v) => v === undefined || nullable(shape<NonNullable<ObjectEditState["recovery"]>>({ ddl: str, object: str }))(v),
+  loaded: (v) => v === undefined || str(v),
+  applying: (v) => v === undefined || bool(v),
 });
 
 /** A stored draft read back; `null` when it is not one. Never throws. */
@@ -62,5 +71,9 @@ export function parseObjectEdit(text: string): ObjectEditState | null {
   if (!objectEditState(state)) return null;
   const parsed = state as unknown as ObjectEditState;
   // Editing is exactly having an original object.
-  return (parsed.mode === "edit") === (parsed.edit.original !== null) ? parsed : null;
+  const { original } = parsed.edit;
+  if ((parsed.mode === "edit") !== (original !== null)) return null;
+  if (!parsed.applying || parsed.loaded === undefined || !original) return parsed;
+  const object = `${original.schema ?? original.database}.${original.name}`;
+  return { ...parsed, applying: false, recovery: { ddl: parsed.loaded, object } };
 }

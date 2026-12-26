@@ -83,20 +83,23 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
       useTabs.getState().update(tab.id, { objectEdit: { ...now, edit: { ...now.edit, text } } });
     }
   };
-  /** Stores the recovery and saves the tabs now: after a dropped object, the debounce is too long to wait. */
-  const setRecovery = (next: ObjectEditState["recovery"]) => {
-    const now = current();
+  /** Changes the recovery state and saves the tabs now: a lost definition cannot wait for the debounce. */
+  const store = async (patch: Pick<ObjectEditState, "recovery" | "applying">, id = tab.id) => {
+    const now = useTabs.getState().tabs.find((other) => other.id === id)?.objectEdit;
     if (!now) return;
-    useTabs.getState().update(tab.id, { objectEdit: { ...now, recovery: next } });
+    useTabs.getState().update(id, { objectEdit: { ...now, ...patch } });
     scheduleSave();
-    void flushTabs();
+    await flushTabs();
   };
-  const editing = (object: ObjectRef_Serialize, next: ObjectEditState) =>
+  const editing = (object: ObjectRef_Serialize, next: ObjectEditState) => {
+    const kept = current()?.recovery;
     useTabs.getState().update(tab.id, {
-      objectEdit: { ...next, recovery: current()?.recovery },
+      // The server has exactly the lost definition again: nothing left to recover.
+      objectEdit: { ...next, recovery: kept && kept.ddl !== next.loaded ? kept : undefined },
       title: t("object_editor.tab_title", { name: object.name }),
       designStale: undefined,
     });
+  };
 
   const reload = async (object: ObjectRef_Serialize) => {
     setBusy(true);
@@ -112,8 +115,9 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
   };
 
   /**
-   * The CREATE ran but a later statement failed: the tab now edits the created
-   * object. The text stays (the failed statement is in it) and so does the error.
+   * Some statements ran and a later one failed: the tab takes the object's new
+   * fingerprint (a new object switches to editing it). The text stays (the failed
+   * statement is in it) and so does the error.
    */
   const adopt = async (object: ObjectRef_Serialize) => {
     try {
@@ -149,30 +153,42 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
     setBusy(true);
     const refreshTree = () => void client.invalidateQueries({ queryKey: explorerKeys.connection(connId!) });
     try {
-      const report = await gated(previewed.edit);
+      // A recreate only drops a text matching the fingerprint, i.e. `loaded`. Stored before the call.
+      const marked = previewed.preview.recreates && current()?.loaded !== undefined;
+      if (marked) await store({ applying: true });
+      const settle = () => void (marked && store({ applying: false }));
+      const report = await gated(previewed.edit).catch((e: unknown) => {
+        settle();
+        throw e;
+      });
+      const lost = report?.failure?.error.params.restored !== "true" ? report?.failure?.original_ddl : null;
+      if (!lost) settle();
       if (!report) return;
       refreshTree();
       setWarnings(report.warnings);
       const { failure } = report;
       if (failure) {
         setError(failure.error);
-        const { original_ddl: ddl, error } = failure;
-        if (ddl !== null && error.params.restored !== "true") {
-          // The tab was closed meanwhile: this may be the only copy of the dropped object.
-          if (!current()) openQueryTab(t, connId!, previewed.edit.database, ddl);
-          setRecovery({ ddl, object: error.params.object ?? previewed.preview.identity.name });
+        if (lost) {
+          // The editor was closed meanwhile: it comes back, as this may be the only copy of the dropped object.
+          const id = current() ? tab.id : useTabs.getState().open({ ...tab, designStale: undefined, objectEdit: state });
+          const object = failure.error.params.object ?? previewed.preview.identity.name;
+          void store({ applying: false, recovery: { ddl: lost, object } }, id);
           setRecoveryOpen(true);
           return;
         }
-        if (ddl === null && report.executed > 0) setPartial({ executed: report.executed, total: report.total });
+        if (failure.original_ddl === null && report.executed > 0) {
+          setPartial({ executed: report.executed, total: report.total });
+        }
       }
       const created = previewed.edit.original === null;
       const misplaced = report.warnings.some((w) => w.code === "ddl.object_not_where_expected");
       if (created && misplaced) return;
       const { identity } = previewed.preview;
       if (failure) {
-        // A new object's CREATE is the first statement to run (Postgres rolls back all or none).
-        if (created && report.executed > 0) await adopt(identity);
+        // Something ran, so the fingerprint is old. A new object's CREATE is the first statement to run
+        // (Postgres rolls back all or none).
+        if (report.executed > 0) await adopt(identity);
         return;
       }
       setUnreloaded(identity);
@@ -243,6 +259,11 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
             <Button type="button" size="sm" variant="outline" onClick={openOriginal}>
               {t("object_editor.open_in_editor")}
             </Button>
+            {target ? (
+              <Button type="button" size="sm" variant="outline" disabled={busy || !usable} onClick={() => setAskReload(true)}>
+                {t("object_editor.reload")}
+              </Button>
+            ) : null}
             <Button type="button" size="sm" variant="outline" onClick={() => setAskDismiss(true)}>
               {t("object_editor.dismiss")}
             </Button>
@@ -250,7 +271,7 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
         ) : null}
         {unreloaded && !busy ? <p className="text-amber-700">{t("object_editor.not_reloaded")}</p> : null}
         <div className="flex gap-2 empty:hidden">
-          {target && (changed || (unreloaded && !busy)) ? (
+          {target && !recovery && (changed || (unreloaded && !busy)) ? (
             <Button type="button" size="sm" variant="outline" disabled={busy || !usable} onClick={() => setAskReload(true)}>
               {t("object_editor.reload")}
             </Button>
@@ -282,7 +303,7 @@ export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) 
         error={null}
         onConfirm={() => {
           setAskDismiss(false);
-          setRecovery(null);
+          void store({ recovery: null });
         }}
         onOpenChange={setAskDismiss}
       />
