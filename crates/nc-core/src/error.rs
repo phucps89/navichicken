@@ -436,6 +436,10 @@ pub mod codes {
     /// in `detail`). The original definition is in
     /// the failure's `original_ddl`.
     pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// A new Postgres object's tab names a schema that no longer exists:
+    /// its unqualified names would resolve in the next schema of the
+    /// `search_path`. Nothing was run. `params.schema`.
+    pub const DDL_SCHEMA_MISSING: &str = "ddl.schema_missing";
     /// The edited object's definition on the server is no longer the one
     /// the tab opened (`ObjectEdit::original_fingerprint`): someone changed
     /// it. Nothing was run. `params.object`.

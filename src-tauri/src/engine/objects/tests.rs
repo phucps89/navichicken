@@ -467,26 +467,24 @@ fn routine_edit() -> ObjectEdit {
     edit_of(Some(procedure()), "shop", "CREATE PROCEDURE p() SELECT 2")
 }
 
-/// `information_schema.<table>` holding one stored `SQL_MODE` (the fake
-/// ignores the `WHERE`).
-fn stored_sql_mode(fake: FakeDriver, table: &str, mode: &str) -> FakeDriver {
-    let column = nc_core::ColumnInfo {
-        name: "SQL_MODE".into(),
-        db_type: "set".into(),
-        nullable: false,
-        default: None,
-        is_primary_key: false,
-        ordinal: 1,
-    };
-    fake.with_table(
-        TableRef {
-            database: "information_schema".into(),
-            schema: None,
-            name: table.into(),
-        },
-        vec![column],
-        vec![vec![nc_core::Value::Text(mode.into())]],
-    )
+const SHOW_PROCEDURE: &str = "SHOW CREATE PROCEDURE `shop`.`p`";
+const SHOW_TRIGGER: &str = "SHOW CREATE TRIGGER `shop`.`trg`";
+
+/// The server's `SHOW CREATE` row for an object stored under `mode` with
+/// `text` (what the apply session reads), and the same text for
+/// `object_ddl` (what a tab opens).
+fn server_has(h: &H, object: &ObjectRef, show: &str, mode: &str, text: &str) {
+    use nc_core::Value::Text;
+    h.fake.with_rows_on(
+        show,
+        &["Name", "sql_mode", "Create"],
+        vec![vec![
+            Text(object.name.clone()),
+            Text(mode.into()),
+            Text(text.into()),
+        ]],
+    );
+    h.fake.with_object_ddl(object.clone(), text);
 }
 
 /// The statements sent, without the `sql_mode` reads and switches.
@@ -494,21 +492,19 @@ fn ddl_sent(h: &H) -> Vec<String> {
     h.fake
         .executed()
         .into_iter()
-        .filter(|s| !s.starts_with("SELECT SQL_MODE") && !s.starts_with("SET "))
+        .filter(|s| !s.starts_with("SHOW CREATE") && !s.starts_with("SET "))
         .collect()
 }
 
-const MODE_READ: &str = "SELECT SQL_MODE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'shop' AND ROUTINE_NAME = 'p' AND ROUTINE_TYPE = 'PROCEDURE'";
 const MODE_SET: &str = "SET @nc_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'ANSI_QUOTES'";
 const MODE_BACK: &str = "SET SESSION sql_mode = @nc_sql_mode";
 
 /// A MySQL connection in Dev whose `plan_object_apply` returns `plan`, and
-/// whose routines and triggers were stored under `ANSI_QUOTES`.
+/// whose procedure `p` is [`ORIGINAL`], stored under `ANSI_QUOTES`.
 async fn mysql_edit(plan: NcResult<ObjectPlan>) -> (H, ConnectionId) {
     let fake = FakeDriver::new().with_server("MySQL", "8.0.36");
-    let fake = stored_sql_mode(fake, "ROUTINES", "ANSI_QUOTES");
-    let fake = stored_sql_mode(fake, "TRIGGERS", "ANSI_QUOTES");
     let (h, id) = open(fake, Environment::Dev, false).await;
+    server_has(&h, &procedure(), SHOW_PROCEDURE, "ANSI_QUOTES", ORIGINAL);
     h.fake.with_object_plan(plan);
     (h, id)
 }
@@ -562,6 +558,13 @@ async fn definer_refused_before_any_statement() {
         trigger.clone(),
     );
     let (h, id) = mysql_edit(Ok(plan)).await;
+    server_has(
+        &h,
+        &trigger,
+        SHOW_TRIGGER,
+        "",
+        "CREATE DEFINER=`root`@`%` TRIGGER `trg` ..",
+    );
     h.fake.deny_definer("`root`@`%`");
     let edit = edit_of(
         Some(trigger),
@@ -577,7 +580,6 @@ async fn definer_refused_before_any_statement() {
 #[tokio::test]
 async fn probe_failure_leaves_object_untouched() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(PROBE_CREATE, server_error("Access denied; you need SUPER"));
     let e = apply_confirmed(&h, id, &routine_edit()).await.unwrap_err();
@@ -591,7 +593,6 @@ async fn probe_failure_leaves_object_untouched() {
 #[tokio::test]
 async fn probe_drop_failing_twice_is_a_warning() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake.fail_statement(PROBE_DROP, server_error("lock wait"));
     let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
     assert_eq!(report.failure, None);
@@ -606,7 +607,6 @@ async fn probe_drop_failing_twice_is_a_warning() {
 #[tokio::test]
 async fn recreate_failure_returns_original_ddl() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(CREATE, server_error("syntax error near SELECT"));
     let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
@@ -636,7 +636,6 @@ async fn recreate_failure_returns_original_ddl() {
 #[tokio::test]
 async fn failed_restore_still_returns_original_ddl() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(CREATE, server_error("syntax error near SELECT"));
     h.fake
@@ -655,7 +654,6 @@ async fn failed_restore_still_returns_original_ddl() {
 #[tokio::test]
 async fn drop_of_unknown_outcome_is_not_restored() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(DROP, NcError::new(codes::SESSION_CONNECTION_LOST));
     let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
@@ -749,8 +747,16 @@ async fn probe_sql_is_in_gate_payload() {
     // Nor does it to another target with the same statements.
     h.fake.with_object_plan(Ok(routine_plan(PROBE_CREATE)));
     let (token, _) = needs_confirmation(apply_edit(&h, id, &routine_edit(), None).await.unwrap());
+    let shop2 = object(ObjectKind::Procedure, "shop2", None, "p");
+    server_has(
+        &h,
+        &shop2,
+        "SHOW CREATE PROCEDURE `shop2`.`p`",
+        "ANSI_QUOTES",
+        ORIGINAL,
+    );
     let elsewhere = ObjectEdit {
-        original: Some(object(ObjectKind::Procedure, "shop2", None, "p")),
+        original: Some(shop2),
         database: "shop2".into(),
         ..routine_edit()
     };
@@ -887,12 +893,19 @@ async fn pg_edit_resolves_names_in_the_original_schema() {
         schema: Some("s3".into()),
         ..edit_of(None, "app", "CREATE OR REPLACE VIEW nv AS SELECT 1")
     };
+    let schema_exists = "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 's3'";
+    h.fake.with_rows_on(
+        schema_exists,
+        &["?column?"],
+        vec![vec![nc_core::Value::Int(1)]],
+    );
     let before = h.fake.executed().len();
     h.fake.with_object_ddl(view.clone(), "CREATE VIEW ..");
     apply_confirmed(&h, id, &new).await.unwrap();
     assert_eq!(
         h.fake.executed()[before..],
         [
+            schema_exists,
             "SELECT pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', '\"s3\"', \
              NULLIF(pg_catalog.current_setting('search_path'), '')), true)",
             replace,
@@ -920,8 +933,11 @@ async fn trigger_recreate_refused_when_the_original_could_not_be_restored() {
         trigger.clone(),
     );
     let (h, id) = mysql_edit(Ok(plan)).await;
-    h.fake.with_object_ddl(
-        trigger.clone(),
+    server_has(
+        &h,
+        &trigger,
+        SHOW_TRIGGER,
+        "",
         "CREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `orders` FOR EACH ROW SET NEW.a = 1",
     );
     let header = |definer: &str| nc_core::ddl::ObjectHeader {
@@ -959,7 +975,6 @@ async fn mysql_routine_edit_runs_under_its_stored_sql_mode() {
     };
     // The server switches the session's lexer mode with the sql_mode.
     h.fake.change_lexer_mode_on(MODE_SET, ansi);
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(CREATE, server_error("syntax error near SELECT"));
     let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
@@ -971,12 +986,13 @@ async fn mysql_routine_edit_runs_under_its_stored_sql_mode() {
     // the DROP, the CREATE and the restore run under it; then it is put back.
     let executed = h.fake.executed();
     assert_eq!(
-        executed[executed.len() - 8..],
+        executed[executed.len() - 9..],
         [
-            MODE_READ,
+            SHOW_PROCEDURE,
             MODE_SET,
             PROBE_CREATE,
             PROBE_DROP,
+            SHOW_PROCEDURE,
             DROP,
             CREATE,
             ORIGINAL,
@@ -1014,7 +1030,6 @@ fn all_done(report: &DdlApplyReport) {
 #[tokio::test]
 async fn edit_of_an_object_changed_on_the_server_is_refused() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     let source = h.engine.object_edit_source(id, &procedure()).await.unwrap();
     assert_eq!(source.text, ORIGINAL);
     assert_eq!(
@@ -1028,9 +1043,15 @@ async fn edit_of_an_object_changed_on_the_server_is_refused() {
     let (token, _) = needs_confirmation(apply_edit(&h, id, &edit, None).await.unwrap());
 
     // Someone changes the routine before the user confirms.
-    h.fake
-        .with_object_ddl(procedure(), "CREATE PROCEDURE `p`() SELECT 9");
+    server_has(
+        &h,
+        &procedure(),
+        SHOW_PROCEDURE,
+        "ANSI_QUOTES",
+        "CREATE PROCEDURE `p`() SELECT 9",
+    );
     let opened = h.fake.sessions_opened().len();
+    let sent = h.fake.executed().len();
     for e in [
         apply_edit(&h, id, &edit, Some(token)).await.unwrap_err(),
         h.engine
@@ -1041,9 +1062,15 @@ async fn edit_of_an_object_changed_on_the_server_is_refused() {
         assert_eq!(e.code, codes::DDL_OBJECT_CHANGED_ON_SERVER);
         assert_eq!(e.params["object"], "shop.p");
     }
-    // Refused before a session was even opened.
-    assert_eq!(h.fake.sessions_opened().len(), opened);
-    assert!(ddl_sent(&h).is_empty());
+    // Refused right after the definition was read: nothing else was sent.
+    assert!(h.fake.sessions_opened().len() > opened);
+    assert!(
+        h.fake.executed()[sent..]
+            .iter()
+            .all(|s| s == SHOW_PROCEDURE),
+        "{:?}",
+        &h.fake.executed()[sent..]
+    );
 
     // The current fingerprint, or none (an old draft), applies.
     for fingerprint in [
@@ -1063,7 +1090,6 @@ async fn edit_of_an_object_changed_on_the_server_is_refused() {
 #[tokio::test]
 async fn create_of_unknown_outcome_is_not_restored() {
     let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
-    h.fake.with_object_ddl(procedure(), ORIGINAL);
     h.fake
         .fail_statement(CREATE, NcError::new(codes::SESSION_CONNECTION_LOST));
     let report = apply_confirmed(&h, id, &routine_edit()).await.unwrap();
@@ -1096,5 +1122,81 @@ async fn probe_of_unknown_outcome_names_the_possible_leftover() {
     assert_eq!(
         ddl_sent(&h),
         [PROBE_CREATE, PROBE_DROP, PROBE_CREATE, PROBE_DROP]
+    );
+}
+
+#[tokio::test]
+async fn pg_new_object_in_a_schema_that_no_longer_exists_is_refused() {
+    let (h, id) = open(
+        FakeDriver::new()
+            .with_kind(DataSourceKind::Postgres)
+            .with_server("PostgreSQL", "16.4"),
+        Environment::Dev,
+        false,
+    )
+    .await;
+    let create = "CREATE OR REPLACE VIEW nv AS SELECT 1";
+    h.fake.with_object_plan(Ok(ObjectPlan::new(
+        vec![ObjectStep::Run {
+            statement: DdlStatement::new(create, Impact::Instant, explain::PG_CREATE_OBJECT),
+            recreates: false,
+        }],
+        object(ObjectKind::View, "app", Some("s3"), "nv"),
+    )));
+    let edit = ObjectEdit {
+        schema: Some("s3".into()),
+        ..edit_of(None, "app", create)
+    };
+    for e in [
+        apply_edit(&h, id, &edit, None).await.unwrap_err(),
+        h.engine
+            .preview_object_ddl(&h.ctx, id, edit.clone())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(e.code, codes::DDL_SCHEMA_MISSING);
+        assert_eq!(e.params["schema"], "s3");
+    }
+    assert!(!h.fake.executed().iter().any(|s| s == create));
+}
+
+#[tokio::test]
+async fn hidden_routine_body_is_refused_before_the_drop() {
+    use nc_core::Value::{Null, Text};
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    // The user sees the routine and its sql_mode, not its body.
+    h.fake.with_rows_on(
+        SHOW_PROCEDURE,
+        &["Procedure", "sql_mode", "Create Procedure"],
+        vec![vec![Text("p".into()), Text("ANSI_QUOTES".into()), Null]],
+    );
+    let hidden = |e: NcError| {
+        assert_eq!(e.code, codes::DB_SERVER_ERROR);
+        assert_eq!(e.params["reason"], "ddl_hidden");
+    };
+    // The probe decides first.
+    h.fake
+        .fail_statement(PROBE_CREATE, server_error("Access denied; you need SUPER"));
+    let e = apply_confirmed(&h, id, &routine_edit()).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_PROBE_FAILED);
+    // The probe passes: the original could not be restored, so no DROP.
+    let (h, id) = mysql_edit(Ok(routine_plan(PROBE_CREATE))).await;
+    h.fake.with_rows_on(
+        SHOW_PROCEDURE,
+        &["Procedure", "sql_mode", "Create Procedure"],
+        vec![vec![Text("p".into()), Text("ANSI_QUOTES".into()), Null]],
+    );
+    hidden(apply_confirmed(&h, id, &routine_edit()).await.unwrap_err());
+    assert_eq!(ddl_sent(&h), [PROBE_CREATE, PROBE_DROP]);
+    // A fingerprint cannot be checked against a hidden body.
+    let edit = ObjectEdit {
+        original_fingerprint: Some(nc_core::ddl::object_fingerprint(ORIGINAL)),
+        ..routine_edit()
+    };
+    hidden(
+        h.engine
+            .preview_object_ddl(&h.ctx, id, edit)
+            .await
+            .unwrap_err(),
     );
 }

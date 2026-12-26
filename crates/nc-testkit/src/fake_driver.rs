@@ -42,7 +42,8 @@
 //!   [`FakeDriver::planned`]), [`FakeDriver::deny_definer`]
 //!   (`definer_allowed`), [`FakeDriver::with_object_ddl`] (`object_ddl`
 //!   of a view, routine or trigger) and [`FakeDriver::with_object_header`]
-//!   (`object_header`).
+//!   (`object_header`); [`FakeDriver::with_rows_on`] scripts the rows of one
+//!   exact statement (a `SHOW CREATE ..`).
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
 //!   to take a while ([`FakeDriver::slow_connect`]); every attempt's
 //!   [`ConnectParams`] is recorded.
@@ -151,6 +152,8 @@ struct State {
     object_ddls: Vec<(ObjectRef, String)>,
     /// What `object_header` returns (`db.not_implemented` when `None`).
     object_header: Option<ObjectHeader>,
+    /// Rows returned by executing exactly this SQL: column names, rows.
+    rows_on: Vec<(String, Vec<String>, Vec<Vec<Value>>)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -525,6 +528,19 @@ impl FakeDriver {
     /// `definer_allowed(definer)` returns `false` (`true` for any other).
     pub fn deny_definer(&self, definer: &str) -> &Self {
         lock(&self.state).denied_definers.push(definer.to_owned());
+        self
+    }
+
+    /// Executing exactly `sql` returns `rows` under `columns`, replacing an
+    /// earlier script for it (as a change on the server would).
+    pub fn with_rows_on(&self, sql: &str, columns: &[&str], rows: Vec<Vec<Value>>) -> &Self {
+        let mut st = lock(&self.state);
+        st.rows_on.retain(|(s, ..)| s != sql);
+        st.rows_on.push((
+            sql.to_owned(),
+            columns.iter().map(|c| (*c).to_owned()).collect(),
+            rows,
+        ));
         self
     }
 
@@ -913,6 +929,31 @@ impl FakeSession {
             affected: Some(affected),
             last_insert_id,
         };
+        let scripted = lock(&self.state)
+            .rows_on
+            .iter()
+            .find(|(s, ..)| s == sql)
+            .map(|(_, columns, rows)| (columns.clone(), rows.clone()));
+        if let Some((columns, rows)) = scripted {
+            let columns = columns
+                .into_iter()
+                .map(|name| ColumnMeta {
+                    name,
+                    db_type: "TEXT".into(),
+                    nullable: Some(true),
+                    is_primary_key: false,
+                    source_table: None,
+                    source_column: None,
+                })
+                .collect();
+            let _ = sink.on_event(ExecEvent::ResultStart { columns });
+            let _ = sink.on_event(ExecEvent::Rows(rows));
+            let _ = sink.on_event(ExecEvent::ResultEnd {
+                affected: None,
+                last_insert_id: None,
+            });
+            return Ok(());
+        }
         let multi = lock(&self.state)
             .multi_results
             .iter()

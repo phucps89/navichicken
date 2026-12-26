@@ -2046,6 +2046,89 @@ async fn mysql_ansi_quotes_objects_keep_their_sql_mode(kind: DataSourceKind, v: 
     s.finish().await;
 }
 
+/// MySQL 5.7 (`lower_case_table_names = 0`) keeps triggers whose names
+/// differ only in case apart; 8.0 refuses the second one.
+async fn mysql_trigger_names_differing_in_case(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let mut session = s.session().await;
+    Setup::exec(
+        session.as_mut(),
+        &[
+            "CREATE TABLE ct (a INT, b INT, c INT)",
+            "SET SESSION sql_mode = ''",
+            "CREATE TRIGGER trg BEFORE INSERT ON ct FOR EACH ROW SET NEW.b = NEW.a * 10",
+            "SET SESSION sql_mode = 'ANSI_QUOTES'",
+            "CREATE TRIGGER TRG BEFORE UPDATE ON ct FOR EACH ROW SET NEW.\"c\" = NEW.\"a\" * 100",
+        ],
+    )
+    .await;
+    drop(session);
+    let mode = |name: &str| {
+        format!(
+            "SELECT SQL_MODE FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = DATABASE() AND BINARY TRIGGER_NAME = '{name}'"
+        )
+    };
+    let lower_mode = s.text(&mode("trg"), 0).await;
+    assert_eq!(s.text(&mode("TRG"), 0).await, "ANSI_QUOTES");
+    let upper = ObjectRef {
+        parent: Some("ct".into()),
+        ..s.object(ObjectKind::Trigger, "TRG")
+    };
+    let both_fire = |a: i32, b: i64, c: i64| {
+        let s = &s;
+        async move {
+            s.sql(&[
+                "DELETE FROM ct",
+                &format!("INSERT INTO ct (a) VALUES ({a})"),
+                "UPDATE ct SET a = a",
+            ])
+            .await;
+            assert_eq!(s.count("SELECT b FROM ct").await, b);
+            assert_eq!(s.count("SELECT c FROM ct").await, c);
+            assert_eq!(
+                s.count("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()")
+                    .await,
+                2
+            );
+        }
+    };
+
+    // An accepted edit of TRG: TRG keeps ANSI_QUOTES, trg keeps its own.
+    let original = s.text("SHOW CREATE TRIGGER TRG", 2).await;
+    let edit = s.object_edit(
+        Some(upper.clone()),
+        ObjectKind::Trigger,
+        &original.replace("* 100", "* 1000"),
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.text(&mode("TRG"), 0).await, "ANSI_QUOTES");
+    assert_eq!(s.text(&mode("trg"), 0).await, lower_mode);
+    both_fire(1, 10, 1000).await;
+
+    // A body the server rejects after the DROP: TRG comes back, trg is
+    // untouched.
+    let original = s.text("SHOW CREATE TRIGGER TRG", 2).await;
+    let edit = s.object_edit(
+        Some(upper),
+        ObjectKind::Trigger,
+        &original.replace("NEW.\"c\" = NEW.\"a\" * 1000", "NEW.\"nope\" = 1"),
+    );
+    assert_ne!(edit.text, original);
+    let failure = s
+        .apply_edit(&edit)
+        .await
+        .unwrap()
+        .failure
+        .expect("rejected");
+    assert_eq!(failure.error.params["reason"], "restored", "{failure:?}");
+    assert_eq!(s.text("SHOW CREATE TRIGGER TRG", 2).await, original);
+    assert_eq!(s.text(&mode("TRG"), 0).await, "ANSI_QUOTES");
+    assert_eq!(s.text(&mode("trg"), 0).await, lower_mode);
+    both_fire(2, 20, 2000).await;
+    s.finish().await;
+}
+
 async fn pg_edit_function_signature_change_drops_old_overload(kind: DataSourceKind, v: &str) {
     let s = setup(kind, v).await;
     s.sql(&[
@@ -2204,6 +2287,14 @@ async fn pg_new_view_lands_in_the_tab_schema(kind: DataSourceKind, v: &str) {
     assert!(report.warnings.is_empty(), "{report:?}");
     assert_eq!(s.count("SELECT x FROM s3.nv").await, 1);
     assert_eq!(s.count("SELECT x FROM public.nv").await, 0);
+    // A tab whose schema was dropped: refused, nothing replaced.
+    let gone = ObjectEdit {
+        schema: Some("gone".into()),
+        ..in_s3("CREATE OR REPLACE VIEW nv AS SELECT 2 AS x")
+    };
+    let e = s.apply_edit(&gone).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_SCHEMA_MISSING, "{e:?}");
+    assert_eq!(s.count("SELECT x FROM public.nv").await, 0);
     // A temporary view lives in the apply session's pg_temp only.
     let report = s
         .apply_edit(&in_s3("CREATE VIEW pg_temp.tv AS SELECT 1 AS x"))
@@ -2285,4 +2376,8 @@ versions!(
 
 versions!(
     nc_core::DataSourceKind::MySql; mysql_8_0_checks = "8.0"; [mysql_respelled_check_after_apply]
+);
+
+versions!(
+    nc_core::DataSourceKind::MySql; mysql_5_7_case = "5.7"; [mysql_trigger_names_differing_in_case]
 );

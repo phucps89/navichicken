@@ -442,21 +442,25 @@ impl DdlSession {
         self.apply.run(sql).await
     }
 
-    /// The first value `sql` returned as text (`None`: no row, or `NULL`).
-    pub(super) async fn query_text(&mut self, sql: &str) -> NcResult<Option<String>> {
+    /// The first row `sql` returned, each value as text (`NULL`: `None`);
+    /// `None` when it returned no row.
+    pub(super) async fn query_row(&mut self, sql: &str) -> NcResult<Option<Vec<Option<String>>>> {
         let buffer = self.apply.query(sql).await?;
-        let cell = buffer
+        let row = buffer
             .into_results()
             .into_iter()
             .next()
-            .and_then(|r| r.rows.into_iter().next())
-            .and_then(|row| row.into_iter().next());
-        Ok(match cell {
-            Some(Value::Text(s)) => Some(s),
-            Some(Value::Bytes(b)) => Some(String::from_utf8_lossy(&b).into_owned()),
-            Some(Value::Null) | None => None,
-            Some(other) => Some(other.to_display_string()),
-        })
+            .and_then(|r| r.rows.into_iter().next());
+        Ok(row.map(|row| {
+            row.into_iter()
+                .map(|v| match v {
+                    Value::Text(s) => Some(s),
+                    Value::Bytes(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                    Value::Null => None,
+                    other => Some(other.to_display_string()),
+                })
+                .collect()
+        }))
     }
 
     /// See [`nc_core::SqlSession::refresh_lexer_mode`].

@@ -770,6 +770,32 @@ async fn fake_driver_scripts_object_edit_hooks() {
         header
     );
 
+    // Scripted rows for one exact statement, replaced by a later script.
+    let show = "SHOW CREATE VIEW `shop`.`v`";
+    let mut session = sql.open_session(SessionOptions::default()).await.unwrap();
+    for (n, text) in [
+        (1, "CREATE VIEW v AS SELECT 1"),
+        (2, "CREATE VIEW v AS SELECT 2"),
+    ] {
+        driver.with_rows_on(
+            show,
+            &["View", "Create View"],
+            vec![vec![
+                nc_core::Value::Text("v".into()),
+                nc_core::Value::Text(text.into()),
+            ]],
+        );
+        let mut buf = ResultBuffer::new(10, 1 << 20);
+        session
+            .execute(show, &ExecOptions::default(), &mut buf)
+            .await
+            .unwrap();
+        let results = buf.into_results();
+        assert_eq!(results[0].columns[1].name, "Create View");
+        assert_eq!(results[0].rows.len(), 1, "{n}");
+        assert_eq!(results[0].rows[0][1], nc_core::Value::Text(text.into()));
+    }
+
     let e = introspector.object_ddl(&view).await.unwrap_err();
     assert_eq!(e.code, codes::OBJECT_NOT_FOUND);
     driver.with_object_ddl(view.clone(), "CREATE VIEW v AS SELECT 0");

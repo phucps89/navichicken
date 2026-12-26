@@ -226,7 +226,7 @@ impl Engine {
             plan,
             opts,
             lexer,
-            sql_mode_set,
+            stored,
         } = self.plan_object_edit(ctx, &conn, &edit).await?;
         let statements = run_statements(&plan);
         let object = display_name(&plan.identity);
@@ -243,9 +243,17 @@ impl Engine {
             confirm_token,
             async {
                 let mut report = self
-                    .run_object_edit(&conn, &mut session, &edit, &plan, &statements, &opts)
+                    .run_object_edit(
+                        &conn,
+                        &mut session,
+                        &edit,
+                        &plan,
+                        &statements,
+                        &opts,
+                        stored.as_ref(),
+                    )
                     .await?;
-                if sql_mode_set && !session.abandoned() {
+                if stored.is_some() && !session.abandoned() {
                     // Before anything else could run on the session.
                     if let Err(e) = session.run("SET SESSION sql_mode = @nc_sql_mode").await {
                         report.warnings.push(IpcError::from(e));
@@ -268,7 +276,15 @@ impl Engine {
         let sql = conn.sql()?;
         let dialect = sql.dialect();
         let flavor = dialect.flavor();
-        if let (Some(original), Some(_)) = (&edit.original, &edit.original_fingerprint) {
+        // A MySQL routine's or trigger's definition and stored sql_mode are
+        // read together on the apply session, by its exact name.
+        let show = edit
+            .original
+            .as_ref()
+            .filter(|_| flavor == SqlFlavor::MySql)
+            .and_then(|o| show_create_query(&*dialect, o));
+        if let (Some(original), Some(_), None) = (&edit.original, &edit.original_fingerprint, &show)
+        {
             check_unchanged(
                 edit,
                 original,
@@ -285,21 +301,33 @@ impl Engine {
             .await?;
         // A MySQL routine or trigger keeps the sql_mode it was created under:
         // its text is split, probed, recreated and restored under that mode.
-        let mut sql_mode_set = false;
-        if flavor == SqlFlavor::MySql
-            && let Some(original) = &edit.original
-            && let Some(read) = stored_sql_mode_query(&*dialect, original)
-        {
-            let mode = session.query_text(&read).await?.ok_or_else(|| {
-                NcError::new(codes::OBJECT_NOT_FOUND).with_param("name", &original.name)
-            })?;
-            let mode = dialect.render_literal(&Value::Text(mode));
+        let mut stored = None;
+        if let (Some(original), Some(show)) = (&edit.original, show) {
+            let (mode, text) = stored_definition(&mut session, &show, original).await?;
+            if edit.original_fingerprint.is_some() {
+                check_unchanged(edit, original, &text.ok_or_else(hidden)?)?;
+            }
+            let literal = dialect.render_literal(&Value::Text(mode.clone()));
             session
                 .run(&format!(
-                    "SET @nc_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = {mode}"
+                    "SET @nc_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = {literal}"
                 ))
                 .await?;
-            sql_mode_set = true;
+            stored = Some(StoredDefinition { show, mode });
+        }
+        // Postgres skips a missing schema on the search_path: a new object's
+        // unqualified names would resolve in the next one.
+        if flavor == SqlFlavor::Postgres
+            && edit.original.is_none()
+            && let Some(schema) = edit.schema.as_deref()
+        {
+            let exists = format!(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = {}",
+                dialect.render_literal(&Value::Text(schema.to_owned()))
+            );
+            if session.query_row(&exists).await?.is_none() {
+                return Err(NcError::new(codes::DDL_SCHEMA_MISSING).with_param("schema", schema));
+            }
         }
         let lexer = session.refresh_lexer_mode().await?;
         let statements: Vec<String> = split_object_statements(&edit.text, flavor, lexer)
@@ -323,11 +351,12 @@ impl Engine {
             plan,
             opts,
             lexer,
-            sql_mode_set,
+            stored,
         })
     }
 
     /// Runs a confirmed object edit (see [`Engine::apply_object_ddl`]).
+    #[allow(clippy::too_many_arguments)]
     async fn run_object_edit(
         &self,
         conn: &OpenConnection,
@@ -336,6 +365,7 @@ impl Engine {
         plan: &ObjectPlan,
         statements: &[DdlStatement],
         opts: &DdlOptions,
+        stored: Option<&StoredDefinition>,
     ) -> NcResult<DdlApplyReport> {
         let sql = conn.sql()?;
         let introspector = sql.introspector();
@@ -375,7 +405,20 @@ impl Engine {
         // Read before anything is dropped: what a failed recreate restores.
         let original_ddl = match (&edit.original, plan.recreates) {
             (Some(original), true) => {
-                let ddl = introspector.object_ddl(original).await?;
+                let ddl = match stored {
+                    // The same exact-name read; its mode must still be the
+                    // one the session runs under.
+                    Some(stored) => {
+                        let (mode, text) =
+                            stored_definition(session, &stored.show, original).await?;
+                        if mode != stored.mode {
+                            return Err(NcError::new(codes::DDL_OBJECT_CHANGED_ON_SERVER)
+                                .with_param("object", display_name(original)));
+                        }
+                        text.ok_or_else(hidden)?
+                    }
+                    None => introspector.object_ddl(original).await?,
+                };
                 // Confirmed later than the plan was made: checked again.
                 check_unchanged(edit, original, &ddl)?;
                 Some(ddl)
@@ -444,9 +487,16 @@ struct PlannedEdit {
     plan: ObjectPlan,
     opts: DdlOptions,
     lexer: LexerMode,
-    /// The session runs under the original's stored sql_mode; the
-    /// previous one is in `@nc_sql_mode`.
-    sql_mode_set: bool,
+    /// MySQL routines and triggers: the session runs under the original's
+    /// stored sql_mode (the previous one is in `@nc_sql_mode`).
+    stored: Option<StoredDefinition>,
+}
+
+/// How a MySQL routine or trigger is stored: the `SHOW CREATE` that reads
+/// it by its exact name, and the sql_mode it read.
+struct StoredDefinition {
+    show: String,
+    mode: String,
 }
 
 /// `ddl.object_changed_on_server` when `ddl`, the original's current text,
@@ -461,26 +511,43 @@ fn check_unchanged(edit: &ObjectEdit, original: &ObjectRef, ddl: &str) -> NcResu
     }
 }
 
-/// MySQL: the query reading the `sql_mode` a routine or trigger was stored
-/// under (`None` for views, which keep none).
-fn stored_sql_mode_query(dialect: &dyn SqlDialect, original: &ObjectRef) -> Option<String> {
-    let lit = |s: &str| dialect.render_literal(&Value::Text(s.to_owned()));
-    let (db, name) = (lit(&original.database), lit(&original.name));
-    let routine = |kind: &str| {
-        format!(
-            "SELECT SQL_MODE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {db} \
-             AND ROUTINE_NAME = {name} AND ROUTINE_TYPE = '{kind}'"
-        )
+/// MySQL: the `SHOW CREATE` of a routine or trigger by its exact, quoted
+/// name (`None` for views, which store no sql_mode).
+fn show_create_query(dialect: &dyn SqlDialect, original: &ObjectRef) -> Option<String> {
+    let kind = match original.kind {
+        ObjectKind::Procedure => "PROCEDURE",
+        ObjectKind::Function => "FUNCTION",
+        ObjectKind::Trigger => "TRIGGER",
+        _ => return None,
     };
-    match original.kind {
-        ObjectKind::Procedure => Some(routine("PROCEDURE")),
-        ObjectKind::Function => Some(routine("FUNCTION")),
-        ObjectKind::Trigger => Some(format!(
-            "SELECT SQL_MODE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {db} \
-             AND TRIGGER_NAME = {name}"
-        )),
-        _ => None,
+    let name = dialect.qualified(&nc_core::TableRef {
+        database: original.database.clone(),
+        schema: None,
+        name: original.name.clone(),
+    });
+    Some(format!("SHOW CREATE {kind} {name}"))
+}
+
+/// The stored sql_mode and definition text (columns 2 and 3 of `show`).
+/// The text is `None` when the server hides it from this user: then the
+/// probe (routines) decides, and a recreate refuses with [`hidden`] before
+/// its DROP, since it could not restore the original.
+async fn stored_definition(
+    session: &mut DdlSession,
+    show: &str,
+    original: &ObjectRef,
+) -> NcResult<(String, Option<String>)> {
+    let row = session.query_row(show).await?;
+    match row.as_deref() {
+        Some([_, Some(mode), text, ..]) => Ok((mode.clone(), text.clone())),
+        Some([_, None, ..]) => Err(hidden()),
+        _ => Err(NcError::new(codes::OBJECT_NOT_FOUND).with_param("name", &original.name)),
     }
+}
+
+/// The server shows the object without its definition to this user.
+fn hidden() -> NcError {
+    NcError::new(codes::DB_SERVER_ERROR).with_param("reason", "ddl_hidden")
 }
 
 /// The plan's `Run` statements, in order.
