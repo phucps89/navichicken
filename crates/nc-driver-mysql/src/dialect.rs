@@ -21,7 +21,10 @@
 
 use std::fmt::Write as _;
 
-use nc_core::ddl::{DdlFailure, DdlOptions, DdlStatement, ObjectHeader, ObjectOp, ServerVersion};
+use nc_core::ddl::{
+    DdlFailure, DdlOptions, DdlStatement, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan,
+    ServerVersion,
+};
 use nc_core::model::{SchemaDiff, Table, ValidationIssue};
 use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
@@ -125,6 +128,16 @@ impl SqlDialect for MySqlDialect {
     /// See [`crate::objects`]: views, procedures, functions and triggers.
     fn object_header(&self, stmt: &str) -> NcResult<ObjectHeader> {
         crate::objects::header(stmt)
+    }
+
+    /// See [`crate::objects`]; the same on every version.
+    fn plan_object_apply(
+        &self,
+        edit: &ObjectEdit,
+        statements: &[String],
+        _server: &ServerVersion,
+    ) -> NcResult<ObjectPlan> {
+        crate::objects::plan(edit, statements)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {

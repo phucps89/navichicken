@@ -322,6 +322,30 @@ impl SchemaIntrospector for MySqlIntrospector {
             default_collation: row.and_then(|r| text(r, 1)).unwrap_or_default(),
         })
     }
+
+    /// `true` for `CURRENT_USER`, for the connection's own account
+    /// (`CURRENT_USER()`, quotes ignored, see [`same_definer`]), and when
+    /// `SHOW GRANTS` holds `SUPER`, `SET_USER_ID`, `SET_ANY_DEFINER` or
+    /// `ALL PRIVILEGES` on `*.*` (for the session, `SHOW GRANTS` lists the
+    /// privileges of its active roles too; checked on 8.0).
+    async fn definer_allowed(&self, definer: &str) -> NcResult<bool> {
+        use crate::objects::{grants_allow_any_definer, is_current_user, same_definer};
+        if is_current_user(definer) {
+            return Ok(true);
+        }
+        let me = self.rows("SELECT CURRENT_USER()", vec![]).await?;
+        if me
+            .first()
+            .and_then(|r| text(r, 0))
+            .is_some_and(|me| same_definer(definer, &me))
+        {
+            return Ok(true);
+        }
+        let grants = self.rows("SHOW GRANTS", vec![]).await?;
+        Ok(grants_allow_any_definer(
+            grants.iter().filter_map(|r| text(r, 0)),
+        ))
+    }
 }
 
 /// Runs `sql`, always as a prepared statement (`SHOW CREATE` included): a

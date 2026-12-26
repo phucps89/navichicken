@@ -18,7 +18,10 @@
 
 use std::collections::BTreeMap;
 
-use nc_core::ddl::{CharsetInfo, DdlStatement, Impact, ObjectHeader, ObjectOp, explain};
+use nc_core::ddl::{
+    CharsetInfo, DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
+    explain,
+};
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
 
@@ -436,6 +439,200 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
         or_replace,
         name_span,
         table,
+    })
+}
+
+/// How an object edit is applied (see [`SqlDialect::plan_object_apply`]).
+/// MySQL DDL commits on its own, so every statement is non-transactional.
+///
+/// - New object: the statements as written.
+/// - View: `CREATE OR REPLACE VIEW` (` OR REPLACE` inserted after
+///   `CREATE`, the `ALGORITHM`, `DEFINER` and `SQL SECURITY` clauses kept
+///   where they are), after a `RequireDefiner` step when the `DEFINER` is
+///   another user than `CURRENT_USER`.
+/// - Procedure or function: a `Probe` copy of the new text under
+///   `<name>__nc_probe_<8 hex>` (the name at the header's `name_span`
+///   replaced, same body and `DEFINER`), then `DROP` and `CREATE`.
+/// - Trigger: `RequireDefiner` (the header's `DEFINER`, or
+///   `CURRENT_USER`), then `DROP` and `CREATE`; no probe, which would fire
+///   on real rows.
+///
+/// Statements after the `CREATE` run as written.
+pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectPlan> {
+    let d = MySqlDialect;
+    let (create, rest) = statements
+        .split_first()
+        .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))?;
+    let h = header(create)?;
+    let statement = |sql: String, key: &str| {
+        DdlStatement::new(sql, Impact::Instant, key)
+            .non_transactional()
+            .param("name", &h.name)
+    };
+    let run = |sql: String, key: &str, recreates: bool| ObjectStep::Run {
+        statement: statement(sql, key),
+        recreates,
+    };
+    let mut steps = Vec::new();
+    match &edit.original {
+        None => steps.push(run(create.clone(), explain::MYSQL_CREATE_OBJECT, false)),
+        Some(original) => {
+            h.check_identity(original, Some(&original.database))?;
+            let drop = || {
+                render(&ObjectOp::DropObject {
+                    object: original.clone(),
+                })
+                .map(|mut s| s.remove(0).sql)
+            };
+            match h.kind {
+                ObjectKind::View => {
+                    if let Some(definer) = h.definer.as_ref().filter(|d| !is_current_user(d)) {
+                        steps.push(ObjectStep::RequireDefiner {
+                            definer: definer.clone(),
+                        });
+                    }
+                    let sql = if h.or_replace {
+                        create.clone()
+                    } else {
+                        nc_core::ddl::insert_or_replace(create, SqlFlavor::MySql)
+                    };
+                    steps.push(run(sql, explain::MYSQL_REPLACE_VIEW, false));
+                }
+                ObjectKind::Procedure | ObjectKind::Function => {
+                    let probe = probe_name(&h.name, &edit.text);
+                    let target = d.qualified(&TableRef {
+                        database: original.database.clone(),
+                        schema: None,
+                        name: probe.clone(),
+                    });
+                    let (start, end) = h.name_span;
+                    let word = if h.kind == ObjectKind::Procedure {
+                        "PROCEDURE"
+                    } else {
+                        "FUNCTION"
+                    };
+                    steps.push(ObjectStep::Probe {
+                        create: format!("{}{target}{}", &create[..start], &create[end..]),
+                        drop: format!("DROP {word} {target}"),
+                        object: probe,
+                    });
+                    steps.push(run(drop()?, explain::MYSQL_ROUTINE_RECREATE, true));
+                    steps.push(run(create.clone(), explain::MYSQL_ROUTINE_RECREATE, true));
+                }
+                _ => {
+                    steps.push(ObjectStep::RequireDefiner {
+                        definer: h.definer.clone().unwrap_or_else(|| "CURRENT_USER".into()),
+                    });
+                    let table = h.table.clone().unwrap_or_default();
+                    for sql in [drop()?, create.clone()] {
+                        steps.push(ObjectStep::Run {
+                            statement: statement(sql, explain::MYSQL_TRIGGER_RECREATE)
+                                .param("table", &table),
+                            recreates: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for sql in rest {
+        steps.push(run(sql.clone(), explain::MYSQL_OBJECT_STATEMENT, false));
+    }
+    Ok(ObjectPlan::new(steps))
+}
+
+/// `<name>__nc_probe_<8 hex>`, the name cut (at a character) so that the
+/// whole fits [`MAX_NAME_CHARS`].
+fn probe_name(name: &str, text: &str) -> String {
+    const SUFFIX: &str = "__nc_probe_";
+    let keep = MAX_NAME_CHARS - SUFFIX.len() - 8;
+    let base: String = name.chars().take(keep).collect();
+    format!("{base}{SUFFIX}{}", nc_core::ddl::probe_suffix(text))
+}
+
+/// `CURRENT_USER` or `CURRENT_USER()` (blanks allowed), any case.
+pub(crate) fn is_current_user(definer: &str) -> bool {
+    let d: String = definer.split_whitespace().collect();
+    let d = d.strip_suffix("()").unwrap_or(&d);
+    d.eq_ignore_ascii_case("current_user")
+}
+
+/// Whether two `DEFINER` users name the same account: quotes (`` ` ``,
+/// `'`, `"`) removed, the host compared without case, a missing host read
+/// as `%`. `CURRENT_USER()` returns `user@host` unquoted, split at the last
+/// `@`.
+pub(crate) fn same_definer(a: &str, b: &str) -> bool {
+    let (a, b) = (account(a), account(b));
+    a.is_some() && a == b
+}
+
+/// `(user, lower-case host)` of a `DEFINER` user (see [`same_definer`]).
+fn account(definer: &str) -> Option<(String, String)> {
+    /// One part: quoted (doubled quote inside) or bare up to `stop`; the
+    /// part and what follows it.
+    fn part(s: &str, stop: impl Fn(&str) -> Option<usize>) -> Option<(String, &str)> {
+        match s.chars().next() {
+            Some(q @ ('`' | '\'' | '"')) => {
+                let mut out = String::new();
+                let mut chars = s[1..].char_indices();
+                while let Some((i, c)) = chars.next() {
+                    if c != q {
+                        out.push(c);
+                    } else if s[1 + i + 1..].starts_with(q) {
+                        chars.next();
+                        out.push(q);
+                    } else {
+                        return Some((out, &s[1 + i + 1..]));
+                    }
+                }
+                None
+            }
+            _ => {
+                let end = stop(s).unwrap_or(s.len());
+                Some((s[..end].to_owned(), &s[end..]))
+            }
+        }
+    }
+    let (user, rest) = part(definer.trim(), |s| s.rfind('@'))?;
+    let host = match rest.strip_prefix('@') {
+        Some(rest) => {
+            let (host, rest) = part(rest, |_| None)?;
+            if !rest.is_empty() {
+                return None;
+            }
+            host
+        }
+        None if rest.is_empty() => "%".to_owned(),
+        None => return None,
+    };
+    Some((user, host.to_lowercase()))
+}
+
+/// Whether `SHOW GRANTS` lines hold a global privilege that lets the user
+/// create objects with any `DEFINER`: `SUPER`, `SET_USER_ID`,
+/// `SET_ANY_DEFINER` (8.2+) or `ALL [PRIVILEGES]`, `ON *.*`.
+pub(crate) fn grants_allow_any_definer<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> bool {
+    lines.into_iter().any(|line| {
+        let line = line.as_ref();
+        let Some((privileges, target)) = line
+            .get(..6)
+            .filter(|g| g.eq_ignore_ascii_case("grant "))
+            .and_then(|_| line[6..].split_once(" ON "))
+        else {
+            return false;
+        };
+        target.starts_with("*.* ")
+            && privileges.split(',').any(|p| {
+                [
+                    "SUPER",
+                    "SET_USER_ID",
+                    "SET_ANY_DEFINER",
+                    "ALL",
+                    "ALL PRIVILEGES",
+                ]
+                .iter()
+                .any(|w| p.trim().eq_ignore_ascii_case(w))
+            })
     })
 }
 
@@ -879,6 +1076,372 @@ mod tests {
             let e = MySqlDialect.object_header(stmt).unwrap_err();
             assert_eq!(e.code, codes::DDL_OBJECT_HEADER_UNRECOGNIZED, "{stmt}");
         }
+    }
+
+    fn routine(kind: ObjectKind, name: &str) -> ObjectRef {
+        ObjectRef {
+            kind,
+            database: "shop".into(),
+            schema: None,
+            name: name.into(),
+            parent: None,
+            signature: None,
+        }
+    }
+
+    fn edit(original: Option<ObjectRef>, text: &str) -> ObjectEdit {
+        ObjectEdit {
+            kind: original.as_ref().map_or(ObjectKind::View, |o| o.kind),
+            original,
+            database: "shop".into(),
+            schema: None,
+            text: text.into(),
+        }
+    }
+
+    /// The plan of `text` split with `split_object_statements`.
+    fn plan_of(original: Option<ObjectRef>, text: &str) -> NcResult<ObjectPlan> {
+        let statements: Vec<String> = nc_core::sql::split_object_statements(
+            text,
+            SqlFlavor::MySql,
+            nc_core::LexerMode::for_flavor(SqlFlavor::MySql),
+        )
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+        plan(&edit(original, text), &statements)
+    }
+
+    /// `(sql, recreates, explain_key)` of a `Run` step.
+    fn run(step: &ObjectStep) -> (&str, bool, &str) {
+        match step {
+            ObjectStep::Run {
+                statement,
+                recreates,
+            } => {
+                assert!(!statement.transactional, "MySQL DDL commits on its own");
+                (&statement.sql, *recreates, &statement.explain_key)
+            }
+            other => panic!("not a Run step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mysql_view_edit_uses_or_replace() {
+        let view = routine(ObjectKind::View, "v");
+        let text = "CREATE /* or */ ALGORITHM=MERGE DEFINER=CURRENT_USER SQL SECURITY INVOKER VIEW `v` AS SELECT 'CREATE VIEW' AS a";
+        let p = plan_of(Some(view.clone()), text).unwrap();
+        assert!(!p.recreates);
+        assert_eq!(p.steps.len(), 1);
+        assert_eq!(
+            run(&p.steps[0]),
+            (
+                "CREATE OR REPLACE /* or */ ALGORITHM=MERGE DEFINER=CURRENT_USER SQL SECURITY INVOKER VIEW `v` AS SELECT 'CREATE VIEW' AS a",
+                false,
+                explain::MYSQL_REPLACE_VIEW
+            )
+        );
+        // A comment before CREATE (the splitter drops it, a caller may not).
+        let stmt = "/* CREATE */ create VIEW v AS SELECT 1".to_owned();
+        let p = plan(
+            &edit(Some(view.clone()), &stmt),
+            std::slice::from_ref(&stmt),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&p.steps[0]).0,
+            "/* CREATE */ create OR REPLACE VIEW v AS SELECT 1"
+        );
+        // Already OR REPLACE: as written. Another user's DEFINER is checked
+        // first.
+        let text = "CREATE OR REPLACE DEFINER=`root`@`%` VIEW v AS SELECT 1";
+        let p = plan_of(Some(view), text).unwrap();
+        assert_eq!(
+            p.steps[0],
+            ObjectStep::RequireDefiner {
+                definer: "`root`@`%`".into()
+            }
+        );
+        assert_eq!(run(&p.steps[1]).0, text);
+    }
+
+    #[test]
+    fn mysql_routine_edit_probes_then_recreates() {
+        let text = "CREATE DEFINER=`root`@`%` PROCEDURE `shop`.`p`(IN a INT)\nBEGIN\n  SELECT 'p';\n  SELECT a;\nEND";
+        let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
+        assert!(p.recreates);
+        assert_eq!(p.steps.len(), 3, "{:?}", p.steps);
+        let probe = format!("p__nc_probe_{}", nc_core::ddl::probe_suffix(text));
+        let ObjectStep::Probe {
+            create,
+            drop,
+            object,
+        } = &p.steps[0]
+        else {
+            panic!("{:?}", p.steps[0]);
+        };
+        assert_eq!(object, &probe);
+        assert_eq!(
+            create,
+            &format!(
+                "CREATE DEFINER=`root`@`%` PROCEDURE `shop`.`{probe}`(IN a INT)\nBEGIN\n  SELECT 'p';\n  SELECT a;\nEND"
+            )
+        );
+        assert_eq!(drop, &format!("DROP PROCEDURE `shop`.`{probe}`"));
+        assert_eq!(
+            run(&p.steps[1]),
+            (
+                "DROP PROCEDURE `shop`.`p`",
+                true,
+                explain::MYSQL_ROUTINE_RECREATE
+            )
+        );
+        assert_eq!(
+            run(&p.steps[2]),
+            (text, true, explain::MYSQL_ROUTINE_RECREATE)
+        );
+        // A function, unqualified, with a backtick in its name: the probe is
+        // qualified with the database and quoted.
+        let text = "CREATE FUNCTION `f``x`() RETURNS INT DETERMINISTIC RETURN 1";
+        let p = plan_of(Some(routine(ObjectKind::Function, "f`x")), text).unwrap();
+        let probe = format!("f`x__nc_probe_{}", nc_core::ddl::probe_suffix(text));
+        let ObjectStep::Probe { create, drop, .. } = &p.steps[0] else {
+            panic!()
+        };
+        let quoted = format!("`shop`.`{}`", probe.replace('`', "``"));
+        assert_eq!(
+            create,
+            &format!("CREATE FUNCTION {quoted}() RETURNS INT DETERMINISTIC RETURN 1")
+        );
+        assert_eq!(drop, &format!("DROP FUNCTION {quoted}"));
+        assert_eq!(run(&p.steps[1]).0, "DROP FUNCTION `shop`.`f``x`");
+    }
+
+    #[test]
+    fn probe_name_fits_64_characters() {
+        let long = "đ".repeat(64);
+        let text = format!("CREATE PROCEDURE `{long}`() SELECT 1");
+        let p = plan_of(Some(routine(ObjectKind::Procedure, &long)), &text).unwrap();
+        let ObjectStep::Probe { object, .. } = &p.steps[0] else {
+            panic!()
+        };
+        assert_eq!(object.chars().count(), 64);
+        assert_eq!(
+            object,
+            &format!(
+                "{}__nc_probe_{}",
+                "đ".repeat(45),
+                nc_core::ddl::probe_suffix(&text)
+            )
+        );
+    }
+
+    #[test]
+    fn mysql_trigger_edit_requires_definer_without_probe() {
+        let trigger = ObjectRef {
+            parent: Some("orders".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        let text = "CREATE DEFINER=`app`@`%` TRIGGER trg BEFORE INSERT ON orders FOR EACH ROW BEGIN SET NEW.a = 1; SET NEW.b = 2; END";
+        let p = plan_of(Some(trigger.clone()), text).unwrap();
+        assert!(p.recreates);
+        assert_eq!(
+            p.steps[0],
+            ObjectStep::RequireDefiner {
+                definer: "`app`@`%`".into()
+            }
+        );
+        assert_eq!(
+            run(&p.steps[1]),
+            (
+                "DROP TRIGGER `shop`.`trg`",
+                true,
+                explain::MYSQL_TRIGGER_RECREATE
+            )
+        );
+        assert_eq!(
+            run(&p.steps[2]),
+            (text, true, explain::MYSQL_TRIGGER_RECREATE)
+        );
+        assert_eq!(p.steps.len(), 3);
+        assert!(
+            !p.steps
+                .iter()
+                .any(|s| matches!(s, ObjectStep::Probe { .. }))
+        );
+        // Without DEFINER: the connection's user.
+        let text = "CREATE TRIGGER trg BEFORE INSERT ON orders FOR EACH ROW SET NEW.a = 1";
+        let p = plan_of(Some(trigger), text).unwrap();
+        assert_eq!(
+            p.steps[0],
+            ObjectStep::RequireDefiner {
+                definer: "CURRENT_USER".into()
+            }
+        );
+    }
+
+    #[test]
+    fn edit_rename_is_refused() {
+        let e = plan_of(
+            Some(routine(ObjectKind::Function, "f")),
+            "CREATE FUNCTION g() RETURNS INT RETURN 1",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
+        assert_eq!(
+            (e.params["expected"].as_str(), e.params["found"].as_str()),
+            ("f", "g")
+        );
+        // Another database, or another table for a trigger.
+        let e = plan_of(
+            Some(routine(ObjectKind::Function, "f")),
+            "CREATE FUNCTION other.f() RETURNS INT RETURN 1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.params["expected"].as_str(), e.params["found"].as_str()),
+            ("shop.f", "other.f")
+        );
+        let trigger = ObjectRef {
+            parent: Some("orders".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        let e = plan_of(
+            Some(trigger),
+            "CREATE TRIGGER trg BEFORE INSERT ON items FOR EACH ROW SET NEW.a = 1",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
+    }
+
+    #[test]
+    fn edit_kind_change_is_refused() {
+        let e = plan_of(
+            Some(routine(ObjectKind::Procedure, "p")),
+            "CREATE FUNCTION p() RETURNS INT RETURN 1",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_KIND_MISMATCH);
+        assert_eq!(
+            (e.params["expected"].as_str(), e.params["found"].as_str()),
+            ("procedure", "function")
+        );
+        // Text without a readable header.
+        for text in ["SELECT 1", ""] {
+            let e = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_HEADER_UNRECOGNIZED, "{text}");
+        }
+    }
+
+    #[test]
+    fn trailing_statements_become_run_steps() {
+        let text = "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;\nGRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%';\nSELECT 3";
+        let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
+        assert_eq!(p.steps.len(), 5);
+        assert_eq!(
+            run(&p.steps[2]).0,
+            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"
+        );
+        assert_eq!(
+            run(&p.steps[3]),
+            (
+                "GRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%'",
+                false,
+                explain::MYSQL_OBJECT_STATEMENT
+            )
+        );
+        assert_eq!(run(&p.steps[4]).0, "SELECT 3");
+        // New: every statement as written.
+        let p = plan_of(None, text).unwrap();
+        assert!(!p.recreates);
+        let sql: Vec<_> = p.steps.iter().map(|s| run(s).0).collect();
+        assert_eq!(
+            sql,
+            [
+                "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
+                "GRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%'",
+                "SELECT 3"
+            ]
+        );
+        assert_eq!(run(&p.steps[0]).2, explain::MYSQL_CREATE_OBJECT);
+        let ObjectStep::Run { statement, .. } = &p.steps[0] else {
+            panic!()
+        };
+        assert_eq!(statement.params["name"], "p");
+    }
+
+    #[test]
+    fn definer_matching_normalizes_quotes() {
+        for (a, b) in [
+            ("`app`@`%`", "'app'@'%'"),
+            ("'app'@'%'", "app@%"),
+            ("`app`@`%`", "app@%"),
+            ("\"app\"@\"%\"", "app@%"),
+            ("app", "app@%"),
+            ("`a``b`@`LocalHost`", "a`b@localhost"),
+            ("'nc low'@'%'", "nc low@%"),
+            ("`x@y`@`h`", "x@y@h"),
+        ] {
+            assert!(same_definer(a, b), "{a} == {b}");
+            assert!(same_definer(b, a), "{b} == {a}");
+        }
+        for d in ["CURRENT_USER", "current_user()", "CURRENT_USER ( )"] {
+            assert!(is_current_user(d), "{d}");
+        }
+        assert!(!is_current_user("`current_user`@`%`"));
+        for (a, b) in [
+            ("`app`@`%`", "App@%"),
+            ("`app`@`%`", "app@localhost"),
+            ("'app'@'%'", "app2@%"),
+            ("'app@%", "app@%"),
+        ] {
+            assert!(!same_definer(a, b), "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn grants_that_allow_any_definer() {
+        let any = [
+            "GRANT SELECT, SUPER, EXECUTE ON *.* TO `root`@`localhost` WITH GRANT OPTION",
+            "GRANT APPLICATION_PASSWORD_ADMIN,SET_USER_ID,XA_RECOVER_ADMIN ON *.* TO `root`@`%`",
+            "GRANT SET_ANY_DEFINER ON *.* TO `a`@`%`",
+            "GRANT ALL PRIVILEGES ON *.* TO 'a'@'%'",
+        ];
+        for line in any {
+            assert!(grants_allow_any_definer([line]), "{line}");
+            assert!(grants_allow_any_definer([
+                "GRANT USAGE ON *.* TO `a`@`%`",
+                line
+            ]));
+        }
+        for line in [
+            "GRANT USAGE ON *.* TO `nc low`@`%`",
+            "GRANT ALL PRIVILEGES ON `shop`.* TO `a`@`%`",
+            "GRANT EXECUTE, CREATE ROUTINE, ALTER ROUTINE ON `d`.* TO `nc low`@`%`",
+            "GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION",
+            "GRANT `super`@`%` TO `a`@`%`",
+            "GRANT SELECT (SUPER) ON `d`.`t` TO `a`@`%`",
+        ] {
+            assert!(!grants_allow_any_definer([line]), "{line}");
+        }
+    }
+
+    #[test]
+    fn probe_name_is_deterministic() {
+        let text = "CREATE PROCEDURE p() SELECT 1";
+        let probe_of = |text: &str| {
+            let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
+            p.steps[0].clone()
+        };
+        assert_eq!(probe_of(text), probe_of(text));
+        let suffix = nc_core::ddl::probe_suffix(text);
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(
+            suffix,
+            nc_core::ddl::probe_suffix("CREATE PROCEDURE p() SELECT 2")
+        );
+        assert_ne!(probe_of(text), probe_of("CREATE PROCEDURE p() SELECT 2"));
     }
 
     proptest::proptest! {

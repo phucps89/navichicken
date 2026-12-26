@@ -719,7 +719,17 @@
       "pg_drop_view": "Drops the view {{name}}. The rows of its tables stay.",
       "pg_drop_function": "Drops the function {{name}}.",
       "pg_drop_procedure": "Drops the procedure {{name}}.",
-      "pg_drop_trigger": "Drops the trigger {{name}} on the table {{table}}."
+      "pg_drop_trigger": "Drops the trigger {{name}} on the table {{table}}.",
+      "mysql_create_object": "Creates {{name}} as written.",
+      "mysql_replace_view": "Replaces the view {{name}} with the new definition (CREATE OR REPLACE). Privileges on it are kept.",
+      "mysql_routine_recreate": "Drops {{name}} and creates it again with the new definition; a trial copy was created and dropped first. Privileges granted on the routine itself may be lost, and calls in between fail.",
+      "mysql_trigger_recreate": "Drops the trigger {{name}} and creates it again with the new definition. Writes to {{table}} in between do not run it.",
+      "mysql_object_statement": "Runs this statement after {{name}}, as written.",
+      "pg_create_object": "Creates {{name}} as written.",
+      "pg_replace_object": "Replaces {{name}} with the new definition (CREATE OR REPLACE). The server refuses to change a view's columns or a function's result type: drop and create the object for that.",
+      "pg_signature_changed": "The arguments changed: the old overload is dropped and the new one created, in one transaction ({{name}} in this statement). Privileges granted on the old overload are lost, and objects that depend on it stop the drop.",
+      "pg_trigger_recreate": "Drops the trigger {{name}} on {{table}} and creates it again, both in one transaction.",
+      "pg_object_statement": "Runs this statement after {{name}}, as written, in the same transaction."
     }
   },
   "quick_open": {

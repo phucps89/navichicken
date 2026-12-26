@@ -5,6 +5,7 @@
 use crate::driver::ServerInfo;
 use crate::error::{NcError, NcResult, codes};
 use crate::schema::{ObjectKind, ObjectRef, TableRef};
+use crate::sql::SqlFlavor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -365,6 +366,133 @@ pub struct ObjectHeader {
     pub table: Option<String>,
 }
 
+impl ObjectHeader {
+    /// Checks that the header names `original`, whose schema (MySQL:
+    /// database) is `original_schema`: the same kind
+    /// (`ddl.object_kind_mismatch`), name, schema when the header has one,
+    /// and table for a trigger (`ddl.object_renamed`). An unqualified name
+    /// is taken to be in the original's schema.
+    pub fn check_identity(
+        &self,
+        original: &ObjectRef,
+        original_schema: Option<&str>,
+    ) -> NcResult<()> {
+        let kind = |k: ObjectKind| format!("{k:?}").to_lowercase();
+        if self.kind != original.kind {
+            return Err(NcError::new(codes::DDL_OBJECT_KIND_MISMATCH)
+                .with_param("expected", kind(original.kind))
+                .with_param("found", kind(self.kind)));
+        }
+        let renamed = |expected: String, found: String| {
+            Err(NcError::new(codes::DDL_OBJECT_RENAMED)
+                .with_param("expected", expected)
+                .with_param("found", found))
+        };
+        if self.name != original.name {
+            return renamed(original.name.clone(), self.name.clone());
+        }
+        if let (Some(found), Some(expected)) = (&self.schema, original_schema)
+            && found != expected
+        {
+            return renamed(
+                format!("{expected}.{}", original.name),
+                format!("{found}.{}", self.name),
+            );
+        }
+        if let (ObjectKind::Trigger, Some(found), Some(expected)) =
+            (self.kind, &self.table, &original.parent)
+            && found != expected
+        {
+            return renamed(
+                format!("{} ON {expected}", original.name),
+                format!("{} ON {found}", self.name),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `stmt` with ` OR REPLACE` after its first token (`CREATE`, as
+/// `SqlDialect::object_header` read it); comments before it are kept.
+pub fn insert_or_replace(stmt: &str, flavor: SqlFlavor) -> String {
+    use crate::sql::lexer::{TokenKind, tokenize};
+    let at = tokenize(stmt, flavor)
+        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map_or(0, |t| t.end);
+    format!("{} OR REPLACE{}", &stmt[..at], &stmt[at..])
+}
+
+/// The text of an object editor tab: a new object (`original = None`, the
+/// "New…" menu) or a change to the existing `original`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub struct ObjectEdit {
+    pub original: Option<ObjectRef>,
+    pub kind: ObjectKind,
+    pub database: String,
+    pub schema: Option<String>,
+    pub text: String,
+}
+
+/// One step of an [`ObjectPlan`], in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectStep {
+    /// A statement to run; `recreates` when it drops or recreates the
+    /// object (privileges granted on it may be lost).
+    Run {
+        statement: DdlStatement,
+        recreates: bool,
+    },
+    /// Stop before anything runs unless the connection's user may create
+    /// objects with this `DEFINER` (`SchemaIntrospector::definer_allowed`).
+    RequireDefiner { definer: String },
+    /// A trial copy of the new definition under the temporary name
+    /// `object`: `create` then `drop` run before the real object is
+    /// touched, and a failing `create` stops the apply.
+    Probe {
+        create: String,
+        drop: String,
+        object: String,
+    },
+}
+
+/// How an [`ObjectEdit`] is applied (`SqlDialect::plan_object_apply`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectPlan {
+    pub steps: Vec<ObjectStep>,
+    /// Some step drops and recreates the object.
+    pub recreates: bool,
+}
+
+impl ObjectPlan {
+    /// `recreates` set from the steps.
+    pub fn new(steps: Vec<ObjectStep>) -> Self {
+        let recreates = steps.iter().any(|s| {
+            matches!(
+                s,
+                ObjectStep::Run {
+                    recreates: true,
+                    ..
+                }
+            )
+        });
+        Self { steps, recreates }
+    }
+}
+
+/// The probe name suffix of an edit: the first 8 hex characters of the
+/// SHA-256 of its `text`. Deterministic, so preview, confirmation and
+/// apply carry the same probe SQL.
+pub fn probe_suffix(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// A character set and its collations (MySQL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -716,6 +844,31 @@ pub mod explain {
     pub const PG_DROP_FUNCTION: &str = "pg_drop_function";
     pub const PG_DROP_PROCEDURE: &str = "pg_drop_procedure";
     pub const PG_DROP_TRIGGER: &str = "pg_drop_trigger";
+
+    // Views, routines and triggers from the object editor (Task 13).
+    // `params.name`, as for every key of this block.
+    /// A new object, as written.
+    pub const MYSQL_CREATE_OBJECT: &str = "mysql_create_object";
+    /// `CREATE OR REPLACE VIEW`.
+    pub const MYSQL_REPLACE_VIEW: &str = "mysql_replace_view";
+    /// The `DROP` and the `CREATE` of a changed routine: privileges granted
+    /// on it may be lost.
+    pub const MYSQL_ROUTINE_RECREATE: &str = "mysql_routine_recreate";
+    /// The `DROP` and the `CREATE` of a changed trigger; `params.table`.
+    pub const MYSQL_TRIGGER_RECREATE: &str = "mysql_trigger_recreate";
+    /// A statement after the `CREATE` (`GRANT`, ..), as written.
+    pub const MYSQL_OBJECT_STATEMENT: &str = "mysql_object_statement";
+    pub const PG_CREATE_OBJECT: &str = "pg_create_object";
+    /// `CREATE OR REPLACE` of a view, routine or trigger; the server refuses
+    /// a change of a view's columns or a function's result type.
+    pub const PG_REPLACE_OBJECT: &str = "pg_replace_object";
+    /// The `DROP` of the old overload and the `CREATE` of the new one, in
+    /// one transaction; `name` is `f(<types>)`.
+    pub const PG_SIGNATURE_CHANGED: &str = "pg_signature_changed";
+    /// The `DROP` and the `CREATE` of a trigger before PG 14 (or a
+    /// constraint trigger), in one transaction; `params.table`.
+    pub const PG_TRIGGER_RECREATE: &str = "pg_trigger_recreate";
+    pub const PG_OBJECT_STATEMENT: &str = "pg_object_statement";
 }
 
 #[cfg(test)]

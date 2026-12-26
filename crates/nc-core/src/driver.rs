@@ -3,7 +3,8 @@
 
 use crate::config::{ConnectionConfig, DataSourceKind};
 use crate::ddl::{
-    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectHeader, ObjectOp, ServerVersion,
+    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectEdit, ObjectHeader, ObjectOp,
+    ObjectPlan, ServerVersion,
 };
 use crate::document::DocumentConnection;
 use crate::error::{NcError, NcResult, codes};
@@ -272,6 +273,23 @@ pub trait SqlDialect: Send + Sync {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "object_header"))
     }
 
+    /// The steps that apply `edit` on `server`. `statements` is the edit's
+    /// text cut with [`crate::sql::split_object_statements`]: the first is
+    /// the object's `CREATE` (read with [`SqlDialect::object_header`]),
+    /// each later one becomes a `Run` step, in order. When editing, the
+    /// `CREATE` must name the same kind of object
+    /// (`ddl.object_kind_mismatch`) and the same object
+    /// (`ddl.object_renamed`) as `edit.original`. Defaults to
+    /// `db.not_implemented` (`params.what = "plan_object_apply"`).
+    fn plan_object_apply(
+        &self,
+        _edit: &ObjectEdit,
+        _statements: &[String],
+        _server: &ServerVersion,
+    ) -> NcResult<ObjectPlan> {
+        Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "plan_object_apply"))
+    }
+
     /// Statements the apply session runs before the DDL (lock and statement
     /// timeouts). Defaults to none.
     fn ddl_session_setup(&self, _opts: &DdlOptions) -> Vec<String> {
@@ -315,6 +333,11 @@ pub trait SchemaIntrospector: Send + Sync {
     /// `db.not_implemented` (`params.what = "database_options"`).
     async fn database_options(&self) -> NcResult<DatabaseOptions> {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "database_options"))
+    }
+    /// Whether the connection's user may create an object with `definer`
+    /// in its `DEFINER` clause (MySQL). Defaults to `Ok(true)`.
+    async fn definer_allowed(&self, _definer: &str) -> NcResult<bool> {
+        Ok(true)
     }
 }
 
@@ -442,6 +465,7 @@ mod tests {
         assert_eq!(e.params["what"], "load_model");
         let e = introspector.database_options().await.unwrap_err();
         assert_eq!(e.params["what"], "database_options");
+        assert!(introspector.definer_allowed("`x`@`%`").await.unwrap());
 
         let dialect: Arc<dyn SqlDialect> = Arc::new(NoDdl);
         let server = ServerVersion {
@@ -474,6 +498,17 @@ mod tests {
             .object_header("CREATE VIEW v AS SELECT 1")
             .unwrap_err();
         assert_eq!(e.params["what"], "object_header");
+        let edit = ObjectEdit {
+            original: None,
+            kind: crate::ObjectKind::View,
+            database: "shop".into(),
+            schema: None,
+            text: "CREATE VIEW v AS SELECT 1".into(),
+        };
+        let e = dialect
+            .plan_object_apply(&edit, std::slice::from_ref(&edit.text), &server)
+            .unwrap_err();
+        assert_eq!(e.params["what"], "plan_object_apply");
         assert_eq!(dialect.normalize_type("  INT(11) ", &server), "INT(11)");
     }
 

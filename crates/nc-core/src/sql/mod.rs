@@ -27,7 +27,7 @@ pub use classify::{
 };
 pub use lexer::{LexerMode, client_charset_is_ascii_safe};
 pub use offset::{byte_to_utf16, utf16_to_byte};
-pub use split::{StatementSpan, split, split_with, statement_at};
+pub use split::{StatementSpan, split, split_object_statements, split_with, statement_at};
 
 /// The SQL grammar family a dialect follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

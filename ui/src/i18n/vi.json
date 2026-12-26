@@ -719,7 +719,17 @@
       "pg_drop_view": "Xoá view {{name}}. Dữ liệu trong các bảng của nó vẫn giữ nguyên.",
       "pg_drop_function": "Xoá hàm {{name}}.",
       "pg_drop_procedure": "Xoá procedure {{name}}.",
-      "pg_drop_trigger": "Xoá trigger {{name}} trên bảng {{table}}."
+      "pg_drop_trigger": "Xoá trigger {{name}} trên bảng {{table}}.",
+      "mysql_create_object": "Tạo {{name}} đúng như văn bản.",
+      "mysql_replace_view": "Thay view {{name}} bằng định nghĩa mới (CREATE OR REPLACE). Quyền trên view được giữ nguyên.",
+      "mysql_routine_recreate": "Xoá {{name}} rồi tạo lại với định nghĩa mới; một bản thử đã được tạo và xoá trước đó. Quyền GRANT riêng trên routine có thể mất, và lời gọi trong lúc đó sẽ lỗi.",
+      "mysql_trigger_recreate": "Xoá trigger {{name}} rồi tạo lại với định nghĩa mới. Các lệnh ghi vào {{table}} trong lúc đó không chạy trigger.",
+      "mysql_object_statement": "Chạy câu lệnh này sau {{name}}, đúng như văn bản.",
+      "pg_create_object": "Tạo {{name}} đúng như văn bản.",
+      "pg_replace_object": "Thay {{name}} bằng định nghĩa mới (CREATE OR REPLACE). Server từ chối đổi cột của view hay kiểu trả về của hàm: khi đó hãy xoá rồi tạo lại đối tượng.",
+      "pg_signature_changed": "Tham số đã đổi: bản cũ bị xoá và bản mới được tạo trong một transaction ({{name}} ở câu lệnh này). Quyền GRANT trên bản cũ sẽ mất, và đối tượng phụ thuộc vào bản cũ sẽ chặn lệnh xoá.",
+      "pg_trigger_recreate": "Xoá trigger {{name}} trên {{table}} rồi tạo lại, cả hai trong một transaction.",
+      "pg_object_statement": "Chạy câu lệnh này sau {{name}}, đúng như văn bản, trong cùng transaction."
     }
   },
   "quick_open": {
