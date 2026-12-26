@@ -5,7 +5,7 @@ Navichicken phát hành cho ba nền tảng. Bản cài lấy ở trang **Releas
 
 | Nền tảng | File | Ghi chú |
 |---|---|---|
-| macOS (Apple Silicon và Intel) | `Navichicken_<phiên bản>_universal.dmg` | Ký bằng chứng chỉ tự ký của dự án, **không** notarize |
+| macOS 13.3 trở lên (Apple Silicon và Intel) | `Navichicken_<phiên bản>_universal.dmg` | Ký bằng chứng chỉ tự ký của dự án, **không** notarize |
 | Windows | `Navichicken_<phiên bản>_x64_en-US.msi` | **Chưa ký** |
 | Linux | `Navichicken_<phiên bản>_amd64.AppImage`, `Navichicken_<phiên bản>_amd64.deb` | |
 

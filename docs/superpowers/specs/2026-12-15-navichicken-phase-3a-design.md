@@ -68,7 +68,7 @@ Ba mức đã cân nhắc: A chỉ cảnh báo; **B cảnh báo + để server t
 │ 3  note       varchar(255)  ☑     NULL            + cột mới    │
 │ [+ Thêm cột] [↑] [↓] [Xoá]                                     │
 ├────────────────────────────────────────────────────────────────┤
-│ 3 thay đổi · ⚠ 1 ghi lại cả bảng · ⛔ 0 mất dữ liệu             │
+│ 3 thay đổi · ⚠ 1 dựng lại hoặc khoá bảng · ⛔ 0 mất dữ liệu     │
 │                         [Huỷ thay đổi]   [Xem trước & áp dụng] │
 └────────────────────────────────────────────────────────────────┘
 ```

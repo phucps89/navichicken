@@ -32,7 +32,7 @@ tauri-driver nên phải chạy tay toàn bộ. Nên dùng bản đã đóng gó
 | 15 | Banner khôi phục định nghĩa gốc còn sau khi khởi động lại; **Áp dụng** bị tắt | | | |
 | 16 | Xác nhận sau **Chạy lại có khoá** hiện câu bị server từ chối là *Khoá bảng* | | | |
 | 17 | Dòng "hoán đổi tên có thể đã chạy" còn sau khi khởi động lại | | | |
-| 18 | macOS 11: app chạy được với phiên bản Safari / WebKit tối thiểu | | — | — |
+| 18 | macOS 13.3: app chạy được với WebKit tối thiểu (Safari 16.4) | | — | — |
 
 Ghi chú cho các ô ✗:
 
@@ -155,8 +155,8 @@ còn đang chờ thì thoát app. `ROLLBACK;`, mở lại app: dòng "lần hoá
 hiện, **Áp dụng** bị tắt. Khởi động lại lần nữa: dòng đó vẫn hiện cho tới khi chọn **Giữ chờ áp
 dụng** hoặc **Bỏ hoán đổi**. Đối chiếu `SELECT * FROM s;` trước khi chọn.
 
-**18. WebKit tối thiểu (macOS 11).** `tauri.conf.json` cho phép macOS 11.0, nhưng giao diện dùng
-`Array.at`, `findLastIndex` (Safari 15.4), `toSpliced` (Safari 16.0), và Tailwind 4 cần Safari
-16.4. Trên macOS 11 đã cập nhật Safari 16.4 trở lên: mở designer, thêm / xoá / đổi thứ tự cột,
-index và khoá ngoại, không có lỗi. Với Safari cũ hơn app được cho là **không chạy đúng**: ghi
-phiên bản đã thử, và nếu không có máy macOS 11 thì ghi "chưa kiểm tra".
+**18. WebKit tối thiểu (macOS 13.3).** Giao diện dùng `Array.at`, `findLastIndex` (Safari 15.4),
+`toSpliced` (Safari 16.0), và Tailwind 4 cần Safari 16.4, nên `tauri.conf.json` đặt
+`minimumSystemVersion` là 13.3, bản macOS đầu tiên có sẵn Safari 16.4. Trên macOS 13.3 (Safari
+gốc): mở designer, thêm / xoá / đổi thứ tự cột, index và khoá ngoại, giao diện có style, không có
+lỗi. Ghi phiên bản đã thử, và nếu không có máy macOS 13.3 thì ghi "chưa kiểm tra".

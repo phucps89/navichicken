@@ -55,7 +55,7 @@ Get the installer from the repository's **Releases** page (built by `.github/wor
 
 | OS | File |
 |---|---|
-| macOS (Apple Silicon and Intel) | `Navichicken_<version>_universal.dmg` |
+| macOS 13.3 or later (Apple Silicon and Intel) | `Navichicken_<version>_universal.dmg` |
 | Windows | `Navichicken_<version>_x64_en-US.msi` |
 | Linux | `Navichicken_<version>_amd64.AppImage` or `.deb` |
 

@@ -55,7 +55,7 @@ Tải bản cài ở trang **Releases** của repo (do `.github/workflows/releas
 
 | Hệ điều hành | File |
 |---|---|
-| macOS (Apple Silicon và Intel) | `Navichicken_<phiên bản>_universal.dmg` |
+| macOS 13.3 trở lên (Apple Silicon và Intel) | `Navichicken_<phiên bản>_universal.dmg` |
 | Windows | `Navichicken_<phiên bản>_x64_en-US.msi` |
 | Linux | `Navichicken_<phiên bản>_amd64.AppImage` hoặc `.deb` |
 

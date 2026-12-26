@@ -61,7 +61,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-test-images.sh
-      - run: cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo --exclude nc-app
+      - run: cargo test --workspace --features integration --exclude nc-driver-redis --exclude nc-driver-mongo --exclude nc-app -- --test-threads=1
       # The app's integration tests (the DDL suite starts its own containers):
       # one test at a time.
       - run: cargo test -p nc-app --features integration -- --test-threads=1
