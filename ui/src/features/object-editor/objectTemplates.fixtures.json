@@ -1,0 +1,14 @@
+{
+  "MySql": {
+    "View": "CREATE VIEW new_view AS\nSELECT 1 AS id;\n",
+    "Procedure": "CREATE PROCEDURE new_procedure(IN p_id INT)\nBEGIN\n  SELECT p_id;\nEND\n",
+    "Function": "CREATE FUNCTION new_function(p_value INT)\nRETURNS INT\nDETERMINISTIC\nNO SQL\nBEGIN\n  RETURN p_value;\nEND\n",
+    "Trigger": "CREATE TRIGGER new_trigger\nBEFORE INSERT ON `table_name`\nFOR EACH ROW\nBEGIN\n  -- statements\nEND\n"
+  },
+  "Postgres": {
+    "View": "CREATE VIEW \"s\".new_view AS\nSELECT 1 AS id;\n",
+    "Procedure": "CREATE PROCEDURE \"s\".new_procedure(p_value integer)\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RAISE NOTICE '%', p_value;\nEND;\n$$;\n",
+    "Function": "CREATE FUNCTION \"s\".new_function(p_value integer)\nRETURNS integer\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN p_value;\nEND;\n$$;\n",
+    "Trigger": "CREATE FUNCTION \"s\".new_trigger_fn()\nRETURNS trigger\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$;\n\nCREATE TRIGGER new_trigger\nBEFORE INSERT ON \"s\".\"table_name\"\nFOR EACH ROW\nEXECUTE FUNCTION \"s\".new_trigger_fn();\n"
+  }
+}

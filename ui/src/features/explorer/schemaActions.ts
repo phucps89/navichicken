@@ -1,8 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { create } from "zustand";
-import { openTableDesignTab } from "@/app/tabActions";
+import { openObjectEditTab, openTableDesignTab } from "@/app/tabActions";
 import { useTabs } from "@/app/tabsStore";
+import { loadObjectState } from "@/features/object-editor/queries";
+import { templateFor } from "@/features/object-editor/objectTemplates";
 import { gatedCall } from "@/features/safety/useGatedCall";
 import type { TableDesignState } from "@/features/table-design/designTabState";
 import { i18n } from "@/i18n";
@@ -13,6 +15,7 @@ import {
   type DdlApplyReport_Serialize,
   type DriverInfoView,
   type GatedOutcome_Serialize,
+  type ObjectKind,
   type ObjectOp_Deserialize,
   type ObjectRef_Serialize,
   type TableDesign_Serialize,
@@ -96,10 +99,19 @@ export function markDesignTabsStale(connId: string, table: TableRef_Serialize, w
   }
 }
 
-/**
- * Marks the open tabs inside a dropped database (or its `schema`) as dropped.
- * Nothing shows the mark on an `object_edit` tab yet (Task 21).
- */
+/** Marks the open editors of a dropped object (and of a dropped table's triggers) as dropped. */
+function markObjectTabsDropped(connId: string, dropped: ObjectRef_Serialize) {
+  const { tabs, update } = useTabs.getState();
+  for (const tab of tabs) {
+    const object = tab.objectEdit?.edit.original;
+    if (tab.connId !== connId || !object || object.database !== dropped.database || object.schema !== dropped.schema) continue;
+    const same = object.kind === dropped.kind && object.name === dropped.name && object.signature === dropped.signature;
+    const trigger = dropped.kind === "Table" && object.kind === "Trigger" && object.parent === dropped.name;
+    if (same || trigger) update(tab.id, { designStale: "dropped" });
+  }
+}
+
+/** Marks the open tabs inside a dropped database (or its `schema`) as dropped. */
 function markDroppedInside(connId: string, database: string, schema?: string) {
   const { tabs, update } = useTabs.getState();
   for (const tab of tabs) {
@@ -110,12 +122,14 @@ function markDroppedInside(connId: string, database: string, schema?: string) {
   }
 }
 
-/** Drops a table, view or routine (a Postgres overload by its `signature`). */
+/** Drops a table, view, routine or trigger (a Postgres overload by its `signature`). */
 export async function dropObject(client: QueryClient, connection: ConnectionView_Serialize, obj: ObjectRef_Serialize) {
   const connId = connection.config.id;
   try {
     const ran = await applyOp(client, connection, (token) => call(commands.dropObject(connId, obj, token)));
-    if (ran && obj.kind === "Table") {
+    if (!ran) return;
+    markObjectTabsDropped(connId, obj);
+    if (obj.kind === "Table") {
       markDesignTabsStale(connId, { database: obj.database, schema: obj.schema, name: obj.name }, "dropped");
     }
   } catch (e) {
@@ -205,6 +219,30 @@ export async function designTable(t: TFunction, connId: string, table: TableRef_
 export async function newTable(t: TFunction, connId: string, database: string, schema: string | null) {
   try {
     openTableDesignTab(t, connId, designState(await call(commands.newTableDesign(connId, database, schema)), true));
+  } catch (e) {
+    failed(e);
+  }
+}
+
+/** Opens the editor of a new object, starting from its template. */
+export function newObject(
+  t: TFunction,
+  connection: ConnectionView_Serialize,
+  kind: ObjectKind,
+  database: string,
+  schema: string | null,
+) {
+  const text = templateFor(connection.config.kind, kind, { database, schema });
+  openObjectEditTab(t, connection.config.id, {
+    mode: "new",
+    edit: { original: null, kind, database, schema, text, original_fingerprint: null },
+  });
+}
+
+/** Opens the editor of an existing view, routine or trigger. */
+export async function editObject(t: TFunction, connId: string, object: ObjectRef_Serialize) {
+  try {
+    openObjectEditTab(t, connId, await loadObjectState(connId, object));
   } catch (e) {
     failed(e);
   }

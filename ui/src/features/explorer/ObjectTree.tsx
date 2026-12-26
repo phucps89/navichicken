@@ -16,13 +16,30 @@ import { useErrorText } from "@/ipc/client";
 import { handleShortcuts, matches } from "@/lib/shortcuts";
 import { useExplorerUi } from "./explorerStore";
 import { ObjectKindIcon } from "./objectKindIcon";
-import { designTable, dropDatabase, dropObject, newTable, supportsDdl, useSchemaDialogs } from "./schemaActions";
+import {
+  designTable,
+  dropDatabase,
+  dropObject,
+  editObject,
+  newObject,
+  newTable,
+  supportsDdl,
+  useSchemaDialogs,
+} from "./schemaActions";
 import { DatabaseSavedQueries } from "@/features/saved-queries/SavedQueriesPanel";
 import { explorerKeys, useDatabases, useObjects, useSchemas } from "./queries";
 import { type ConnectionHits, type DatabaseHit, MAX_DATABASES } from "./search";
 
 const MYSQL_KINDS: ObjectKind[] = ["Table", "View", "Procedure", "Function", "Trigger"];
 const PG_KINDS: ObjectKind[] = ["Table", "View", "Sequence", "Function", "Procedure", "Trigger"];
+/** The kinds the object editor creates and edits. */
+const EDITABLE_KINDS: ReadonlySet<ObjectKind> = new Set(["View", "Procedure", "Function", "Trigger"]);
+
+/** An object group's kind and where its "New…" creates. */
+interface Group {
+  kind: ObjectKind;
+  schema: string | null;
+}
 
 const rowClass =
   "flex w-full cursor-default items-center gap-1.5 rounded-sm py-0.5 pr-1 text-sm outline-none select-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring";
@@ -238,7 +255,7 @@ function copy(text: string) {
 }
 
 /** The operations that change the node's objects. */
-function DdlMenuItems({ db, obj, tables }: { db: string; obj?: ObjectRef_Serialize; tables?: { schema: string | null } }) {
+function DdlMenuItems({ db, obj, group }: { db: string; obj?: ObjectRef_Serialize; group?: Group }) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const connection = useContext(DdlConnection);
@@ -253,7 +270,10 @@ function DdlMenuItems({ db, obj, tables }: { db: string; obj?: ObjectRef_Seriali
   );
   const newTableItem = (schema: string | null) => item("new_table", () => void newTable(t, connId, db, schema));
   const items: ReactNode[] = [];
-  if (tables) items.push(newTableItem(tables.schema));
+  if (group?.kind === "Table") items.push(newTableItem(group.schema));
+  else if (group && EDITABLE_KINDS.has(group.kind)) {
+    items.push(item("new_object", () => newObject(t, connection, group.kind, db, group.schema)));
+  }
   if (obj?.kind === "Table") {
     const table = { database: obj.database, schema: obj.schema, name: obj.name };
     items.push(
@@ -261,9 +281,12 @@ function DdlMenuItems({ db, obj, tables }: { db: string; obj?: ObjectRef_Seriali
       item("rename_table", () => open({ kind: "rename_table", connection, table })),
       item("drop_table", () => void dropObject(client, connection, obj), true),
     );
-  } else if (obj?.kind === "Function" || obj?.kind === "Procedure") {
+  } else if (obj && EDITABLE_KINDS.has(obj.kind)) {
     const name = typeof obj.signature === "string" ? `${obj.name}(${obj.signature})` : obj.name;
-    items.push(item("drop_routine", () => void dropObject(client, connection, obj), true, name));
+    items.push(
+      item("edit_object", () => void editObject(t, connId, obj)),
+      item("drop_routine", () => void dropObject(client, connection, obj), true, name),
+    );
   } else if (obj?.kind === "Database") {
     items.push(
       ...(pg
@@ -292,8 +315,8 @@ function NodeMenu(props: {
   db: string;
   obj?: ObjectRef_Serialize;
   copyName: string;
-  /** Set on the "Tables" group: where its "New table" creates. */
-  tables?: { schema: string | null };
+  /** Set on an object group. */
+  group?: Group;
 }) {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -306,7 +329,7 @@ function NodeMenu(props: {
       {obj ? <ContextMenuItem onSelect={() => openDdlTab(connId, obj)}>{t("explorer.menu.view_ddl")}</ContextMenuItem> : null}
       <ContextMenuItem onSelect={() => openQueryTab(t, connId, db)}>{t("explorer.menu.new_query")}</ContextMenuItem>
       <ContextMenuItem onSelect={() => copy(props.copyName)}>{t("explorer.menu.copy_name")}</ContextMenuItem>
-      <DdlMenuItems db={db} obj={obj} tables={props.tables} />
+      <DdlMenuItems db={db} obj={obj} group={props.group} />
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={() => void client.invalidateQueries({ queryKey: explorerKeys.connection(connId) })}>
         {t("explorer.menu.refresh")}
@@ -432,7 +455,7 @@ function KindGroup(props: { connId: string; db: string; schema: string | null; k
       kind={kind}
       label={label}
       onRefresh={refresh}
-      menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} tables={kind === "Table" ? { schema } : undefined} />}
+      menu={<NodeMenu connId={connId} db={db} copyName={t(`explorer.kind.${kind}`)} group={{ kind, schema }} />}
     >
       <Status depth={depth} loading={objects.isPending} error={objects.error ? errorText(objects.error) : null} />
       {objects.data?.map((obj) => (

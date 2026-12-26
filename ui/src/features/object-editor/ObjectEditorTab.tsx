@@ -1,0 +1,364 @@
+import { Compartment, EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertDialog } from "radix-ui";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { openQueryTab } from "@/app/tabActions";
+import { useTabGuard } from "@/app/tabGuards";
+import { type Tab, useTabs } from "@/app/tabsStore";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ConnectionClosedBar, useConnectionUsable } from "@/features/connections/ConnectionClosed";
+import { useConnections } from "@/features/connections/queries";
+import { explorerKeys } from "@/features/explorer/queries";
+import { DdlLabels } from "@/features/safety/ConfirmDialog";
+import { EnvBadge } from "@/features/safety/EnvBadge";
+import { envStyles } from "@/features/safety/envStyles";
+import { useGatedCall } from "@/features/safety/useGatedCall";
+import { baseExtensions, sqlLanguage } from "@/features/sql-editor/editorSetup";
+import {
+  commands,
+  type DataSourceKind,
+  type IpcError_Serialize,
+  type ObjectEdit_Serialize,
+  type ObjectPreview_Serialize,
+  type ObjectRef_Serialize,
+} from "@/ipc/bindings";
+import { call, IpcErrorException, useErrorText } from "@/ipc/client";
+import { cn } from "@/lib/utils";
+import { loadObjectState } from "./queries";
+
+const codeOf = (e: unknown) =>
+  e instanceof IpcErrorException ? e.error.code : (e as IpcError_Serialize | null | undefined)?.code;
+
+/**
+ * The editor of one view, routine or trigger. The text lives in the tab, so
+ * autosave keeps it. Apply previews first, then sends exactly the previewed
+ * edit through the safety gate. After a success the tab reads the object's
+ * text and fingerprint again.
+ */
+export function ObjectEditorTab({ tab, active }: { tab: Tab; active: boolean }) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const client = useQueryClient();
+  const connection = useConnections().data?.find((c) => c.config.id === tab.connId);
+  const usable = useConnectionUsable(tab.connId);
+  const [busy, setBusy] = useState(false);
+  const [previewed, setPreviewed] = useState<{ edit: ObjectEdit_Serialize; preview: ObjectPreview_Serialize } | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [warnings, setWarnings] = useState<IpcError_Serialize[]>([]);
+  const [partial, setPartial] = useState<{ executed: number; total: number } | null>(null);
+  // The dropped object's definition that the server could not take back: kept until an apply succeeds.
+  const [recovery, setRecovery] = useState<{ ddl: string; error: IpcError_Serialize } | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  // Applied, but not read again: the tab's fingerprint is out of date.
+  const [unreloaded, setUnreloaded] = useState<ObjectRef_Serialize | null>(null);
+  const [askReload, setAskReload] = useState(false);
+  useTabGuard({ pendingEdits: busy || recovery !== null });
+
+  const gated = useGatedCall(
+    (token: string | null, edit: ObjectEdit_Serialize) => call(commands.applyObjectDdl(tab.connId!, edit, token)),
+    connection!,
+  );
+
+  const state = tab.objectEdit;
+  if (!state) return null;
+  const { edit } = state;
+  const connId = tab.connId;
+  const readOnly = connection?.config.read_only ?? false;
+  const env = connection ? envStyles(connection.config.environment) : null;
+  const target = unreloaded ?? edit.original;
+  const canApply =
+    active && usable && connId !== null && connection !== undefined && !readOnly && !busy && !tab.designStale && !unreloaded && edit.text.trim() !== "";
+
+  // Read from the store at call time: these run across awaits.
+  const setText = (text: string) => {
+    const current = useTabs.getState().tabs.find((other) => other.id === tab.id)?.objectEdit;
+    if (current && current.edit.text !== text) {
+      useTabs.getState().update(tab.id, { objectEdit: { ...current, edit: { ...current.edit, text } } });
+    }
+  };
+
+  const reload = async (object: ObjectRef_Serialize) => {
+    setBusy(true);
+    try {
+      const next = await loadObjectState(connId!, object);
+      useTabs.getState().update(tab.id, {
+        objectEdit: next,
+        title: t("object_editor.tab_title", { name: object.name }),
+        designStale: undefined,
+      });
+      setUnreloaded(null);
+      setError(null);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clear = () => {
+    setError(null);
+    setWarnings([]);
+    setPartial(null);
+  };
+
+  const preview = async () => {
+    clear();
+    setBusy(true);
+    try {
+      setPreviewed({ edit, preview: await call(commands.previewObjectDdl(connId!, edit)) });
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!previewed) return;
+    setPreviewed(null);
+    setBusy(true);
+    const refreshTree = () => void client.invalidateQueries({ queryKey: explorerKeys.connection(connId!) });
+    try {
+      const report = await gated(previewed.edit);
+      if (!report) return;
+      refreshTree();
+      setWarnings(report.warnings);
+      const { failure } = report;
+      if (failure) {
+        setError(failure.error);
+        const { original_ddl: ddl, error } = failure;
+        if (ddl !== null && error.params.restored !== "true") {
+          setRecovery({ ddl, error });
+          setRecoveryOpen(true);
+          // The tab was closed meanwhile: this may be the only copy of the dropped object.
+          if (!useTabs.getState().tabs.some((other) => other.id === tab.id)) openQueryTab(t, connId!, previewed.edit.database, ddl);
+        } else if (ddl === null && report.executed > 0) {
+          setPartial({ executed: report.executed, total: report.total });
+        }
+        return;
+      }
+      setRecovery(null);
+      const misplaced = report.warnings.some((w) => w.code === "ddl.object_not_where_expected");
+      if (previewed.edit.original === null && misplaced) return;
+      const { identity } = previewed.preview;
+      setUnreloaded(identity);
+      await reload(identity);
+    } catch (e) {
+      refreshTree();
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const name = edit.original
+    ? [edit.original.schema ?? edit.database, edit.original.name].join(".")
+    : t("object_editor.new_tab_title");
+  const changed = codeOf(error) === "ddl.object_changed_on_server";
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className={cn("flex items-center gap-2 border-t-2 border-b px-2 py-1 text-xs", env?.border)}>
+        <h2 className="truncate font-medium">{t("object_editor.title", { kind: t(`explorer.kind_one.${edit.kind}`), name })}</h2>
+        {connection ? <EnvBadge environment={connection.config.environment} /> : null}
+        <Button type="button" size="sm" className="ml-auto" disabled={!canApply} onClick={() => void preview()}>
+          {t("object_editor.apply")}
+        </Button>
+      </div>
+      <ConnectionClosedBar connId={connId} />
+      {readOnly ? (
+        <p role="note" className="border-b bg-muted/40 px-2 py-1 text-xs text-destructive">
+          {t("errors.safety.read_only_blocked")}
+        </p>
+      ) : null}
+      <div className="grid max-h-40 gap-1 overflow-auto px-2 text-xs empty:hidden">
+        {tab.designStale ? (
+          <div className="flex flex-wrap items-center gap-2 rounded border border-amber-500 px-2 py-1">
+            <span className="flex-1">{t("object_editor.stale_dropped")}</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => useTabs.getState().close(tab.id)}>
+              {t("common.close")}
+            </Button>
+          </div>
+        ) : null}
+        {busy ? <p className="font-medium">{t("object_editor.working")}</p> : null}
+        {error ? (
+          <p role="alert" className="break-words text-destructive">
+            {errorText(error)}
+          </p>
+        ) : null}
+        {partial ? <p className="font-medium text-amber-700">{t("object_editor.partially_applied", partial)}</p> : null}
+        {warnings.map((warning, i) => (
+          <p key={i} role="status" className="text-amber-700">
+            {errorText(warning)}
+          </p>
+        ))}
+        {unreloaded && !busy ? <p className="text-amber-700">{t("object_editor.not_reloaded")}</p> : null}
+        <div className="flex gap-2 empty:hidden">
+          {target && (changed || (unreloaded && !busy)) ? (
+            <Button type="button" size="sm" variant="outline" disabled={busy || !usable} onClick={() => setAskReload(true)}>
+              {t("object_editor.reload")}
+            </Button>
+          ) : null}
+          {recovery ? (
+            <Button type="button" size="sm" variant="outline" onClick={() => setRecoveryOpen(true)}>
+              {t("object_editor.show_original")}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <SqlText kind={connection?.config.kind} text={edit.text} readOnly={busy} onChange={setText} />
+
+      <ConfirmDialog
+        open={askReload}
+        title={t("object_editor.reload_title")}
+        description={t("object_editor.reload_description")}
+        confirmLabel={t("object_editor.reload")}
+        pending={busy}
+        error={null}
+        onConfirm={() => {
+          setAskReload(false);
+          if (target) void reload(target);
+        }}
+        onOpenChange={setAskReload}
+      />
+
+      <Dialog
+        open={previewed !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreviewed(null);
+        }}
+      >
+        <DialogContent className="max-h-[calc(100%-2rem)] overflow-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("object_editor.preview_title")}</DialogTitle>
+            <DialogDescription>{t("object_editor.preview_description")}</DialogDescription>
+          </DialogHeader>
+          {previewed ? (
+            <div className="grid min-w-0 gap-2 text-xs">
+              {previewed.preview.recreates ? (
+                <p className="font-medium text-destructive">{t("object_editor.recreates_warning")}</p>
+              ) : null}
+              {previewed.preview.probe !== null ? <p>{t("object_editor.probe_note", { object: previewed.preview.probe })}</p> : null}
+              {previewed.preview.definer_check !== null ? (
+                <p>{t("object_editor.definer_check", { definer: previewed.preview.definer_check })}</p>
+              ) : null}
+              <ol aria-label={t("object_editor.statements")} className="grid max-h-80 gap-2 overflow-auto">
+                {previewed.preview.statements.map((statement, i) => (
+                  <li key={i} className="rounded border px-2 py-1">
+                    <pre className="font-mono break-all whitespace-pre-wrap">{statement.sql}</pre>
+                    <DdlLabels ddl={statement} />
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPreviewed(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="button" onClick={() => void apply()}>
+              {t("object_editor.apply")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* An alert dialog: a click outside does not throw the definition away. */}
+      <AlertDialog.Root open={recovery !== null && recoveryOpen} onOpenChange={setRecoveryOpen}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-50 bg-black/50" />
+          <AlertDialog.Content
+            role="dialog"
+            className="fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100%-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 overflow-auto rounded-lg border bg-background p-6 shadow-lg outline-none sm:max-w-2xl"
+          >
+            <AlertDialog.Title className="text-lg leading-none font-semibold">{t("object_editor.recreate_failed")}</AlertDialog.Title>
+            <AlertDialog.Description className="text-sm break-words text-destructive">
+              {recovery ? errorText(recovery.error) : null}
+            </AlertDialog.Description>
+            <pre className="max-h-80 overflow-auto rounded border px-2 py-1 font-mono text-xs break-all whitespace-pre-wrap">
+              {recovery?.ddl}
+            </pre>
+            <div className="flex flex-wrap justify-end gap-2">
+              <AlertDialog.Cancel className={buttonVariants({ variant: "outline" })}>{t("common.close")}</AlertDialog.Cancel>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void navigator.clipboard?.writeText(recovery?.ddl ?? "").catch(() => undefined)}
+              >
+                {t("object_editor.copy")}
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setRecoveryOpen(false);
+                  if (recovery && connId) openQueryTab(t, connId, edit.database, recovery.ddl);
+                }}
+              >
+                {t("object_editor.open_in_editor")}
+              </Button>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+    </div>
+  );
+}
+
+/** The SQL editor on `text`; a `text` that differs from the editor's (a reload) replaces it. */
+function SqlText({
+  kind,
+  text,
+  readOnly,
+  onChange,
+}: {
+  kind: DataSourceKind | undefined;
+  text: string;
+  readOnly: boolean;
+  onChange: (text: string) => void;
+}) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const view = useRef<EditorView | null>(null);
+  const [locked] = useState(() => new Compartment());
+  const latest = useRef({ text, onChange });
+  useLayoutEffect(() => {
+    latest.current = { text, onChange };
+  });
+
+  useEffect(() => {
+    if (!host.current) return;
+    const v = new EditorView({
+      parent: host.current,
+      state: EditorState.create({
+        doc: latest.current.text,
+        extensions: [
+          ...baseExtensions(false),
+          sqlLanguage(kind, {}),
+          locked.of([]),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged) latest.current.onChange(update.state.doc.toString());
+          }),
+        ],
+      }),
+    });
+    view.current = v;
+    return () => {
+      view.current = null;
+      v.destroy();
+    };
+  }, [kind, locked]);
+
+  useEffect(() => {
+    const v = view.current;
+    if (v && v.state.doc.toString() !== text) v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
+  }, [text, kind]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: locked.reconfigure(EditorState.readOnly.of(readOnly)) });
+  }, [readOnly, kind, locked]);
+
+  return <div ref={host} className="min-h-0 flex-1 overflow-hidden" />;
+}

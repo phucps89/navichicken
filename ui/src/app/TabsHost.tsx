@@ -12,6 +12,7 @@ import { useConnections } from "@/features/connections/queries";
 import { DdlViewer } from "@/features/explorer/DdlViewer";
 import { CollectionKindIcon, ObjectKindIcon, objectKindIcon } from "@/features/explorer/objectKindIcon";
 import { MongoCollectionTab } from "@/features/mongo/MongoCollectionTab";
+import { ObjectEditorTab } from "@/features/object-editor/ObjectEditorTab";
 import { MongoQueryTab } from "@/features/mongo/MongoQueryTab";
 import { RedisTab } from "@/features/redis/RedisTab";
 import { envStyles } from "@/features/safety/envStyles";
@@ -161,7 +162,6 @@ export function TabsHost() {
 }
 
 function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
-  const { t } = useTranslation();
   switch (tab.kind) {
     case "sql":
       return <SqlEditorTab tab={tab} active={active} />;
@@ -178,7 +178,7 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
     case "table_design":
       return <TableDesignTab tab={tab} active={active} />;
     case "object_edit":
-      return <p className="p-6 text-center text-muted-foreground">{t("object_editor.placeholder")}</p>;
+      return <ObjectEditorTab tab={tab} active={active} />;
   }
 }
 

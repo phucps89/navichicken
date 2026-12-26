@@ -12,6 +12,7 @@ import { GatedCallHost } from "@/features/safety/ConfirmDialog";
 import { useGatedDialogs } from "@/features/safety/useGatedCall";
 import { designState } from "@/features/table-design/designTabState.fixtures";
 import { useSchemaDialogs } from "./schemaActions";
+import { templateFor } from "@/features/object-editor/objectTemplates";
 
 const t = i18n.getFixedT("en");
 
@@ -80,6 +81,8 @@ beforeEach(async () => {
         if (cmd === "load_table_model") return loaded;
         return { ...loaded, table: { ...designState.draft, table: { database, schema: null, name: "" } } };
       }
+      case "object_edit_source":
+        return { text: "CREATE VIEW v AS SELECT 1", fingerprint: "f1" };
       case "drop_object":
       case "drop_database":
         return outcomes.shift() ?? done();
@@ -98,6 +101,7 @@ beforeEach(async () => {
         if (scope?.kind === "Function") {
           return ["integer", "text"].map((signature) => ({ kind: "Function", database: scope.database, schema: "public", name: "f", parent: null, signature }));
         }
+        if (scope?.kind === "View") return [{ kind: "View", database: scope.database, schema: scope.schema ?? null, name: "v", parent: null, signature: null }];
         if (scope?.kind !== "Table") return [];
         return [{ kind: "Table", database: scope.database, schema: scope.schema ?? null, name: "users", parent: null, signature: null }];
       default:
@@ -360,5 +364,63 @@ describe("ObjectTree DDL menus", () => {
     await user.click(item("explorer.menu.drop_table")!);
     expect(await screen.findByRole("alertdialog")).toHaveTextContent(t("errors.safety.read_only_blocked"));
     expect(useTabs.getState().tabs.find((x) => x.id === id)?.designStale).toBeUndefined();
+  });
+
+  it("ObjectTree_group_new_opens_template_tab", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    await user.click(await screen.findByRole("treeitem", { name: "public" }));
+    await openMenu(t("explorer.kind.Procedure"));
+    await waitFor(() => expect(item("explorer.menu.new_object")).toBeInTheDocument());
+    await user.click(item("explorer.menu.new_object")!);
+    expect(useTabs.getState().tabs[0]).toMatchObject({
+      kind: "object_edit",
+      database: "shop",
+      objectEdit: {
+        mode: "new",
+        edit: {
+          original: null,
+          kind: "Procedure",
+          database: "shop",
+          schema: "public",
+          text: templateFor("Postgres", "Procedure", { database: "shop", schema: "public" }),
+          original_fingerprint: null,
+        },
+      },
+    });
+    await openMenu(t("explorer.kind.Sequence"));
+    expect(item("explorer.menu.new_object")).not.toBeInTheDocument();
+  });
+
+  it("ObjectTree_pg_overloads_show_signature", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("Postgres")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    await user.click(await screen.findByRole("treeitem", { name: "public" }));
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.Function") }));
+    expect(await screen.findByRole("treeitem", { name: "f (integer)" })).toBeInTheDocument();
+    await openMenu("f (text)");
+    await user.click(item("explorer.menu.edit_object")!);
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
+    const object = { kind: "Function", database: "shop", schema: "public", name: "f", parent: null, signature: "text" };
+    expect(calls.find((c) => c.cmd === "object_edit_source")?.args.object).toEqual(object);
+    expect(useTabs.getState().tabs[0]!.objectEdit).toEqual({
+      mode: "edit",
+      edit: { original: object, kind: "Function", database: "shop", schema: "public", text: "CREATE VIEW v AS SELECT 1", original_fingerprint: "f1" },
+    });
+  });
+
+  it("drops a view from its node and marks its open editor", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
+    await user.click(await screen.findByRole("treeitem", { name: "shop" }));
+    await user.click(await screen.findByRole("treeitem", { name: t("explorer.kind.View") }));
+    await openMenu("v");
+    await user.click(item("explorer.menu.edit_object")!);
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(1));
+    await openMenu("v");
+    await user.click(item("explorer.menu.drop_routine", "v")!);
+    await waitFor(() => expect(useTabs.getState().tabs[0]!.designStale).toBe("dropped"));
   });
 });
