@@ -26,7 +26,7 @@ use nc_core::model::SchemaChange;
 use nc_core::sql::{DangerReason, classify_with};
 use nc_core::{
     Environment, ExecOptions, LexerMode, NcError, NcResult, ResultBuffer, SessionOptions,
-    SqlDialect, SqlFlavor, SqlSession, StatementKind, codes,
+    SqlDialect, SqlFlavor, SqlSession, StatementKind, Value, codes,
 };
 use nc_profile::ProfileSettingsRepo;
 use serde::Serialize;
@@ -367,7 +367,7 @@ const NAME_EXISTS: [&str; 2] = ["42P07", "42710"];
 
 /// Whether a statement that failed with `e` may still have run (or still
 /// be running): the client timed out, or the connection was lost.
-fn outcome_unknown(e: &NcError) -> bool {
+pub(super) fn outcome_unknown(e: &NcError) -> bool {
     e.code == codes::RUN_TIMEOUT || e.code == codes::SESSION_CONNECTION_LOST
 }
 
@@ -382,6 +382,11 @@ struct ApplySession {
 
 impl ApplySession {
     async fn run(&mut self, sql: &str) -> NcResult<()> {
+        self.query(sql).await.map(|_| ())
+    }
+
+    /// Runs `sql`; what it returned.
+    async fn query(&mut self, sql: &str) -> NcResult<ResultBuffer> {
         let canceller = self.session.canceller();
         let mut buffer = ResultBuffer::new(self.limits.0, self.limits.1);
         let opts = ExecOptions::default();
@@ -391,7 +396,7 @@ impl ApplySession {
             canceller.as_ref(),
         )
         .await;
-        self.settle(res)
+        self.settle(res).map(|()| buffer)
     }
 
     async fn begin(&mut self) -> NcResult<()> {
@@ -435,6 +440,23 @@ impl DdlSession {
     /// probe and restore).
     pub(super) async fn run(&mut self, sql: &str) -> NcResult<()> {
         self.apply.run(sql).await
+    }
+
+    /// The first value `sql` returned as text (`None`: no row, or `NULL`).
+    pub(super) async fn query_text(&mut self, sql: &str) -> NcResult<Option<String>> {
+        let buffer = self.apply.query(sql).await?;
+        let cell = buffer
+            .into_results()
+            .into_iter()
+            .next()
+            .and_then(|r| r.rows.into_iter().next())
+            .and_then(|row| row.into_iter().next());
+        Ok(match cell {
+            Some(Value::Text(s)) => Some(s),
+            Some(Value::Bytes(b)) => Some(String::from_utf8_lossy(&b).into_owned()),
+            Some(Value::Null) | None => None,
+            Some(other) => Some(other.to_display_string()),
+        })
     }
 
     /// See [`nc_core::SqlSession::refresh_lexer_mode`].

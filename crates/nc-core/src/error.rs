@@ -420,18 +420,26 @@ pub mod codes {
     /// the app does not set; `params.definer`.
     pub const DDL_DEFINER_NOT_ALLOWED: &str = "ddl.definer_not_allowed";
     /// The new object definition failed its trial run; the original is
-    /// untouched. `params.object`.
+    /// untouched. `params.object` (the trial copy's name);
+    /// `params.reason = outcome_unknown` when the trial `CREATE` timed out
+    /// or lost its connection and the copy may be left on the server.
     pub const DDL_PROBE_FAILED: &str = "ddl.probe_failed";
     /// Recreating the object failed after it was dropped; `params.object`,
     /// `params.statement` (1-based, the statement that failed),
     /// `params.restored` (`"true"` when the app ran the original
     /// definition again and it succeeded, else `"false"`) and
-    /// `params.reason`: `restored`, or `drop_outcome_unknown` when the
-    /// `DROP` itself timed out or lost its connection (the object may be
-    /// gone; no restore was tried); absent when the restore failed or
-    /// could not be sent (the server's messages are in `detail`). The original definition is in
+    /// `params.reason`: `restored`; `drop_outcome_unknown` when the `DROP`
+    /// itself timed out or lost its connection (the object may be gone);
+    /// `create_outcome_unknown` when the `CREATE` did (the new definition
+    /// may be in place; in both cases no restore was tried); absent when
+    /// the restore failed or could not be sent (the server's messages are
+    /// in `detail`). The original definition is in
     /// the failure's `original_ddl`.
     pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// The edited object's definition on the server is no longer the one
+    /// the tab opened (`ObjectEdit::original_fingerprint`): someone changed
+    /// it. Nothing was run. `params.object`.
+    pub const DDL_OBJECT_CHANGED_ON_SERVER: &str = "ddl.object_changed_on_server";
     /// A recreate plan run without a transaction and without a trial copy
     /// (MySQL triggers) whose original has a `DEFINER` the connection's user
     /// may not set: if the new definition failed after the `DROP`, the

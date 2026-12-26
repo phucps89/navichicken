@@ -1171,6 +1171,7 @@ mod tests {
             database: "shop".into(),
             schema: None,
             text: text.into(),
+            original_fingerprint: None,
         }
     }
 

@@ -1371,6 +1371,7 @@ async fn edit_trigger_roundtrip(
         database: db.database.clone(),
         schema: None,
         text,
+        original_fingerprint: None,
     };
     let server = ServerVersion::parse(&conn.server_info().await.unwrap()).unwrap();
     let plan = MySqlDialect

@@ -1566,6 +1566,7 @@ mod tests {
             database: "app".into(),
             schema: Some("s".into()),
             text: text.into(),
+            original_fingerprint: None,
         };
         plan(
             &edit,
@@ -2047,6 +2048,7 @@ mod tests {
             database: "app".into(),
             schema: Some("s".into()),
             text: stmt.clone(),
+            original_fingerprint: None,
         };
         let e = plan(
             &edit,

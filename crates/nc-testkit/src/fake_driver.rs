@@ -534,11 +534,12 @@ impl FakeDriver {
         self
     }
 
-    /// `object_ddl(object)` returns `text` (the object exists).
+    /// `object_ddl(object)` returns `text` (the object exists), replacing
+    /// an earlier text, as a change on the server would.
     pub fn with_object_ddl(&self, object: ObjectRef, text: &str) -> &Self {
-        lock(&self.state)
-            .object_ddls
-            .push((object, text.to_owned()));
+        let mut st = lock(&self.state);
+        st.object_ddls.retain(|(o, _)| *o != object);
+        st.object_ddls.push((object, text.to_owned()));
         self
     }
 }

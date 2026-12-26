@@ -510,6 +510,7 @@ mod tests {
             database: "shop".into(),
             schema: None,
             text: "CREATE VIEW v AS SELECT 1".into(),
+            original_fingerprint: None,
         };
         let e = dialect
             .plan_object_apply(

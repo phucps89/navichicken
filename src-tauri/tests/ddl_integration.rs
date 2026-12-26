@@ -12,7 +12,7 @@
 
 use nc_app::commands::profile::{self, NewProtectionInput};
 use nc_app::engine::ddl::DdlApplyReport;
-use nc_app::engine::objects::ObjectPreview;
+use nc_app::engine::objects::{ObjectPreview, ObjectSource};
 use nc_app::engine::{
     ConnectionStatus, DesignRequest, Engine, EngineCtx, GatedOutcome, HostKeyPrompt, PromptSink,
     StatusSink, TableDesign, TablePreview,
@@ -321,6 +321,7 @@ impl Setup {
             kind,
             database: self.db.database.clone(),
             text: text.to_owned(),
+            original_fingerprint: None,
         }
     }
 
@@ -334,6 +335,14 @@ impl Setup {
             parent: None,
             signature: None,
         }
+    }
+
+    /// `object`'s text and fingerprint, as an editor tab opens it.
+    async fn edit_source(&self, object: &ObjectRef) -> ObjectSource {
+        self.engine
+            .object_edit_source(self.conn_id, object)
+            .await
+            .unwrap()
     }
 
     async fn preview_edit(&self, edit: &ObjectEdit) -> nc_core::NcResult<ObjectPreview> {
@@ -1830,12 +1839,32 @@ async fn mysql_edit_trigger_definer_not_allowed(kind: DataSourceKind, v: &str) {
 async fn mysql_edit_routine_recreates_without_leftover_probe(kind: DataSourceKind, v: &str) {
     let s = setup(kind, v).await;
     s.sql(&["CREATE PROCEDURE p2() SELECT 1 AS r"]).await;
-    let show = s.text("SHOW CREATE PROCEDURE p2", 2).await;
-    let edit = s.object_edit(
-        Some(s.object(ObjectKind::Procedure, "p2")),
-        ObjectKind::Procedure,
-        &show.replace("SELECT 1", "SELECT 2"),
-    );
+    let p2 = s.object(ObjectKind::Procedure, "p2");
+    // The tab opens p2; then another session changes it.
+    let opened = s.edit_source(&p2).await;
+    s.sql(&["DROP PROCEDURE p2", "CREATE PROCEDURE p2() SELECT 7 AS r"])
+        .await;
+    let stale = ObjectEdit {
+        original_fingerprint: Some(opened.fingerprint),
+        ..s.object_edit(
+            Some(p2.clone()),
+            ObjectKind::Procedure,
+            &opened.text.replace("SELECT 1", "SELECT 2"),
+        )
+    };
+    let e = s.apply_edit(&stale).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_OBJECT_CHANGED_ON_SERVER, "{e:?}");
+    assert_eq!(s.count("CALL p2()").await, 7);
+
+    let source = s.edit_source(&p2).await;
+    let edit = ObjectEdit {
+        original_fingerprint: Some(source.fingerprint),
+        ..s.object_edit(
+            Some(p2),
+            ObjectKind::Procedure,
+            &source.text.replace("SELECT 7", "SELECT 2"),
+        )
+    };
     let preview = s.preview_edit(&edit).await.unwrap();
     assert!(preview.recreates);
     let probe = preview.probe.clone().unwrap();
@@ -1911,11 +1940,109 @@ async fn mysql_failed_trigger_edit_restores_original(kind: DataSourceKind, v: &s
         "{failure:?}"
     );
     assert_eq!(failure.error.params["restored"], "true", "{failure:?}");
+    assert_eq!(failure.error.params["reason"], "restored", "{failure:?}");
     assert_eq!(failure.original_ddl.as_deref(), Some(original.as_str()));
     // Back, unchanged, and it fires.
     assert_eq!(s.text(show, 2).await, original);
     s.sql(&["INSERT INTO rt (a) VALUES (3)"]).await;
     assert_eq!(s.count("SELECT b FROM rt").await, 30);
+    s.finish().await;
+}
+
+async fn mysql_ansi_quotes_objects_keep_their_sql_mode(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    let mut session = s.session().await;
+    // Text that parses only under ANSI_QUOTES.
+    Setup::exec(
+        session.as_mut(),
+        &[
+            "SET SESSION sql_mode = 'ANSI_QUOTES'",
+            "CREATE TABLE qt (\"a\" INT, \"b\" INT)",
+            "CREATE TRIGGER qtrg BEFORE INSERT ON qt FOR EACH ROW SET NEW.\"b\" = NEW.\"a\" * 10",
+            "CREATE PROCEDURE qp() SELECT COUNT(*) FROM \"qt\"",
+        ],
+    )
+    .await;
+    drop(session);
+    let stored = |table: &str, column: &str, name: &str| {
+        format!(
+            "SELECT SQL_MODE FROM information_schema.{table} \
+             WHERE {column}_SCHEMA = DATABASE() AND {column}_NAME = '{name}'"
+        )
+    };
+    let trigger_mode = stored("TRIGGERS", "TRIGGER", "qtrg");
+    let routine_mode = stored("ROUTINES", "ROUTINE", "qp");
+    assert_eq!(s.text(&trigger_mode, 0).await, "ANSI_QUOTES");
+    let show_trigger = "SHOW CREATE TRIGGER qtrg";
+    let trigger = ObjectRef {
+        parent: Some("qt".into()),
+        ..s.object(ObjectKind::Trigger, "qtrg")
+    };
+
+    // An edit the server accepts.
+    let original = s.text(show_trigger, 2).await;
+    let edit = s.object_edit(
+        Some(trigger.clone()),
+        ObjectKind::Trigger,
+        &original.replace("* 10", "* 100"),
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.text(&trigger_mode, 0).await, "ANSI_QUOTES");
+    s.sql(&["INSERT INTO qt (a) VALUES (1)"]).await;
+    assert_eq!(s.count("SELECT MAX(b) FROM qt").await, 100);
+
+    // A body the server rejects after the DROP: the original comes back,
+    // under its own sql_mode.
+    let original = s.text(show_trigger, 2).await;
+    let edit = s.object_edit(
+        Some(trigger),
+        ObjectKind::Trigger,
+        &original.replace("NEW.\"b\" = NEW.\"a\" * 100", "NEW.\"nope\" = 1"),
+    );
+    assert_ne!(edit.text, original);
+    let failure = s
+        .apply_edit(&edit)
+        .await
+        .unwrap()
+        .failure
+        .expect("rejected");
+    assert_eq!(
+        failure.error.code,
+        codes::DDL_RECREATE_FAILED,
+        "{failure:?}"
+    );
+    assert_eq!(failure.error.params["reason"], "restored", "{failure:?}");
+    assert_eq!(s.text(show_trigger, 2).await, original);
+    assert_eq!(s.text(&trigger_mode, 0).await, "ANSI_QUOTES");
+    s.sql(&["INSERT INTO qt (a) VALUES (2)"]).await;
+    assert_eq!(s.count("SELECT MAX(b) FROM qt").await, 200);
+
+    // The routine: an accepted edit keeps its mode.
+    let show_routine = "SHOW CREATE PROCEDURE qp";
+    let qp = s.object(ObjectKind::Procedure, "qp");
+    let original = s.text(show_routine, 2).await;
+    let edit = s.object_edit(
+        Some(qp.clone()),
+        ObjectKind::Procedure,
+        &original.replace("COUNT(*)", "COUNT(*) + 40"),
+    );
+    all_ran(&s.apply_edit(&edit).await.unwrap());
+    assert_eq!(s.text(&routine_mode, 0).await, "ANSI_QUOTES");
+    assert_eq!(s.count("CALL qp()").await, 42);
+    // A body the server rejects is caught by the trial copy before the
+    // DROP (the restore after a routine's failed CREATE is the same code
+    // path as the trigger's, covered by the FakeDriver tests).
+    let original = s.text(show_routine, 2).await;
+    let edit = s.object_edit(
+        Some(qp),
+        ObjectKind::Procedure,
+        &original.replace("FROM \"qt\"", "FROM \"qt\" WHERE"),
+    );
+    let e = s.apply_edit(&edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_PROBE_FAILED, "{e:?}");
+    assert_eq!(s.text(show_routine, 2).await, original);
+    assert_eq!(s.text(&routine_mode, 0).await, "ANSI_QUOTES");
+    assert_eq!(probes_left(&s).await, 0);
     s.finish().await;
 }
 
@@ -1930,11 +2057,22 @@ async fn pg_edit_function_signature_change_drops_old_overload(kind: DataSourceKi
         signature: Some("integer".into()),
         ..s.object(ObjectKind::Function, "f")
     };
-    let edit = s.object_edit(
-        Some(f),
-        ObjectKind::Function,
-        "CREATE FUNCTION f(a bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT a $$",
-    );
+    let text = "CREATE FUNCTION f(a bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT a $$";
+    // The tab opens f(integer); then another session changes it.
+    let opened = s.edit_source(&f).await;
+    s.sql(&["CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS $$ SELECT a + 1 $$"])
+        .await;
+    let stale = ObjectEdit {
+        original_fingerprint: Some(opened.fingerprint),
+        ..s.object_edit(Some(f.clone()), ObjectKind::Function, text)
+    };
+    let e = s.apply_edit(&stale).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_OBJECT_CHANGED_ON_SERVER, "{e:?}");
+    assert_eq!(s.count("SELECT f(1)").await, 2);
+    let edit = ObjectEdit {
+        original_fingerprint: Some(s.edit_source(&f).await.fingerprint),
+        ..s.object_edit(Some(f), ObjectKind::Function, text)
+    };
     let preview = s.preview_edit(&edit).await.unwrap();
     assert!(preview.recreates);
     assert_eq!(preview.identity.signature.as_deref(), Some("bigint"));
@@ -2039,7 +2177,7 @@ async fn pg_edit_view_resolves_names_in_its_schema(kind: DataSourceKind, v: &str
     s.finish().await;
 }
 
-async fn pg_new_view_not_where_expected_is_reported(kind: DataSourceKind, v: &str) {
+async fn pg_new_view_lands_in_the_tab_schema(kind: DataSourceKind, v: &str) {
     let s = setup(kind, v).await;
     s.sql(&["CREATE SCHEMA s3"]).await;
     let in_s3 = |text: &str| ObjectEdit {
@@ -2055,13 +2193,17 @@ async fn pg_new_view_not_where_expected_is_reported(kind: DataSourceKind, v: &st
         );
         assert_eq!(report.warnings[0].params["object"], object);
     };
-    // Unqualified: it lands in the search_path's first schema, not s3.
+    // Unqualified: it lands in the tab's schema, as the plan resolved it;
+    // public.nv, first on the connection's path, is not replaced.
+    s.sql(&["CREATE VIEW public.nv AS SELECT 0 AS x"]).await;
     let report = s
-        .apply_edit(&in_s3("CREATE VIEW nv AS SELECT 1 AS x"))
+        .apply_edit(&in_s3("CREATE OR REPLACE VIEW nv AS SELECT 1 AS x"))
         .await
         .unwrap();
-    not_there(&report, "s3.nv");
-    assert_eq!(s.tables_named("nv").await, 1);
+    all_ran(&report);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(s.count("SELECT x FROM s3.nv").await, 1);
+    assert_eq!(s.count("SELECT x FROM public.nv").await, 0);
     // A temporary view lives in the apply session's pg_temp only.
     let report = s
         .apply_edit(&in_s3("CREATE VIEW pg_temp.tv AS SELECT 1 AS x"))
@@ -2115,6 +2257,7 @@ versions!(
         mysql_edit_routine_recreates_without_leftover_probe,
         mysql_edit_view_uses_or_replace,
         mysql_failed_trigger_edit_restores_original,
+        mysql_ansi_quotes_objects_keep_their_sql_mode,
     ]
 );
 
@@ -2136,7 +2279,7 @@ versions!(
         pg_edit_rename_refused,
         pg_edit_trigger,
         pg_edit_view_resolves_names_in_its_schema,
-        pg_new_view_not_where_expected_is_reported,
+        pg_new_view_lands_in_the_tab_schema,
     ]
 );
 

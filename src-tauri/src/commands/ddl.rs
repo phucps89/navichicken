@@ -5,7 +5,7 @@
 
 use super::{blocking, profile::current};
 use crate::engine::ddl::DdlApplyReport;
-use crate::engine::objects::ObjectPreview;
+use crate::engine::objects::{ObjectPreview, ObjectSource};
 use crate::engine::{DesignRequest, GatedOutcome, TableDesign, TableDesignReload, TablePreview};
 use crate::ipc::error::IpcError;
 use crate::state::AppState;
@@ -261,6 +261,16 @@ pub async fn rename_table(
 ) -> Result<GatedOutcome<DdlApplyReport>, IpcError> {
     let op = ObjectOp::RenameTable { table, new_name };
     apply_object_op(&state, conn_id, op, confirm_token).await
+}
+
+/// An object's definition and fingerprint, for an object editor tab.
+#[tauri::command]
+pub async fn object_edit_source(
+    state: State<'_, AppState>,
+    conn_id: ConnectionId,
+    object: ObjectRef,
+) -> Result<ObjectSource, IpcError> {
+    Ok(state.engine.object_edit_source(conn_id, &object).await?)
 }
 
 /// What applying an object editor's text would run.

@@ -443,6 +443,11 @@ pub struct ObjectEdit {
     pub database: String,
     pub schema: Option<String>,
     pub text: String,
+    /// [`object_fingerprint`] of the original's `object_ddl` text when the
+    /// tab opened it: the apply refuses when the server's text changed
+    /// since. `None` skips the check (drafts saved before it existed).
+    #[serde(default)]
+    pub original_fingerprint: Option<String>,
 }
 
 /// One step of an [`ObjectPlan`], in order.
@@ -675,6 +680,16 @@ pub fn splice(stmt: &str, mut edits: Vec<((usize, usize), String)>) -> String {
         out.replace_range(start..end, &text);
     }
     out
+}
+
+/// The fingerprint of an object's definition: the hex SHA-256 of its
+/// `object_ddl` text ([`ObjectEdit::original_fingerprint`]).
+pub fn object_fingerprint(ddl: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(ddl.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The probe name suffix of an edit: the first 8 hex characters of the

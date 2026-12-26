@@ -20,18 +20,21 @@
 //! that database too. Other sessions are left alone: Postgres then
 //! refuses with SQLSTATE 55006, reported as `ddl.database_in_use`.
 
-use super::ddl::{DdlApplyReport, DdlSession};
+use super::ddl::{DdlApplyReport, DdlSession, outcome_unknown};
 use super::run::GatedOutcome;
 use super::sessions::OpenConnection;
 use super::{Engine, EngineCtx};
 use crate::ipc::error::IpcError;
 use nc_core::ddl::{
     DatabaseOptions, DdlOptions, DdlStatement, LockMode, ObjectEdit, ObjectOp, ObjectPlan,
-    ObjectStep,
+    ObjectStep, object_fingerprint,
 };
 use nc_core::sql::lexer::{TokenKind, tokenize_with};
 use nc_core::sql::split_object_statements;
-use nc_core::{ConnectionId, LexerMode, NcError, NcResult, ObjectRef, SqlFlavor, Value, codes};
+use nc_core::{
+    ConnectionId, LexerMode, NcError, NcResult, ObjectKind, ObjectRef, SqlDialect, SqlFlavor,
+    Value, codes,
+};
 use serde::Serialize;
 use specta::Type;
 
@@ -122,7 +125,31 @@ impl Engine {
     }
 }
 
+/// An object's definition as an editor tab opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ObjectSource {
+    /// `object_ddl`'s text.
+    pub text: String,
+    /// Its [`nc_core::ddl::object_fingerprint`], for
+    /// `ObjectEdit::original_fingerprint`.
+    pub fingerprint: String,
+}
+
 impl Engine {
+    /// `object`'s definition and its fingerprint, for an editor tab.
+    pub async fn object_edit_source(
+        &self,
+        conn_id: ConnectionId,
+        object: &ObjectRef,
+    ) -> NcResult<ObjectSource> {
+        let conn = self.sql_conn(conn_id)?;
+        let text = conn.sql()?.introspector().object_ddl(object).await?;
+        Ok(ObjectSource {
+            fingerprint: object_fingerprint(&text),
+            text,
+        })
+    }
+
     /// What applying `edit` would run (see [`Engine::apply_object_ddl`]):
     /// the same plan, read on a session like the apply's. Nothing runs.
     pub async fn preview_object_ddl(
@@ -163,14 +190,27 @@ impl Engine {
     /// undone). Then [`Engine::run_ddl`].
     ///
     /// Names resolve where the object is: MySQL runs in the original's
-    /// database (new: the edit's); a Postgres edit puts the original's
-    /// schema first on the `search_path` for its transaction.
+    /// database (new: the edit's); Postgres puts the original's schema
+    /// (new: the tab's) first on the `search_path` for its transaction. A
+    /// MySQL routine or trigger edit runs under the `sql_mode` the original
+    /// was stored with (read from `information_schema`, set before the
+    /// text is split, put back after the apply); views keep none, so they
+    /// run under the session's.
+    ///
+    /// An edit whose `original_fingerprint` no longer matches the server's
+    /// `object_ddl` gives `ddl.object_changed_on_server {object}` before a
+    /// session is opened (checked again when a recreate reads the original
+    /// after the confirmation).
     ///
     /// A `CREATE` that failed after its `DROP` ran (MySQL, or any `DROP`
     /// run outside a transaction) gives `ddl.recreate_failed` with the
     /// original DDL in `original_ddl`: the app runs that DDL again right
     /// away (`restored`), except when the `DROP`'s own outcome is unknown
-    /// (`reason = drop_outcome_unknown`). A new object the server does not
+    /// (`reason = drop_outcome_unknown`) or the `CREATE`'s
+    /// (`create_outcome_unknown`). A trial `CREATE` of unknown outcome is
+    /// followed by one `drop`; if that fails too, `ddl.probe_failed` carries
+    /// `reason = outcome_unknown` (the copy may be left). A new object the
+    /// server does not
     /// have where the plan's identity says gives the warning
     /// `ddl.object_not_where_expected`.
     pub async fn apply_object_ddl(
@@ -186,6 +226,7 @@ impl Engine {
             plan,
             opts,
             lexer,
+            sql_mode_set,
         } = self.plan_object_edit(ctx, &conn, &edit).await?;
         let statements = run_statements(&plan);
         let object = display_name(&plan.identity);
@@ -200,7 +241,18 @@ impl Engine {
             lexer,
             &object,
             confirm_token,
-            self.run_object_edit(&conn, &mut session, &edit, &plan, &statements, &opts),
+            async {
+                let mut report = self
+                    .run_object_edit(&conn, &mut session, &edit, &plan, &statements, &opts)
+                    .await?;
+                if sql_mode_set && !session.abandoned() {
+                    // Before anything else could run on the session.
+                    if let Err(e) = session.run("SET SESSION sql_mode = @nc_sql_mode").await {
+                        report.warnings.push(IpcError::from(e));
+                    }
+                }
+                Ok(report)
+            },
         )
         .await
     }
@@ -213,8 +265,16 @@ impl Engine {
         edit: &ObjectEdit,
     ) -> NcResult<PlannedEdit> {
         let opts = self.ddl_options(ctx, conn, LockMode::Safe).await?;
-        let dialect = conn.sql()?.dialect();
+        let sql = conn.sql()?;
+        let dialect = sql.dialect();
         let flavor = dialect.flavor();
+        if let (Some(original), Some(_)) = (&edit.original, &edit.original_fingerprint) {
+            check_unchanged(
+                edit,
+                original,
+                &sql.introspector().object_ddl(original).await?,
+            )?;
+        }
         // Unqualified names in the text resolve in the session's database.
         let database = edit
             .original
@@ -223,6 +283,24 @@ impl Engine {
         let mut session = self
             .open_ddl_session(conn, Some(database).filter(|d| !d.is_empty()), &opts)
             .await?;
+        // A MySQL routine or trigger keeps the sql_mode it was created under:
+        // its text is split, probed, recreated and restored under that mode.
+        let mut sql_mode_set = false;
+        if flavor == SqlFlavor::MySql
+            && let Some(original) = &edit.original
+            && let Some(read) = stored_sql_mode_query(&*dialect, original)
+        {
+            let mode = session.query_text(&read).await?.ok_or_else(|| {
+                NcError::new(codes::OBJECT_NOT_FOUND).with_param("name", &original.name)
+            })?;
+            let mode = dialect.render_literal(&Value::Text(mode));
+            session
+                .run(&format!(
+                    "SET @nc_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = {mode}"
+                ))
+                .await?;
+            sql_mode_set = true;
+        }
         let lexer = session.refresh_lexer_mode().await?;
         let statements: Vec<String> = split_object_statements(&edit.text, flavor, lexer)
             .into_iter()
@@ -245,6 +323,7 @@ impl Engine {
             plan,
             opts,
             lexer,
+            sql_mode_set,
         })
     }
 
@@ -272,10 +351,14 @@ impl Engine {
         let mut warnings = Vec::new();
         if let Some((create, drop, object)) = probe_of(plan) {
             if let Err(e) = session.run(create).await {
-                let detail = e.detail.unwrap_or(e.code);
-                return Err(NcError::new(codes::DDL_PROBE_FAILED)
-                    .with_param("object", object)
-                    .with_detail(detail));
+                let mut error = NcError::new(codes::DDL_PROBE_FAILED).with_param("object", object);
+                // The copy may exist: one drop, so it is not left behind (and
+                // a retry of the same text is not refused by it).
+                if outcome_unknown(&e) && (session.abandoned() || session.run(drop).await.is_err())
+                {
+                    error = error.with_param("reason", "outcome_unknown");
+                }
+                return Err(error.with_detail(e.detail.unwrap_or(e.code)));
             }
             let mut dropped = session.run(drop).await;
             if dropped.is_err() && !session.abandoned() {
@@ -291,7 +374,12 @@ impl Engine {
         }
         // Read before anything is dropped: what a failed recreate restores.
         let original_ddl = match (&edit.original, plan.recreates) {
-            (Some(original), true) => Some(introspector.object_ddl(original).await?),
+            (Some(original), true) => {
+                let ddl = introspector.object_ddl(original).await?;
+                // Confirmed later than the plan was made: checked again.
+                check_unchanged(edit, original, &ddl)?;
+                Some(ddl)
+            }
             _ => None,
         };
         // Without a transaction or a trial copy (MySQL triggers), a DROP may
@@ -307,8 +395,14 @@ impl Engine {
                 NcError::new(codes::DDL_RESTORE_NOT_POSSIBLE).with_param("definer", definer)
             );
         }
+        // Postgres resolves names as the plan did: the original's schema
+        // (new: the tab's) first, then the connection's path.
+        let schema = edit
+            .original
+            .as_ref()
+            .map_or(edit.schema.as_deref(), |o| o.schema.as_deref());
         if session.transactional()
-            && let Some(schema) = edit.original.as_ref().and_then(|o| o.schema.as_deref())
+            && let Some(schema) = schema
         {
             let dialect = sql.dialect();
             let first = dialect.render_literal(&Value::Text(dialect.quote_ident(schema)));
@@ -350,6 +444,43 @@ struct PlannedEdit {
     plan: ObjectPlan,
     opts: DdlOptions,
     lexer: LexerMode,
+    /// The session runs under the original's stored sql_mode; the
+    /// previous one is in `@nc_sql_mode`.
+    sql_mode_set: bool,
+}
+
+/// `ddl.object_changed_on_server` when `ddl`, the original's current text,
+/// is not the one the tab opened (`ObjectEdit::original_fingerprint`).
+fn check_unchanged(edit: &ObjectEdit, original: &ObjectRef, ddl: &str) -> NcResult<()> {
+    match &edit.original_fingerprint {
+        Some(expected) if *expected != object_fingerprint(ddl) => {
+            Err(NcError::new(codes::DDL_OBJECT_CHANGED_ON_SERVER)
+                .with_param("object", display_name(original)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// MySQL: the query reading the `sql_mode` a routine or trigger was stored
+/// under (`None` for views, which keep none).
+fn stored_sql_mode_query(dialect: &dyn SqlDialect, original: &ObjectRef) -> Option<String> {
+    let lit = |s: &str| dialect.render_literal(&Value::Text(s.to_owned()));
+    let (db, name) = (lit(&original.database), lit(&original.name));
+    let routine = |kind: &str| {
+        format!(
+            "SELECT SQL_MODE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {db} \
+             AND ROUTINE_NAME = {name} AND ROUTINE_TYPE = '{kind}'"
+        )
+    };
+    match original.kind {
+        ObjectKind::Procedure => Some(routine("PROCEDURE")),
+        ObjectKind::Function => Some(routine("FUNCTION")),
+        ObjectKind::Trigger => Some(format!(
+            "SELECT SQL_MODE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {db} \
+             AND TRIGGER_NAME = {name}"
+        )),
+        _ => None,
+    }
 }
 
 /// The plan's `Run` statements, in order.
@@ -421,6 +552,10 @@ async fn restore_if_dropped(
     let mut details: Vec<String> = failure.error.detail.take().into_iter().collect();
     let restored = if drop_unknown {
         error = error.with_param("reason", "drop_outcome_unknown");
+        false
+    } else if report.applied.is_none() {
+        // The CREATE may have run: a restore could not tell.
+        error = error.with_param("reason", "create_outcome_unknown");
         false
     } else if session.abandoned() {
         false

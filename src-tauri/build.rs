@@ -90,6 +90,7 @@ const COMMANDS: &[&str] = &[
     "drop_schema",
     "drop_object",
     "rename_table",
+    "object_edit_source",
     "preview_object_ddl",
     "apply_object_ddl",
     "export_result",

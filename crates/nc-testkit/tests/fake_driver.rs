@@ -715,6 +715,7 @@ async fn fake_driver_scripts_object_edit_hooks() {
         database: "shop".into(),
         schema: None,
         text: "CREATE VIEW v AS SELECT 1".into(),
+        original_fingerprint: None,
     };
     let server = ServerVersion {
         product: SqlProduct::MySql,

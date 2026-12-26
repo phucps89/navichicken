@@ -199,6 +199,8 @@ export const commands = {
 	/** Drops a table, view, procedure, function or trigger. */
 	dropObject: (connId: ConnectionId, object: ObjectRef_Deserialize, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("drop_object", { connId, object, confirmToken }, options)),
 	renameTable: (connId: ConnectionId, table: TableRef_Deserialize, newName: string, confirmToken: string | null, options?: InvokeOptions) => typedError<GatedOutcome_Serialize<DdlApplyReport_Serialize>, IpcError_Serialize>(__TAURI_INVOKE("rename_table", { connId, table, newName, confirmToken }, options)),
+	/** An object's definition and fingerprint, for an object editor tab. */
+	objectEditSource: (connId: ConnectionId, object: ObjectRef_Deserialize, options?: InvokeOptions) => typedError<ObjectSource, IpcError_Serialize>(__TAURI_INVOKE("object_edit_source", { connId, object }, options)),
 	/** What applying an object editor's text would run. */
 	previewObjectDdl: (connId: ConnectionId, edit: ObjectEdit_Deserialize, options?: InvokeOptions) => typedError<ObjectPreview_Serialize, IpcError_Serialize>(__TAURI_INVOKE("preview_object_ddl", { connId, edit }, options)),
 	/** Applies an object editor's text through the safety gate. */
@@ -2436,6 +2438,12 @@ export type ObjectEdit_Deserialize = {
 	database: string,
 	schema?: string | null,
 	text: string,
+	/**
+	 *  [`object_fingerprint`] of the original's `object_ddl` text when the
+	 *  tab opened it: the apply refuses when the server's text changed
+	 *  since. `None` skips the check (drafts saved before it existed).
+	 */
+	original_fingerprint?: string | null,
 };
 
 /**
@@ -2448,6 +2456,12 @@ export type ObjectEdit_Serialize = {
 	database: string,
 	schema: string | null,
 	text: string,
+	/**
+	 *  [`object_fingerprint`] of the original's `object_ddl` text when the
+	 *  tab opened it: the apply refuses when the server's text changed
+	 *  since. `None` skips the check (drafts saved before it existed).
+	 */
+	original_fingerprint: string | null,
 };
 
 export type ObjectKind = "Database" | "Schema" | "Table" | "View" | "Procedure" | "Function" | "Trigger" | "Sequence" | "Index";
@@ -2607,6 +2621,17 @@ export type ObjectScope_Serialize = {
 	database: string,
 	schema: string | null,
 	kind: ObjectKind,
+};
+
+/**  An object's definition as an editor tab opens it. */
+export type ObjectSource = {
+	/**  `object_ddl`'s text. */
+	text: string,
+	/**
+	 *  Its [`nc_core::ddl::object_fingerprint`], for
+	 *  `ObjectEdit::original_fingerprint`.
+	 */
+	fingerprint: string,
 };
 
 export type PageRequestInput = PageRequestInput_Serialize | PageRequestInput_Deserialize;
