@@ -291,7 +291,7 @@ export function ColumnsGrid({ design, onEdit, onRestore, locked, issues, suggest
         ))}
       </datalist>
       <div className="overflow-x-auto">
-        <table className="w-full text-left text-sm">
+        <table aria-label={t("table_design.sub.columns")} className="w-full text-left text-sm">
           <thead className="text-xs text-muted-foreground">
             <tr>
               <th className="px-1">{"#"}</th>

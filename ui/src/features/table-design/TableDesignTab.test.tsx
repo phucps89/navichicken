@@ -220,7 +220,7 @@ describe("TableDesignTab", () => {
   it("TableDesignTab_debounces_preview_and_shows_summary", async () => {
     respond = () => preview([], 3);
     await open();
-    expect(await screen.findByText("3 changes · 1 rewrites the table · 0 data loss")).toBeInTheDocument();
+    expect(await screen.findByText("3 changes · 1 rewrites or locks the table · 0 data loss")).toBeInTheDocument();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     requests = [];
     let release: (p: TablePreview_Serialize) => void = () => {};
