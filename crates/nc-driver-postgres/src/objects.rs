@@ -2219,4 +2219,35 @@ mod tests {
             let _ = pg_signature_types(&s);
         }
     }
+
+    /// Guard: the editor's "New…" templates pass the checks an apply runs.
+    /// The texts are a copy of what `ui/src/features/object-editor/objectTemplates.ts`
+    /// produces (a vitest keeps the two equal).
+    #[test]
+    fn editor_templates_pass_the_new_object_checks() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ui/src/features/object-editor/objectTemplates.fixtures.json"
+        ))
+        .unwrap();
+        for (kind, name, parent) in [
+            (ObjectKind::View, "new_view", None),
+            (ObjectKind::Procedure, "new_procedure", None),
+            (ObjectKind::Function, "new_function", None),
+            (ObjectKind::Trigger, "new_trigger", Some("table_name")),
+        ] {
+            let text = fixtures["Postgres"][format!("{kind:?}")].as_str().unwrap();
+            for major in [12, 16] {
+                let id = plan_with(kind, None, text, major).unwrap().identity;
+                assert_eq!(
+                    (
+                        id.kind,
+                        id.schema.as_deref(),
+                        id.name.as_str(),
+                        id.parent.as_deref()
+                    ),
+                    (kind, Some("s"), name, parent)
+                );
+            }
+        }
+    }
 }

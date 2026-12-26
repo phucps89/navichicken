@@ -1995,4 +1995,49 @@ mod tests {
             proptest::prop_assert_eq!(h.name, name);
         }
     }
+
+    /// Guard: the editor's "New…" templates pass the checks an apply runs.
+    /// The texts are a copy of what `ui/src/features/object-editor/objectTemplates.ts`
+    /// produces (a vitest keeps the two equal).
+    #[test]
+    fn editor_templates_pass_the_new_object_checks() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ui/src/features/object-editor/objectTemplates.fixtures.json"
+        ))
+        .unwrap();
+        for (kind, name, parent) in [
+            (ObjectKind::View, "new_view", None),
+            (ObjectKind::Procedure, "new_procedure", None),
+            (ObjectKind::Function, "new_function", None),
+            (ObjectKind::Trigger, "new_trigger", Some("table_name")),
+        ] {
+            let text = fixtures["MySql"][format!("{kind:?}")].as_str().unwrap();
+            let mode = LexerMode::for_flavor(SqlFlavor::MySql);
+            let statements: Vec<String> =
+                nc_core::sql::split_object_statements(text, SqlFlavor::MySql, mode)
+                    .into_iter()
+                    .map(|s| s.text)
+                    .collect();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let edit = ObjectEdit {
+                original: None,
+                kind,
+                database: "shop".into(),
+                schema: None,
+                text: text.into(),
+                original_fingerprint: None,
+            };
+            let p = plan(&edit, &statements, &server(8, 0, 36), mode).unwrap();
+            let id = &p.identity;
+            assert_eq!(
+                (
+                    id.kind,
+                    id.database.as_str(),
+                    id.name.as_str(),
+                    id.parent.as_deref()
+                ),
+                (kind, "shop", name, parent)
+            );
+        }
+    }
 }
