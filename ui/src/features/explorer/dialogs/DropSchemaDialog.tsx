@@ -18,7 +18,7 @@ export function DropSchemaDialog({
   const client = useQueryClient();
   const [cascade, setCascade] = useState(false);
   return (
-    <SchemaForm submitLabel={t("schema_dialogs.drop")} onSubmit={() => dropSchema(client, connection, database, schema, cascade)}>
+    <SchemaForm destructive submitLabel={t("schema_dialogs.drop")} onSubmit={() => dropSchema(client, connection, database, schema, cascade)}>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={cascade} onChange={(e) => setCascade(e.target.checked)} />
         {t("schema_dialogs.cascade")}

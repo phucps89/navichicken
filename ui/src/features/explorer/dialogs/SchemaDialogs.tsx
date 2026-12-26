@@ -14,11 +14,12 @@ export function SchemaDialogs() {
   const { t } = useTranslation();
   const dialog = useSchemaDialogs((s) => s.dialog);
   const show = useSchemaDialogs((s) => s.show);
+  const pending = useSchemaDialogs((s) => s.pending !== null && s.pending === s.dialog);
   if (!dialog) return null;
   const name = dialog.kind === "rename_table" ? dialog.table.name : dialog.kind === "drop_schema" ? dialog.schema : undefined;
   return (
-    <Dialog open onOpenChange={(open) => !open && show(null)}>
-      <DialogContent aria-describedby={undefined}>
+    <Dialog open onOpenChange={(open) => !open && !pending && show(null)}>
+      <DialogContent aria-describedby={undefined} closeDisabled={pending}>
         <DialogHeader>
           <DialogTitle>
             {t(`schema_dialogs.${dialog.kind}_title`, { name: dialog.kind === "alter_database" ? dialog.database : name })}

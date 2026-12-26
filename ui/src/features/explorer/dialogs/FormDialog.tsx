@@ -1,3 +1,4 @@
+import { LoaderCircle } from "lucide-react";
 import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -74,25 +75,29 @@ export function SelectField(props: {
 /**
  * The form of an explorer dialog. `onSubmit` resolves `true` once it ran (the
  * dialog closes), `false` when the gate blocked it or the user cancelled; its
- * error is shown here.
+ * error is shown here. While it is pending the dialog cannot be closed.
  */
-export function SchemaForm(props: { submitLabel: string; disabled?: boolean; onSubmit: () => Promise<boolean>; children: ReactNode }) {
+export function SchemaForm(props: { submitLabel: string; destructive?: boolean; disabled?: boolean; onSubmit: () => Promise<boolean>; children: ReactNode }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const show = useSchemaDialogs((s) => s.show);
   const [error, setError] = useState<unknown>(null);
-  const [pending, setPending] = useState(false);
+  const pending = useSchemaDialogs((s) => s.pending !== null && s.pending === s.dialog);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (pending || props.disabled) return;
     setError(null);
-    setPending(true);
+    // Another dialog may take this one's place before the answer: never close or fill that one.
+    const own = useSchemaDialogs.getState().dialog;
+    const isOwn = () => useSchemaDialogs.getState().dialog === own;
+    useSchemaDialogs.setState({ pending: own });
     try {
-      if (await props.onSubmit()) show(null);
+      if ((await props.onSubmit()) && isOwn()) show(null);
     } catch (err) {
-      setError(err);
+      if (isOwn()) setError(err);
+      else show({ kind: "error", error: err });
     } finally {
-      setPending(false);
+      useSchemaDialogs.setState((s) => (s.pending === own ? { pending: null } : {}));
     }
   };
   return (
@@ -104,10 +109,16 @@ export function SchemaForm(props: { submitLabel: string; disabled?: boolean; onS
         </p>
       ) : null}
       <DialogFooter>
-        <Button type="button" variant="outline" onClick={() => show(null)}>
+        <Button type="button" variant="outline" disabled={pending} onClick={() => show(null)}>
           {t("common.cancel")}
         </Button>
-        <Button type="submit" disabled={pending || props.disabled}>
+        <Button
+          type="submit"
+          variant={props.destructive ? "destructive" : "default"}
+          disabled={pending || props.disabled}
+          aria-busy={pending}
+        >
+          {pending ? <LoaderCircle className="animate-spin" aria-hidden /> : null}
           {props.submitLabel}
         </Button>
       </DialogFooter>

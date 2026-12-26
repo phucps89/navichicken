@@ -298,18 +298,22 @@ describe("ObjectTree DDL menus", () => {
     await user.click(await screen.findByRole("button", { name: t("safety.confirm.confirm") }));
     await waitFor(() => expect(useTabs.getState().tabs.find((x) => x.id === id)?.designStale).toBe("dropped"));
     expect(calls.filter((c) => c.cmd === "drop_object").map((c) => c.args.confirmToken)).toEqual([null, "tk"]);
+    expect(calls.find((c) => c.cmd === "drop_object")?.args.object).toMatchObject({ kind: "Table", database: "shop", schema: null, name: "users" });
     await waitFor(() => expect(listed()).toBeGreaterThan(before));
   });
 
   it("a refused drop says why and leaves the design tab alone", async () => {
-    outcomes = [done({ statement_index: 0, retry_with_lock: false, error: { code: "ddl.database_in_use", params: { database: "shop" }, detail: null } })];
+    outcomes = [done({ statement_index: 0, retry_with_lock: false, error: { code: "ddl.system_object", params: { name: "shop" }, detail: null } })];
     const user = userEvent.setup();
     renderWithProviders(<ObjectTree connection={connection("MySql")} depth={1} />);
-    await openMenu("shop");
-    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.drop_database") }));
+    await openTables(user);
+    const id = useTabs.getState().open({ kind: "table_design", title: "d", connId: "c1", design: designState });
+    await openMenu("users");
+    await user.click(await screen.findByRole("menuitem", { name: t("explorer.menu.drop_table") }));
     await waitFor(() =>
-      expect(useSchemaDialogs.getState().dialog).toMatchObject({ kind: "error", error: { error: { code: "ddl.database_in_use" } } }),
+      expect(useSchemaDialogs.getState().dialog).toMatchObject({ kind: "error", error: { error: { code: "ddl.system_object" } } }),
     );
+    expect(useTabs.getState().tabs.find((x) => x.id === id)?.designStale).toBeUndefined();
   });
 
   it("Design table and New table open the designer on the right table", async () => {

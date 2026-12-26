@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTabs } from "@/app/tabsStore";
@@ -263,6 +263,58 @@ describe("SchemaDialogs", () => {
     await waitFor(() => expect(useSchemaDialogs.getState().dialog).toBeNull());
     expect(marks()).toEqual(["dropped", "dropped", "dropped", undefined]);
     expect(useTabs.getState().tabs.find((x) => x.id === other)?.designStale).toBeUndefined();
+  });
+
+  const refusal = {
+    kind: "done",
+    value: { executed: 0, total: 1, applied: [], failure: { statement_index: 0, retry_with_lock: false, error: { code: "ddl.system_object", params: { name: "mysql" }, detail: null } } },
+  };
+
+  /** Submits a rename whose answer arrives when the returned function is called. */
+  async function submitPending(user: ReturnType<typeof userEvent.setup>) {
+    let answer!: (outcome: unknown) => void;
+    outcomes = [new Promise((resolve) => (answer = resolve))];
+    show({ kind: "rename_table", connection: connection("MySql"), table: designState.table });
+    await user.type(field("new_name"), "2");
+    await user.click(submit("rename"));
+    await waitFor(() => expect(sent("rename_table")).toBeDefined());
+    return answer;
+  }
+
+  it("cannot be closed while pending, and a late refusal stays in the form", async () => {
+    const user = userEvent.setup();
+    const answer = await submitPending(user);
+    const own = useSchemaDialogs.getState().dialog;
+    expect(submit("rename")).toBeDisabled();
+    expect(submit("rename")).toHaveAttribute("aria-busy", "true");
+    for (const name of [t("common.cancel"), t("common.close")]) expect(screen.getByRole("button", { name })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: t("common.cancel") }));
+    await user.click(document.querySelector<HTMLElement>('[data-slot="dialog-overlay"]')!);
+    expect(useSchemaDialogs.getState().dialog).toBe(own);
+    answer(refusal);
+    expect(await screen.findByRole("alert")).toHaveTextContent(t("errors.ddl.system_object", { name: "mysql" }));
+    expect(useSchemaDialogs.getState().dialog).toBe(own);
+    await user.click(screen.getByRole("button", { name: t("common.cancel") }));
+    expect(useSchemaDialogs.getState().dialog).toBeNull();
+  });
+
+  const later: SchemaDialog = { kind: "create_schema", connection: connection("Postgres"), database: "shop" };
+
+  it("a late success closes only its own dialog", async () => {
+    const answer = await submitPending(userEvent.setup());
+    act(() => useSchemaDialogs.getState().show(later));
+    // The dialog that took its place is not held by the other one's submit.
+    expect(screen.getByRole("button", { name: t("common.cancel") })).toBeEnabled();
+    await act(async () => answer(done));
+    expect(useSchemaDialogs.getState().dialog).toBe(later);
+  });
+
+  it("a late refusal of a replaced dialog is still shown", async () => {
+    const answer = await submitPending(userEvent.setup());
+    act(() => useSchemaDialogs.getState().show(later));
+    await act(async () => answer(refusal));
+    expect(useSchemaDialogs.getState().dialog).toMatchObject({ kind: "error", error: { error: { code: "ddl.system_object" } } });
   });
 
   it("keeps the dialog open and shows why the server refused", async () => {

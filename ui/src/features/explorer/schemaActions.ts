@@ -31,8 +31,16 @@ export type SchemaDialog =
   /** A menu action that failed. */
   | { kind: "error"; error: unknown };
 
-export const useSchemaDialogs = create<{ dialog: SchemaDialog | null; show: (dialog: SchemaDialog | null) => void }>((set) => ({
+interface SchemaDialogsState {
+  dialog: SchemaDialog | null;
+  /** The dialog whose submit is in flight: it cannot be closed. */
+  pending: SchemaDialog | null;
+  show: (dialog: SchemaDialog | null) => void;
+}
+
+export const useSchemaDialogs = create<SchemaDialogsState>((set) => ({
   dialog: null,
+  pending: null,
   show: (dialog) => set({ dialog }),
 }));
 
@@ -44,17 +52,21 @@ export function supportsDdl(kind: DataSourceKind, drivers: DriverInfoView[] | un
 
 /**
  * Runs one operation through the safety gate. `false`: the gate blocked it or
- * the user cancelled. The server's refusal throws. Once it ran (or may have),
- * the connection's tree is read again.
+ * the user cancelled. The server's refusal throws. Once it ran, or the call
+ * failed and may have, the connection's tree is read again.
  */
 async function applyOp(
   client: QueryClient,
   connection: ConnectionView_Serialize,
   run: (token: string | null) => Promise<GatedOutcome_Serialize<DdlApplyReport_Serialize>>,
 ): Promise<boolean> {
-  const report = await gatedCall(connection, run);
+  const refresh = () => void client.invalidateQueries({ queryKey: explorerKeys.connection(connection.config.id) });
+  const report = await gatedCall(connection, run).catch((e: unknown) => {
+    refresh();
+    throw e;
+  });
   if (!report) return false;
-  void client.invalidateQueries({ queryKey: explorerKeys.connection(connection.config.id) });
+  refresh();
   if (report.failure) throw new IpcErrorException(report.failure.error);
   return true;
 }
