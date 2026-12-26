@@ -40,8 +40,9 @@
 //! - Object edit hooks: [`FakeDriver::with_object_plan`] (what
 //!   `plan_object_apply` returns; its inputs are kept,
 //!   [`FakeDriver::planned`]), [`FakeDriver::deny_definer`]
-//!   (`definer_allowed`) and [`FakeDriver::with_object_ddl`] (`object_ddl`
-//!   of a view, routine or trigger).
+//!   (`definer_allowed`), [`FakeDriver::with_object_ddl`] (`object_ddl`
+//!   of a view, routine or trigger) and [`FakeDriver::with_object_header`]
+//!   (`object_header`).
 //! - `connect` can be made to fail once ([`FakeDriver::fail_next_connect`]) or
 //!   to take a while ([`FakeDriver::slow_connect`]); every attempt's
 //!   [`ConnectParams`] is recorded.
@@ -51,8 +52,8 @@
 
 use async_trait::async_trait;
 use nc_core::ddl::{
-    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectEdit, ObjectOp, ObjectPlan,
-    ServerVersion,
+    DatabaseOptions, DdlFailure, DdlOptions, DdlStatement, ObjectEdit, ObjectHeader, ObjectOp,
+    ObjectPlan, ServerVersion,
 };
 use nc_core::model::{ModelScope, SchemaChange, SchemaDiff, SchemaModel, Table};
 use nc_core::{
@@ -148,6 +149,8 @@ struct State {
     denied_definers: Vec<String>,
     /// What `object_ddl` returns for these objects.
     object_ddls: Vec<(ObjectRef, String)>,
+    /// What `object_header` returns (`db.not_implemented` when `None`).
+    object_header: Option<ObjectHeader>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -522,6 +525,12 @@ impl FakeDriver {
     /// `definer_allowed(definer)` returns `false` (`true` for any other).
     pub fn deny_definer(&self, definer: &str) -> &Self {
         lock(&self.state).denied_definers.push(definer.to_owned());
+        self
+    }
+
+    /// `object_header` returns `header` for any text.
+    pub fn with_object_header(&self, header: ObjectHeader) -> &Self {
+        lock(&self.state).object_header = Some(header);
         self
     }
 
@@ -1187,6 +1196,12 @@ impl SqlDialect for FakeDialect {
             );
         }
         Ok(st.rendered.clone())
+    }
+
+    fn object_header(&self, _stmt: &str) -> NcResult<ObjectHeader> {
+        lock(&self.state).object_header.clone().ok_or_else(|| {
+            NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "object_header")
+        })
     }
 
     fn plan_object_apply(

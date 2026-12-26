@@ -156,8 +156,11 @@ impl Engine {
     /// `ddl.definer_not_allowed {definer}`; the probe's `create` then
     /// `drop` run (a failing `create`: `ddl.probe_failed {object}`, the
     /// server's message as `detail`; a `drop` failing twice is a warning);
-    /// a plan that recreates reads the original's DDL (`object_ddl`). Then
-    /// [`Engine::run_ddl`].
+    /// a plan that recreates reads the original's DDL (`object_ddl`); when it
+    /// runs without a transaction and without a probe (MySQL triggers), an
+    /// original `DEFINER` the user may not set gives
+    /// `ddl.restore_not_possible {definer}` (a failed `CREATE` could not be
+    /// undone). Then [`Engine::run_ddl`].
     ///
     /// Names resolve where the object is: MySQL runs in the original's
     /// database (new: the edit's); a Postgres edit puts the original's
@@ -291,6 +294,19 @@ impl Engine {
             (Some(original), true) => Some(introspector.object_ddl(original).await?),
             _ => None,
         };
+        // Without a transaction or a trial copy (MySQL triggers), a DROP may
+        // only start when a failed CREATE could be undone: the user must be
+        // allowed to create the original again under its DEFINER.
+        if let Some(original_ddl) = &original_ddl
+            && !session.transactional()
+            && probe_of(plan).is_none()
+            && let Some(definer) = sql.dialect().object_header(original_ddl)?.definer
+            && !introspector.definer_allowed(&definer).await?
+        {
+            return Err(
+                NcError::new(codes::DDL_RESTORE_NOT_POSSIBLE).with_param("definer", definer)
+            );
+        }
         if session.transactional()
             && let Some(schema) = edit.original.as_ref().and_then(|o| o.schema.as_deref())
         {

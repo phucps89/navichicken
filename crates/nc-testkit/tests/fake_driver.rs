@@ -745,6 +745,30 @@ async fn fake_driver_scripts_object_edit_hooks() {
     assert!(!introspector.definer_allowed("`root`@`%`").await.unwrap());
     assert!(introspector.definer_allowed("`app`@`%`").await.unwrap());
 
+    let e = sql
+        .dialect()
+        .object_header("CREATE VIEW v AS SELECT 1")
+        .unwrap_err();
+    assert_eq!(e.code, codes::DB_NOT_IMPLEMENTED);
+    let header = nc_core::ddl::ObjectHeader {
+        kind: ObjectKind::View,
+        schema: None,
+        name: "v".into(),
+        signature: None,
+        definer: Some("`root`@`%`".into()),
+        or_replace: false,
+        name_span: (12, 13),
+        table: None,
+        table_span: None,
+    };
+    driver.with_object_header(header.clone());
+    assert_eq!(
+        sql.dialect()
+            .object_header("CREATE VIEW v AS SELECT 1")
+            .unwrap(),
+        header
+    );
+
     let e = introspector.object_ddl(&view).await.unwrap_err();
     assert_eq!(e.code, codes::OBJECT_NOT_FOUND);
     driver.with_object_ddl(view.clone(), "CREATE VIEW v AS SELECT 0");

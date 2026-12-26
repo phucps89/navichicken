@@ -1806,6 +1806,23 @@ async fn mysql_edit_trigger_definer_not_allowed(kind: DataSourceKind, v: &str) {
     assert_eq!(e.code, codes::DDL_DEFINER_NOT_ALLOWED, "{e:?}");
     assert!(e.params["definer"].contains("root"), "{e:?}");
     assert_eq!(s.text(show, 2).await, original);
+
+    // Taking ownership (no DEFINER: nc_low's own): the new definer passes,
+    // but nc_low could not create root's original again if the new one
+    // failed after the DROP, so nothing runs.
+    let take = ObjectEdit {
+        text: original
+            .replace("DEFINER=`root`@`%` ", "")
+            .replace("SET NEW.b = 1", "SET NEW.b = 2"),
+        ..edit
+    };
+    assert!(!take.text.contains("DEFINER"), "{}", take.text);
+    let e = s.apply_edit_on(low, &take).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_RESTORE_NOT_POSSIBLE, "{e:?}");
+    assert!(e.params["definer"].contains("root"), "{e:?}");
+    assert_eq!(s.text(show, 2).await, original);
+    s.sql(&["INSERT INTO tt (a) VALUES (1)"]).await;
+    assert_eq!(s.count("SELECT b FROM tt").await, 1);
     drop_low_user(&s, low).await;
     s.finish().await;
 }

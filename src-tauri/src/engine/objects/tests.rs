@@ -854,3 +854,53 @@ async fn pg_edit_resolves_names_in_the_original_schema() {
     apply_confirmed(&h, id, &new).await.unwrap();
     assert_eq!(h.fake.executed()[before..], [replace]);
 }
+
+#[tokio::test]
+async fn trigger_recreate_refused_when_the_original_could_not_be_restored() {
+    let trigger = ObjectRef {
+        parent: Some("orders".into()),
+        ..object(ObjectKind::Trigger, "shop", None, "trg")
+    };
+    let drop = "DROP TRIGGER `shop`.`trg`";
+    let create = "CREATE TRIGGER `shop`.`trg` BEFORE INSERT ON orders FOR EACH ROW SET NEW.a = 2";
+    // Taking ownership: the new text has no DEFINER (the current user).
+    let plan = ObjectPlan::new(
+        vec![
+            ObjectStep::RequireDefiner {
+                definer: "CURRENT_USER".into(),
+            },
+            run_step(drop, true),
+            run_step(create, true),
+        ],
+        trigger.clone(),
+    );
+    let (h, id) = mysql_edit(Ok(plan)).await;
+    h.fake.with_object_ddl(
+        trigger.clone(),
+        "CREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `orders` FOR EACH ROW SET NEW.a = 1",
+    );
+    let header = |definer: &str| nc_core::ddl::ObjectHeader {
+        kind: ObjectKind::Trigger,
+        schema: None,
+        name: "trg".into(),
+        signature: None,
+        definer: Some(definer.into()),
+        or_replace: false,
+        name_span: (0, 0),
+        table: Some("orders".into()),
+        table_span: None,
+    };
+    h.fake.with_object_header(header("`root`@`%`"));
+    h.fake.deny_definer("`root`@`%`");
+    let edit = edit_of(Some(trigger), "shop", create);
+    let e = apply_confirmed(&h, id, &edit).await.unwrap_err();
+    assert_eq!(e.code, codes::DDL_RESTORE_NOT_POSSIBLE);
+    assert_eq!(e.params["definer"], "`root`@`%`");
+    assert!(h.fake.executed().is_empty(), "{:?}", h.fake.executed());
+
+    // An original the user could create again: it runs.
+    h.fake.with_object_header(header("`app`@`%`"));
+    let report = apply_confirmed(&h, id, &edit).await.unwrap();
+    assert_eq!(report.failure, None);
+    assert_eq!(h.fake.executed(), [drop, create]);
+}

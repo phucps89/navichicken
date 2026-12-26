@@ -432,6 +432,12 @@ pub mod codes {
     /// could not be sent (the server's messages are in `detail`). The original definition is in
     /// the failure's `original_ddl`.
     pub const DDL_RECREATE_FAILED: &str = "ddl.recreate_failed";
+    /// A recreate plan run without a transaction and without a trial copy
+    /// (MySQL triggers) whose original has a `DEFINER` the connection's user
+    /// may not set: if the new definition failed after the `DROP`, the
+    /// original could not be created again. Nothing was run.
+    /// `params.definer`.
+    pub const DDL_RESTORE_NOT_POSSIBLE: &str = "ddl.restore_not_possible";
     /// A Postgres routine whose body is `BEGIN ATOMIC .. END` (PostgreSQL
     /// 14+): the app cannot edit it yet. Nothing was run. No params.
     pub const DDL_BEGIN_ATOMIC_UNSUPPORTED: &str = "ddl.begin_atomic_unsupported";
