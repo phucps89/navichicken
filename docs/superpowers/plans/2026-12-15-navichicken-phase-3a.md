@@ -1096,6 +1096,8 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 
 **Notes at Task 20 (for Task 21 and review):** `dropObject(client, connection, obj)` and `dropDatabase` take the `QueryClient` first, run the gate through `gatedCall` (the non-hook form of `useGatedCall`) and show their own errors. Function and procedure nodes already have "Drop name(signature)…"; Task 21 extends that branch of `DdlMenuItems` (Edit, view and trigger Drop) instead of adding a second item. On a read-only connection the items show and the gate blocks them. The gate confirms a rename only on Prod, so `RenameTableDialog` itself warns on MySQL, in every environment. A dropped database or schema also sets `designStale: "dropped"` on the `object_edit` tabs inside it: Task 21 must show it in `ObjectEditorTab`.
 
+**Notes at Task 20 fix round 1:** while an explorer dialog's submit is pending it cannot be closed (Cancel and X disabled, Escape and outside clicks ignored; `DialogContent` gained `closeDisabled`), and the result touches only that dialog; a refusal of a replaced dialog opens the error dialog. Deferred Task 20 review Minors: after an explorer rename the designer shows both the "changed on the server" and "renamed" banners (reloading from the first leaves the second); a new-table tab inside a dropped database or schema says the table was dropped.
+
 ### Task 21: UI: object editor tab with templates
 
 **Files:**
