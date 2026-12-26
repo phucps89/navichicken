@@ -145,10 +145,11 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                         ObjectKind::Procedure => ("PROCEDURE", explain::PG_DROP_PROCEDURE),
                         _ => return Err(not_implemented()),
                     };
-                    let mut sql = format!("DROP {word} {}", in_schema(name));
                     // One overload: its types are rendered from the tokens
                     // `signature` read (names, numbers, quoted names and
-                    // `. ( ) , [ ]` only), never copied as text.
+                    // `. ( ) , [ ]` only), never copied as text. The
+                    // explanation names the overload too.
+                    let mut args = String::new();
                     if let (ObjectKind::Function | ObjectKind::Procedure, Some(sig)) =
                         (kind, &object.signature)
                     {
@@ -156,9 +157,10 @@ pub(crate) fn render(op: &ObjectOp) -> NcResult<Vec<DdlStatement>> {
                             NcError::new(codes::APP_INTERNAL)
                                 .with_detail("unreadable routine signature")
                         })?;
-                        sql.push_str(&format!("({})", types.join(", ")));
+                        args = format!("({})", types.join(", "));
                     }
-                    statement(sql, key).param("name", name)
+                    statement(format!("DROP {word} {}{args}", in_schema(name)), key)
+                        .param("name", format!("{name}{args}"))
                 }
             }
         }
@@ -211,7 +213,7 @@ fn not_implemented() -> NcError {
 /// The `CREATE ..` header of a view, routine or trigger (see
 /// [`SqlDialect::object_header`]):
 ///
-/// - `CREATE [OR REPLACE] [TEMP|TEMPORARY] [RECURSIVE] VIEW name`, followed
+/// - `CREATE [OR REPLACE] [RECURSIVE] VIEW name`, followed
 ///   by `(`, `AS` or `WITH`;
 /// - `CREATE [OR REPLACE] FUNCTION|PROCEDURE name(args)`, with the
 ///   argument list read into [`pg_signature_types`];
@@ -221,9 +223,10 @@ fn not_implemented() -> NcError {
 ///
 /// A name is one or two parts (`schema.name`), each a plain word (ASCII
 /// letters folded to lower case) or a `".."` identifier. Anything else is
-/// `ddl.object_header_unrecognized`: a materialized view, a
+/// `ddl.object_header_unrecognized`: a materialized or temporary view, a
 /// catalog-qualified or `U&".."` name, a name over 63 bytes (the server
-/// would cut it short), an argument it cannot read (`%TYPE`), or a string
+/// would cut it short), an argument it cannot read (`%TYPE`, a multi-word
+/// type PG does not have), or a string
 /// with a backslash in the arguments (it reads differently when
 /// `standard_conforming_strings` is off).
 pub(crate) fn header(stmt: &str) -> NcResult<ObjectHeader> {
@@ -390,9 +393,12 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
     if or_replace {
         c.expect("replace")?;
     }
-    let temp = c.eat("temp") || c.eat("temporary");
-    let recursive = c.eat("recursive");
-    let view_only = temp || recursive;
+    // A temporary view goes to the session's `pg_temp_N`, which no
+    // unqualified name resolves to before it exists: not read.
+    if c.next_is(&["temp", "temporary"], &[]) {
+        return None;
+    }
+    let view_only = c.eat("recursive");
     let constraint = !view_only && c.eat("constraint");
     let kind = match c
         .bump()
@@ -569,7 +575,7 @@ fn arg_type(arg: &[Token], src: &str) -> Option<Option<String>> {
         }
         None
     };
-    let ty = identity_type(&type_text(a, src)?);
+    let ty = identity_type(&type_text(a, src)?)?;
     Some(match mode.as_deref() {
         Some("out") => None,
         Some("variadic") => Some(format!("VARIADIC {ty}")),
@@ -641,12 +647,28 @@ fn type_text(a: &[Token], src: &str) -> Option<String> {
     (depth == 0 && !out.is_empty()).then_some(out)
 }
 
-/// `normalize_pg_type` without the typmod and with at most one `[]`, as a
-/// routine's identity prints a type.
-fn identity_type(t: &str) -> String {
+/// The multi-word type spellings `pg_get_function_identity_arguments`
+/// prints.
+const MULTI_WORD_TYPES: &[&str] = &[
+    "double precision",
+    "character varying",
+    "bit varying",
+    "timestamp with time zone",
+    "timestamp without time zone",
+    "time with time zone",
+    "time without time zone",
+];
+const INTERVAL_FIELDS: &[&str] = &["year", "month", "day", "hour", "minute", "second", "to"];
+
+/// `normalize_pg_type` as a routine's identity prints it: without the
+/// typmod or interval fields, at most one `[]`, `nchar` / `national ..` /
+/// `bpchar` as `character [varying]`. `None` for an empty type or words
+/// outside a quoted name that make no type PG has.
+fn identity_type(t: &str) -> Option<String> {
     let normalized = crate::model::normalize_pg_type(t);
     let mut out = String::with_capacity(normalized.len());
     let (mut quoted, mut depth) = (false, 0usize);
+    let mut unquoted_space = false;
     for c in normalized.chars() {
         if c == '"' && depth == 0 {
             quoted = !quoted;
@@ -658,6 +680,7 @@ fn identity_type(t: &str) -> String {
             continue;
         }
         if depth == 0 {
+            unquoted_space |= !quoted && c == ' ';
             out.push(c);
         }
     }
@@ -668,14 +691,25 @@ fn identity_type(t: &str) -> String {
         array = true;
     }
     let base = match base.trim_end() {
-        "bpchar" => "character",
+        "" => return None,
+        "bpchar" | "nchar" | "national char" | "national character" => "character",
+        "nchar varying" | "national char varying" | "national character varying" => {
+            "character varying"
+        }
+        b if b
+            .strip_prefix("interval ")
+            .is_some_and(|fields| fields.split(' ').all(|f| INTERVAL_FIELDS.contains(&f))) =>
+        {
+            "interval"
+        }
+        b if unquoted_space && !MULTI_WORD_TYPES.contains(&b) => return None,
         b => b,
     };
-    if array {
+    Some(if array {
         format!("{base}[]")
     } else {
         base.to_owned()
-    }
+    })
 }
 
 #[cfg(test)]
@@ -877,6 +911,8 @@ mod tests {
             "DROP FUNCTION \"s\".\"f\"\"x\"(integer, VARIADIC integer[])"
         );
         assert_eq!(s.explain_key, explain::PG_DROP_FUNCTION);
+        // The explanation names the overload.
+        assert_eq!(s.params["name"], "f\"x(integer, VARIADIC integer[])");
         let s = one(&routine(
             ObjectKind::Procedure,
             "IN a s.\"My \"\"T\"\"\", b timestamp with time zone",
@@ -899,6 +935,9 @@ mod tests {
             "a tbl.col%TYPE",
             "\"unterminated",
             "$1",
+            // An empty type would name the zero-argument overload.
+            "(integer)",
+            "integer, ()",
         ] {
             let e = render(&routine(ObjectKind::Function, bad)).unwrap_err();
             assert_eq!(e.code, codes::APP_INTERNAL, "{bad}");
@@ -1068,12 +1107,12 @@ mod tests {
         assert!(!header_of("CREATE VIEW v AS SELECT 1").or_replace);
         // Nested block comments and line comments, also between words.
         let stmt = "/* a /* nested */ CREATE VIEW no */ -- CREATE VIEW no\n\
-                    CREATE /* x */ OR -- y\n REPLACE TEMP RECURSIVE VIEW \"r\" (n) AS SELECT 1";
+                    CREATE /* x */ OR -- y\n REPLACE RECURSIVE VIEW \"r\" (n) AS SELECT 1";
         let h = header_of(stmt);
         assert!(h.or_replace);
         assert_eq!((h.kind, h.name.as_str()), (ObjectKind::View, "r"));
         assert_eq!(name_text(stmt), "\"r\"");
-        let h = header_of("CREATE TEMPORARY VIEW v WITH (security_barrier) AS SELECT 1");
+        let h = header_of("CREATE VIEW v WITH (security_barrier) AS SELECT 1");
         assert_eq!(h.name, "v");
         // A dollar-quoted body may hold anything.
         let h = header_of(
@@ -1180,6 +1219,18 @@ mod tests {
             ("a character", "bpchar"),
             ("VARIADIC c integer[]", "VARIADIC int ARRAY"),
             ("a time without time zone, b real", "time(3), float(24)"),
+            (
+                "a interval, b interval, c interval, d interval",
+                "interval day to second, interval YEAR TO MONTH, interval second(2), interval(3)",
+            ),
+            (
+                "a character, b character varying, c character, d character varying",
+                "nchar(3), national character varying(4), national char, nchar varying(2)",
+            ),
+            (
+                "a character varying, b bit varying",
+                "char varying(3), bit varying(5)",
+            ),
         ];
         for (identity, editor) in cases {
             assert_eq!(
@@ -1195,7 +1246,17 @@ mod tests {
             "quoted names keep their case"
         );
         // Text it cannot read never matches a readable list.
-        for garbage in ["a tbl.col%TYPE", "integer)", "int,", "a int DEFAULT"] {
+        for garbage in [
+            "a tbl.col%TYPE",
+            "integer)",
+            "int,",
+            "a int DEFAULT",
+            "a int4 range",
+            "interval day foo",
+            "(integer)",
+            "()",
+            "integer, (text)",
+        ] {
             let t = pg_signature_types(garbage);
             assert_eq!(t, vec![garbage.trim().to_owned()], "{garbage}");
         }
@@ -1212,6 +1273,15 @@ mod tests {
             "CREATE TABLE t (a int)",
             "CREATE MATERIALIZED VIEW m AS SELECT 1",
             "CREATE TEMP FUNCTION f() RETURNS int AS $$ $$",
+            // A temporary view goes to the session's own schema.
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1",
+            "CREATE TEMP RECURSIVE VIEW r (n) AS SELECT 1",
+            "CREATE TEMP VIEW s.v AS SELECT 1",
+            // A type PG has no multi-word spelling for.
+            "CREATE FUNCTION f(a int4 range) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f(a interval day foo) RETURNS int AS $$ $$",
+            "CREATE FUNCTION f((integer)) RETURNS int AS $$ $$",
             "CREATE OR VIEW v AS SELECT 1",
             // Unicode-escaped names are not read.
             "CREATE VIEW U&\"d\\0061t\" AS SELECT 1",
@@ -1260,11 +1330,26 @@ mod tests {
             let _ = PgDialect.object_header(&s);
         }
 
+        /// Past the first token: a header start, then token soup.
         #[test]
-        fn header_roundtrips_quoted_names(schema in ".{1,20}", name in ".{1,20}") {
-            // `quote_ident` replaces NUL; the server cuts names over 63 bytes.
+        fn header_parser_never_panics_past_create(
+            head in "(?i)create (or replace )?(temp |recursive |constraint )?\
+                     (view|function|procedure|trigger) ",
+            tail in "([a-zA-Zệ0-9_]{1,6}|\"[^\"]{0,4}\"?|[ .,();=\\[\\]%&$'*/-]|--|/\\*|\\$\\$){0,24}",
+        ) {
+            let stmt = format!("{head}{tail}");
+            if let Ok(h) = PgDialect.object_header(&stmt) {
+                let (start, end) = h.name_span;
+                proptest::prop_assert!(stmt.get(start..end).is_some_and(|t| !t.is_empty()));
+                proptest::prop_assert!(!h.name.is_empty());
+                proptest::prop_assert!(h.signature.iter().flatten().all(|t| !t.is_empty()));
+            }
+        }
+
+        #[test]
+        fn header_roundtrips_quoted_names(schema in ".{1,15}", name in ".{1,15}") {
+            // `quote_ident` replaces NUL; 15 chars stay within 63 bytes.
             proptest::prop_assume!(!schema.contains('\0') && !name.contains('\0'));
-            proptest::prop_assume!(schema.len() <= 63 && name.len() <= 63);
             let stmt = format!(
                 "CREATE VIEW {}.{} AS SELECT 1",
                 PgDialect.quote_ident(&schema),

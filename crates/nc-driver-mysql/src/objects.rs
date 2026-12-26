@@ -887,8 +887,23 @@ mod tests {
             let _ = MySqlDialect.object_header(&s);
         }
 
+        /// Past the first token: a header start, then token soup.
         #[test]
-        fn header_roundtrips_quoted_names(schema in ".{1,20}", name in ".{1,20}") {
+        fn header_parser_never_panics_past_create(
+            head in "(?i)create (or replace )?(algorithm = merge )?(definer = `a`@`%` )?\
+                     (sql security invoker )?(view|function|procedure|trigger) ",
+            tail in "([a-zA-Zệ0-9_$]{1,6}|`[^`]{0,4}`?|\"[^\"]{0,4}\"?|'[^']{0,4}'?|[ .,();=@#\\\\*/-]|-- |/\\*!){0,24}",
+        ) {
+            let stmt = format!("{head}{tail}");
+            if let Ok(h) = MySqlDialect.object_header(&stmt) {
+                let (start, end) = h.name_span;
+                proptest::prop_assert!(stmt.get(start..end).is_some_and(|t| !t.is_empty()));
+                proptest::prop_assert!(!h.name.is_empty());
+            }
+        }
+
+        #[test]
+        fn header_roundtrips_quoted_names(schema in ".{1,15}", name in ".{1,15}") {
             // `quote_ident` replaces NUL.
             proptest::prop_assume!(!schema.contains('\0') && !name.contains('\0'));
             let stmt = format!(

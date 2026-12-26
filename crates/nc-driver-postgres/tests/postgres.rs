@@ -1398,6 +1398,7 @@ async fn pg_list_objects_lists_each_overload(version: &str) {
         "integer, integer",
         "integer); DROP TABLE \"nc src\".\"order\"; --",
         "a tbl.col%TYPE",
+        "(integer)",
     ] {
         let missing = ObjectRef {
             signature: Some(sig.into()),
@@ -1496,6 +1497,93 @@ async fn pg_list_objects_lists_each_overload(version: &str) {
         "DROP FUNCTION \"nc src\".\"f\"(s_t.\"Tên\", VARIADIC integer[])"
     );
     run(s.as_mut(), &drop[0].sql).await;
+    conn.close().await;
+}
+
+/// `pg_signature_types` of argument text as written equals that of the
+/// identity the server prints for it, for every alias family.
+async fn pg_signature_types_match_server_identity(version: &str) {
+    let db = containers::postgres(version).await;
+    let conn = connect(&db).await;
+    let mut s = default_session(conn.as_ref()).await;
+    run(s.as_mut(), "CREATE DOMAIN nc_dom AS int").await;
+    run(s.as_mut(), "CREATE TYPE \"Nc T\" AS (x int)").await;
+    let cases: &[(&str, usize)] = &[
+        (
+            "a interval day to second, b interval year to month, c interval second(2), \
+             d interval(3), e INTERVAL HOUR TO MINUTE",
+            5,
+        ),
+        (
+            "a nchar(3), b national character varying(4), c char varying(5), d bpchar, \
+             e national char, f NCHAR VARYING(2), g character(4), h char",
+            8,
+        ),
+        (
+            "a int[][], b nc_dom, c \"Nc T\"[], d timestamp(3) with time zone, \
+             e double precision, f nc_dom[]",
+            6,
+        ),
+        (
+            "a float(10), b float(30), c dec(5,2), d time(2) with time zone, \
+             e bit varying(3), f varchar, g bit(4), h timestamptz, i int8, j serial4",
+            10,
+        ),
+        ("INOUT a text, OUT b int, VARIADIC c numeric(4,1)[]", 2),
+    ];
+    for (i, (args, n)) in cases.iter().enumerate() {
+        let (body, returns) = if args.contains("OUT b") {
+            ("SELECT a, 1", "")
+        } else {
+            ("SELECT 1", "RETURNS int")
+        };
+        // `serial4` is not an argument type: the server says so.
+        let args_sql = args.replace(", j serial4", ", j int4");
+        run(
+            s.as_mut(),
+            &format!("CREATE FUNCTION nc_sig_{i}({args_sql}) {returns} LANGUAGE sql AS '{body}'"),
+        )
+        .await;
+        let identity = match scalar(
+            s.as_mut(),
+            &format!("SELECT pg_catalog.pg_get_function_identity_arguments('nc_sig_{i}'::regproc)"),
+        )
+        .await
+        {
+            Value::Text(t) => t,
+            other => panic!("{other:?}"),
+        };
+        let written = nc_driver_postgres::pg_signature_types(args);
+        let printed = nc_driver_postgres::pg_signature_types(&identity);
+        assert_eq!(written, printed, "{args} / {identity}");
+        assert_eq!(written.len(), *n, "{written:?}");
+    }
+    // The server leaves out a schema on the search path; text that names
+    // it does not match (a missed match, never another overload).
+    assert_ne!(
+        nc_driver_postgres::pg_signature_types("public.nc_dom"),
+        nc_driver_postgres::pg_signature_types("nc_dom")
+    );
+    // A procedure prints `IN` (PG 14+).
+    run(
+        s.as_mut(),
+        "CREATE PROCEDURE nc_sig_p(INOUT a nchar(2), b interval hour) LANGUAGE sql AS 'SELECT a'",
+    )
+    .await;
+    let identity = match scalar(
+        s.as_mut(),
+        "SELECT pg_catalog.pg_get_function_identity_arguments('nc_sig_p'::regproc)",
+    )
+    .await
+    {
+        Value::Text(t) => t,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        nc_driver_postgres::pg_signature_types(&identity),
+        ["character", "interval"],
+        "{identity}"
+    );
     conn.close().await;
 }
 
@@ -3947,6 +4035,7 @@ versions!(
     pg_lost_session_reports_connection_lost,
     pg_list_objects_all_kinds,
     pg_list_objects_lists_each_overload,
+    pg_signature_types_match_server_identity,
     pg_list_columns_and_table_keys,
     pg_table_ddl_reconstruction_recreates_table,
     pg_object_ddl_other_kinds,

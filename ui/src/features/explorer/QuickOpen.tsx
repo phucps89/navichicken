@@ -21,7 +21,7 @@ export interface QuickItem {
 
 function itemKey(i: QuickItem): string {
   const o = i.obj;
-  return [i.connId, o.kind, o.database, o.schema ?? "", o.parent ?? "", o.name].join("\u0000");
+  return [i.connId, o.kind, o.database, o.schema ?? "", o.parent ?? "", o.name, o.signature ?? ""].join("\u0000");
 }
 
 /**
@@ -143,7 +143,10 @@ function QuickOpenContent({ onDone }: { onDone: () => void }) {
             onClick={() => choose(item)}
           >
             <ObjectKindIcon kind={item.obj.kind} />
-            <span className="truncate font-medium">{item.obj.name}</span>
+            <span className="truncate font-medium">
+              {item.obj.name}
+              {typeof item.obj.signature === "string" ? `(${item.obj.signature})` : null}
+            </span>
             <span className="truncate text-xs text-muted-foreground">
               {t("quick_open.where", {
                 kind: t(`explorer.kind_one.${item.obj.kind}`),
