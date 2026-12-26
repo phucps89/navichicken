@@ -95,7 +95,7 @@ function designerSuite(db: TestDb) {
       await openConnection(name);
       await newQueryTab(name);
       await runSql(`CREATE TABLE ${customers} (id INT PRIMARY KEY); INSERT INTO ${customers} (id) VALUES (1)`, "all");
-      await waitForMessage(tPrefix("results.done", "ms", { count: 1 }));
+      await waitForMessage(tPrefix("results.done", "ms", { count: 2 }));
     });
 
     it("designs a new table with an indexed foreign key", async () => {
