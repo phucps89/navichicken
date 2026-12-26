@@ -20,10 +20,12 @@ import { useWindowTitle } from "@/features/safety/useWindowTitle";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
 import { TableDataTab } from "@/features/table-data/TableDataTab";
 import { TableDesignTab } from "@/features/table-design/TableDesignTab";
+import { flushTabs, scheduleSave } from "@/features/sql-editor/autosave";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { Button } from "@/components/ui/button";
 import { TabErrorBoundary } from "./ErrorBoundary";
 import { TabIdContext, tabsWithUnsavedWork, useTabGuards } from "./tabGuards";
 import { type Tab, useTabs } from "./tabsStore";
@@ -49,14 +51,23 @@ export function TabsHost() {
   useWindowTitle(activeEnv);
   const stripRef = useRef<HTMLDivElement>(null);
   const drag = useTabDrag(stripRef);
+  const [askDiscard, setAskDiscard] = useState(false);
   // "Close others / to the right / to the left / all": asked first when a
   // tab to close would lose work (text, an open transaction, pending edits).
-  const [closeMany, setCloseMany] = useState<{ count: number; atRisk: number; run: () => void } | null>(null);
+  const [closeMany, setCloseMany] = useState<{
+    count: number;
+    atRisk: number;
+    /** Tabs holding a saved original definition, which closing deletes. */
+    recovery: number;
+    run: () => void;
+  } | null>(null);
   const requestCloseMany = (ids: string[], run: () => void) => {
     const closing = useTabs.getState().tabs.filter((tab) => ids.includes(tab.id));
     const atRisk = tabsWithUnsavedWork(closing, useTabGuards.getState().guards).length;
-    if (atRisk === 0) run();
-    else setCloseMany({ count: closing.length, atRisk, run });
+    // As `close` guards one tab: an apply in flight holds the definition too.
+    const recovery = closing.filter((tab) => tab.objectEdit?.recovery || tab.objectEdit?.applying).length;
+    if (atRisk === 0 && recovery === 0) run();
+    else setCloseMany({ count: closing.length, atRisk, recovery, run });
   };
   const draggedIndex = tabs.findIndex((tab) => tab.id === drag.draggingId);
   const dragged = draggedIndex >= 0 ? tabs[draggedIndex] : undefined;
@@ -119,9 +130,12 @@ export function TabsHost() {
         </p>
       ) : null}
       {unreadable > 0 ? (
-        <p role="status" className="border-b px-2 py-1 text-xs text-muted-foreground">
-          {t("tabs.unreadable", { count: unreadable })}
-        </p>
+        <div className="flex flex-wrap items-center gap-2 border-b px-2 py-1 text-xs text-muted-foreground">
+          <p role="status">{t("tabs.unreadable", { count: unreadable })}</p>
+          <Button type="button" size="xs" variant="outline" onClick={() => setAskDiscard(true)}>
+            {t("tabs.discard_unreadable.action")}
+          </Button>
+        </div>
       ) : null}
       {tabs.length === 0 ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center text-muted-foreground">{t("tabs.empty")}</div>
@@ -146,7 +160,10 @@ export function TabsHost() {
       <ConfirmDialog
         open={closeMany !== null}
         title={t("tabs.close_many.title", { count: closeMany?.count ?? 0 })}
-        description={t("tabs.close_many.description", { count: closeMany?.atRisk ?? 0 })}
+        description={[
+          t("tabs.close_many.description", { count: closeMany?.atRisk ?? 0 }),
+          closeMany?.recovery ? t("tabs.close_many.recovery", { count: closeMany.recovery }) : "",
+        ].join(" ")}
         confirmLabel={t("tabs.close_many.confirm")}
         pending={false}
         error={null}
@@ -157,6 +174,22 @@ export function TabsHost() {
         onOpenChange={(open) => {
           if (!open) setCloseMany(null);
         }}
+      />
+      <ConfirmDialog
+        open={askDiscard}
+        title={t("tabs.discard_unreadable.title", { count: unreadable })}
+        description={t("tabs.discard_unreadable.description")}
+        confirmLabel={t("tabs.discard_unreadable.confirm")}
+        pending={false}
+        error={null}
+        onConfirm={() => {
+          setAskDiscard(false);
+          // No tab changed, so autosave does not notice: save here.
+          useTabs.setState({ unreadable: [] });
+          scheduleSave();
+          void flushTabs();
+        }}
+        onOpenChange={setAskDiscard}
       />
       <ConfirmDialog
         open={closing !== null}

@@ -61,12 +61,21 @@
     "load_failed": "Could not load the saved editor tabs: {{message}} Changes to tabs are not being saved until the profile is opened again.",
     "unreadable_one": "{{count}} saved tab could not be restored. It is kept in the profile.",
     "unreadable_other": "{{count}} saved tabs could not be restored. They are kept in the profile.",
+    "discard_unreadable": {
+      "action": "Discard…",
+      "title_one": "Discard {{count}} saved tab?",
+      "title_other": "Discard {{count}} saved tabs?",
+      "description": "Their stored content is deleted from the profile and cannot be recovered. A newer version of the app may be able to read them.",
+      "confirm": "Discard"
+    },
     "close_many": {
       "title_one": "Close {{count}} tab?",
       "title_other": "Close {{count}} tabs?",
       "description_one": "{{count}} of them has an unsaved query, an open transaction or edits not applied yet. They will be lost.",
       "description_other": "{{count}} of them have an unsaved query, an open transaction or edits not applied yet. They will be lost.",
-      "confirm": "Close tabs"
+      "confirm": "Close tabs",
+      "recovery_one": "{{count}} tab to close holds the saved original definition of a database object. Closing deletes it, and it may be the only copy.",
+      "recovery_other": "{{count}} tabs to close hold the saved original definitions of database objects. Closing deletes them, and they may be the only copies."
     },
     "menu": {
       "close": "Close",

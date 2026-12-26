@@ -40,10 +40,12 @@ function connection(id: string, name: string, environment: Environment): Connect
 }
 
 let titles: string[];
+let saves: unknown[];
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   titles = [];
+  saves = [];
   useSessions.getState().reset();
   useTabs.getState().restore("p1", [
     { id: "t-prod", kind: "sql", title: "Query 1", connId: "c-prod", database: "shop", content: "", cursor: 0 },
@@ -60,6 +62,9 @@ beforeEach(async () => {
         return [];
       case "list_databases":
         return ["shop"];
+      case "save_tabs":
+        saves.push(args);
+        return null;
       case "plugin:window|set_title":
         titles.push((args as { value: string }).value);
         return null;
@@ -177,6 +182,41 @@ describe("closing many tabs", () => {
     await user.click(within(dialog).getByRole("button", { name: t("tabs.close_many.confirm") }));
     await waitFor(() => expect(ids()).toEqual(["t-prod", "t-dev"]));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("says when a tab to close holds a saved original definition", async () => {
+    const user = userEvent.setup();
+    const edit = {
+      original: { kind: "View" as const, database: "shop", schema: null, name: "v", parent: null, signature: null },
+      kind: "View" as const,
+      database: "shop",
+      schema: null,
+      text: "",
+      original_fingerprint: null,
+    };
+    act(() => {
+      useTabs.getState().update("t-dev", { content: "SELECT 1" });
+      useTabs.getState().open({
+        id: "t-view",
+        kind: "object_edit",
+        title: "v",
+        connId: "c-dev",
+        objectEdit: { mode: "edit", edit, recovery: { ddl: "CREATE VIEW v AS SELECT 1", object: "shop.v" } },
+      });
+      useTabs.getState().activate("t-prod");
+    });
+    renderWithProviders(<TabsHost />);
+    await user.click(within(await menuOf("Query 1", "shop-prod")).getByRole("menuitem", { name: t("tabs.menu.close_all") }));
+    let dialog = await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 4 }) });
+    expect(dialog).toHaveTextContent(t("tabs.close_many.description", { count: 2 }));
+    expect(dialog).toHaveTextContent(t("tabs.close_many.recovery", { count: 1 }));
+    await user.click(within(dialog).getByRole("button", { name: t("common.cancel") }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Without that tab among those closed, nothing is said about it.
+    await user.click(within(await menuOf("Query 3", "shop-dev")).getByRole("menuitem", { name: t("tabs.menu.close_left") }));
+    dialog = await screen.findByRole("dialog", { name: t("tabs.close_many.title", { count: 2 }) });
+    expect(dialog).not.toHaveTextContent(t("tabs.close_many.recovery", { count: 1 }));
   });
 
   it("closes at once when nothing would be lost", async () => {
@@ -474,5 +514,26 @@ describe("unreadable saved tabs", () => {
     useTabs.getState().restore("p1", [], ["a", "b"]);
     renderWithProviders(<TabsHost />);
     expect(screen.getByRole("status")).toHaveTextContent(t("tabs.unreadable", { count: 2 }));
+  });
+
+  it("discards them only once confirmed, and saves without their ids", async () => {
+    const user = userEvent.setup();
+    useTabs.getState().restore("p1", [], ["a", "b"]);
+    renderWithProviders(<TabsHost />);
+    const discard = () => user.click(screen.getByRole("button", { name: t("tabs.discard_unreadable.action") }));
+    const title = { name: t("tabs.discard_unreadable.title", { count: 2 }) };
+
+    await discard();
+    await user.click(within(await screen.findByRole("dialog", title)).getByRole("button", { name: t("common.cancel") }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(useTabs.getState().unreadable).toEqual(["a", "b"]);
+    expect(saves).toEqual([]);
+
+    await discard();
+    await user.click(
+      within(await screen.findByRole("dialog", title)).getByRole("button", { name: t("tabs.discard_unreadable.confirm") }),
+    );
+    await waitFor(() => expect(saves).toEqual([{ tabs: [], keep: [] }]));
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
