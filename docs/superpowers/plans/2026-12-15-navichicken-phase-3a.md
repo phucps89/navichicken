@@ -840,6 +840,12 @@ navichicken/
       - Edit mode writes the original's qualified name at `name_span` in every CREATE (MySQL `` `db`.`name` ``; PG `"s"."name"`, or for a trigger `"s"."table"` at the new `ObjectHeader::table_span`). A MySQL trigger with a qualified name resolves its unqualified table in that database (checked on 8.0). New mode keeps the text.
       - The MySQL probe CREATE drops `IF NOT EXISTS` (a leftover probe then fails the trial).
       - CARRY for Task 14: unqualified table references inside a view or routine body still resolve from the session (MySQL default database, PG `search_path`), so a MySQL object apply runs with `database = original.database`. Task 14 can call `split_object_statements_checked` to refuse an unbalanced body before the preview.
+    - **Fix round 2.**
+      - The body start is read from the header (`RETURNS` type and routine characteristics, `FOR EACH ROW [FOLLOWS|PRECEDES name]`, an event's first `DO`), and only the body's first token and the statement positions inside blocks count; there is no looser rule before the first block, so `SELECT 1 AS begin` opens nothing.
+      - Labels may be quoted (`` `l1`: ``, `"l1":` under ANSI_QUOTES), with comments before the colon.
+      - An executable comment anywhere in a compound body makes it unbalanced (the server runs text the reader cannot see).
+      - A statement starting with `END` (the tail of a cut body, whatever cut it) makes the text unbalanced.
+      - With `DELIMITER` lines each piece must itself be one balanced statement; `check_plan_statements(plan, flavor)` has no `DELIMITER` exemption.
 
 - [ ] **Step 1: Write failing tests**
   ```rust
