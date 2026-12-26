@@ -846,6 +846,11 @@ navichicken/
       - An executable comment anywhere in a compound body makes it unbalanced (the server runs text the reader cannot see).
       - A statement starting with `END` (the tail of a cut body, whatever cut it) makes the text unbalanced.
       - With `DELIMITER` lines each piece must itself be one balanced statement; `check_plan_statements(plan, flavor)` has no `DELIMITER` exemption.
+    - **Fix round 3.**
+      - **Interface change for Task 14:** `SqlDialect::plan_object_apply(&self, edit, statements, server, mode: LexerMode)`. `mode` is the session lexer mode the caller split `statements` with; the plan re-checks every step in that mode (`check_plan_statements(plan, flavor, mode)`), so an ANSI_QUOTES label splits and checks the same way.
+      - Structural invariant, both engines, every kind, new and edit mode (`ddl::check_trailing_statements`): after the object's `CREATE`, only `GRANT`, `REVOKE`, `ALTER` of the same kind and name (MySQL view / procedure / function; PG also trigger) and PG `COMMENT ON` may follow; anything else is `ddl.object_body_unbalanced`. A cut body always leaves its closer (`END ..` / `UNTIL .. END REPEAT`) as a later statement, so every cut is refused whatever caused it. A property test cuts generated bodies at every `;` and checks the tail is refused.
+      - Labels are recognised as MySQL allows them unquoted (`1a`, `$l`, `1$a`: adjacent word / number / `$` tokens, not all digits). A statement starting with `UNTIL` is a cut tail like one starting with `END`.
+      - The refusal text names what may follow the CREATE; it no longer suggests `DELIMITER` lines.
 
 - [ ] **Step 1: Write failing tests**
   ```rust
