@@ -1,5 +1,5 @@
-import { mockIPC } from "@tauri-apps/api/mocks";
-import { describe, expect, it } from "vitest";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { afterEach, describe, expect, it } from "vitest";
 import { type Tab, useTabs } from "@/app/tabsStore";
 import type { ObjectEditState } from "@/features/object-editor/objectEditState";
 import { beginApply } from "@/features/table-design/designTabState";
@@ -7,6 +7,11 @@ import { designState } from "@/features/table-design/designTabState.fixtures";
 import { defaultTabState, serializeTabState } from "@/features/mongo/mongoTabState";
 import type { EditorTab_Deserialize, EditorTab_Serialize } from "@/ipc/bindings";
 import { flushTabs, fromEditorTab, fromEditorTabs, restoreTabs, scheduleSave, toEditorTabs } from "./autosave";
+
+afterEach(() => {
+  useTabs.getState().restore(null, []);
+  clearMocks();
+});
 
 describe("editor tab storage", () => {
   it("carries the saved query id both ways", () => {
@@ -132,6 +137,11 @@ describe("design and object tab storage", () => {
     expect(fromEditorTabs([d!, { ...o!, content: "{}" }]).map((t) => t.id)).toEqual(["d"]);
   });
 
+  it("does not store a designer or object tab without its state", () => {
+    const tabs: Tab[] = [{ ...design, design: undefined }, { ...object, objectEdit: undefined }, design];
+    expect(toEditorTabs(tabs).map((t) => [t.id, t.kind, t.position])).toEqual([["d", "table_design", 0]]);
+  });
+
   it("autosave_restores_null_applied_saved_mid_apply", async () => {
     let saved: EditorTab_Serialize[] = [];
     mockIPC((cmd, args) => {
@@ -143,7 +153,6 @@ describe("design and object tab storage", () => {
     scheduleSave();
     await flushTabs();
     expect(fromEditorTabs(saved)[0]!.design!.applied).toBeNull();
-    useTabs.getState().restore(null, []);
   });
 });
 
@@ -169,7 +178,6 @@ describe("saving", () => {
     expect(rows.find((r) => r.id === "bad")).toEqual(corrupt);
     expect(useTabs.getState().unreadable).toEqual(["bad"]);
     expect(useTabs.getState().tabs.map((t) => t.content)).toEqual(["SELECT 2"]);
-    useTabs.getState().restore(null, []);
   });
 
   it("flushTabs says whether the latest tabs are stored", async () => {
@@ -186,6 +194,5 @@ describe("saving", () => {
     fail = false;
     scheduleSave();
     await expect(flushTabs()).resolves.toBe(true);
-    useTabs.getState().restore(null, []);
   });
 });

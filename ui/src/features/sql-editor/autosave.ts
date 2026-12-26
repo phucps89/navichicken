@@ -17,7 +17,10 @@ type StoredKind = "sql" | "mongo_query" | "mongo_collection" | "table_design" | 
 
 const STORED: string[] = ["sql", "mongo_query", "mongo_collection", "table_design", "object_edit"] satisfies StoredKind[];
 
+/** A designer or object tab without its draft has nothing to store (and must not become a SQL row). */
 function isStored(tab: Tab): tab is Tab & { kind: StoredKind } {
+  if (tab.kind === "table_design") return tab.design !== undefined;
+  if (tab.kind === "object_edit") return tab.objectEdit !== undefined;
   return STORED.includes(tab.kind);
 }
 

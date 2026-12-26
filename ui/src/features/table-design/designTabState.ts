@@ -49,10 +49,12 @@ export function beginApply(state: TableDesignState): TableDesignState {
 }
 
 /**
- * The state once the apply call returned. `before` is `applied` as it was
- * before `beginApply`; `report` is `null` when the call ran nothing (an
- * error, blocked, or waiting for confirmation). After a full success the
- * caller also reads `original` again.
+ * The state once the apply call returned: the log from before plus what ran.
+ * It is never emptied here, not even on a full success: `[]` comes only with
+ * a new `original` (`afterReload`, a fresh load), so a crash or a failed
+ * reload leaves a log that still matches the old one. `before` is `applied`
+ * as it was before `beginApply`; `report` is `null` when the call ran nothing
+ * (an error, blocked, or waiting for confirmation).
  */
 export function finishApply(
   state: TableDesignState,
@@ -60,15 +62,13 @@ export function finishApply(
   report: DdlApplyReport_Serialize | null,
 ): TableDesignState {
   if (!report) return { ...state, applied: before };
-  if (report.applied === null) return { ...state, applied: null };
-  if (report.failure === null) return { ...state, applied: [] };
-  return { ...state, applied: before && [...before, ...report.applied] };
+  return { ...state, applied: before && report.applied && [...before, ...report.applied] };
 }
 
-/** The state after `reload_table_design`: the server's table, the merged draft, nothing run since. */
+/** The state after `reload_table_design`: the server's table (so an existing one), the merged draft, nothing run since. */
 export function afterReload(state: TableDesignState, reload: TableDesignReload_Serialize): TableDesignState {
-  const { table, fingerprint, capabilities } = reload.design;
-  return { ...state, original: table, draft: reload.draft, fingerprint, capabilities, applied: [] };
+  const { table: original, fingerprint, capabilities } = reload.design;
+  return { ...state, table: original.table, isNew: false, original, draft: reload.draft, fingerprint, capabilities, applied: [] };
 }
 
 export function serializeDesignState(s: TableDesignState): string {
@@ -175,5 +175,8 @@ export function parseDesignState(text: string): TableDesignState | null {
   if (!isRecord(raw)) return null;
   // Saved before `applied` existed: unknown.
   const state = { ...raw, applied: raw.applied === undefined ? null : raw.applied };
-  return designState(state) ? (state as unknown as TableDesignState) : null;
+  if (!designState(state)) return null;
+  const parsed = state as unknown as TableDesignState;
+  // A new table is exactly one without an original.
+  return parsed.isNew === (parsed.original === null) ? parsed : null;
 }

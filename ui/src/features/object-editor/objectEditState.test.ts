@@ -25,6 +25,9 @@ describe("objectEditState", () => {
     for (const text of ["", "{garbled", "null", "[]", "{}"]) expect(parseObjectEdit(text)).toBeNull();
     for (const bad of [
       { ...state, mode: "drop" },
+      // `mode` and `edit.original` must agree.
+      { ...state, mode: "new" },
+      { ...state, edit: { ...state.edit, original: null } },
       { ...state, edit: { ...state.edit, text: 1 } },
       { ...state, edit: { ...state.edit, kind: "Widget" } },
       { ...state, edit: { ...state.edit, database: undefined } },

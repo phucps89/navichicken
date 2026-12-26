@@ -192,6 +192,11 @@ describe("design and object tabs", () => {
     expect(open({ mode: "edit", edit: { ...edit, text: "y" } })).toBe(first);
     // The same trigger name on another table is another object.
     expect(open({ mode: "edit", edit: { ...edit, original: { ...original, parent: "orders" } } })).not.toBe(first);
+    // Postgres overloads: the same name with another signature.
+    const fn = { ...original, kind: "Function" as const, parent: null, signature: "integer" };
+    const overload = (signature: string) => open({ mode: "edit", edit: { ...edit, kind: fn.kind, original: { ...fn, signature } } });
+    expect(overload("integer")).toBe(overload("integer"));
+    expect(overload("text")).not.toBe(overload("integer"));
     const fresh: ObjectEditState = { mode: "new", edit: { ...edit, original: null } };
     expect(open(fresh)).not.toBe(open(fresh));
   });

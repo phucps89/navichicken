@@ -53,5 +53,8 @@ export function parseObjectEdit(text: string): ObjectEditState | null {
   // Saved before the fingerprint existed: none (the server skips its change check).
   const fingerprint = raw.edit.original_fingerprint === undefined ? null : raw.edit.original_fingerprint;
   const state = { ...raw, edit: { ...raw.edit, original_fingerprint: fingerprint } };
-  return objectEditState(state) ? (state as unknown as ObjectEditState) : null;
+  if (!objectEditState(state)) return null;
+  const parsed = state as unknown as ObjectEditState;
+  // Editing is exactly having an original object.
+  return (parsed.mode === "edit") === (parsed.edit.original !== null) ? parsed : null;
 }
