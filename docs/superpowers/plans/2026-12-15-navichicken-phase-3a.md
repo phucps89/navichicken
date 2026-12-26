@@ -1120,11 +1120,12 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
 **Notes (Task 21):**
 - Every template is a plain `CREATE` (no `OR REPLACE`), so a new tab never replaces an object. PG names are qualified with the quoted tab schema.
 - The template texts are copied in `ui/src/features/object-editor/objectTemplates.fixtures.json`: a vitest keeps them equal to `templateFor`, and each driver's `editor_templates_pass_the_new_object_checks` runs them through split and plan (new mode).
-- A `ddl.recreate_failed` with `restored = "true"` is shown inline (the original is back). Every other failure with `original_ddl` stores `recovery: { ddl, object }` in the tab's `ObjectEditState` (autosaved at once), opens the dialog, and shows a banner (show, Copy, "Open in editor", Dismiss with confirmation). Only Dismiss removes it; closing such a tab asks first (`useTabs.close` sets `closing`; close-many counts it as unsaved work). If the tab was closed during the apply, the DDL opens as a query tab. An app quit before the apply answers still loses it.
+- A `ddl.recreate_failed` with `restored = "true"` is shown inline (the original is back). Every other failure with `original_ddl` stores `recovery: { ddl, object }` in the tab's `ObjectEditState` (autosaved at once), opens the dialog, and shows a banner (show, Copy, "Open in editor", Dismiss with confirmation). Only Dismiss removes it; closing such a tab asks first (`useTabs.close` sets `closing`; close-many counts it as unsaved work). If the tab was closed during the apply, the object tab is reopened with the `recovery`. A reload that finds exactly that text on the server removes it.
+- The tab also keeps `loaded` (the text its fingerprint is of). Before a recreating apply it stores `applying: true` and saves; a tab read back with it shows `loaded` as the `recovery` (the outcome is unknown). Closing such a tab asks too.
 - If the object cannot be read again after a successful apply, Apply stays disabled until Reload succeeds.
 - "Edit" and "Drop name…" are on view, routine and trigger nodes. A drop marks that object's open editor (a table drop: its triggers') `designStale: "dropped"`.
 - `errors.ddl.schema_missing`, `object_renamed` and `probe_failed` now say what to do.
-- A new object whose `CREATE` ran but a later statement failed switches to edit mode on `ObjectPreview.identity` (fingerprint from `object_edit_source`), keeping the tab's text and showing the failure. The `ddl.object_not_where_expected` rule still applies.
+- When statements ran and a later one failed, the tab takes the fingerprint from `object_edit_source` of `ObjectPreview.identity` (a new object switches to edit mode), keeping the tab's text and showing the failure. The `ddl.object_not_where_expected` rule still applies.
 
 ---
 
