@@ -979,6 +979,8 @@ UI tests run with `pnpm -C ui exec vitest run <path>`; every task runs the full 
   - `issuesByElement(issues: ValidationIssue[]): Map<string, ValidationIssue[]>` (key `"<id>:<field>"`, and `"table"` for issues without element).
   - `typeSuggestions(kind: DataSourceKind): string[]` (MySQL / PG lists mirroring the drivers' type lists) and `isReadOnlyColumn(c: Column): boolean` (`generated` set). The mirror is a data list across two languages with no shared runtime, and Rust `validate_design` stays authoritative: not duplicated logic, reviewers do not flag it (F26).
 
+**(Task 16 amendments)** Also produces `isReadOnly(element)` (`unsupported` non-empty; the update and remove helpers return the draft unchanged for such an element) and `checksMentioningColumn(draft, oldName): Check[]` (Task 17 warns; CHECK text is never rewritten). `updateColumn` carries a new name into the primary key, index parts, FK columns and self-FK `ref_columns`, so **the UI commits a column name on blur/Enter, not per keystroke**; it refuses a rename that would leave two columns sharing a name that keys use, or a key column with an empty name. `restoreElement` restores keys under the current column names. `resetDraft` also clears `convertCharset`. There is no primary-key edit helper yet: Task 17's PK toggle adds it.
+
 - [ ] **Step 1: Write failing tests:** `addColumn_after_id_inserts_in_place`; `moveColumn_up_down_clamps`; `rename_marks_renamed_not_new`; `remove_then_restore_keeps_original_id`; `issuesByElement_groups_by_field`; `typeSuggestions_differ_per_engine`.
 - [ ] **Step 2:** Run `pnpm -C ui exec vitest run src/features/table-design`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
