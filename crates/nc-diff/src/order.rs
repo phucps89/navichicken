@@ -12,7 +12,9 @@ use nc_core::schema::TableRef;
 /// 2. `DropCheck`, `DropIndex`, `DropPrimaryKey`
 /// 3. `DropColumn`
 /// 4. `RenameColumn`, `RenameIndex`
-/// 5. `AlterColumn`, `SetOption`, `ConvertCharset`
+/// 5. `AlterColumn`, `SetOption`, `ConvertCharset` (in `diff_table`'s order:
+///    the column changes, the options, the conversion, then the charset or
+///    collation edits it would reset)
 /// 6. `AddColumn`
 /// 7. `ReplacePrimaryKey`, `AddPrimaryKey`, `AddIndex`, `AddCheck`
 /// 8. `AddForeignKey`

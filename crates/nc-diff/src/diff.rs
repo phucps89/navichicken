@@ -24,8 +24,12 @@ use std::collections::{HashMap, HashSet};
 /// - Every change names columns as they are when it runs: drops (which run
 ///   first) use the original names, `AlterColumn`, `ReplacePrimaryKey` and
 ///   the adds (which run after the renames) the new ones.
-/// - `convert` adds a `ConvertCharset` listing the existing columns that set
-///   their own collation.
+/// - `convert` adds a `ConvertCharset` listing the existing columns that keep
+///   a collation of their own the draft does not edit (it resets them). A
+///   charset or collation the draft edits on an existing column is set by
+///   an `AlterColumn` after the conversion, so it is kept; the rest of that
+///   column's change runs before it. An edited table default is still
+///   overridden: its `SetOption` runs before the conversion.
 /// - Renames run in dependency order (a rename takes a name only once its
 ///   holder has left it); a cycle (`a`↔`b`) goes through a temporary name
 ///   `__nc_tmp_<n>` (the smallest `n` no current or draft name uses), shown
@@ -462,6 +466,9 @@ fn alter_table(
             });
         }
     }
+    let recollated = convert
+        .map(|_| split_recollations(&mut altered_columns))
+        .unwrap_or_default();
     let mut column_adds = Vec::new();
     for (i, column) in draft.columns.iter().enumerate() {
         if original_columns.contains_key(&column.id) {
@@ -486,11 +493,17 @@ fn alter_table(
     let convert = convert.map(|c| TableChange::ConvertCharset {
         charset: c.charset.clone(),
         collation: c.collation.clone(),
-        // Columns added by this diff are created after the conversion.
+        // Columns added by this diff are created after the conversion, and a
+        // collation the draft edits is set after it.
         affected_columns: draft
             .columns
             .iter()
-            .filter(|c| original_columns.contains_key(&c.id) && c.collation.is_some())
+            .filter(|c| {
+                c.collation.is_some()
+                    && original_columns
+                        .get(&c.id)
+                        .is_some_and(|o| same_collation(o, c))
+            })
             .map(|c| c.name.clone())
             .collect(),
     });
@@ -501,6 +514,7 @@ fn alter_table(
     changes.extend(altered_columns);
     changes.extend(options);
     changes.extend(convert);
+    changes.extend(recollated);
     changes.extend(column_adds);
     changes.extend(pk_adds);
     changes.extend(index_adds);
@@ -1031,6 +1045,52 @@ fn alter_columns(
         }
     }
     changes
+}
+
+/// Whether `a` and `b` have the same charset and collation of their own.
+pub(crate) fn same_collation(a: &Column, b: &Column) -> bool {
+    a.charset == b.charset && a.collation == b.collation
+}
+
+/// Under a conversion, the charset or collation an `AlterColumn` gives a
+/// column is set by an `AlterColumn` of its own, returned to run after the
+/// `ConvertCharset` (which would reset it, M1). The rest of the change stays
+/// in `altered` and runs before the conversion, as it does without one: a
+/// later `MODIFY` of the whole definition would narrow again a TEXT type
+/// that `CONVERT TO` widened, and the moves count on the order of `altered`.
+fn split_recollations(altered: &mut Vec<TableChange>) -> Vec<TableChange> {
+    let mut after = Vec::new();
+    for change in altered.iter_mut() {
+        let TableChange::AlterColumn { from, to, .. } = change else {
+            continue;
+        };
+        if same_collation(from, to) {
+            continue;
+        }
+        let kept = Column {
+            charset: from.charset.clone(),
+            collation: from.collation.clone(),
+            ..to.clone()
+        };
+        // After the conversion the column follows the table's new default.
+        let converted = Column {
+            charset: None,
+            collation: None,
+            ..kept.clone()
+        };
+        let to = std::mem::replace(to, kept);
+        if converted != to {
+            after.push(TableChange::AlterColumn {
+                from: converted,
+                to,
+                position: None,
+            });
+        }
+    }
+    altered.retain(
+        |c| !matches!(c, TableChange::AlterColumn { from, to, position: None } if from == to),
+    );
+    after
 }
 
 /// One `SetOption` per changed option the draft sets. `auto_increment` only
@@ -1592,6 +1652,96 @@ mod tests {
                 option: TableOption::Comment { comment: None }
             }]
         );
+    }
+
+    /// (Final review M1) A collation the draft edits is set after the
+    /// conversion, so `CONVERT TO` does not reset it; the rest of the column
+    /// changes and an edited table default run before it, as they did.
+    #[test]
+    fn convert_runs_before_the_collation_edits_it_would_reset() {
+        let (mut orig, _) = orders();
+        let own = |name: &str, collation: &str| {
+            let mut c = column(name, "varchar(50)");
+            c.charset = Some(collation.split('_').next().unwrap().into());
+            c.collation = Some(collation.into());
+            c
+        };
+        orig.columns.push(own("name", "utf8mb4_bin"));
+        orig.columns.push(own("code", "ascii_bin"));
+        let mut draft = orig.clone();
+        // note: no collation of its own -> latin1_bin, and NOT NULL.
+        let note = own("note", "latin1_bin");
+        draft.columns[2] = Column {
+            id: orig.columns[2].id.clone(),
+            data_type: "varchar(20)".into(),
+            nullable: false,
+            ..note
+        };
+        // name: only its collation; code: only NOT NULL (keeps ascii_bin).
+        draft.columns[3].charset = Some("utf8mb4".into());
+        draft.columns[3].collation = Some("utf8mb4_unicode_ci".into());
+        draft.columns[4].nullable = false;
+        draft.options.charset = Some("utf8mb3".into());
+        let convert = CharsetChoice {
+            charset: "utf8mb4".into(),
+            collation: None,
+        };
+        let diff = diff_table(Some(&orig), &draft, Some(&convert));
+        let mut note_null = draft.columns[2].clone();
+        note_null.charset = None;
+        note_null.collation = None;
+        let mut name_converted = draft.columns[3].clone();
+        name_converted.charset = None;
+        name_converted.collation = None;
+        assert_eq!(
+            table_changes(&diff.changes),
+            [
+                &TableChange::AlterColumn {
+                    from: orig.columns[2].clone(),
+                    to: note_null.clone(),
+                    position: None,
+                },
+                &TableChange::AlterColumn {
+                    from: orig.columns[4].clone(),
+                    to: draft.columns[4].clone(),
+                    position: None,
+                },
+                &TableChange::SetOption {
+                    option: TableOption::DefaultCharset {
+                        charset: "utf8mb3".into(),
+                        collation: None,
+                    }
+                },
+                &TableChange::ConvertCharset {
+                    charset: "utf8mb4".into(),
+                    collation: None,
+                    affected_columns: vec!["code".into()],
+                },
+                &TableChange::AlterColumn {
+                    from: note_null,
+                    to: draft.columns[2].clone(),
+                    position: None,
+                },
+                &TableChange::AlterColumn {
+                    from: name_converted,
+                    to: draft.columns[3].clone(),
+                    position: None,
+                },
+            ]
+        );
+
+        // Without a conversion the column changes stay whole.
+        let plain = diff_table(Some(&orig), &draft, None);
+        assert_eq!(
+            kinds(&plain.changes),
+            ["AlterColumn", "AlterColumn", "AlterColumn", "SetOption"]
+        );
+        // A cleared collation needs nothing after the conversion.
+        let mut cleared = orig.clone();
+        cleared.columns[3].charset = None;
+        cleared.columns[3].collation = None;
+        let diff = diff_table(Some(&orig), &cleared, Some(&convert));
+        assert_eq!(kinds(&diff.changes), ["ConvertCharset"]);
     }
 
     #[test]

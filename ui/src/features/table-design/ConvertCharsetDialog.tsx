@@ -8,7 +8,11 @@ import { useErrorText } from "@/ipc/client";
 import type { TableDesignState } from "./designTabState";
 import type { usePreview } from "./queries";
 
-/** Sets `convertCharset` (rewrites the stored text), never the table's default charset. */
+/**
+ * Sets `convertCharset` (rewrites the stored text), never the table's default
+ * charset. A column collation edited in the draft is set after the conversion,
+ * so it is kept; an edited table default is overridden, and says so.
+ */
 export function ConvertCharsetDialog({
   design,
   charsets,
@@ -46,13 +50,6 @@ export function ConvertCharsetDialog({
   const current = chosen !== null && chosen.charset === charset && (chosen.collation ?? "") === collation;
   const info = charsets.find((c) => c.name === charset);
 
-  // CONVERT TO resets these, whatever the draft says about them.
-  const overridden = design.draft.columns
-    .filter((c) => {
-      const was = design.original?.columns.find((o) => o.id === c.id);
-      return was && (was.charset !== c.charset || was.collation !== c.collation);
-    })
-    .map((c) => c.name);
   const statement = preview.data?.statements.find((s) => s.explain_key.startsWith("mysql_convert_charset"));
   const columns = statement?.params.columns;
 
@@ -99,11 +96,6 @@ export function ConvertCharsetDialog({
             ))}
           </NativeSelect>
         </label>
-        {overridden.length > 0 ? (
-          <p role="alert" className="text-xs text-destructive">
-            {t("table_design.convert.overrides", { columns: overridden.join(", ") })}
-          </p>
-        ) : null}
         {defaultOverridden ? (
           <p role="alert" className="text-xs text-destructive">
             {t("table_design.convert.overrides_default")}

@@ -480,18 +480,17 @@ describe("designer sub-tabs", () => {
 
     await user.click(button("Convert data to charset…"));
     const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveTextContent("note");
+    // (Final review M1) The column collation the draft edits is kept: no warning names it.
+    expect(dialog).not.toHaveTextContent("note");
     await user.selectOptions(within(dialog).getByRole("combobox", { name: "Charset" }), "utf8mb4");
     await user.selectOptions(within(dialog).getByRole("combobox", { name: "Collation" }), "utf8mb4_bin");
     await user.click(within(dialog).getByRole("button", { name: "Add conversion" }));
     expect(design().convertCharset).toEqual({ charset: "utf8mb4", collation: "utf8mb4_bin" });
     expect(design().draft.options).toEqual(options);
     expect(await within(dialog).findByText(/note, code/)).toBeInTheDocument();
-    // The draft edits a column collation too.
-    const [columnsWarning, defaultWarning] = within(dialog).getAllByRole("alert");
-    expect(columnsWarning).toHaveTextContent("note");
-    // latin1 was picked as the table default above.
-    expect(defaultWarning).toHaveTextContent("default charset and collation");
+    // The column collation the draft edits is set after the conversion: no
+    // warning for it. latin1 was picked as the table default above.
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("default charset and collation");
     await user.selectOptions(within(dialog).getByRole("combobox", { name: "Collation" }), "");
     expect(within(dialog).queryByText(/note, code/)).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Remove conversion" }));

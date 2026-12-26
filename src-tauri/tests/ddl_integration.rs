@@ -18,7 +18,7 @@ use nc_app::engine::{
     StatusSink, TableDesign, TablePreview,
 };
 use nc_app::state::AppState;
-use nc_core::ddl::{DatabaseOptions, LockMode, ObjectEdit, ObjectOp};
+use nc_core::ddl::{CharsetChoice, DatabaseOptions, LockMode, ObjectEdit, ObjectOp};
 use nc_core::model::{
     Check, Column, ColumnDefault, ConflictReason, ElementId, FkAction, ForeignKey, Index,
     IndexPart, PrimaryKey, SchemaChange, Table, TableChange,
@@ -965,6 +965,60 @@ async fn mysql_partial_failure_reports_executed(kind: DataSourceKind, v: &str) {
         p.statements[0].sql.contains("ux_email"),
         "{:?}",
         p.statements
+    );
+    s.finish().await;
+}
+
+/// (Final review M1) A draft that converts the table and edits one column's
+/// collation: the edit is set after `CONVERT TO`, so it is kept. A column
+/// changed otherwise keeps the type the conversion gave it, and one with an
+/// unedited collation of its own is converted.
+async fn mysql_convert_keeps_a_column_collation_edit(kind: DataSourceKind, v: &str) {
+    let s = setup(kind, v).await;
+    s.sql(&[
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a VARCHAR(20) NULL, b TEXT NULL, \
+         c VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin NULL) DEFAULT CHARSET=latin1",
+        "INSERT INTO t VALUES (1, 'café', 'b', 'c')",
+    ])
+    .await;
+    let design = s.load("t").await;
+    let mut draft = design.table.clone();
+    let a = col_mut(&mut draft, "a");
+    a.charset = Some("utf8mb4".into());
+    a.collation = Some("utf8mb4_bin".into());
+    col_mut(&mut draft, "b").nullable = false;
+    let req = DesignRequest {
+        convert_charset: Some(CharsetChoice {
+            charset: "utf8mb4".into(),
+            collation: None,
+        }),
+        ..request(Some(&design), draft, LockMode::AllowLocking)
+    };
+    let p = s.preview(&req).await;
+    assert!(p.issues.is_empty(), "{:?}", p.issues);
+    let sql: Vec<&str> = p.statements.iter().map(|st| st.sql.as_str()).collect();
+    assert_eq!(sql.len(), 3, "{sql:?}");
+    assert!(
+        sql[1].contains("CONVERT TO CHARACTER SET utf8mb4"),
+        "{sql:?}"
+    );
+    assert!(sql[2].contains("COLLATE utf8mb4_bin"), "{sql:?}");
+    let report = done(
+        s.apply(&req, &design.fingerprint, &p.preview_hash)
+            .await
+            .unwrap(),
+    );
+    all_ran(&report);
+
+    let after = s.load("t").await.table;
+    assert_eq!(after.options.charset.as_deref(), Some("utf8mb4"));
+    assert_eq!(col(&after, "a").collation.as_deref(), Some("utf8mb4_bin"));
+    assert_eq!(col(&after, "b").data_type, "mediumtext");
+    assert!(!col(&after, "b").nullable);
+    assert_eq!(col(&after, "c").collation, None);
+    assert_eq!(
+        s.text("SELECT a FROM t WHERE id = 1", 0).await,
+        "café".to_owned()
     );
     s.finish().await;
 }
@@ -2351,6 +2405,7 @@ versions!(
         design_concurrent_change_detected_and_draft_merged,
         mysql_partial_failure_reports_executed,
         mysql_swap_then_failure_is_not_reoffered,
+        mysql_convert_keeps_a_column_collation_edit,
         mysql_auto_increment_with_primary_key_order,
         design_defaults_roundtrip_without_false_diff,
         unrelated_change_preserves_generated_and_partition,

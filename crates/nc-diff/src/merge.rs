@@ -416,7 +416,8 @@ fn replay(t: &mut Table, change: &TableChange) {
 
 /// `draft` with the conversion in `applied`, if one ran: the new table
 /// default, and no charset or collation of their own on the columns that
-/// existed then (columns the draft adds are created after it).
+/// existed then (columns the draft adds are created after it), except a
+/// charset or collation the draft edits, which is set after the conversion.
 fn converted(original: &Table, draft: &Table, applied: &[SchemaChange]) -> Option<Table> {
     let (charset, collation) = applied.iter().find_map(|c| match c {
         SchemaChange::AlterTable {
@@ -428,11 +429,16 @@ fn converted(original: &Table, draft: &Table, applied: &[SchemaChange]) -> Optio
         } => Some((charset, collation)),
         _ => None,
     })?;
-    let existed: HashSet<&ElementId> = original.columns.iter().map(|c| &c.id).collect();
     let mut t = draft.clone();
     t.options.charset = Some(charset.clone());
     t.options.collation = collation.clone();
-    for c in t.columns.iter_mut().filter(|c| existed.contains(&c.id)) {
+    let unedited = |c: &Column| {
+        original
+            .columns
+            .iter()
+            .any(|o| o.id == c.id && crate::diff::same_collation(o, c))
+    };
+    for c in t.columns.iter_mut().filter(|c| unedited(c)) {
         c.charset = None;
         c.collation = None;
     }
@@ -2144,6 +2150,34 @@ mod tests {
             assert_eq!(m.conflicts, []);
             assert_eq!(diff_kinds(&m), ["AddIndex"]);
         }
+    }
+
+    /// (Final review M1) A conversion ran, the collation edit after it did
+    /// not: the merged draft keeps the edit, and the next diff sets it.
+    #[test]
+    fn merge_after_a_conversion_keeps_a_collation_edit_still_pending() {
+        let (mut orig, _) = orders();
+        orig.options.charset = Some("latin1".into());
+        orig.columns[2].charset = Some("latin1".into());
+        orig.columns[2].collation = Some("latin1_bin".into());
+        let convert = nc_core::ddl::CharsetChoice {
+            charset: "utf8mb4".into(),
+            collation: None,
+        };
+        let mut draft = orig.clone();
+        draft.columns[2].charset = Some("utf8mb4".into());
+        draft.columns[2].collation = Some("utf8mb4_bin".into());
+        let changes = diff_table(Some(&orig), &draft, Some(&convert)).changes;
+        assert_eq!(kinds(&changes), ["ConvertCharset", "AlterColumn"]);
+        let mut server = orig.clone();
+        server.options.charset = Some("utf8mb4".into());
+        server.options.collation = Some("utf8mb4_0900_ai_ci".into());
+        server.columns[2].charset = None;
+        server.columns[2].collation = None;
+        let m = merge_draft(&orig, &draft, &reload(&server), Some(&changes[..1]));
+        assert_eq!(m.conflicts, []);
+        assert_eq!(m.draft.columns[2].collation.as_deref(), Some("utf8mb4_bin"));
+        assert_eq!(diff_kinds(&m), ["AlterColumn"]);
     }
 
     #[test]

@@ -225,7 +225,6 @@
       "pending": "Dữ liệu sẽ được chuyển sang {{charset}}.",
       "columns": "Collation riêng bị đặt lại ở: {{columns}}.",
       "no_own_columns": "Không cột nào có collation riêng để đặt lại.",
-      "overrides": "Việc chuyển đổi đặt lại charset và collation đã sửa ở đây của: {{columns}}.",
       "overrides_default": "Việc chuyển đổi ghi đè charset và collation mặc định đã sửa ở đây.",
       "sets_default": "Do chuyển đổi quyết định. Bỏ chuyển đổi để sửa."
     },

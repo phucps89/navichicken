@@ -225,7 +225,6 @@
       "pending": "Data will be converted to {{charset}}.",
       "columns": "Their own collation is reset on: {{columns}}.",
       "no_own_columns": "No column has a collation of its own to reset.",
-      "overrides": "The conversion resets the charset and collation edited here on: {{columns}}.",
       "overrides_default": "The conversion overrides the default charset and collation edited here.",
       "sets_default": "Set by the conversion. Remove the conversion to edit."
     },
