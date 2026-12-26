@@ -156,7 +156,10 @@ function designerSuite(db: TestDb) {
 
     it("renames a column with one statement and keeps the row", async () => {
       // Closed first, so that the designer reads the table from the server again.
-      await iconButton(t("tabs.close", { title: t("table_design.tab_title", { name: orders }) })).click();
+      // The tab strip scrolls sideways once many tabs are open: bring the tab into view first.
+      const close = iconButton(t("tabs.close", { title: t("table_design.tab_title", { name: orders }) }));
+      await close.scrollIntoView({ block: "nearest", inline: "center" });
+      await close.click();
       await tables().click();
       await openDesigner(name, orders);
       await nameColumn(1, "customer");
