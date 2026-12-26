@@ -410,9 +410,11 @@ pub mod codes {
     /// The edited text names another object than the one opened;
     /// `params.expected`, `params.found`.
     pub const DDL_OBJECT_RENAMED: &str = "ddl.object_renamed";
-    /// The app cannot tell where a routine, trigger or event body ends, or
-    /// one statement of the plan holds several; nothing was run. The user
-    /// can put the statements between `DELIMITER` lines. No params.
+    /// The app could not read a routine, trigger or event body safely (its
+    /// blocks do not balance, or one statement of the plan holds several),
+    /// or a statement after the `CREATE` is off the allow-list (`GRANT`,
+    /// `REVOKE`, `ALTER` of the same object, Postgres `COMMENT ON`);
+    /// nothing was run. No params.
     pub const DDL_OBJECT_BODY_UNBALANCED: &str = "ddl.object_body_unbalanced";
     /// The `DEFINER` clause names another user than the connection's, which
     /// the app does not set; `params.definer`.

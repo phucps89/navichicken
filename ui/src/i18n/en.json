@@ -317,7 +317,7 @@
       "object_header_unrecognized": "The text must start with a CREATE statement the app can read.",
       "object_kind_mismatch": "The text creates another kind of object ({{found}}) than the one opened ({{expected}}).",
       "object_renamed": "The text names {{found}}, but {{expected}} was opened. Objects are not renamed here.",
-      "object_body_unbalanced": "The app cannot tell where the routine, trigger or event body ends, or where one statement ends. Put each statement between DELIMITER lines (DELIMITER $$ … $$ DELIMITER ;) and apply again. Nothing was run.",
+      "object_body_unbalanced": "The app could not read the routine, trigger or event body safely, or a statement after the CREATE is not allowed there. After the CREATE only GRANT, REVOKE and ALTER of the same object may follow (PostgreSQL also COMMENT ON). Nothing was run.",
       "definer_not_allowed": "The DEFINER {{definer}} is not the connected user. Remove the DEFINER clause.",
       "probe_failed": "The new definition of {{object}} failed its check; the original was not changed.",
       "recreate_failed": "{{object}} was dropped but could not be created again. Its original text is kept so you can restore it.",

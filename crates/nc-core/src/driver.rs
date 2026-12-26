@@ -274,11 +274,12 @@ pub trait SqlDialect: Send + Sync {
     }
 
     /// The steps that apply `edit` on `server`. `statements` is the edit's
-    /// text cut with [`crate::sql::split_object_statements`]: the first is
-    /// the object's `CREATE` (read with [`SqlDialect::object_header`]),
-    /// each later one becomes a `Run` step, in order. When editing, the
-    /// `CREATE` must name the same kind of object
-    /// (`ddl.object_kind_mismatch`) and the same object
+    /// text cut with [`crate::sql::split_object_statements`] in lexer
+    /// `mode` (the session's): the first is the object's `CREATE` (read
+    /// with [`SqlDialect::object_header`]); each later one must be on the
+    /// allow-list of [`crate::ddl::check_trailing_statements`] and becomes
+    /// a `Run` step, in order. When editing, the `CREATE` must name the
+    /// same kind of object (`ddl.object_kind_mismatch`) and the same object
     /// (`ddl.object_renamed`) as `edit.original`. Defaults to
     /// `db.not_implemented` (`params.what = "plan_object_apply"`).
     fn plan_object_apply(
@@ -286,6 +287,7 @@ pub trait SqlDialect: Send + Sync {
         _edit: &ObjectEdit,
         _statements: &[String],
         _server: &ServerVersion,
+        _mode: LexerMode,
     ) -> NcResult<ObjectPlan> {
         Err(NcError::new(codes::DB_NOT_IMPLEMENTED).with_param("what", "plan_object_apply"))
     }
@@ -506,7 +508,12 @@ mod tests {
             text: "CREATE VIEW v AS SELECT 1".into(),
         };
         let e = dialect
-            .plan_object_apply(&edit, std::slice::from_ref(&edit.text), &server)
+            .plan_object_apply(
+                &edit,
+                std::slice::from_ref(&edit.text),
+                &server,
+                LexerMode::for_flavor(SqlFlavor::MySql),
+            )
             .unwrap_err();
         assert_eq!(e.params["what"], "plan_object_apply");
         assert_eq!(dialect.normalize_type("  INT(11) ", &server), "INT(11)");

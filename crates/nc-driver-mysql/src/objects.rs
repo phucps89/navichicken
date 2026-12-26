@@ -20,10 +20,10 @@ use std::collections::BTreeMap;
 
 use nc_core::ddl::{
     CharsetInfo, DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    check_plan_statements, explain, splice,
+    check_plan_statements, check_trailing_statements, explain, splice,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
-use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
+use nc_core::{LexerMode, NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
 
 use crate::ddl::word;
 use crate::dialect::MySqlDialect;
@@ -465,15 +465,21 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
 /// in that database, checked on 8.0). The probe drops `IF NOT EXISTS`, so
 /// a leftover probe fails the trial instead of skipping it.
 ///
-/// Statements after the `CREATE` run as written. A step that the object
-/// splitter does not read as one balanced statement is refused
+/// Statements after the `CREATE` must be on the allow-list of
+/// [`check_trailing_statements`] and run as written. A step that the
+/// object splitter does not read as one balanced statement is refused
 /// ([`check_plan_statements`]).
-pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectPlan> {
+pub(crate) fn plan(
+    edit: &ObjectEdit,
+    statements: &[String],
+    mode: LexerMode,
+) -> NcResult<ObjectPlan> {
     let d = MySqlDialect;
     let (create, rest) = statements
         .split_first()
         .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))?;
     let h = header(create)?;
+    check_trailing_statements(h.kind, &h.name, rest, SqlFlavor::MySql, mode)?;
     let statement = |sql: String, key: &str| {
         DdlStatement::new(sql, Impact::Instant, key)
             .non_transactional()
@@ -556,7 +562,7 @@ pub(crate) fn plan(edit: &ObjectEdit, statements: &[String]) -> NcResult<ObjectP
         steps.push(run(sql.clone(), explain::MYSQL_OBJECT_STATEMENT, false));
     }
     let plan = ObjectPlan::new(steps);
-    check_plan_statements(&plan, SqlFlavor::MySql)?;
+    check_plan_statements(&plan, SqlFlavor::MySql, mode)?;
     Ok(plan)
 }
 
@@ -1137,17 +1143,23 @@ mod tests {
         }
     }
 
-    /// The plan of `text` split with `split_object_statements`.
+    const DEFAULT_MODE: LexerMode = LexerMode {
+        backslash_escapes: true,
+        ansi_quotes: false,
+    };
+
+    /// The plan of `text` split with `split_object_statements` in `mode`.
+    fn plan_in(original: Option<ObjectRef>, text: &str, mode: LexerMode) -> NcResult<ObjectPlan> {
+        let statements: Vec<String> =
+            nc_core::sql::split_object_statements(text, SqlFlavor::MySql, mode)
+                .into_iter()
+                .map(|s| s.text)
+                .collect();
+        plan(&edit(original, text), &statements, mode)
+    }
+
     fn plan_of(original: Option<ObjectRef>, text: &str) -> NcResult<ObjectPlan> {
-        let statements: Vec<String> = nc_core::sql::split_object_statements(
-            text,
-            SqlFlavor::MySql,
-            nc_core::LexerMode::for_flavor(SqlFlavor::MySql),
-        )
-        .into_iter()
-        .map(|s| s.text)
-        .collect();
-        plan(&edit(original, text), &statements)
+        plan_in(original, text, DEFAULT_MODE)
     }
 
     /// `(sql, recreates, explain_key)` of a `Run` step.
@@ -1184,6 +1196,7 @@ mod tests {
         let p = plan(
             &edit(Some(view.clone()), &stmt),
             std::slice::from_ref(&stmt),
+            DEFAULT_MODE,
         )
         .unwrap();
         assert_eq!(
@@ -1381,7 +1394,7 @@ mod tests {
 
     #[test]
     fn trailing_statements_become_run_steps() {
-        let text = "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;\nGRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%';\nSELECT 3";
+        let text = "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;\nGRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%';\nALTER PROCEDURE `shop`.`p` COMMENT 'x'";
         let p = plan_of(Some(routine(ObjectKind::Procedure, "p")), text).unwrap();
         assert_eq!(p.steps.len(), 5);
         assert_eq!(
@@ -1396,7 +1409,7 @@ mod tests {
                 explain::MYSQL_OBJECT_STATEMENT
             )
         );
-        assert_eq!(run(&p.steps[4]).0, "SELECT 3");
+        assert_eq!(run(&p.steps[4]).0, "ALTER PROCEDURE `shop`.`p` COMMENT 'x'");
         // New: every statement as written.
         let p = plan_of(None, text).unwrap();
         assert!(!p.recreates);
@@ -1406,7 +1419,7 @@ mod tests {
             [
                 "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
                 "GRANT EXECUTE ON PROCEDURE shop.p TO 'u'@'%'",
-                "SELECT 3"
+                "ALTER PROCEDURE `shop`.`p` COMMENT 'x'"
             ]
         );
         assert_eq!(run(&p.steps[0]).2, explain::MYSQL_CREATE_OBJECT);
@@ -1491,7 +1504,12 @@ mod tests {
         }
         // A caller that did not split: two statements in one step.
         let stmt = "CREATE PROCEDURE p() SELECT 1; DROP TABLE t".to_owned();
-        let e = plan(&edit(None, &stmt), std::slice::from_ref(&stmt)).unwrap_err();
+        let e = plan(
+            &edit(None, &stmt),
+            std::slice::from_ref(&stmt),
+            DEFAULT_MODE,
+        )
+        .unwrap_err();
         assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
         // DELIMITER pieces get the same check.
         let text =
@@ -1575,6 +1593,83 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.code, codes::DDL_OBJECT_RENAMED);
+    }
+
+    /// Re-review 2: only GRANT, REVOKE and ALTER of the same object may
+    /// follow the CREATE; anything else (a cut body's tail, another
+    /// statement) refuses the plan before anything runs.
+    #[test]
+    fn statements_after_the_create_are_allow_listed() {
+        let p = routine(ObjectKind::Procedure, "p");
+        for tail in [
+            "SELECT 1",
+            "SET NEW.y = 7",
+            "UNTIL 1 END REPEAT",
+            "END",
+            "DROP TABLE t",
+            "CREATE PROCEDURE q() SELECT 1",
+            "ALTER PROCEDURE q COMMENT 'x'",
+            "ALTER FUNCTION p COMMENT 'x'",
+            "ALTER TABLE t ADD c INT",
+        ] {
+            for original in [None, Some(p.clone())] {
+                let e = plan_of(
+                    original,
+                    &format!("CREATE PROCEDURE p() SELECT 1;\n{tail};"),
+                )
+                .unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+            }
+        }
+        for tail in [
+            "GRANT EXECUTE ON PROCEDURE shop.p TO u",
+            "REVOKE EXECUTE ON PROCEDURE shop.p FROM u",
+            "ALTER PROCEDURE p SQL SECURITY INVOKER",
+            "alter procedure shop.`p` COMMENT 'x'",
+        ] {
+            let p = plan_of(
+                Some(p.clone()),
+                &format!("CREATE PROCEDURE p() SELECT 1;\n{tail};"),
+            )
+            .unwrap();
+            assert_eq!(run(p.steps.last().unwrap()).0, tail);
+        }
+        // A trigger has no ALTER in MySQL.
+        let trigger = ObjectRef {
+            parent: Some("t".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        let e = plan_of(
+            Some(trigger),
+            "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1; ALTER TRIGGER trg",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
+    }
+
+    /// The re-review's REPEAT body with a digit label (SHOW CREATE TRIGGER
+    /// output on 8.0.46) plans as one CREATE; an ANSI_QUOTES label is read
+    /// and checked in the split's mode.
+    #[test]
+    fn unusual_labels_plan_whole() {
+        let trigger = ObjectRef {
+            parent: Some("t".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        let body = "REPEAT\n  1a: REPEAT SET NEW.x = NEW.x + 1; UNTIL NEW.x > 2 END REPEAT 1a;\n  SET NEW.y = 7;\nUNTIL 1 END REPEAT";
+        let text = format!(
+            "CREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW {body}"
+        );
+        let p = plan_of(Some(trigger.clone()), &text).unwrap();
+        assert_eq!(p.steps.len(), 3);
+        assert!(run(&p.steps[2]).0.ends_with(body));
+        let ansi = LexerMode {
+            backslash_escapes: true,
+            ansi_quotes: true,
+        };
+        let text = "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN \"l1\": BEGIN SET @z = 1; END \"l1\"; SET NEW.x = 2; END";
+        let p = plan_in(Some(trigger), text, ansi).unwrap();
+        assert_eq!(p.steps.len(), 3);
     }
 
     #[test]

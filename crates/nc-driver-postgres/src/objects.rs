@@ -15,10 +15,12 @@
 
 use nc_core::ddl::{
     DdlStatement, Impact, ObjectEdit, ObjectHeader, ObjectOp, ObjectPlan, ObjectStep,
-    ServerVersion, check_plan_statements, explain, splice,
+    ServerVersion, check_plan_statements, check_trailing_statements, explain, splice,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
-use nc_core::{NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, Value, codes};
+use nc_core::{
+    LexerMode, NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, Value, codes,
+};
 
 use crate::dialect::PgDialect;
 
@@ -736,17 +738,21 @@ fn identity_type(t: &str) -> Option<String> {
 /// header's `name_span` (a trigger: its table's, at the table's span), so
 /// the session's `search_path` does not pick the object.
 ///
-/// Statements after the `CREATE` run as written. A step that is not one
-/// statement is refused ([`check_plan_statements`]).
+/// Statements after the `CREATE` must be on the allow-list of
+/// [`check_trailing_statements`] and run as written, in the same
+/// transaction. A step that is not one statement is refused
+/// ([`check_plan_statements`]).
 pub(crate) fn plan(
     edit: &ObjectEdit,
     statements: &[String],
     server: &ServerVersion,
+    mode: LexerMode,
 ) -> NcResult<ObjectPlan> {
     let (create, rest) = statements
         .split_first()
         .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))?;
     let h = header(create)?;
+    check_trailing_statements(h.kind, &h.name, rest, SqlFlavor::Postgres, mode)?;
     let name = match &h.signature {
         Some(types) => format!("{}({})", h.name, types.join(", ")),
         None => h.name.clone(),
@@ -820,7 +826,7 @@ pub(crate) fn plan(
         steps.push(run(sql.clone(), explain::PG_OBJECT_STATEMENT, false));
     }
     let plan = ObjectPlan::new(steps);
-    check_plan_statements(&plan, SqlFlavor::Postgres)?;
+    check_plan_statements(&plan, SqlFlavor::Postgres, mode)?;
     Ok(plan)
 }
 
@@ -1479,7 +1485,12 @@ mod tests {
             schema: Some("s".into()),
             text: text.into(),
         };
-        plan(&edit, &statements, &pg(major))
+        plan(
+            &edit,
+            &statements,
+            &pg(major),
+            nc_core::LexerMode::for_flavor(SqlFlavor::Postgres),
+        )
     }
 
     /// `(sql, recreates, explain_key, params.name)` of each step, all `Run`
@@ -1641,6 +1652,42 @@ mod tests {
         assert_eq!(runs(&plan_of(None, text, 16).unwrap())[0].0, text);
     }
 
+    /// Only GRANT, REVOKE, COMMENT ON and ALTER of the same object may
+    /// follow the CREATE (re-review 2).
+    #[test]
+    fn statements_after_the_create_are_allow_listed() {
+        let f = original(ObjectKind::Function, "f", Some(""));
+        let create = "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        for tail in [
+            "SELECT 1",
+            "DROP TABLE t",
+            "ALTER FUNCTION g() OWNER TO app",
+            "ALTER VIEW f RENAME TO g",
+            "CREATE VIEW v AS SELECT 1",
+        ] {
+            let e = plan_of(Some(f.clone()), &format!("{create};\n{tail};"), 16).unwrap_err();
+            assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+        }
+        for tail in [
+            "ALTER FUNCTION s.F() OWNER TO app",
+            "ALTER FUNCTION \"f\"() SET search_path = s",
+            "COMMENT ON FUNCTION s.f() IS 'x'",
+            "GRANT EXECUTE ON FUNCTION s.f() TO app",
+            "REVOKE ALL ON FUNCTION s.f() FROM PUBLIC",
+        ] {
+            let p = plan_of(Some(f.clone()), &format!("{create};\n{tail};"), 16).unwrap();
+            assert_eq!(runs(&p)[1].0, tail);
+        }
+        let trg = original(ObjectKind::Trigger, "trg", None);
+        let p = plan_of(
+            Some(trg),
+            "CREATE TRIGGER trg BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.fn();\nALTER TRIGGER trg ON s.t DEPENDS ON EXTENSION e;",
+            16,
+        )
+        .unwrap();
+        assert_eq!(runs(&p).len(), 2);
+    }
+
     /// A step holding several statements is refused (review I1).
     #[test]
     fn several_statements_in_one_step_are_refused() {
@@ -1652,7 +1699,13 @@ mod tests {
             schema: Some("s".into()),
             text: stmt.clone(),
         };
-        let e = plan(&edit, std::slice::from_ref(&stmt), &pg(16)).unwrap_err();
+        let e = plan(
+            &edit,
+            std::slice::from_ref(&stmt),
+            &pg(16),
+            nc_core::LexerMode::for_flavor(SqlFlavor::Postgres),
+        )
+        .unwrap_err();
         assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
     }
 

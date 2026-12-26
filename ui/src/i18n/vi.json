@@ -317,7 +317,7 @@
       "object_header_unrecognized": "Nội dung phải bắt đầu bằng một câu lệnh CREATE mà ứng dụng đọc được.",
       "object_kind_mismatch": "Nội dung tạo một loại đối tượng khác ({{found}}) với đối tượng đang mở ({{expected}}).",
       "object_renamed": "Nội dung đặt tên {{found}}, nhưng đối tượng đang mở là {{expected}}. Không đổi tên đối tượng ở đây.",
-      "object_body_unbalanced": "Ứng dụng không xác định được thân routine, trigger hay event kết thúc ở đâu, hoặc một câu lệnh kết thúc ở đâu. Hãy đặt mỗi câu lệnh giữa các dòng DELIMITER (DELIMITER $$ … $$ DELIMITER ;) rồi áp dụng lại. Chưa có gì được chạy.",
+      "object_body_unbalanced": "Ứng dụng không đọc được thân routine, trigger hay event một cách an toàn, hoặc có câu lệnh không được phép đứng sau câu CREATE. Sau câu CREATE chỉ được có GRANT, REVOKE và ALTER cho cùng đối tượng (PostgreSQL thêm COMMENT ON). Chưa có gì được chạy.",
       "definer_not_allowed": "DEFINER {{definer}} không phải người dùng đang kết nối. Hãy bỏ mệnh đề DEFINER.",
       "probe_failed": "Định nghĩa mới của {{object}} không qua được bước kiểm tra; bản gốc chưa bị thay đổi.",
       "recreate_failed": "{{object}} đã bị xoá nhưng không tạo lại được. Nội dung gốc vẫn được giữ để bạn khôi phục.",

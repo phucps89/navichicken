@@ -189,9 +189,11 @@ pub fn split_object_statements_checked(
                 blocks.statement_end();
             }
         }
-        // No statement starts with END: one that does is the tail of a
-        // body cut short, whatever misread cut it.
-        balanced &= !is_word(tokens_of(&spans[i]).first(), script, "end");
+        // No statement starts with END or UNTIL: one that does is the tail
+        // of a body cut short (a block's END, a REPEAT's `UNTIL c END
+        // REPEAT`).
+        let first = tokens_of(&spans[i]).first();
+        balanced &= !is_word(first, script, "end") && !is_word(first, script, "until");
         let (first, last) = (&spans[i], &spans[j]);
         out.push(StatementSpan {
             start: first.start,
@@ -286,9 +288,9 @@ fn compound_header<'t>(tokens: &'t [Token], src: &str) -> Option<&'t [Token]> {
 ///   name]`;
 /// - event: after the first `DO`.
 ///
-/// A header this misreads still cannot cut a body unnoticed: the cut
-/// leaves a statement starting with `END` (see
-/// [`split_object_statements_checked`]).
+/// A header this misreads cuts a body into pieces whose tail starts with
+/// `END` or `UNTIL` (reported unbalanced); `plan_object_apply` also
+/// refuses any statement after the CREATE outside a short allow-list.
 fn body_start(tokens: &[Token], mut at: usize, kind: &str, src: &str) -> usize {
     let is = |at: usize, kw: &str| is_word(tokens.get(at), src, kw);
     let is_any = |at: usize, kws: &[&str]| kws.iter().any(|k| is(at, k));
@@ -450,16 +452,16 @@ impl Blocks {
                 // The server runs its text, which the reader cannot see.
                 return false;
             }
-            let label = match (t.kind, w.as_deref()) {
-                (TokenKind::Word, Some(w)) => !BLOCK_WORDS.contains(&w),
-                (TokenKind::QuotedIdent, _) => true,
-                _ => false,
+            let label_end = if start {
+                label_end(tokens, k, src)
+            } else {
+                None
             };
             match w.as_deref() {
-                _ if start && label && is_punct(tokens.get(k + 1), src, ":") => {
+                _ if label_end.is_some() => {
                     // A label: the statement starts after its `:`.
                     self.at_start = true;
-                    k += 2;
+                    k = label_end.unwrap_or(k) + 1;
                     continue;
                 }
                 Some("end") => {
@@ -524,6 +526,38 @@ impl Blocks {
         }
         true
     }
+}
+
+/// The index of the `:` after a label starting at `k`, if one does: a
+/// quoted name, or an unquoted one as MySQL allows it, which the lexer may
+/// cut into adjacent words, numbers and `$` (`l1`, `1a`, `$l`, `1$a`); not
+/// all digits, and not a block word.
+fn label_end(tokens: &[Token], k: usize, src: &str) -> Option<usize> {
+    let first = tokens.get(k)?;
+    let mut j = k + 1;
+    if first.kind != TokenKind::QuotedIdent {
+        let part = |t: &Token| match t.kind {
+            TokenKind::Word | TokenKind::Number => true,
+            TokenKind::Punct => t.text(src) == "$",
+            _ => false,
+        };
+        if !part(first) {
+            return None;
+        }
+        while tokens
+            .get(j)
+            .is_some_and(|t| part(t) && t.start == tokens[j - 1].end)
+        {
+            j += 1;
+        }
+        let name = &src[first.start..tokens[j - 1].end];
+        if name.bytes().all(|b| b.is_ascii_digit())
+            || BLOCK_WORDS.iter().any(|w| name.eq_ignore_ascii_case(w))
+        {
+            return None;
+        }
+    }
+    is_punct(tokens.get(j), src, ":").then_some(j)
 }
 
 /// Words that open or close blocks (never a label).
@@ -1268,6 +1302,39 @@ mod tests {
         }
     }
 
+    /// Re-review 2: unquoted labels that do not lex as one word (`1a`,
+    /// `$l`, `1$a`) count, and a statement starting with UNTIL (a REPEAT's
+    /// closer) is a cut tail.
+    #[test]
+    fn split_object_unusual_labels_and_until_tails() {
+        for body in [
+            // What SHOW CREATE TRIGGER returned in the re-review (8.0.46).
+            "REPEAT\n  1a: REPEAT SET NEW.x = NEW.x + 1; UNTIL NEW.x > 2 END REPEAT 1a;\n  SET NEW.y = 7;\nUNTIL 1 END REPEAT",
+            "1a: REPEAT SET NEW.x = NEW.x + 1; UNTIL NEW.x > 2 END REPEAT 1a",
+            "$l: REPEAT SET @a = 1; UNTIL 1 END REPEAT $l",
+            "BEGIN 1$a: BEGIN SET @a = 1; END 1$a; 2b : LOOP LEAVE 2b; END LOOP 2b; SET @b = 1; END",
+        ] {
+            let create = format!("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {body}");
+            let c = checked(&format!("{create};\nGRANT TRIGGER ON shop.* TO u;"));
+            let texts: Vec<_> = c.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                [create.as_str(), "GRANT TRIGGER ON shop.* TO u"],
+                "{body}"
+            );
+            assert!(c.balanced, "{body}");
+        }
+        assert!(!checked("SELECT 1; UNTIL 1 END REPEAT").balanced);
+        // An all-digit "label" is a number, not a label (the server
+        // refuses the text; it is not cut either).
+        assert_eq!(
+            checked("CREATE PROCEDURE p() BEGIN 12: BEGIN END; END")
+                .spans
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn split_object_with_delimiter_matches_split_with() {
         let script = "DELIMITER $$\n\
@@ -1382,7 +1449,10 @@ mod tests {
     /// BEGIN / LOOP / WHILE / REPEAT, handlers, names `begin` / `end` /
     /// `x.if` / .., strings and comments with `END;` in them, and now and
     /// then an executable comment.
-    fn grammar_create(tape: &[u8], ansi: bool) -> String {
+    fn grammar_create(
+        tape: &[u8],
+        ansi: bool,
+    ) -> (String, Option<(crate::ObjectKind, &'static str)>) {
         struct Tape<'a>(&'a [u8], usize);
         impl Tape<'_> {
             fn pick(&mut self, n: usize) -> usize {
@@ -1427,9 +1497,12 @@ mod tests {
         }
         /// A label: plain, backticked, or `".."` (ANSI_QUOTES only).
         fn label(t: &mut Tape, depth: u32, ansi: bool) -> String {
-            match t.pick(if ansi { 3 } else { 2 }) {
+            match t.pick(if ansi { 6 } else { 5 }) {
                 0 => format!("l{depth}"),
                 1 => format!("`l {depth}`"),
+                2 => format!("{depth}a"),
+                3 => format!("$l{depth}"),
+                4 => format!("{depth}$x"),
                 _ => format!("\"l{depth}\""),
             }
         }
@@ -1501,13 +1574,24 @@ mod tests {
             }
         }
         let mut t = Tape(tape, 0);
-        const HEADERS: &[&str] = &[
-            "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW",
-            "CREATE PROCEDURE `shop`.`p`(IN begin INT, OUT end INT) SQL SECURITY INVOKER",
-            "CREATE FUNCTION f(a INT) RETURNS VARCHAR(5) CHARSET utf8mb4 DETERMINISTIC",
-            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO",
+        use crate::ObjectKind::{Function, Procedure, Trigger};
+        type Header = (&'static str, Option<(crate::ObjectKind, &'static str)>);
+        const HEADERS: &[Header] = &[
+            (
+                "CREATE DEFINER=`root`@`%` TRIGGER trg BEFORE INSERT ON t FOR EACH ROW",
+                Some((Trigger, "trg")),
+            ),
+            (
+                "CREATE PROCEDURE `shop`.`p`(IN begin INT, OUT end INT) SQL SECURITY INVOKER",
+                Some((Procedure, "p")),
+            ),
+            (
+                "CREATE FUNCTION f(a INT) RETURNS VARCHAR(5) CHARSET utf8mb4 DETERMINISTIC",
+                Some((Function, "f")),
+            ),
+            ("CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO", None),
         ];
-        let header = HEADERS[t.pick(HEADERS.len())];
+        let (header, object) = HEADERS[t.pick(HEADERS.len())];
         let body = match t.pick(4) {
             0 => format!("BEGIN\n{}END", stmts(&mut t, 0, ansi)),
             1 => "BEGIN END".to_owned(),
@@ -1525,7 +1609,7 @@ mod tests {
             0 => format!("/*!50000 SELECT 1; */ {body}"),
             _ => body,
         };
-        format!("{header} {body}")
+        (format!("{header} {body}"), object)
     }
 
     proptest! {
@@ -1557,7 +1641,7 @@ mod tests {
             tape in prop::collection::vec(any::<u8>(), 0..64),
             ansi in any::<bool>(),
         ) {
-            let create = grammar_create(&tape, ansi);
+            let (create, object) = grammar_create(&tape, ansi);
             let mode = LexerMode { backslash_escapes: true, ansi_quotes: ansi };
             let c = split_object_statements_checked(
                 &format!("{create};\nGRANT TRIGGER ON shop.* TO u;"),
@@ -1568,9 +1652,31 @@ mod tests {
             // One statement equal to the input, or a refusal; never a
             // balanced cut.
             if c.balanced {
-                prop_assert_eq!(texts, vec![create.as_str(), "GRANT TRIGGER ON shop.* TO u"]);
+                prop_assert_eq!(&texts, &vec![create.as_str(), "GRANT TRIGGER ON shop.* TO u"]);
             }
             prop_assert_eq!(c.balanced, !create.contains("/*!"), "{}", create);
+            // The plan's allow-list passes exactly what the splitter keeps
+            // whole: the GRANT after the CREATE.
+            if let Some((kind, name)) = object {
+                let rest: Vec<String> = texts[1..].iter().map(|t| t.to_string()).collect();
+                let allowed =
+                    crate::ddl::check_trailing_statements(kind, name, &rest, SqlFlavor::MySql, mode)
+                        .is_ok();
+                prop_assert!(allowed || !c.balanced, "{}", create);
+                // Whatever cut the body at one of its `;`, the tail holds a
+                // statement off the allow-list, so the plan refuses it.
+                let pieces: Vec<String> =
+                    split_with(&create, SqlFlavor::MySql, mode).into_iter().map(|s| s.text).collect();
+                for cut in 1..pieces.len() {
+                    let tail = &pieces[cut..];
+                    prop_assert!(
+                        crate::ddl::check_trailing_statements(kind, name, tail, SqlFlavor::MySql, mode)
+                            .is_err(),
+                        "{:?}",
+                        tail
+                    );
+                }
+            }
         }
 
         #[test]

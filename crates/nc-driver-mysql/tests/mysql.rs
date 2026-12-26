@@ -1374,7 +1374,7 @@ async fn edit_trigger_roundtrip(
     };
     let server = ServerVersion::parse(&conn.server_info().await.unwrap()).unwrap();
     let plan = MySqlDialect
-        .plan_object_apply(&edit, &statements, &server)
+        .plan_object_apply(&edit, &statements, &server, mode)
         .expect("plan");
     for step in &plan.steps {
         match step {
@@ -1390,8 +1390,9 @@ async fn edit_trigger_roundtrip(
     assert!(i.object_ddl(&obj).await.unwrap().contains(to));
 }
 
-/// Task 13 fix rounds 1 and 2: triggers whose bodies use a column named
-/// `end` (review C1) and a quoted nested label (re-review) round-trip
+/// Task 13 fix rounds 1-3: triggers whose bodies use a column named `end`
+/// (review C1), a quoted nested label and a digit label on a nested REPEAT
+/// (re-reviews) round-trip
 /// through SHOW CREATE TRIGGER and the object splitter as one statement,
 /// and their edit plans recreate them.
 async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
@@ -1437,6 +1438,26 @@ async fn mysql_object_split_roundtrips_show_create_trigger(version: &str) {
     run(s.as_mut(), "INSERT INTO labels_t (id) VALUES (1)").await;
     let got = run(s.as_mut(), "SELECT x, y FROM labels_t WHERE id = 1").await;
     assert_eq!(got.rows(), vec![vec![Value::Int(3), Value::Int(7)]]);
+
+    // Re-review 2: a digit label on a nested REPEAT (the reader once cut
+    // here and the edit dropped the trigger). Read whole, it applies.
+    run(s.as_mut(), "CREATE TABLE repeat_t (id INT, x INT, y INT)").await;
+    edit_trigger_roundtrip(
+        &db,
+        conn.as_ref(),
+        s.as_mut(),
+        "trg_nested",
+        "repeat_t",
+        "CREATE TRIGGER trg_nested BEFORE INSERT ON repeat_t FOR EACH ROW REPEAT\n  \
+           1a: REPEAT SET NEW.x = NEW.x + 1; UNTIL NEW.x > 2 END REPEAT 1a;\n  \
+           SET NEW.y = 7;\n\
+         UNTIL 1 END REPEAT",
+        ("SET NEW.y = 7", "SET NEW.y = 8"),
+    )
+    .await;
+    run(s.as_mut(), "INSERT INTO repeat_t (id, x) VALUES (1, 0)").await;
+    let got = run(s.as_mut(), "SELECT x, y FROM repeat_t WHERE id = 1").await;
+    assert_eq!(got.rows(), vec![vec![Value::Int(3), Value::Int(8)]]);
 }
 
 async fn mysql_object_ddl_table_and_view(version: &str) {

@@ -5,7 +5,7 @@
 use crate::driver::ServerInfo;
 use crate::error::{NcError, NcResult, codes};
 use crate::schema::{ObjectKind, ObjectRef, TableRef};
-use crate::sql::SqlFlavor;
+use crate::sql::{LexerMode, SqlFlavor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -484,16 +484,18 @@ impl ObjectPlan {
 }
 
 /// Refuses (`ddl.object_body_unbalanced`) a plan with a `Run` or `Probe`
-/// statement that [`crate::sql::split_object_statements_checked`] (in the
-/// flavor's default lexer mode) does not read as exactly one statement
-/// with balanced blocks: with multi-statements on, the server would run
-/// the rest as part of it, unseen by the gate. Pieces the user cut with
-/// `DELIMITER` lines get the same check.
-pub fn check_plan_statements(plan: &ObjectPlan, flavor: SqlFlavor) -> NcResult<()> {
-    use crate::sql::lexer::LexerMode;
+/// statement that [`crate::sql::split_object_statements_checked`], in the
+/// lexer `mode` the text was split with, does not read as exactly one
+/// statement with balanced blocks: with multi-statements on, the server
+/// would run the rest as part of it, unseen by the gate. Pieces the user
+/// cut with `DELIMITER` lines get the same check.
+pub fn check_plan_statements(
+    plan: &ObjectPlan,
+    flavor: SqlFlavor,
+    mode: LexerMode,
+) -> NcResult<()> {
     let one = |sql: &str| {
-        let c =
-            crate::sql::split_object_statements_checked(sql, flavor, LexerMode::for_flavor(flavor));
+        let c = crate::sql::split_object_statements_checked(sql, flavor, mode);
         c.spans.len() == 1 && c.balanced
     };
     let all_one = plan.steps.iter().all(|step| match step {
@@ -506,6 +508,72 @@ pub fn check_plan_statements(plan: &ObjectPlan, flavor: SqlFlavor) -> NcResult<(
     } else {
         Err(NcError::new(codes::DDL_OBJECT_BODY_UNBALANCED))
     }
+}
+
+/// Refuses (`ddl.object_body_unbalanced`) object text with a statement
+/// after its `CREATE` that is not one of: `GRANT`, `REVOKE`, `ALTER` of
+/// the same kind and name (MySQL: a view, procedure or function), and on
+/// Postgres `COMMENT ON`. A body the splitter cut always leaves such a
+/// statement (its `END ..` or `UNTIL ..` tail, or the statements between),
+/// so no cut is applied, whatever caused it.
+pub fn check_trailing_statements(
+    kind: ObjectKind,
+    name: &str,
+    rest: &[String],
+    flavor: SqlFlavor,
+    mode: LexerMode,
+) -> NcResult<()> {
+    use crate::sql::lexer::{TokenKind, tokenize_with};
+    let allowed = |stmt: &str| {
+        let tokens: Vec<_> = tokenize_with(stmt, flavor, mode)
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+            .collect();
+        let word = |i: usize| {
+            tokens
+                .get(i)
+                .filter(|t| t.kind == TokenKind::Word)
+                .map(|t| t.text(stmt).to_ascii_lowercase())
+        };
+        let pg = flavor == SqlFlavor::Postgres;
+        match word(0).as_deref() {
+            Some("grant" | "revoke") => true,
+            Some("comment") => pg && word(1).as_deref() == Some("on"),
+            Some("alter") => {
+                let kind_word = match kind {
+                    ObjectKind::View => "view",
+                    ObjectKind::Procedure => "procedure",
+                    ObjectKind::Function => "function",
+                    ObjectKind::Trigger if pg => "trigger",
+                    _ => return false,
+                };
+                // `ALTER kind [schema.]name ..`: the last name part.
+                let at = if tokens.get(3).is_some_and(|t| t.text(stmt) == ".") {
+                    4
+                } else {
+                    2
+                };
+                word(1).as_deref() == Some(kind_word)
+                    && tokens.get(at).is_some_and(|t| match t.kind {
+                        TokenKind::Word if pg => t.text(stmt).to_ascii_lowercase() == name,
+                        TokenKind::Word => t.text(stmt) == name,
+                        TokenKind::QuotedIdent => unquote_ident(t.text(stmt)) == name,
+                        _ => false,
+                    })
+            }
+            _ => false,
+        }
+    };
+    if rest.iter().all(|s| allowed(s)) {
+        Ok(())
+    } else {
+        Err(NcError::new(codes::DDL_OBJECT_BODY_UNBALANCED))
+    }
+}
+
+/// The name in a quoted identifier (`` `a``b` ``, `"a""b"`).
+fn unquote_ident(text: &str) -> String {
+    let q = &text[..1];
+    text[1..text.len().saturating_sub(1).max(1)].replace(&format!("{q}{q}"), q)
 }
 
 /// `stmt` with each `(span, text)` written over its byte range; the spans
@@ -926,6 +994,89 @@ mod tests {
         ServerVersion::parse(&info(product, version)).unwrap()
     }
 
+    #[test]
+    fn trailing_statements_allow_list() {
+        let mysql = LexerMode::for_flavor(SqlFlavor::MySql);
+        let pg = LexerMode::for_flavor(SqlFlavor::Postgres);
+        let ok = |kind, name, tail: &str, flavor, mode| {
+            check_trailing_statements(kind, name, &[tail.to_owned()], flavor, mode).is_ok()
+        };
+        use ObjectKind::{Function, Procedure, Trigger, View};
+        use SqlFlavor::{MySql, Postgres};
+        for (kind, name, tail) in [
+            (Procedure, "p", "GRANT EXECUTE ON PROCEDURE p TO u"),
+            (Procedure, "p", "revoke execute on procedure p from u"),
+            (Procedure, "p", "ALTER PROCEDURE `p` COMMENT 'x'"),
+            (Procedure, "p`q", "ALTER PROCEDURE db.`p``q` COMMENT 'x'"),
+            (Function, "f", "/* c */ ALTER FUNCTION f COMMENT 'x'"),
+            (View, "v", "ALTER VIEW v AS SELECT 2"),
+        ] {
+            assert!(ok(kind, name, tail, MySql, mysql), "{tail}");
+        }
+        for (kind, name, tail) in [
+            (Procedure, "p", "SELECT 1"),
+            (Procedure, "p", "UNTIL 1 END REPEAT"),
+            (Procedure, "p", "END"),
+            (Procedure, "p", "SET @a = 1"),
+            (Procedure, "p", "DELIMITER ;"),
+            (Procedure, "p", "ALTER PROCEDURE P COMMENT 'x'"),
+            (Procedure, "p", "ALTER FUNCTION p COMMENT 'x'"),
+            (Trigger, "t", "ALTER TRIGGER t"),
+            (Function, "f", "COMMENT ON FUNCTION f IS 'x'"),
+            (View, "v", "ALTER VIEW"),
+        ] {
+            assert!(!ok(kind, name, tail, MySql, mysql), "{tail}");
+        }
+        assert!(ok(
+            Function,
+            "f",
+            "ALTER FUNCTION S.F() OWNER TO a",
+            Postgres,
+            pg
+        ));
+        assert!(ok(
+            Function,
+            "F",
+            "ALTER FUNCTION \"F\"() OWNER TO a",
+            Postgres,
+            pg
+        ));
+        assert!(!ok(
+            Function,
+            "F",
+            "ALTER FUNCTION F() OWNER TO a",
+            Postgres,
+            pg
+        ));
+        assert!(ok(
+            Trigger,
+            "t",
+            "ALTER TRIGGER t ON s.x RENAME TO u",
+            Postgres,
+            pg
+        ));
+        assert!(ok(View, "v", "COMMENT ON VIEW v IS 'x'", Postgres, pg));
+        // ANSI_QUOTES: `".."` is a name.
+        let ansi = LexerMode {
+            backslash_escapes: true,
+            ansi_quotes: true,
+        };
+        assert!(ok(View, "v", "ALTER VIEW \"v\" AS SELECT 1", MySql, ansi));
+        assert!(!ok(View, "v", "ALTER VIEW \"v\" AS SELECT 1", MySql, mysql));
+        // Several statements: each must pass.
+        let e = check_trailing_statements(
+            Procedure,
+            "p",
+            &[
+                "GRANT EXECUTE ON PROCEDURE p TO u".into(),
+                "SELECT 1".into(),
+            ],
+            MySql,
+            mysql,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
+    }
     #[test]
     fn server_version_parses_products() {
         let v = version;

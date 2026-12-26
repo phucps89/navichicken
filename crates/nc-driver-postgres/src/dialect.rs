@@ -21,7 +21,7 @@ use nc_core::ddl::{
     ServerVersion,
 };
 use nc_core::model::{SchemaDiff, Table, ValidationIssue};
-use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
+use nc_core::{LexerMode, NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgDialect;
@@ -135,8 +135,9 @@ impl SqlDialect for PgDialect {
         edit: &ObjectEdit,
         statements: &[String],
         server: &ServerVersion,
+        mode: LexerMode,
     ) -> NcResult<ObjectPlan> {
-        crate::objects::plan(edit, statements, server)
+        crate::objects::plan(edit, statements, server, mode)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {

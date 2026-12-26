@@ -26,7 +26,7 @@ use nc_core::ddl::{
     ServerVersion,
 };
 use nc_core::model::{SchemaDiff, Table, ValidationIssue};
-use nc_core::{NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
+use nc_core::{LexerMode, NcError, NcResult, SqlDialect, SqlFlavor, TableRef, Value};
 
 use crate::ddl;
 use crate::model::normalize_mysql_type;
@@ -136,8 +136,9 @@ impl SqlDialect for MySqlDialect {
         edit: &ObjectEdit,
         statements: &[String],
         _server: &ServerVersion,
+        mode: LexerMode,
     ) -> NcResult<ObjectPlan> {
-        crate::objects::plan(edit, statements)
+        crate::objects::plan(edit, statements, mode)
     }
 
     fn ddl_session_setup(&self, opts: &DdlOptions) -> Vec<String> {
