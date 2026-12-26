@@ -18,6 +18,7 @@ import { envStyles } from "@/features/safety/envStyles";
 import { useWindowTitle } from "@/features/safety/useWindowTitle";
 import { SqlEditorTab } from "@/features/sql-editor/SqlEditorTab";
 import { TableDataTab } from "@/features/table-data/TableDataTab";
+import { TableDesignTab } from "@/features/table-design/TableDesignTab";
 import { useAutosaveError } from "@/features/sql-editor/useAutosaveTabs";
 import { useErrorText } from "@/ipc/client";
 import { cn } from "@/lib/utils";
@@ -160,6 +161,7 @@ export function TabsHost() {
 }
 
 function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
+  const { t } = useTranslation();
   switch (tab.kind) {
     case "sql":
       return <SqlEditorTab tab={tab} active={active} />;
@@ -174,15 +176,10 @@ function TabContent({ tab, active }: { tab: Tab; active: boolean }) {
     case "mongo_query":
       return <MongoQueryTab tab={tab} />;
     case "table_design":
-      return <Placeholder text="table_design.placeholder" />;
+      return <TableDesignTab tab={tab} active={active} />;
     case "object_edit":
-      return <Placeholder text="object_editor.placeholder" />;
+      return <p className="p-6 text-center text-muted-foreground">{t("object_editor.placeholder")}</p>;
   }
-}
-
-function Placeholder({ text }: { text: "table_design.placeholder" | "object_editor.placeholder" }) {
-  const { t } = useTranslation();
-  return <p className="p-6 text-center text-muted-foreground">{t(text)}</p>;
 }
 
 /** The icon of what a tab shows (none for SQL editors). */

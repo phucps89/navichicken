@@ -12,6 +12,11 @@ export { AUTOSAVE_MAX_WAIT_MS, AUTOSAVE_MS, flushTabs, toEditorTabs, useAutosave
 /** Emitted by the backend when the app is quitting; answered with `exit_ready` once the tabs are saved. */
 export const EXIT_REQUESTED_EVENT = "app-exit-requested";
 
+/** A field that commits on blur (a column name in the table designer) commits before the tabs are saved. */
+function commitFocusedField() {
+  (document.activeElement as HTMLElement | null)?.blur();
+}
+
 /**
  * Restores the open profile's editor tabs at start (and on every profile
  * switch), saves them [`AUTOSAVE_MS`] after the last change (at least
@@ -24,6 +29,7 @@ export function useAutosaveTabs() {
   // Quitting (menu Quit, ⌘Q): save, then let the app exit. The backend
   // exits on its own after a short timeout if this never answers.
   useTauriEvent<null>(EXIT_REQUESTED_EVENT, () => {
+    commitFocusedField();
     void flushTabs()
       .catch(() => undefined)
       .then(() => call(commands.exitReady()))
@@ -65,7 +71,10 @@ export function useAutosaveTabs() {
     try {
       getCurrentWindow()
         // The window closes once this resolves.
-        .onCloseRequested(() => flushTabs().then(() => undefined))
+        .onCloseRequested(() => {
+          commitFocusedField();
+          return flushTabs().then(() => undefined);
+        })
         .then((stop) => {
           if (mounted) unlisten = stop;
           else stop();

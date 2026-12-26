@@ -189,6 +189,25 @@ describe("useAutosaveTabs", () => {
     expect(saves.at(-1)![0]!.content).toBe("SELECT 'quit'");
   });
 
+  it("quitting and closing commit a field that saves on blur first", async () => {
+    renderHook(() => useAutosaveTabs(), { wrapper });
+    await waitFor(() => expect(useTabs.getState().tabs).toHaveLength(2));
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    await waitFor(() => expect(listeners[EXIT_REQUESTED_EVENT]).toBeDefined());
+    const field = document.body.appendChild(document.createElement("input"));
+    field.addEventListener("blur", () => useTabs.getState().update("t1", { content: field.value }));
+    for (const [value, request] of [
+      ["closed", () => void closeHandler!()],
+      ["quit", () => listeners[EXIT_REQUESTED_EVENT]!({ payload: null })],
+    ] as const) {
+      field.focus();
+      field.value = value;
+      act(request);
+      await waitFor(() => expect(saves.at(-1)?.[0]?.content).toBe(value));
+    }
+    field.remove();
+  });
+
   it("a failed restore says so and saves nothing over the stored tabs", async () => {
     loadFails = true;
     renderHook(() => useAutosaveTabs(), { wrapper });
