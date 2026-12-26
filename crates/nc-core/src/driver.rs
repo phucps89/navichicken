@@ -276,13 +276,15 @@ pub trait SqlDialect: Send + Sync {
     /// The steps that apply `edit` on `server`. `statements` is the edit's
     /// text cut with [`crate::sql::split_object_statements`] in lexer
     /// `mode` (the session's): the first is the object's `CREATE` (read
-    /// with [`SqlDialect::object_header`]; Postgres: a new trigger's
-    /// `CREATE [OR REPLACE] FUNCTION` statements may come first, each a
-    /// step of the transaction); each later one must be on the
-    /// allow-list of [`crate::ddl::check_trailing_statements`] and becomes
-    /// a `Run` step, in order. When editing, the `CREATE` must name the
-    /// same kind of object (`ddl.object_kind_mismatch`) and the same object
-    /// (`ddl.object_renamed`) as `edit.original`. Defaults to
+    /// with [`SqlDialect::object_header`]; Postgres: a new trigger's plain
+    /// `CREATE FUNCTION` statements may come first, each a step of the
+    /// transaction); each later one must be on the allow-list of
+    /// [`crate::ddl::check_trailing_statements`] and becomes a `Run` step,
+    /// in order. When editing, the `CREATE` must name the same kind of
+    /// object (`ddl.object_kind_mismatch`) and the same object
+    /// (`ddl.object_renamed`) as `edit.original`. `ObjectPlan::identity`
+    /// names the object the `CREATE` leaves in place, so a "new" tab
+    /// switches to editing it without parsing SQL. Defaults to
     /// `db.not_implemented` (`params.what = "plan_object_apply"`).
     fn plan_object_apply(
         &self,

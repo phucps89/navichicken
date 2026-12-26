@@ -20,7 +20,8 @@ use nc_core::ddl::{
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
 use nc_core::{
-    LexerMode, NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, Value, codes,
+    LexerMode, NcError, NcResult, ObjectKind, ObjectRef, SqlDialect, SqlFlavor, TableRef, Value,
+    codes,
 };
 
 use crate::dialect::PgDialect;
@@ -727,25 +728,34 @@ fn identity_type(t: &str) -> Option<String> {
 /// transaction. A step that is not one statement is refused
 /// ([`check_plan_statements`]).
 ///
-/// A new trigger (an editor tab of kind `Trigger`) may start with
-/// `CREATE [OR REPLACE] FUNCTION` statements, its trigger function, before
-/// the `CREATE TRIGGER`: each is a step of the same transaction, and the
-/// rest of the plan (header, allow-list) is the trigger's.
+/// A trailing `ALTER FUNCTION|PROCEDURE` with an argument list must name
+/// the header's overload (`ddl.object_body_unbalanced`).
+///
+/// A new trigger (an editor tab of kind `Trigger`) may start with plain
+/// `CREATE FUNCTION` statements, its trigger function, before the `CREATE
+/// TRIGGER` (`OR REPLACE` there is refused: the tab never replaces an
+/// existing function): each is a step of the same transaction, and the
+/// rest of the plan (header, allow-list, identity) is the trigger's.
 pub(crate) fn plan(
     edit: &ObjectEdit,
     statements: &[String],
     server: &ServerVersion,
     mode: LexerMode,
 ) -> NcResult<ObjectPlan> {
-    let kind_of = |sql: &String| header(sql).ok().map(|h| h.kind);
     let mut functions = 0;
     if edit.original.is_none() && edit.kind == ObjectKind::Trigger {
+        // Plain `CREATE FUNCTION`: the trigger's tab never replaces one.
         let n = statements
             .iter()
-            .take_while(|s| kind_of(s) == Some(ObjectKind::Function))
+            .take_while(|s| {
+                header(s).is_ok_and(|h| h.kind == ObjectKind::Function && !h.or_replace)
+            })
             .count();
         // Only before a trigger: a function alone is a new function.
-        if statements.get(n).and_then(kind_of) == Some(ObjectKind::Trigger) {
+        if statements
+            .get(n)
+            .is_some_and(|s| header(s).is_ok_and(|h| h.kind == ObjectKind::Trigger))
+        {
             functions = n;
         }
     }
@@ -760,6 +770,31 @@ pub(crate) fn plan(
         None => edit.schema.as_deref(),
     };
     check_trailing_statements(&h, schema, rest, SqlFlavor::Postgres, mode)?;
+    if let Some(types) = &h.signature
+        && rest.iter().any(|sql| !same_overload(sql, types))
+    {
+        return Err(NcError::new(codes::DDL_OBJECT_BODY_UNBALANCED));
+    }
+    let signature = h.signature.as_ref().map(|types| types.join(", "));
+    let identity = match &edit.original {
+        // The original's signature text, unless the overload changed.
+        Some(original) => ObjectRef {
+            name: h.name.clone(),
+            signature: match &original.signature {
+                Some(s) if h.signature.as_ref() == Some(&pg_signature_types(s)) => Some(s.clone()),
+                _ => signature,
+            },
+            ..original.clone()
+        },
+        None => ObjectRef {
+            kind: h.kind,
+            database: edit.database.clone(),
+            schema: h.schema.clone().or_else(|| edit.schema.clone()),
+            name: h.name.clone(),
+            parent: h.table.clone(),
+            signature,
+        },
+    };
     let name_of = |h: &ObjectHeader| match &h.signature {
         Some(types) => format!("{}({})", h.name, types.join(", ")),
         None => h.name.clone(),
@@ -841,9 +876,30 @@ pub(crate) fn plan(
     for sql in rest {
         steps.push(run(sql.clone(), explain::PG_OBJECT_STATEMENT, false));
     }
-    let plan = ObjectPlan::new(steps);
+    let plan = ObjectPlan::new(steps, identity);
     check_plan_statements(&plan, SqlFlavor::Postgres, mode)?;
     Ok(plan)
+}
+
+/// Whether `stmt`, when it is `ALTER FUNCTION|PROCEDURE [s.]name(args)`
+/// (a trailing statement the allow-list passed), names the overload with
+/// identity `types`. Without an argument list, or another statement: true.
+fn same_overload(stmt: &str, types: &[String]) -> bool {
+    let t = Cursor::new(stmt).tokens;
+    let routine = t.first().is_some_and(|&a| is_word(stmt, a, "alter"))
+        && t.get(1)
+            .is_some_and(|&k| is_word(stmt, k, "function") || is_word(stmt, k, "procedure"));
+    let open = if t.get(3).is_some_and(|&d| is_punct(stmt, d, ".")) {
+        5
+    } else {
+        3
+    };
+    if !routine || !t.get(open).is_some_and(|&p| is_punct(stmt, p, "(")) {
+        return true;
+    }
+    closing_paren(&t, stmt, open + 1)
+        .and_then(|close| signature_of(&t[open + 1..close], stmt))
+        .is_some_and(|found| found == types)
 }
 
 /// `CREATE [OR REPLACE] CONSTRAINT TRIGGER ..`.
@@ -855,7 +911,6 @@ fn is_constraint_trigger(stmt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nc_core::ObjectRef;
 
     fn one(op: &ObjectOp) -> DdlStatement {
         let mut s = render(op).unwrap();
@@ -1522,7 +1577,7 @@ mod tests {
 
     /// Task 21's PG "New… trigger" template: the trigger function, then
     /// `CREATE TRIGGER … EXECUTE FUNCTION` (plan, Task 21 `objectTemplates`).
-    const TRIGGER_TEMPLATE: &str = "CREATE OR REPLACE FUNCTION s.new_trigger_fn()\n\
+    const TRIGGER_TEMPLATE: &str = "CREATE FUNCTION s.new_trigger_fn()\n\
         RETURNS trigger\n\
         LANGUAGE plpgsql\n\
         AS $$\n\
@@ -1536,9 +1591,10 @@ mod tests {
         FOR EACH ROW\n\
         EXECUTE FUNCTION s.new_trigger_fn();\n";
 
-    /// Ruling round 4: in a new trigger's tab, `CREATE [OR REPLACE]
-    /// FUNCTION` statements may come before the `CREATE TRIGGER`; each is a
-    /// step of the one transaction, and the allow-list follows the trigger.
+    /// Ruling round 4: in a new trigger's tab, `CREATE FUNCTION` statements
+    /// (round 5: not `OR REPLACE`) may come before the `CREATE TRIGGER`;
+    /// each is a step of the one transaction, and the allow-list follows
+    /// the trigger.
     #[test]
     fn pg_new_trigger_template_creates_its_function_first() {
         let (function, trigger) = TRIGGER_TEMPLATE.split_once(";\n\n").unwrap();
@@ -1579,47 +1635,122 @@ mod tests {
             )]
         );
         // Refused: an edit, another tab kind, a function after the trigger,
-        // two functions with no trigger, a procedure before it.
+        // two functions with no trigger, a procedure before it, and (round
+        // 5) a function that would replace an existing one.
         let two =
             format!("{function};\nCREATE FUNCTION s.h() RETURNS int LANGUAGE sql AS 'SELECT 1';");
+        let replacing =
+            TRIGGER_TEMPLATE.replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1);
         let refused = [
             (
                 Some(original(ObjectKind::Trigger, "new_trigger", None)),
                 ObjectKind::Trigger,
                 TRIGGER_TEMPLATE.to_owned(),
-                codes::DDL_OBJECT_BODY_UNBALANCED,
             ),
-            (
-                None,
-                ObjectKind::Function,
-                TRIGGER_TEMPLATE.to_owned(),
-                codes::DDL_OBJECT_BODY_UNBALANCED,
-            ),
+            (None, ObjectKind::Function, TRIGGER_TEMPLATE.to_owned()),
             (
                 None,
                 ObjectKind::Trigger,
                 format!(
                     "{TRIGGER_TEMPLATE}CREATE FUNCTION s.h() RETURNS int LANGUAGE sql AS 'SELECT 1';"
                 ),
-                codes::DDL_OBJECT_BODY_UNBALANCED,
             ),
-            (
-                None,
-                ObjectKind::Trigger,
-                two,
-                codes::DDL_OBJECT_BODY_UNBALANCED,
-            ),
+            (None, ObjectKind::Trigger, two),
             (
                 None,
                 ObjectKind::Trigger,
                 format!("CREATE PROCEDURE s.q() LANGUAGE sql AS 'SELECT 1';\n{TRIGGER_TEMPLATE}"),
-                codes::DDL_OBJECT_BODY_UNBALANCED,
+            ),
+            (None, ObjectKind::Trigger, replacing.clone()),
+            (
+                None,
+                ObjectKind::Trigger,
+                format!(
+                    "CREATE FUNCTION s.g() RETURNS int LANGUAGE sql AS 'SELECT 1';\n{replacing}"
+                ),
             ),
         ];
-        for (original, kind, text, code) in refused {
+        for (original, kind, text) in refused {
             let e = plan_with(kind, original, &text, 16).unwrap_err();
-            assert_eq!(e.code, code, "{text}");
+            assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
         }
+    }
+
+    /// Ruling round 5: the plan names the object it leaves in place; for
+    /// the trigger template that is the trigger, not its function.
+    #[test]
+    fn plan_carries_the_identity() {
+        let p = plan_with(ObjectKind::Trigger, None, TRIGGER_TEMPLATE, 16).unwrap();
+        assert_eq!(
+            p.identity,
+            original(ObjectKind::Trigger, "new_trigger", None)
+        );
+        let view = original(ObjectKind::View, "v", None);
+        let p = plan_of(Some(view.clone()), "CREATE VIEW v AS SELECT 2", 16).unwrap();
+        assert_eq!(p.identity, view);
+        let f = original(ObjectKind::Function, "f", Some("a integer"));
+        let text = "CREATE FUNCTION s.f(b int4) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        assert_eq!(plan_of(Some(f.clone()), text, 16).unwrap().identity, f);
+        // A changed overload: the new one.
+        let text = "CREATE FUNCTION s.f(b text, c int) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        let identity = plan_of(Some(f.clone()), text, 16).unwrap().identity;
+        assert_eq!(identity.signature.as_deref(), Some("text, integer"));
+        // New: the header's name in the tab's schema, or its own.
+        let identity = plan_of(
+            None,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            16,
+        )
+        .unwrap()
+        .identity;
+        assert_eq!(identity, original(ObjectKind::Function, "f", Some("")));
+        let identity = plan_with(
+            ObjectKind::View,
+            None,
+            "CREATE VIEW o.\"V\" AS SELECT 1",
+            16,
+        )
+        .unwrap()
+        .identity;
+        assert_eq!(
+            (identity.schema.as_deref(), identity.name.as_str()),
+            (Some("o"), "V")
+        );
+    }
+
+    /// Re-review 4: a trailing ALTER FUNCTION|PROCEDURE with an argument
+    /// list names the same overload.
+    #[test]
+    fn trailing_alter_routine_names_the_same_overload() {
+        let f = original(ObjectKind::Function, "f", Some("integer"));
+        let create = "CREATE FUNCTION s.f(a int4) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+        for original in [None, Some(f)] {
+            let plan = |tail: &str| plan_of(original.clone(), &format!("{create};\n{tail};"), 16);
+            for tail in [
+                "ALTER FUNCTION s.f(integer) SECURITY DEFINER",
+                "ALTER FUNCTION f(x int) OWNER TO app",
+                "ALTER FUNCTION s.f OWNER TO app",
+            ] {
+                plan(tail).unwrap_or_else(|e| panic!("{tail}: {e:?}"));
+            }
+            for tail in [
+                "ALTER FUNCTION s.f() SECURITY DEFINER",
+                "ALTER FUNCTION s.f(text) OWNER TO app",
+                "ALTER FUNCTION f(int, int) OWNER TO app",
+                "ALTER FUNCTION f(int OWNER TO app",
+            ] {
+                let e = plan(tail).unwrap_err();
+                assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{tail}");
+            }
+        }
+        let e = plan_with(
+            ObjectKind::Procedure,
+            None,
+            "CREATE PROCEDURE s.p() LANGUAGE sql AS 'SELECT 1';\nALTER PROCEDURE s.p(int) SECURITY DEFINER;",
+            16,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED);
     }
 
     /// Re-review 3: an unterminated quoted name that ends in a multibyte

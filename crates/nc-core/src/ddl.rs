@@ -473,11 +473,17 @@ pub struct ObjectPlan {
     pub steps: Vec<ObjectStep>,
     /// Some step drops and recreates the object.
     pub recreates: bool,
+    /// The object the edit leaves in place: the one its `CREATE` (for a
+    /// Postgres new trigger, the `CREATE TRIGGER` after its functions)
+    /// names, in the schema it lands in; in edit mode the original with
+    /// the header's name (and, for a changed overload, its new
+    /// signature). A "new" tab switches to editing this object.
+    pub identity: ObjectRef,
 }
 
 impl ObjectPlan {
     /// `recreates` set from the steps.
-    pub fn new(steps: Vec<ObjectStep>) -> Self {
+    pub fn new(steps: Vec<ObjectStep>, identity: ObjectRef) -> Self {
         let recreates = steps.iter().any(|s| {
             matches!(
                 s,
@@ -487,7 +493,11 @@ impl ObjectPlan {
                 }
             )
         });
-        Self { steps, recreates }
+        Self {
+            steps,
+            recreates,
+            identity,
+        }
     }
 }
 
@@ -566,6 +576,8 @@ pub fn check_trailing_statements(
             let t = tokens.get(i)?;
             let text = t.text(stmt);
             match t.kind {
+                // `U&".."` (a Unicode-escaped name) is not read.
+                TokenKind::Word if tokens.get(i + 1).is_some_and(|n| n.text(stmt) == "&") => None,
                 TokenKind::Word if pg => Some(text.to_ascii_lowercase()),
                 TokenKind::Word => Some(text.to_owned()),
                 TokenKind::QuotedIdent => unquote_ident(text, text.chars().next()?),
@@ -1226,6 +1238,15 @@ mod tests {
             pg
         ));
         assert!(ok(View, "v", "COMMENT ON VIEW v IS 'x'", Postgres, pg));
+        // `U&".."` names another object than `u` (re-review 4).
+        for tail in [
+            "ALTER VIEW U&\"x\" OWNER TO a",
+            "ALTER VIEW u&\"u\" OWNER TO a",
+            "ALTER VIEW s.U&\"x\" OWNER TO a",
+        ] {
+            assert!(!ok(View, "u", tail, Postgres, pg), "{tail}");
+        }
+        assert!(ok(View, "u", "ALTER VIEW U OWNER TO a", Postgres, pg));
         // ANSI_QUOTES: `".."` is a name.
         let ansi = LexerMode {
             backslash_escapes: true,

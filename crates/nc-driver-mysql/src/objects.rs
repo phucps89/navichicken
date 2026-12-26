@@ -23,7 +23,9 @@ use nc_core::ddl::{
     check_plan_statements, check_trailing_statements, explain, splice, unquote_ident,
 };
 use nc_core::sql::lexer::{Token, TokenKind, tokenize};
-use nc_core::{LexerMode, NcError, NcResult, ObjectKind, SqlDialect, SqlFlavor, TableRef, codes};
+use nc_core::{
+    LexerMode, NcError, NcResult, ObjectKind, ObjectRef, SqlDialect, SqlFlavor, TableRef, codes,
+};
 
 use crate::ddl::word;
 use crate::dialect::MySqlDialect;
@@ -244,7 +246,14 @@ struct Cursor<'a> {
     at: usize,
 }
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
+    fn new(src: &'a str) -> Self {
+        let tokens = tokenize(src, SqlFlavor::MySql)
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+            .collect();
+        Self { src, tokens, at: 0 }
+    }
+
     fn peek(&self) -> Option<Token> {
         self.tokens.get(self.at).copied()
     }
@@ -339,14 +348,26 @@ fn user_part(src: &str, t: Token) -> Option<()> {
     }
 }
 
+/// The `DEFINER` user, as written, of `ALTER [ALGORITHM = ..] DEFINER = ..
+/// VIEW ..` (a trailing statement the allow-list passed); `None` without
+/// one, `ddl.object_header_unrecognized` when it cannot be read.
+fn alter_view_definer(stmt: &str) -> NcResult<Option<String>> {
+    let mut c = Cursor::new(stmt);
+    if !c.eat("alter") || (c.eat("algorithm") && !(c.eat_any(&[], &["="]) && c.bump().is_some())) {
+        return Ok(None);
+    }
+    if !c.eat("definer") {
+        return Ok(None);
+    }
+    c.eat_any(&[], &["="])
+        .then(|| c.definer())
+        .flatten()
+        .map(Some)
+        .ok_or_else(|| NcError::new(codes::DDL_OBJECT_HEADER_UNRECOGNIZED))
+}
+
 fn read_header(stmt: &str) -> Option<ObjectHeader> {
-    let mut c = Cursor {
-        src: stmt,
-        tokens: tokenize(stmt, SqlFlavor::MySql)
-            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
-            .collect(),
-        at: 0,
-    };
+    let mut c = Cursor::new(stmt);
     if !c.eat("create") {
         return None;
     }
@@ -449,7 +470,9 @@ fn read_header(stmt: &str) -> Option<ObjectHeader> {
 /// a leftover probe fails the trial instead of skipping it.
 ///
 /// Statements after the `CREATE` must be on the allow-list of
-/// [`check_trailing_statements`] and run as written. A step that the
+/// [`check_trailing_statements`] and run as written; a trailing `ALTER ..
+/// DEFINER = .. VIEW` with another user than `CURRENT_USER` adds a
+/// `RequireDefiner` step first. A step that the
 /// object splitter does not read as one balanced statement is refused
 /// ([`check_plan_statements`]).
 pub(crate) fn plan(
@@ -468,6 +491,27 @@ pub(crate) fn plan(
         .as_ref()
         .map_or(&edit.database, |o| &o.database);
     check_trailing_statements(&h, Some(database), rest, SqlFlavor::MySql, mode)?;
+    let identity = match &edit.original {
+        Some(original) => ObjectRef {
+            name: h.name.clone(),
+            ..original.clone()
+        },
+        None => ObjectRef {
+            kind: h.kind,
+            database: h.schema.clone().unwrap_or_else(|| edit.database.clone()),
+            schema: None,
+            name: h.name.clone(),
+            parent: h.table.clone(),
+            signature: None,
+        },
+    };
+    // A trailing `ALTER .. DEFINER = .. VIEW` is checked like the CREATE's.
+    let mut steps = Vec::new();
+    for sql in rest {
+        if let Some(definer) = alter_view_definer(sql)?.filter(|d| !is_current_user(d)) {
+            steps.push(ObjectStep::RequireDefiner { definer });
+        }
+    }
     let statement = |sql: String, key: &str| {
         DdlStatement::new(sql, Impact::Instant, key)
             .non_transactional()
@@ -477,7 +521,6 @@ pub(crate) fn plan(
         statement: statement(sql, key),
         recreates,
     };
-    let mut steps = Vec::new();
     match &edit.original {
         None => steps.push(run(create.clone(), explain::MYSQL_CREATE_OBJECT, false)),
         Some(original) => {
@@ -550,7 +593,7 @@ pub(crate) fn plan(
     for sql in rest {
         steps.push(run(sql.clone(), explain::MYSQL_OBJECT_STATEMENT, false));
     }
-    let plan = ObjectPlan::new(steps);
+    let plan = ObjectPlan::new(steps, identity);
     check_plan_statements(&plan, SqlFlavor::MySql, mode)?;
     Ok(plan)
 }
@@ -671,7 +714,6 @@ pub(crate) fn grants_allow_any_definer<S: AsRef<str>>(lines: impl IntoIterator<I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nc_core::ObjectRef;
 
     fn one(op: &ObjectOp) -> DdlStatement {
         let mut s = render(op).unwrap();
@@ -1601,6 +1643,70 @@ mod tests {
                 let e = plan_of(original.clone(), &text).unwrap_err();
                 assert_eq!(e.code, codes::DDL_OBJECT_BODY_UNBALANCED, "{text}");
             }
+        }
+    }
+
+    /// Ruling round 5: the plan names the object it leaves in place.
+    #[test]
+    fn plan_carries_the_identity() {
+        let identity = |original, text| plan_of(original, text).unwrap().identity;
+        let view = routine(ObjectKind::View, "v");
+        assert_eq!(identity(None, "CREATE VIEW v AS SELECT 1"), view);
+        assert_eq!(
+            identity(Some(view.clone()), "CREATE VIEW v AS SELECT 2"),
+            view
+        );
+        let p = routine(ObjectKind::Procedure, "p");
+        assert_eq!(
+            identity(Some(p.clone()), "CREATE PROCEDURE p() SELECT 2"),
+            p
+        );
+        // The created spelling of a routine name.
+        assert_eq!(
+            identity(Some(p.clone()), "CREATE PROCEDURE P() SELECT 2").name,
+            "P"
+        );
+        let trigger = ObjectRef {
+            database: "o".into(),
+            parent: Some("t".into()),
+            ..routine(ObjectKind::Trigger, "trg")
+        };
+        assert_eq!(
+            identity(
+                None,
+                "CREATE TRIGGER trg BEFORE INSERT ON o.t FOR EACH ROW SET NEW.a = 1"
+            ),
+            trigger
+        );
+    }
+
+    /// Re-review 4: a DEFINER in a trailing `ALTER .. VIEW` is checked
+    /// before anything runs, like the CREATE's.
+    #[test]
+    fn trailing_alter_view_definer_is_required() {
+        let view = routine(ObjectKind::View, "v");
+        for original in [None, Some(view)] {
+            let p = plan_of(
+                original.clone(),
+                "CREATE VIEW v AS SELECT 1;\nALTER ALGORITHM=MERGE DEFINER = `app`@`%` VIEW v AS SELECT 2;",
+            )
+            .unwrap();
+            assert_eq!(
+                p.steps[0],
+                ObjectStep::RequireDefiner {
+                    definer: "`app`@`%`".into()
+                }
+            );
+            let p = plan_of(
+                original,
+                "CREATE VIEW v AS SELECT 1;\nALTER DEFINER = CURRENT_USER VIEW v AS SELECT 2;",
+            )
+            .unwrap();
+            assert!(
+                !p.steps
+                    .iter()
+                    .any(|s| matches!(s, ObjectStep::RequireDefiner { .. }))
+            );
         }
     }
 
